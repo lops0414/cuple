@@ -12,7 +12,7 @@
 > 源码扩展名 = `.cp2`（声明 cppfront 语法血统）；字节码 = `.wasm`（1:1 承诺）。
 > 名字与扩展名刻意解耦，将来改名不动任何文件后缀。
 >
-> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.10**（2026-11-18）
+> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.11**（2026-11-18）
 >
 > 修订记录：v0.1 初稿 → v0.2 增补 ①手写 tokenizer/parser 强约束（§2.4）；②`ref/` 施工参照基线（§15）；
 > ③宿主互操作 Facade（§9）→ v0.3 增补 ④工程组织：Git + CMake + C++20 模块逐功能分区 + `import std;`（§17）；
@@ -32,6 +32,11 @@
 > `@resource` 同样虚构，已改为"写移动构造不写拷贝"；新增 §2.5 **语法增补登记表**（6 项扩展全部登记，
 > 未登记即 bug）；⑯新增 §26 **优化器**：优化做在非结构化 SSA MIR 上而非栈式字节码上，
 > `-O2` 为默认档、无用变量与永不执行语句必须被看穿、九条合法性规则 + 差分测试 + 反证用例
+> → **v0.11 测试可自动化**：⑰新增 §18.7 **致命断言设施**——测试里任何致命路径（`CUPEL_CHECK` 失败、
+> `assert`/`_STL_VERIFY`、purecall、`std::terminate`、访问冲突）一律「写现场 → 立即退出 → 码 3/4」，
+> **杜绝 MSVC Debug CRT 模态框把进程挂死**；退出码即判据，`fatal_trap.txt` 就地符号化到 `文件:行`；
+> 连带修订 §10（第五条通道）、§18.1/18.4/18.5（`Tests/support/` 与 harness 自测、门禁三行）、
+> §21.9（ASan 退出码对齐）、§16 风险 20、§13 v0.0 骨架验收
 
 ---
 
@@ -55,7 +60,7 @@
 | 宿主互操作 | 声明式 Facade 注册（类型/函数/枚举/运算符/属性），三级映射（inline 零封送 / handle / gc::root），双向调用（§9）|
 | 施工参照 | 语法以 `ref/cppfront` 为准，字节码以 `ref/wasm-spec` 为准，逐文件对照清单见 §15 |
 | 工程组织 | Git 管理 + CMake（≥3.30）构建；**C++20 模块逐功能分区**，标准库一律 `import std;`（§17）|
-| 测试 | **每个语言特性必须有配套测试集**，统一置于 `Tests/Unit/`，特性↔用例映射表强制校验（§18）|
+| 测试 | **每个语言特性必须有配套测试集**，统一置于 `Tests/Unit/`，特性↔用例映射表强制校验；**断言失败即致命退出（码 3/4）、零弹窗、现场自带符号化调用栈**（§18、§18.7）|
 | 性能 | **解释执行必须看齐 Wren**（同机同基准 ≤ 1.00×，JIT 后 ≤ 0.75×）；未达标即视为项目失败（§19）|
 | 文档 | 使用指南按章拆分为 `docs/` 下的独立 Markdown，示例代码可执行、与实现同版本（§20）|
 | 内存正确性 | **ASan / LSan 下 0 报告、0 泄漏（0 UAF）**；自研堆须实现 poison 协议让 ASan 看得见内部边界；**不接受任何抑制白名单**（§21）|
@@ -1303,7 +1308,7 @@ button.set_handler([on_click](int id) { (void)on_click(id); });
 | wasm `trap` | 编程错误（越界、除零、`unreachable`、间接调用签名不符）| ❌ **不可捕获** | VM 打印 trap 原因 + 逻辑栈，以码 `70` 退出 |
 | `panic()` | 不可恢复（断言、OOM、栈溢出）| ❌ | 打印回溯后终止 |
 
-三条要点：
+四条要点：
 
 1. **trap 不是异常**（对 v0.8 表述的更正）：wasm Core 的 trap 无法被 `catch`，
    这与 Java 的 `Error` 不同。它是"1:1 复刻 wasm"的硬代价，必须对用户讲清楚；
@@ -1313,6 +1318,11 @@ button.set_handler([on_click](int id) { (void)on_click(id); });
    负向测试必须断言错误码与行列（§18.2）。
 3. **异常跨越边界一律转 trap 或 `expected`**：C++ 异常进不了 wasm 帧（§9.4），
    脚本异常传出宿主时由 thunk 捕获并转 `std::expected`（§23.6）。
+4. **第五条通道只存在于实现侧与测试侧：致命终止。** 上表四通道全部是脚本层面的「值」，
+   绝不允许把宿主测试进程打死；而宿主自身不变量被破坏（C++ `assert`、`_STL_VERIFY`、purecall、
+   `std::terminate`、访问冲突）时必须**立即退出**，码 `3`/`4`，绝不弹模态框（§18.7）。
+   两者的边界很清楚：脚本的 trap / 异常能被测试**断言**（`CUPEL_CHECK_TRAP(...)`），
+   宿主的致命只能被**观测**（退出码 + `fatal_trap.txt` 现场）。
 
 ---
 
@@ -1378,7 +1388,7 @@ MIR（**SSA + CFG，非结构化**：三地址指令、显式 EH 边与清理边
 | 版本 | 交付 |
 |---|---|
 | v0.1 | **全手写** Lexer/Tokenizer + 递归下降/Pratt Parser（**对称协程形态**：`Task`/`Generator`/分段 `Arena`，§2.4.6；cpp2 文法核心子集，含 golden 测试、深度压测与依赖审计）→ 校验器 → 解释器，标量算术 + 函数 + 结构化控制流，单线程，bump 分配器 + start_lifetime_as，无 GC（泄漏式 arena）；**销毁与异常同步落地**（§22/§23：`operator=(move this)` 逆序析构、`try_table` 展开、`throw(x)`/`catch`/`rethrow()`）；**CLI 双形态**（`cupel x.cp2` 直跑 + `cupel` 进 REPL 基础版，§24）；本版只有 `-O0`（无 MIR 优化，§26 从 v0.2.5 起）；示例 `01`–`04` 全绿 |
-| v0.1 前置（v0.0 骨架） | Git 仓库 + CMake(≥3.30) + `CMakePresets.json` + **C++20 模块骨架**（core/syntax/sema/wasm 空模块可编译）+ `import std;` 工具链实测 + 自研 `cupel.test` + `Tests/Unit/feature_map.tsv` 与 CI 门禁（§17、§18）|
+| v0.1 前置（v0.0 骨架） | Git 仓库 + CMake(≥3.30) + `CMakePresets.json` + **C++20 模块骨架**（core/syntax/sema/wasm 空模块可编译）+ `import std;` 工具链实测 + 自研 `cupel.test` + **致命路径设施**（§18.7：零弹窗、`exit 3/4`、`fatal_trap.txt` 就地符号化，含子进程自测）+ `Tests/Unit/feature_map.tsv` 与 CI 门禁（§17、§18）|
 | v0.2 | 聚合对象 + 堆 + 三色并发 GC（含混合屏障、gcmap）+ STW 统计上报；**`@managed` 与 finalizer 语义**（§22.6）；**REPL 声明重建**（会话模块 + 保留线性内存 + `:save`，§24.3）；示例 `05`–`07` 全绿 |
 | v0.2.5 | **优化器 v1（§26）**：HIR→MIR（SSA+CFG）完整改造 + Pass 3/4/5/6/7/8/9（常量折叠、SCCP、死分支、GVN、DCE、无用变量、复制传播）+ 结构化重建 + `--opt-stats` / `--verify-ir` / `-O0/-O1/-O2` 三档；`opt/` 反证用例全套；差分测试（`-O0` vs `-O2` 逐字节一致）进 CI |
 | v0.3 | **多线程地基（第一优先级，§6）**：G-M-P 调度器 + `go` + channel + GC assist；`thread::spawn/join/detach`（dedicated G + 独占 M）；futex（`memory.atomic.wait/notify`）+ `mutex` + `condition_variable` + `atomic<T>`；共享内存（shared 标志 + max）；`Tests/Unit/thread/` 全套 + TSAN 零告警 |
@@ -1579,6 +1589,13 @@ main: () -> int = {
     "实现改了语义、示例没改、但示例仍然能跑"（只是输出变了）。缓解手段——
     输出比对（`tools/docexec`）+ 双向特性回链（§25.3 门禁 3），
     且示例改动必须在 PR 描述里写明"是修示例还是修语义"。
+20. **致命路径被模态框拦住，自动化静默失效**（§18.7）：四个来源都会弹窗并挂住进程——
+    ① MSVC Debug CRT 的 `_CrtDbgReport`（`assert`/`_STL_VERIFY`/越界）；② `abort()` 默认触发的
+    WER `ReportFault`；③ 符号服务器要凭据或找不到 pdb 时的提示；④ 无调试器时的 `__debugbreak`。
+    表现不是"失败"而是"挂死"：CI 一路挂到超时，本地要人手点一次才能继续，测试等于不可自动化。
+    缓解手段——七条路径全部接管（§18.7.3）、`SYMOPT_NO_PROMPTS`、清 `_CALL_REPORTFAULT`，
+    并用**子进程自测**证明"5 秒内必然退出且退出码正确"（§18.7.8）。
+    残余风险：第三方库自己弹框管不了，只能在 `Tests/` 的依赖白名单里拒绝这类库。
 
 ---
 
@@ -1839,10 +1856,16 @@ Tests/
 │   │   ├── write_barrier_neg_test.cpp# 9 注释一条写屏障 → GC stress 必须崩（检测自证）
 │   │   ├── tlab_swap_test.cpp        # 10 TLAB 换出后访问旧对象
 │   │   └── double_free_test.cpp      # 12 双重释放必须被 redzone/magic 挡住
-│   └── stdlib/
+│   ├── stdlib/
+│   └── harness/                       # ★ 设施自测（§18.7），不是语言特性测试
+│       ├── fatal_trap_test.cpp        # 子进程 × 5 类致命路径：退出码 3/4 + 现场文件内容
+│       └── exit_code_test.cpp         # 0/3/4/70 契约逐条（含 --collect 与 --filter 的交互）
 ├── Conformance/                   # ref/wasm-spec/test/core 的 .wast 驱动
 ├── Golden/                        # 源码 → token 流 / AST dump / .wasm 十六进制 快照
-└── Integration/                   # 端到端：编译→加载→执行；宿主嵌入→回调
+├── Integration/                   # 端到端：编译→加载→执行；宿主嵌入→回调
+└── support/                       # ★ 测试基础设施：只被测试链接，产品模块永不依赖（§18.7）
+    ├── cupel.test.cppm            # 用例注册/过滤/断言宏（`CUPEL_CHECK*` 失败即致命）
+    └── cupel.test.fatal.cppm      # 致命路径接管：零弹窗、立即退出、就地符号化
 ```
 
 ### 18.2 一个特性 = 三件套（强制）
@@ -1875,7 +1898,7 @@ WASM-BIN-001	§3.1	section 顺序与长度编码	pending	Tests/Unit/wasm/binary_
 
 ### 18.4 测试执行方式（自研框架，零第三方依赖）
 
-延续"零外部依赖"原则，测试框架自研（约 300 行，`modules/cupel.test.cppm`）：
+延续"零外部依赖"原则，测试框架自研（约 300 行，`Tests/support/cupel.test.cppm`）：
 
 ```cpp
 export module cupel.test;
@@ -1895,6 +1918,15 @@ CUPEL_CHECK_EQ(ast.dump(), "func(fib) -> block(local n) ...");  // 快照断言�
 - `--filter=<regex>`、`--list` 支持；失败输出含文件:行 + 期望/实际差异；
 - Golden 测试通过 `Tests/Golden/run_golden.cmake` 驱动：输入 `*.cp2` → 输出规范化文本 → 与 `*.expected` diff；
 - 并发相关（GC/调度）用 `CUPEL_GC_STRESS=1` 在 CI 的 `tsan` 预设下额外跑一遍。
+- `CUPEL_CHECK*` 失败 = **致命**：立即写现场并 `exit(3)`，不进入下一个用例（§18.7）。
+  默认 fail-fast 换来两件事——**返回值就能判断是否触发了断言**，`where:` 直接给出文件:行，
+  不需要人点弹窗、也不担心后续用例把现场踩掉。本地要一次收敛大量失败时才加 `--collect`
+  （记录后继续，最终仍以码 `3` 收尾），**CI 不开**。
+- 断言宏只有两族，不许互相顶替：**宿主族** `CUPEL_CHECK` / `CUPEL_CHECK_EQ` / `CUPEL_CHECK_NE`
+  （失败即致命，写现场后 `exit(3)`，§18.7）；**脚本族** `CUPEL_CHECK_TRAP(expr, trap_code)`
+  （断言脚本执行产出指定 trap 码——trap 是**值**不是崩溃，进程不退，§18.7.1）与
+  `CHECK_ERROR(code, line:col)`（编译期诊断断言，§18.2）。用 `CUPEL_CHECK_EQ` 去断言 trap 码
+  是错的（关不掉 VM 的 trap 输出），用 `CUPEL_CHECK_TRAP` 去断言宿主崩溃同样错（它根本拿不到控制权）。
 
 ### 18.5 覆盖门槛与 CI 门禁
 
@@ -1910,6 +1942,9 @@ CUPEL_CHECK_EQ(ast.dump(), "func(fib) -> block(local n) ...");  // 快照断言�
 | 内存安全（§21）| **ASan / LSan 0 报告、0 泄漏**（`asan-strict` 在 nightly 同标准）| `asan` 预设跑全 `Tests/Unit` |
 | 检测装置有效性 | §21.10 第 9 条「注释掉一条写屏障」必须在 `CUPEL_GC_STRESS=1` 下**确实触发 ASan 报告** | 反证用例（防止"跑了半天什么都没测到"）|
 | 抑制白名单 | **必须为空**（`__attribute__((no_sanitize))` / `ASAN_OPTIONS=suppressions` 出现即 fail）| 脚本扫描 |
+| 致命路径零弹窗 | 5 类致命路径各触发一次，**5s 内必退出**且码为 `3`/`4`（超时即判失败）| `Tests/Unit/harness/fatal_trap_test.cpp`（子进程自测，§18.7.8）|
+| 现场证据完备 | `fatal_trap.txt` 必须含 `kind:` / `where:` / `call stack` 三段 | 同上（父进程 grep 子进程产物）|
+| 代码卫生 | 无 `DebugBreak` / `MessageBox` / `_CrtDbgReport` / `system("pause")` / 测试内 `catch(...)` | 脚本扫描（清单见 §18.7.9）|
 
 ### 18.6 示例：新增一个语法特性时的完整施工清单
 
@@ -1922,6 +1957,192 @@ CUPEL_CHECK_EQ(ast.dump(), "func(fib) -> block(local n) ...");  // 快照断言�
 5. 在 `cupel.sema` 增加 `is` 的类型判定语义；`:lower` 生成 `ref.test`/`ref.is_null` 或常量真值。
 6. 跑通单测 → 更新 `feature_map.tsv` 状态为 `done` → PR 描述附"特性↔测试"对照。
 7. CI 全绿（含 Conformance、Golden）后合并；里程碑 tag 中列入该特性。
+
+### 18.7 致命断言：立即退出、零弹窗、就地符号化（硬约束）
+
+> **需求来源是真实故障，不是洁癖**：MSVC Debug 运行库在 `assert`、STL `_STL_VERIFY`、
+> `std::vector::operator[]` 越界、非法 CRT 参数、purecall 这些路径上走 `_CrtDbgReport`，
+> 默认弹「Debug Assertion Failed!」**模态框**。模态框把进程挂住：脚本拿不到退出码、
+> 不知道卡在哪一行，必须有人去点「中止」才能继续。对 cupel 而言这一条等价于「测试不可自动化」，
+> 所以它是硬约束——**测试里任何致命路径只许有一种结局：写证据、立刻退出、码非 0**。
+
+#### 18.7.1 先分层：脚本的错误是值，宿主的错误才是退出
+
+| 层 | 例子 | 表现 | 谁负责 |
+|---|---|---|---|
+| 脚本级 trap | 除零、`unreachable`、线性内存越界、间接调用签名不符 | **值**（§10 通道 3），VM 产出 `Trap` | 测试用 `CUPEL_CHECK_TRAP(...)` 断言，**进程不退** |
+| 脚本级异常 / check | 未捕获 `throw`、`check()` 失败 | 诊断 + CLI 码 `70`（§24）| REPL/CLI 打印后按码退出 |
+| **宿主级致命** | C++ `assert`、`_STL_VERIFY`、purecall、`std::terminate`、访问冲突 | **进程立即终止，码 `3` / `4`** | 本节设施（`Tests/support/cupel.test.fatal.cppm`）|
+
+两条边界规则，写错任一条都会毁掉可测性：
+
+1. **脚本怎么错都不许把宿主进程打死**。脚本 trap 必须是能被测试断言的返回值；
+   一旦 VM 内部把脚本错误升级成 `assert`/`terminate`，测试就只能看「进程没了」，无法定位语义 bug。
+2. **宿主不变量一破就立刻死**。继续跑只会让现场被后续用例污染，还可能触发第二次崩溃覆盖第一次的证据——
+   这正是要求「立即退出」而不是「记录后继续」的理由。
+
+#### 18.7.2 退出码契约（CI 与人共用一套判据）
+
+| 码 | 含义 | 证据 |
+|---|---|---|
+| `0` | 全部用例通过 | — |
+| `3` | 断言类：`CUPEL_CHECK*` 失败、`assert`、`_STL_VERIFY`、非法参数、purecall、`std::terminate`、`new` 失败 | stderr + `fatal_trap.txt` |
+| `4` | 未处理 SEH / 信号：访问冲突、栈溢出、`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL` | 同上 |
+| `70` | 脚本级未捕获异常 / trap（CLI 约定，§10 / §24）| VM 诊断 |
+| `124` | CTest `TIMEOUT`（框架级，不属本设施）| CTest 日志 |
+
+判据只有两条，不需要人读日志：
+
+- `exit != 0` ⇒ 有失败；
+- `exit ∈ {3,4}` ⇒ 失败发生在**宿主层**（注意 `CUPEL_CHECK` 失败本身就走 `3`，
+  细分类靠现场文件第 2 行的 `kind:`，见 18.7.4）。
+
+`3` 与 `4` 不复用、不重叠；ASan 构建下也保持同一含义（18.7.7）。
+
+#### 18.7.3 七条必须接管的路径（少一条就留一个弹窗）
+
+| # | 路径 | 接管手段 | 码 |
+|---|---|---|---|
+| 1 | CRT 报告（`assert` / `_STL_VERIFY` / 堆损坏）| `_CrtSetReportMode(_CRT_{WARN,ERROR,ASSERT}, _CRTDBG_MODE_FILE)` + `_CrtSetReportFile(..., _CRTDBG_FILE_STDERR)` + `_CrtSetReportHookW2` **和** `_CrtSetReportHook2` | 3 |
+| 2 | 非法 CRT 参数 | `_set_invalid_parameter_handler` | 3 |
+| 3 | 纯虚调用 | `_set_purecall_handler` | 3 |
+| 4 | `abort()` | `_set_abort_behavior(0, _WRITE_ABORT_MSG \| _CALL_REPORTFAULT)` | 3 |
+| 5 | 未捕获 C++ 异常 | `std::set_terminate`（handler 内 `std::current_exception()` + `rethrow` 取 `what()`）| 3 |
+| 6 | `new` 失败 | `std::set_new_handler(nullptr)` | 3 |
+| 7 | 未处理 SEH | `SetUnhandledExceptionFilter`（`EXCEPTION_ACCESS_VIOLATION` 打印读/写 + 地址）| 4 |
+
+四个容易漏的细节：
+
+- **宽窄 hook 都要装**。UNICODE 构建里 `_STL_VERIFY` 走 `_CrtDbgReportW`，只装窄版 `_CrtSetReportHook2` 会漏；
+  某些 C 运行库内部路径又只走窄版。两份都装，互不冲突。
+- **`_CALL_REPORTFAULT` 必须清掉**。`abort()` 默认会调 `ReportFault` 拉起 Windows 错误报告（WER）——
+  那是另一个模态框，只是长得不一样。
+- **`_CRT_WARN` 不拦**（hook 返回 `FALSE` 交给文件模式）。否则普通警告会被升级成致命，测试会莫名其妙地死。
+- `_CrtSetReportMode` 系列只在 `_DEBUG` 下声明，用 `#ifdef _DEBUG` 包住；
+  Release 的 CRT 本来不弹窗，但其余五条照样要装。
+
+#### 18.7.4 死亡现场的三条铁律
+
+1. **整个死亡路径不许碰堆。** 崩溃点上堆可能已经坏了（越界写坏了 `malloc` 元数据、UAF 后已归还）。
+   证据缓冲是一块 **64KiB 静态数组**；写字节用 `WriteFile` / `write`；格式化只许 `vsnprintf` 写进这块静态内存。
+   **禁止** `std::string`、`std::format`、`iostream`、`fopen`、`std::vector`——任何一个都可能再分配、再抛、再崩。
+2. **双写证据。** stderr（有控制台就写）+ 可执行文件同目录的 `fatal_trap.txt`（`CREATE_ALWAYS` 覆盖）。
+   双击启动、或 IDE 把 stderr 吞掉时，文件是唯一证据；CI 把它当 artifact 收集。
+3. **写完就死，不许返回。** `TerminateProcess(GetCurrentProcess(), code)`，被拦则 `std::_Exit(code)` 兜底。
+   **绝不 `DebugBreak()` / `__debugbreak()`**——没有调试器附加时它转成错误对话框，正是「要点弹窗」的另一种形态。
+
+文件格式固定，便于 CI `grep`（第 2 行是机器判据）：
+
+```
+===== FATAL: check =====
+kind: check
+where: Tests/Unit/syntax/parse_decl_test.cpp:88
+test: syntax.parse.decl.type_right
+what: CUPEL_CHECK_EQ(ast.kind, DeclKind::var)
+  expected: var
+  actual:   fn
+  call stack (outermost last):
+  #00 0x00007ff6a1b23c41 parse_decl_test.cpp:88  cupel_unit_syntax!test_body+0x1c
+  #01 0x00007ff6a1b2107d cupel.test.cppm:214    cupel_unit_syntax!run_one+0x84
+```
+
+`kind:` 取值：`check | assert | crt | param | purecall | abort | terminate | new | seh`。
+`where:` 优先取宏里的 `std::source_location`（精确到断言那一行）；栈是给「崩在 STL 内部、没有框架帧」的情况用的。
+
+#### 18.7.5 就地符号化（本机没有调试器时唯一能定位的手段）
+
+- `SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS | SYMOPT_INCLUDE_32BIT_MODULES)`。
+  **`SYMOPT_NO_PROMPTS` 与 `SYMOPT_FAIL_CRITICAL_ERRORS` 不是可选项**：符号服务器要凭据、找不到 pdb 要路径，
+  两者都会弹框——同一个病，换个地方犯。
+- 抓栈用 `RtlCaptureStackBackTrace`（48 帧上限；比 `StackWalk64` 便宜，且不依赖 DBGHELP 的遍历状态），
+  逐帧 `SymFromAddrW` + `SymGetLineFromAddrW64` → `文件:行 函数+偏移`。
+- pdb 与 exe 同目录（`debug` / `asan` 预设带 `/Zi` + 链接器 `/DEBUG`；`release` 不要求——
+  release 崩溃只要码，不要行号）。
+- 符号化**自己也可能失败**（`dbghelp.dll` 缺失、pdb 不匹配）：失败就打 `<no symbols>` 并保留原始地址，
+  绝不在符号化路径上二次崩溃；地址留给事后 `llvm-symbolizer` / `dumpbin` 离线处理。
+
+#### 18.7.6 POSIX 对等实现（`gcc` / `clang` 预设）
+
+| 路径 | 手段 | 码 |
+|---|---|---|
+| `SIGABRT`（`assert` / `abort` / 未捕获异常）| `sigaction`，`SA_RESETHAND` 防重入死循环 | 3 |
+| `SIGSEGV` / `SIGBUS` / `SIGFPE` / `SIGILL` | 同上 | 4 |
+| `std::terminate` / `new` 失败 | 与 Windows 同一份 handler | 3 |
+
+- handler 里只许 `write(2)`（async-signal-safe）。`backtrace_symbols_fd` 有内部分配风险，
+  按**尽力而为**使用：失败就退回逐地址 `write`，事后用 `addr2line -f -C -e <bin>` 离线还原。
+- 证据文件落在 exe 同目录（`/proc/self/exe` 解析）。
+- 诚实边界：POSIX 侧现场比 Windows 精简（地址 + 粗符号），行号靠离线符号化。这是 `sigaction` 的硬限制，不是偷懒。
+
+#### 18.7.7 与 ASan / UBSan 的分工（谁先接管）
+
+- ASan 构建下，UAF / 越界 / SEGV 由 **ASan 先接管**，我们的 SEH 过滤器不会触发。
+  此时 ASan 报告就是证据，`fatal_trap.txt` **不会**出现——这不是 bug，是分流规则。
+- 统一码：`asan` / `asan-strict` 的 `ASAN_OPTIONS` 追加 `exitcode=4`，
+  `ubsan` 的 `UBSAN_OPTIONS` 追加 `halt_on_error=1:exitcode=3`（§21.9 已落进预设）。
+- 分流判据（CI 一行脚本即可，不必人读日志）：
+
+  | 退出码 | `fatal_trap.txt` | 结论 |
+  |---|---|---|
+  | 4 | 不存在 | ASan 报告（去 stderr / sanitizer 日志找）|
+  | 4 | 存在 | 我们的 SEH 路径（访问冲突等）|
+  | 3 | 存在 | 断言类，`where:` 直接给行号 |
+
+- ASan 会拦住 §18.7.8 自测想触发的那类崩溃，所以**自测用例在 `asan` 预设下用 `handle_segv=0` 单独跑一次**，
+  否则 SEH 分支永远测不到（与 §21.10 第 9 条同理：检测装置本身必须有反证）。
+
+#### 18.7.8 自测：设施本身必须有测试
+
+`Tests/Unit/harness/fatal_trap_test.cpp`——**父进程起子进程**，子进程按参数故意死，父进程验尸：
+
+```cpp
+// 父进程侧（伪代码）
+struct Death { int code; std::string out; std::string file; };
+
+for (std::string_view kind : {"check", "assert", "terminate", "av_read", "av_write"}) {
+    Death d = run_child("--die=" + std::string{kind});   // CreateProcess / posix_spawn
+    CUPEL_CHECK_EQ(d.code, kind.starts_with("av") ? 4 : 3);
+    CUPEL_CHECK(d.out.contains("FATAL:"));
+    CUPEL_CHECK(d.file.contains("call stack"));
+    if (kind == "av_write") { CUPEL_CHECK(d.file.contains("access: write")); }
+}
+```
+
+必须覆盖六项：
+
+1. `CUPEL_CHECK` 失败 → 码 `3`，且 `where:` 精确到 `__LINE__`；
+2. `assert(false)` → 码 `3`；
+3. `std::terminate`（未捕获异常）→ 码 `3` 且带 `what()`；
+4. 空指针读 → 码 `4` 且 `access: read`；
+5. 空指针写 → 码 `4` 且 `access: write`；
+6. **「没有弹窗」**：子进程若 5s 未退出，父进程 `TerminateProcess` 后判失败。
+   这是唯一能测出「模态框」的办法——弹窗的表现是「不退出」，不是「报错」。
+
+#### 18.7.9 禁止清单（CI 静态扫描，命中即 fail）
+
+| 禁止 | 理由 |
+|---|---|
+| `DebugBreak` / `__debugbreak` / `int 3` | 无调试器时变成错误对话框；有调试器时卡住不返回 |
+| `MessageBox*` | 显然 |
+| 直调 `_CrtDbgReport` | 绕过统一出口，证据格式不一致 |
+| `system("pause")` / `getchar()` / `std::cin.get()` 收尾 | 挂死 CI |
+| `Tests/` 下 `catch (...)` 后继续跑 | 把「崩了」变成「静默跑完」，比弹窗更坏 |
+| CTest 用 `PASS_REGULAR_EXPRESSION` 判成败 | 崩了的进程可能因输出里恰好有某个词被判通过 |
+| 测试 TU 里自写 SEH / `__try` | 与设施抢接管权，证据被截断 |
+
+#### 18.7.10 与 CMake / CTest 的接线
+
+```cmake
+add_test(NAME unit_syntax COMMAND cupel_unit_syntax)
+set_tests_properties(unit_syntax PROPERTIES
+    TIMEOUT 120)                    # 最后一道防线：模态框表现为挂死，不是失败
+```
+
+- 成败**只看退出码**（`0` 通过，`3`/`4` 失败），CTest 天然如此，不需要额外的文本匹配；
+- `TIMEOUT` 不可省——容器里挂死比失败难查十倍；
+- 证据回收：`actions/upload-artifact` 收 `**/fatal_trap.txt`，且用 `if: always()`（job 失败时更要收）；
+- 每个测试可执行文件 `import cupel.test;` 即自动装上设施（静态初始化阶段安装，`Install()` 幂等）；
+  **不提供**「手动 Install」的第二条路——与 §24.2 同一条洁癖：一条执行路径。
 
 ---
 
@@ -2327,6 +2548,11 @@ mutator 读到已死对象的内容」——没有 ASan 时这表现为随机脏
 > **绝不混用**：用 `asan` 构建跑 Wren 对比基准会得出 2–3× 的错误结论，直接违反 §19.2 方法学第 1 条。
 > CI 中 `bench` job 与 `asan` job 必须使用不同 build 目录，且 `bench` job 断言
 > `CMAKE_CXX_FLAGS` 中不含 `sanitize`（防止误配）。
+
+**退出码对齐（§18.7.7）**：`asan` / `asan-strict` 的 `ASAN_OPTIONS` 追加 `exitcode=4`，
+`ubsan` 的 `UBSAN_OPTIONS` 追加 `halt_on_error=1:exitcode=3`，使「`4` = 内存/硬件类、
+`3` = 契约类」在两套构建里同义。ASan 死亡时 `fatal_trap.txt` **不产生**（ASan 先接管），
+CI 用「退出码 + 文件是否存在」两列就能分流，不必人读日志。
 
 ### 21.10 必测 UAF 场景清单（`Tests/Unit/mem/`）
 

@@ -68,21 +68,7 @@
 4. **不得描述未实现特性**：章节引用的 `feature_id` 必须在 `feature_map.tsv` 中为 `done`。
 5. 中文正文 + 英文术语首现对照（如"写屏障（write barrier）"）；每章顶部标注"适用版本"。
 
-## 五、示例语料（[`examples/`](../examples/)）
-
-`examples/NN_*.cp2` 是**可执行规范**：每个文件既是最小完整示例，也是 CI 验收用例。
-文件头注释里写着"期望输出"，由 `cupel-docexec` 抽取并与实际输出逐行比对
-（CTest 用例 `cupel_examples`，按里程碑用 `-DCUPEL_EXAMPLES=` 分批开启）。
-
-| 编号 | 主题 | 覆盖特性 | v0.1 状态 |
-|---|---|---|---|
-| 01 | 最小程序 + 字符串插值 `(expr)$` + 退出码 | `FEAT-MAIN-001`、`FEAT-STR-INTERP-001` | ✅ 全绿 |
-| 02 | 零开销 RAII（`operator=(move this)`、逆序销毁、栈展开、move）| `FEAT-RAII-001..005` | 待 v0.1 收尾（需 `@value`/成员函数/异常）|
-| 03 | 异常模型（`throw(x)`/`catch`/`rethrow()`/`expected`）| `FEAT-EXC-001..005`、`FEAT-ERR-001` | 待 v0.1 收尾 |
-| 04 | 值类型（`@value`、拷贝/移动计数、无堆返回）| `FEAT-VAL-001..005` | 待 v0.1 收尾 |
-| 05–10 | 接口、容器、GC、线程、通道、宿主互操作 | 见 `examples/README.md` | v0.2–v0.5 |
-
-## 六、构建文档站点（可选）
+## 五、构建文档站点（可选）
 
 ```bash
 # 纯离线阅读：直接看 Markdown 即可，无需任何构建

@@ -91,7 +91,7 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
     for (const auto& d : sema.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
 
-    auto lowered = lower::lower(*r.ast, sema, opt.lower);
+    auto lowered = lower::lower(*r.ast, sema, opt.lower, r.source.get());
     for (const auto& d : lowered.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
     r.wasm = std::move(lowered.wasm);

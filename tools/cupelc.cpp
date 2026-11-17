@@ -3,6 +3,7 @@
 // 产物是**标准 wasm 模块**：任何符合规范的校验器/反汇编器都应接受。
 import std;
 import cupel.core;
+import cupel.core.fatal;
 import cupel.syntax;
 import cupel.wasm;
 import cupel.driver;
@@ -55,6 +56,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     Options opt{};
     for (int i = 1; i < argc; ++i) {
         std::string_view a{argv[i]};

@@ -30,8 +30,8 @@ from pathlib import Path
 SOURCE_SUFFIXES = {".cpp", ".cppm", ".hpp", ".h", ".cc", ".cxx"}
 CMAKE_SUFFIXES = {".cmake"}
 
-# 豁免目录：设施自身
-EXEMPT = ("Tests/support/",)
+# 豁免：设施自身（它就是那个"统一出口"，必须直调 CRT 才能接管）
+EXEMPT = ("Tests/support/", "modules/cupel.core.fatal.cppm")
 
 RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("debug-break", re.compile(r"\bDebugBreak\b|__debugbreak|__asm\s*\{?\s*int\s+3"),

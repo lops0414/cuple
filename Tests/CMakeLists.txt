@@ -1,19 +1,15 @@
 # cupel 测试体系（§18）：Tests/Unit 是语言特性的唯一落点，其余目录为辅。
 # 每个域一个可执行文件（cupel_unit_<domain>），统一注册进 CTest。
 
-# 测试基础设施（§18.7）：只被测试链接，产品模块永不依赖。
-#   cupel.test.fatal —— 致命路径接管：零弹窗、立即退出、就地符号化
+# 测试基础设施（§18.7）：只被测试链接。
 #   cupel.test       —— 用例注册/过滤/断言宏（失败即致命，fail-fast 到 exit 3）
+#   cupel.test.child —— 子进程夹具（自测用）
+# 致命路径本身住在 cupel.core.fatal（产品侧也要用它：编译器崩了同样不许弹框）。
 add_library(cupel_test_module ${PROJECT_SOURCE_DIR}/modules/anchor.cpp)
 target_sources(cupel_test_module PUBLIC FILE_SET CXX_MODULES FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.fatal.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.child.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.cppm)
-target_link_libraries(cupel_test_module PUBLIC cupel_flags)
-if(WIN32)
-    # 就地符号化（§18.7.5）：RtlCaptureStackBackTrace + SymFromAddr
-    target_link_libraries(cupel_test_module PUBLIC dbghelp)
-endif()
+target_link_libraries(cupel_test_module PUBLIC cupel_flags cupel_core)
 
 # 统一 main（每个测试 exe 各链接一份，测试注册表按可执行文件隔离）
 add_library(cupel_unit_main OBJECT Unit/test_main.cpp)

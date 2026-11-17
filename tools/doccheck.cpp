@@ -9,6 +9,7 @@
 // 退出码：0 = 全部通过；1 = 有失败；2 = 参数错误。
 import std;
 import cupel.core;
+import cupel.core.fatal;
 import cupel.driver;
 import cupel.interp;
 
@@ -119,6 +120,7 @@ struct Example {
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
+    cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     std::filesystem::path dir{"docs"};
     std::string filter{};
     bool verbose = false;

@@ -916,6 +916,12 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
         case Tok::kw_if: co_return co_await parse_if_expression();
         case Tok::l_paren: {
             take();
+            // `()` = 默认构造（cpp2 写法：`m: std::mutex = ();`）。
+            // 必须与"零实参调用 f()"区分：后者前面有 callee 名字，走 call 分支。
+            if (check(Tok::r_paren)) {
+                take();
+                co_return ast_->make(NodeKind::default_init, span_of(t));
+            }
             auto inner = co_await parse_expression(0);
             if (!expect(Tok::r_paren)) co_return kNoNode;
             co_return inner;

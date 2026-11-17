@@ -7,8 +7,13 @@ target_sources(cupel_core PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.core.types.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.core.sanitize.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.core.leb128.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.core.fatal.cppm
 )
 target_link_libraries(cupel_core PUBLIC cupel_flags)
+if(WIN32)
+    # §18.7.5 就地符号化：致命路径自己把地址换成 文件:行
+    target_link_libraries(cupel_core PUBLIC dbghelp)
+endif()
 
 add_library(cupel_syntax ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_syntax PUBLIC FILE_SET CXX_MODULES FILES

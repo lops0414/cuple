@@ -2,6 +2,7 @@
 // 用法：cupel-wat <file.wasm> [-o out.wat] [--check]
 import std;
 import cupel.core;
+import cupel.core.fatal;
 import cupel.wasm;
 import cupel.driver;
 
@@ -18,6 +19,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     std::string input{};
     std::string output{};
     bool check_only{false};

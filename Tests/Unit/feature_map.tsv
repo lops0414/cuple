@@ -138,3 +138,4 @@ HARNESS-003	§18.7.3	五类致命路径不挂死：5s 内必自行退出	done	Te
 HARNESS-004	§18.7.4	死亡现场三段（kind/where/call stack）双写 stderr 与 fatal_trap.txt	done	Tests/Unit/harness/fatal_trap_test.cpp	2
 HARNESS-005	§18.7.4	`--collect` 记录后继续 vs 默认 fail-fast	done	Tests/Unit/harness/exit_code_test.cpp	2
 HARNESS-006	§18.7.2	`--list`/`--filter` 不改变退出码语义（零用例=通过）	done	Tests/Unit/harness/exit_code_test.cpp	2
+SEM-SCOPE-002	§2.1	裸块语句必须逐条分析（块内声明的类型错误/槽位归属）	done	Tests/Unit/sema/scope_test.cpp	2

@@ -33,6 +33,9 @@ enum class Rt : std::uint8_t {
     mutex_unlock = 14, // (i32 m) -> ()
 };
 
+/// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mutex_unlock) + 1;
+
 /// 导入函数名（wasm import 的 field 名）。
 [[nodiscard]] constexpr auto rt_name(Rt r) noexcept -> std::string_view {
     switch (r) {

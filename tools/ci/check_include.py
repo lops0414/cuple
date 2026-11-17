@@ -51,7 +51,8 @@ FACILITY_HEADERS = (
     "string.h",
 )
 
-FACILITY_DIR = "Tests/support/"
+# 设施本体的位置：测试侧（子进程夹具）与产品侧（致命路径接管）各一处
+FACILITY_PATHS = ("Tests/support/", "modules/cupel.core.fatal.cppm")
 
 INCLUDE_ANGLE = re.compile(r'^\s*#\s*include\s*<([^>]+)>')
 INCLUDE_QUOTE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
@@ -103,7 +104,7 @@ def check_file(path: Path, root: Path) -> list[Finding]:
         if m := INCLUDE_ANGLE.match(raw):
             header = m.group(1)
             allowed = in_fragment and header.startswith(PLATFORM_HEADERS)
-            if not allowed and in_fragment and rel.as_posix().startswith(FACILITY_DIR):
+            if not allowed and in_fragment and rel.as_posix().startswith(FACILITY_PATHS):
                 allowed = header.startswith(FACILITY_HEADERS)
             if not allowed:
                 findings.append(

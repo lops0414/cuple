@@ -3,6 +3,7 @@
 // 注意：基准构建必须**不带 sanitizer**（§19 / §21.9 硬约束），否则数字无意义。
 import std;
 import cupel.core;
+import cupel.core.fatal;
 import cupel.driver;
 import cupel.interp;
 
@@ -24,6 +25,7 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
+    cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     std::string input{};
     std::size_t iterations{7};
     bool json{false};

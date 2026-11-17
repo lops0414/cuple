@@ -6,7 +6,12 @@
 export module cupel.test;
 
 import std;
-import cupel.test.fatal;
+import cupel.core.fatal;
+
+/// 历史命名：测试侧一直写 `fatal::die`，别名让两处名字都成立。
+namespace cupel::test {
+namespace fatal = ::cupel::fatal;
+}
 
 export namespace cupel::test {
 

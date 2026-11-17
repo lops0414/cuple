@@ -796,13 +796,19 @@ private:
                 if (cs.size() > 1) analyze_block(cs[1], false);
                 return kInvalidTypeId;
             }
-            case NodeKind::block:
+            case NodeKind::block: {
+                // 裸块语句：子节点**就是**语句列表，不能再往下取一层
+                // （取 cs[0] 会把第一条语句当块，块内其余语句全部被跳过）。
+                const auto t = analyze_block(s, value_position);
+                n.type = t;
+                return t;
+            }
             case NodeKind::unsafe_block: {
+                // unsafe 块是"包一层"的：cs[0] 才是里面的块。
                 const bool prev_unsafe = in_unsafe_;
-                if (n.kind == NodeKind::unsafe_block) in_unsafe_ = true;
+                in_unsafe_ = true;
                 auto cs = ast_.children(s);
-                TypeId t = kInvalidTypeId;
-                if (!cs.empty()) t = analyze_block(cs[0], value_position);
+                const auto t = cs.empty() ? kInvalidTypeId : analyze_block(cs[0], value_position);
                 in_unsafe_ = prev_unsafe;
                 n.type = t;
                 return t;
@@ -829,6 +835,15 @@ private:
         if (e == kNoNode) return kInvalidTypeId;
         auto& n = ast_.node(e);
         switch (n.kind) {
+            case NodeKind::default_init: {
+                // `()` 的类型就是上下文要求的类型（声明的 b / 形参类型）。
+                if (expected == kInvalidTypeId) {
+                    error_at(ErrCode::sema_type_mismatch, e,
+                             "`()` 默认构造缺少目标类型（写 `x: T = ()` 或标注返回类型）");
+                }
+                n.type = expected;
+                return expected;
+            }
             case NodeKind::int_lit: {
                 const auto v = ast_.int_at(n.a);
                 TypeId t = t_i32();

@@ -1,4 +1,4 @@
-// cupel.test.fatal —— §18.7 致命断言设施：立即退出、零弹窗、就地符号化。
+// cupel.core.fatal —— §18.7 致命断言设施（实现侧第五条通道）：立即退出、零弹窗、就地符号化。
 //
 // 需求来源是真实故障：MSVC Debug 运行库在 assert / _STL_VERIFY / 越界 / purecall 上
 // 走 _CrtDbgReport，默认弹「Debug Assertion Failed!」模态框，把进程挂住——脚本拿不到退出码，
@@ -31,11 +31,11 @@ module;
 #  include <stdlib.h>
 #endif
 
-export module cupel.test.fatal;
+export module cupel.core.fatal;
 
 import std;
 
-export namespace cupel::test::fatal {
+export namespace cupel::fatal {
 
 /// 致命类别，取值即现场文件第 2 行 `kind:`（§18.7.4）。
 enum class Kind {
@@ -80,12 +80,12 @@ void set_current_test(std::string_view name) noexcept;
 /// 供 harness 自测断言"设施已装上"。
 auto installed() -> bool;
 
-}  // namespace cupel::test::fatal
+}  // namespace cupel::fatal
 
 // ——————————————————————————————————————————————————————————————
 // 实现：以下全部不导出（模块内部链接）。
 // ——————————————————————————————————————————————————————————————
-namespace cupel::test::fatal {
+namespace cupel::fatal {
 
 namespace {
 
@@ -599,4 +599,4 @@ void die_by_name(std::string_view kind) {
     die(Kind::check, Site{.where_file = __FILE__, .where_line = __LINE__, .what = "unknown --die kind"});
 }
 
-}  // namespace cupel::test::fatal
+}  // namespace cupel::fatal

@@ -41,6 +41,7 @@ enum class NodeKind : std::uint8_t {
     throw_stmt,     // `throw(e)`（§23.1）
     try_stmt,       // `try { } catch(e: T) { }`：children = [try-block, catch_clause*]
     catch_clause,   // `catch(e: T) { }`：a = 异常变量名，b = 类型，child0 = 块
+    default_init,   // `()`：默认构造（cpp2 的 `x: T = ();`，§2.1）
 };
 
 /// 运算符（含复合赋值）。
@@ -268,6 +269,7 @@ private:
             case NodeKind::throw_stmt: return "throw";
             case NodeKind::try_stmt: return "try";
             case NodeKind::catch_clause: return "catch";
+            case NodeKind::default_init: return "defaultinit";
         }
         return "?";
     }

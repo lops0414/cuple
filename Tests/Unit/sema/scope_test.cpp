@@ -112,3 +112,29 @@ CUPEL_TEST(sema_scope, functions_are_callable_before_definition) {
     CUPEL_CHECK_EQ(a.sema.funcs[0].param_count, 1u);
     CUPEL_CHECK_EQ(a.sema.funcs[0].local_count, 1u);
 }
+
+CUPEL_TEST(sema_scope, nested_bare_block_is_analyzed) {
+    // 回归：裸块语句的子节点就是语句列表。曾经这里多取了一层 cs[0]，
+    // 于是"块内除第一条以外的语句"全部没被分析，降级期才以 local_set 越界的形式炸出来。
+    Analyzed a{
+        "f: () = {\n"
+        "    {\n"
+        "        x: int = 1.5;\n"
+        "    }\n"
+        "}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_type_mismatch));
+}
+
+CUPEL_TEST(sema_scope, nested_block_decl_allocates_slot_in_own_function) {
+    // 块内声明必须落在**当前函数**的槽位上，否则 lower 会给出无效局部索引。
+    Analyzed a{
+        "f: () = {\n"
+        "    {\n"
+        "        g := 1;\n"
+        "    }\n"
+        "}\n"};
+    CUPEL_CHECK(a.ok());
+    CUPEL_CHECK_EQ(a.sema.funcs.size(), std::size_t{1});
+    CUPEL_CHECK_EQ(a.sema.funcs[0].local_count, 1u);
+}

@@ -4,7 +4,7 @@
 // 而模态框的表现是"进程不退出"——只有超时才能测出来（§18.7.4 第 6 条）。
 import std;
 import cupel.test;
-import cupel.test.fatal;
+import cupel.core.fatal;
 import cupel.test.child;
 #include "framework.hpp"
 
@@ -29,7 +29,7 @@ void check_evidence(const child::Result& d) {
 
 CUPEL_TEST(harness_fatal, facility_is_installed_at_static_init) {
     // `import cupel.test;` 即接管，不提供手动 Install 的第二条路（§18.7.10）。
-    CUPEL_CHECK(cupel::test::fatal::installed());
+    CUPEL_CHECK(cupel::fatal::installed());
     CUPEL_CHECK(!child::trap_path().empty());
 }
 

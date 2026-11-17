@@ -6,6 +6,7 @@
 // 退出码：0 = 全部一致；1 = 有差异/编译失败；2 = 参数错误。
 import std;
 import cupel.core;
+import cupel.core.fatal;
 import cupel.syntax;
 import cupel.wasm;
 import cupel.driver;
@@ -80,6 +81,7 @@ void check_snapshot(const std::filesystem::path& path, const std::string& got, b
 }  // namespace
 
 int main(int argc, char** argv) {
+    cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     bool update{false};
     std::string filter{};
     std::filesystem::path dir{"Tests/Golden"};

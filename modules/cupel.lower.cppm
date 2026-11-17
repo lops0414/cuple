@@ -29,7 +29,8 @@ struct LowerResult {
 
 /// 把已通过语义分析的 AST 降级为标准 wasm 模块。
 [[nodiscard]] auto lower(cupel::syntax::Ast& ast, const cupel::sema::SemaResult& sema,
-                         LowerOptions options = {}) -> LowerResult;
+                         LowerOptions options = {},
+                         const cupel::SourceFile* source = nullptr) -> LowerResult;
 
 }  // namespace cupel::lower
 
@@ -53,8 +54,8 @@ using cupel::wasm::ValType;
 
 class Lowerer {
 public:
-    Lowerer(Ast& ast, const sema::SemaResult& sema, LowerOptions opt)
-        : ast_(ast), sema_(sema), opt_(opt) {}
+    Lowerer(Ast& ast, const sema::SemaResult& sema, LowerOptions opt, const SourceFile* src)
+        : ast_(ast), sema_(sema), opt_(opt), src_(src) {}
 
     auto run() -> LowerResult {
         prescan_imports();
@@ -119,7 +120,9 @@ private:
     void error(ErrCode code, NodeId id, std::string msg) {
         if (diags_.size() >= 64) return;
         auto span = id == kNoNode ? Span{} : ast_.node(id).span;
-        diags_.push_back(Diagnostic{code, SourcePos{}, span, std::move(msg)});
+        // 行列从源文件换算：没有它，所有降级期诊断都会退化成 1:1（等于没定位）。
+        const auto pos = src_ != nullptr ? src_->pos_of(span.begin) : SourcePos{};
+        diags_.push_back(Diagnostic{code, pos, span, std::move(msg)});
     }
 
     // —— 导入预扫描：先确定需要哪些运行时导入，再声明用户函数（索引空间稳定）——
@@ -629,7 +632,19 @@ private:
         }
 
         // 3) 构造函数
-        if (init != kNoNode && ast_.node(init).kind == NodeKind::call) {
+        if (init != kNoNode && ast_.node(init).kind == NodeKind::default_init) {
+            // `x: T = ()`：有零参构造就调它，否则"零初始化 + 成员默认值"已经是默认构造的结果。
+            if (ti != nullptr) {
+                for (auto c : ti->ctors) {
+                    if (!ctor_params(c).empty()) continue;
+                    if (auto f = func_index_.find(c); f != func_index_.end()) {
+                        cb_->local_get(o.ptr_slot);
+                        cb_->call(f->second);
+                    }
+                    break;
+                }
+            }
+        } else if (init != kNoNode && ast_.node(init).kind == NodeKind::call) {
             auto cs = ast_.children(init);
             const auto sym = sema_.symbols[cs[0]];
             if (sym.kind == sema::SymKind::ctor) {
@@ -755,6 +770,13 @@ private:
     auto lower_stmt(NodeId s) -> bool {
         const auto& n = ast_.node(s);
         switch (n.kind) {
+            case NodeKind::throw_stmt:
+            case NodeKind::try_stmt: {
+                // §23 的异常要 wasm 异常处理提案（tag 节 + try_table + 展开）。
+                // 现在必须明说"未实现"，否则会掉进表达式默认分支冒出一句不相干的话。
+                error(ErrCode::low_unsupported, s, "异常（throw/try/catch，§23）尚未实现");
+                return false;
+            }
             case NodeKind::decl: {
                 const auto dt = ast_.type(n.b);
                 if (dt.prim == Prim::user || dt.prim == Prim::lock_) {
@@ -875,6 +897,15 @@ private:
         if (e == kNoNode) return ValType::empty;
         const auto& n = ast_.node(e);
         switch (n.kind) {
+            case NodeKind::default_init: {
+                // 值语义下的默认构造 = 目标类型的零值（对象声明另有"零初始化 + 成员默认值"路径）
+                switch (want) {
+                    case ValType::i64: cb_->i64_const(0); return ValType::i64;
+                    case ValType::f32: cb_->f32_const(0.0f); return ValType::f32;
+                    case ValType::f64: cb_->f64_const(0.0); return ValType::f64;
+                    default: cb_->i32_const(0); return ValType::i32;
+                }
+            }
             case NodeKind::int_lit: {
                 const auto v = ast_.int_at(n.a);
                 if (want == ValType::f64) {
@@ -1606,8 +1637,9 @@ private:
     std::vector<Diagnostic> diags_{};
     ModuleBuilder mb_{};
 
-    std::array<bool, 15> needed_{};
-    std::array<std::uint32_t, 7> rt_index_{};
+    const SourceFile* src_{nullptr};
+    std::array<bool, abi::kRtCount> needed_{};
+    std::array<std::uint32_t, abi::kRtCount> rt_index_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};
@@ -1626,8 +1658,9 @@ private:
 
 }  // namespace
 
-auto lower(Ast& ast, const sema::SemaResult& sema, LowerOptions options) -> LowerResult {
-    Lowerer l{ast, sema, options};
+auto lower(Ast& ast, const sema::SemaResult& sema, LowerOptions options,
+           const SourceFile* source) -> LowerResult {
+    Lowerer l{ast, sema, options, source};
     return l.run();
 }
 

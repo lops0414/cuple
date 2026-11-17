@@ -86,12 +86,16 @@ public:
         pages = std::max(pages, opt_.memory_pages);
         // 帧区（阴影栈）放在数据段之后：对象实例、成员字段都在这里（§4 对象模型）
         frame_base_ = static_cast<std::uint32_t>((need + 15u) & ~15ull);
-        const std::uint64_t frame_bytes = std::max<std::uint64_t>(max_frame_bytes_, 64 * 1024);
-        pages = std::max(pages, static_cast<std::uint32_t>(
-                                    (frame_base_ + frame_bytes + 0xFFFFull) / 0x10000ull) + 1);
+        // 只有确实用到帧内对象槽时才预留帧区并导出帧指针全局：
+        // 纯标量程序不该因为"将来可能有对象"而多吃 64KiB 与一个全局。
+        if (max_frame_bytes_ > 0) {
+            const std::uint64_t frame_bytes = std::max<std::uint64_t>(max_frame_bytes_, 64 * 1024);
+            pages = std::max(pages, static_cast<std::uint32_t>(
+                                        (frame_base_ + frame_bytes + 0xFFFFull) / 0x10000ull));
+            // 全局 0 号：帧指针（i32，可变）。函数序言/尾声维护它。
+            mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
+        }
         mb_.set_memory(pages, pages + 16);
-        // 全局 0 号：帧指针（i32，可变）。函数序言/尾声维护它。
-        mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
 
         // 4) 导出 main（_start 是脚本入口；同时保留 main 便于宿主按名调用）
         if (auto it = main_index(); it) {
@@ -506,8 +510,10 @@ private:
         }
 
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
-        fp_local_ = next_local(base);
         if (body != kNoNode) collect_frame_slots(body);
+        // 只有真的需要帧内对象槽时才占一个局部存旧帧指针：否则每个函数都多一条
+        // 无效的 global_get/global_set，把 -O0 的 wat 变得不可读。
+        fp_local_ = frame_size_ > 0 ? next_local(base) : kNoSlot;
 
         std::vector<ValType> locals;
         for (std::uint32_t i = info.param_count; i < info.slot_types.size(); ++i) {

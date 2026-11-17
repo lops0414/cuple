@@ -28,6 +28,12 @@
       }
     },
     {
+      "name": "debug",
+      "displayName": "调试（Debug + /Zi，§18.7.5 就地符号化需要 pdb）",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
       "name": "bench",
       "displayName": "基准（§19.2：唯一合法构建，禁止任何插桩）",
       "inherits": "base",
@@ -48,7 +54,7 @@
         "CUPEL_SANITIZE": "address"
       },
       "environment": {
-        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:symbolize=1"
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:symbolize=1:exitcode=4"
       }
     },
     {
@@ -60,8 +66,23 @@
         "CUPEL_SANITIZE": "address"
       },
       "environment": {
-        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:quarantine_size_mb=64:max_redzone=2048"
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:quarantine_size_mb=64:max_redzone=2048:exitcode=4"
       }
+    },
+    {
+      "name": "ubsan",
+      "displayName": "UBSan（halt_on_error，码 3 与契约类同义）",
+      "inherits": "base",
+      "condition": {
+        "type": "notEquals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CUPEL_SANITIZE": "undefined"
+      },
+      "environment": { "UBSAN_OPTIONS": "halt_on_error=1:exitcode=3" }
     },
     {
       "name": "tsan",
@@ -104,10 +125,12 @@
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
+    { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "bench", "configurePreset": "bench" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "asan-strict", "configurePreset": "asan-strict" },
+    { "name": "ubsan", "configurePreset": "ubsan", "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" } },
     { "name": "tsan", "configurePreset": "tsan", "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" } },
     { "name": "coverage", "configurePreset": "coverage", "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" } },
     { "name": "ci", "configurePreset": "ci" }
@@ -118,6 +141,12 @@
       "configurePreset": "dev",
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false, "timeout": 300 }
     },
     {
       "name": "ci",

@@ -35,7 +35,23 @@ PLATFORM_HEADERS = (
     "sanitizer/",
     "malloc.h",
     "crtdbg.h",
+    "dbghelp.h",   # §18.7.5 就地符号化
+    "process.h",   # §18.7.8 子进程自测
+    "io.h",
 )
+
+# 额外放行：只给测试设施（Tests/support/）用。
+# 理由——接管致命路径必须调 CRT/信号层入口（_set_abort_behavior、sigaction、open），
+# 这些 C 头里的声明 `import std;` 不提供，而死亡路径又只许用 async-signal-safe 的 write。
+# 放行范围限定到这两个模块，业务代码与普通测试照旧禁止。
+FACILITY_HEADERS = (
+    "signal.h",
+    "fcntl.h",
+    "stdlib.h",
+    "string.h",
+)
+
+FACILITY_DIR = "Tests/support/"
 
 INCLUDE_ANGLE = re.compile(r'^\s*#\s*include\s*<([^>]+)>')
 INCLUDE_QUOTE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
@@ -86,7 +102,10 @@ def check_file(path: Path, root: Path) -> list[Finding]:
 
         if m := INCLUDE_ANGLE.match(raw):
             header = m.group(1)
-            if not (in_fragment and header.startswith(PLATFORM_HEADERS)):
+            allowed = in_fragment and header.startswith(PLATFORM_HEADERS)
+            if not allowed and in_fragment and rel.as_posix().startswith(FACILITY_DIR):
+                allowed = header.startswith(FACILITY_HEADERS)
+            if not allowed:
                 findings.append(
                     Finding(path, lineno, "include-std", f"#include <{header}>（标准库请用 import std;）")
                 )

@@ -65,12 +65,16 @@ CUPEL_TEST(parse_recovery, malformed_if_condition_is_diagnosed) {
     CUPEL_CHECK(!p.ok());
 }
 
-CUPEL_TEST(parse_recovery, unknown_type_is_reported_once_per_occurrence) {
+CUPEL_TEST(parse_recovery, unknown_type_is_kept_for_sema) {
+    // 类型存在性不是 parser 的事（§2.2）：先声明后使用、跨模块类型都要求
+    // parser 把名字原样保留，由 sema 判"未知类型"。parser 在这里报错反而是越权。
     Parsed p{
         "f: () = { a: foo = 1; }\n"
         "g: () = { b: bar = 2; }\n"};
-    CUPEL_CHECK(!p.ok());
-    CUPEL_CHECK(count_code(p.diags(), ErrCode::sema_type_mismatch) >= 2);
+    CUPEL_CHECK(p.ok());
+    const auto text = p.ast().dump();
+    CUPEL_CHECK(text.contains("foo"));
+    CUPEL_CHECK(text.contains("bar"));
 }
 
 CUPEL_TEST(parse_recovery, empty_input_is_valid) {

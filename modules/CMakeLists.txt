@@ -20,11 +20,7 @@ target_sources(cupel_syntax PUBLIC FILE_SET CXX_MODULES FILES
 )
 target_link_libraries(cupel_syntax PUBLIC cupel_core)
 
-# 自研测试框架也作为独立模块（§18.4：零第三方依赖）
-add_library(cupel_test_module ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
-target_sources(cupel_test_module PUBLIC FILE_SET CXX_MODULES FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.test.cppm)
-target_link_libraries(cupel_test_module PUBLIC cupel_flags)
+# 自研测试框架不属于产品域：它住在 Tests/support/（§18.7），由 Tests/CMakeLists.txt 建库。
 
 add_library(cupel_wasm ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_wasm PUBLIC FILE_SET CXX_MODULES FILES

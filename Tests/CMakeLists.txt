@@ -1,6 +1,20 @@
 # cupel 测试体系（§18）：Tests/Unit 是语言特性的唯一落点，其余目录为辅。
 # 每个域一个可执行文件（cupel_unit_<domain>），统一注册进 CTest。
 
+# 测试基础设施（§18.7）：只被测试链接，产品模块永不依赖。
+#   cupel.test.fatal —— 致命路径接管：零弹窗、立即退出、就地符号化
+#   cupel.test       —— 用例注册/过滤/断言宏（失败即致命，fail-fast 到 exit 3）
+add_library(cupel_test_module ${PROJECT_SOURCE_DIR}/modules/anchor.cpp)
+target_sources(cupel_test_module PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.fatal.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.child.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/support/cupel.test.cppm)
+target_link_libraries(cupel_test_module PUBLIC cupel_flags)
+if(WIN32)
+    # 就地符号化（§18.7.5）：RtlCaptureStackBackTrace + SymFromAddr
+    target_link_libraries(cupel_test_module PUBLIC dbghelp)
+endif()
+
 # 统一 main（每个测试 exe 各链接一份，测试注册表按可执行文件隔离）
 add_library(cupel_unit_main OBJECT Unit/test_main.cpp)
 target_link_libraries(cupel_unit_main PRIVATE cupel_test_module)
@@ -25,6 +39,8 @@ function(cupel_add_unit_test target)
     target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/Tests/Unit)
     target_link_libraries(${target} PRIVATE cupel_unit_libs)
     add_test(NAME ${target} COMMAND ${target})
+    # 最后一道防线（§18.7.10）：模态框的表现是"挂死"而不是"失败"，容器里挂死比失败难查十倍。
+    set_tests_properties(${target} PROPERTIES TIMEOUT 120)
 endfunction()
 
 add_subdirectory(Unit)
@@ -51,3 +67,17 @@ add_test(NAME cupel_examples
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=${CUPEL_EXAMPLES}
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(cupel_examples PROPERTIES LABELS "examples")
+
+# ——— CI 静态门禁（§18.5）———
+# 这些检查原来只挂在 git hook 上，意味着"绕过 hook 提交"就没人管；进 CTest 才是同一套判据。
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    foreach(gate IN ITEMS include deps feature_map hygiene)
+        add_test(NAME cupel_ci_${gate}
+                 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/check_${gate}.py
+                         ${PROJECT_SOURCE_DIR})
+        set_tests_properties(cupel_ci_${gate} PROPERTIES LABELS "ci" TIMEOUT 120)
+    endforeach()
+else()
+    message(STATUS "cupel: 未找到 Python3，CI 静态门禁不注册进 CTest（git hook 仍会跑）")
+endif()

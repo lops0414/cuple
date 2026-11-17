@@ -15,4 +15,6 @@ echo "[pre-commit] 模块依赖方向…"
 "$py" tools/ci/check_deps.py
 echo "[pre-commit] feature_map 完整性…"
 "$py" tools/ci/check_feature_map.py
+echo "[pre-commit] 代码卫生（§18.7.9 禁止清单）…"
+"$py" tools/ci/check_hygiene.py
 echo "[pre-commit] 通过"

@@ -132,3 +132,9 @@ E2E-006	§10	语法错误与语义错误必须报诊断而非崩溃	done	Tests/U
 FEAT-MAIN-001	§1.3	`main` 作为脚本入口：导出 `_start`/`main`，返回值即进程退出码	done	Tests/Unit/interp/e2e_test.cpp	2
 FEAT-STR-INTERP-001	§2.1	字符串插值 `(expr)$`：解析期拆成字面块+表达式（AST 形状）	done	Tests/Unit/syntax/parse_interp_string_test.cpp	7
 FEAT-STR-INTERP-002	§2.1	插值串按类型打印；非 print 位置报 E_LOW_0300	done	Tests/Unit/interp/e2e_test.cpp	2
+HARNESS-001	§18.7	致命路径接管：断言失败只许「写现场 + exit 3」，绝不弹模态框	done	Tests/Unit/harness/fatal_trap_test.cpp	4
+HARNESS-002	§18.7.2	退出码契约 0/3/4（3=契约类、4=内存类）与 --list/--filter 语义	done	Tests/Unit/harness/exit_code_test.cpp	2
+HARNESS-003	§18.7.3	五类致命路径不挂死：5s 内必自行退出	done	Tests/Unit/harness/fatal_trap_test.cpp	1
+HARNESS-004	§18.7.4	死亡现场三段（kind/where/call stack）双写 stderr 与 fatal_trap.txt	done	Tests/Unit/harness/fatal_trap_test.cpp	2
+HARNESS-005	§18.7.4	`--collect` 记录后继续 vs 默认 fail-fast	done	Tests/Unit/harness/exit_code_test.cpp	2
+HARNESS-006	§18.7.2	`--list`/`--filter` 不改变退出码语义（零用例=通过）	done	Tests/Unit/harness/exit_code_test.cpp	2

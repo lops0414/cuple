@@ -338,7 +338,9 @@ private:
         if (id == kInvalidType || id >= types_.size()) return "?";
         auto t = types_[id];
         if (t.prim == Prim::pointer) return "*" + type_name(t.pointee);
-        if (t.prim == Prim::user) return std::string{name_text(nodes_[t.pointee].a)};
+        // 用户类型的 pointee 是**名字池下标**（不是结点号）：parser 只 intern 名字，
+        // 类型是否存在由 sema 判（§2.2）。
+        if (t.prim == Prim::user) return std::string{name_text(t.pointee)};
         return std::string{prim_name(t.prim)};
     }
 

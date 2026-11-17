@@ -130,6 +130,14 @@ private:
         auto cs = ast_.children(call);
         if (cs.size() < 2) return;
         const auto& fmt_node = ast_.node(cs[1]);
+        if (fmt_node.kind == NodeKind::interp_string) {
+            // 插值串自带实参：字面块要 print_str，表达式按各自类型取 print_*
+            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+            for (auto c : ast_.children(cs[1])) {
+                if (ast_.node(c).kind != NodeKind::string_lit) mark_print_value(c);
+            }
+            return;
+        }
         if (fmt_node.kind != NodeKind::string_lit) return;
         const auto fmt = ast_.string_at(fmt_node.a);
         std::size_t arg = 2;
@@ -499,6 +507,14 @@ private:
             case NodeKind::string_lit: {
                 cb_->i32_const(static_cast<std::int32_t>(intern_string(ast_.string_at(n.a))));
                 return ValType::i32;
+            }
+            case NodeKind::interp_string: {
+                // v0.1 不做运行期字符串拼接（需要动态内存与 GC）：插值只作为
+                // print/println 的格式串存在，别处出现就给可移植的错误。
+                error(ErrCode::low_unsupported, e,
+                      "字符串插值在 v0.1 只能作为 std::print/println 的格式串实参");
+                emit_default(want);
+                return want;
             }
             case NodeKind::name: {
                 const auto sym = sema_.symbols[e];
@@ -871,6 +887,18 @@ private:
             case sema::Builtin::print: {
                 if (cs.size() < 2) return ValType::empty;
                 const auto fmt_node = cs[1];
+                if (ast_.node(fmt_node).kind == NodeKind::interp_string) {
+                    // `"前(a)$后"`：字面块直接 print_str，表达式按类型分派 print_*
+                    for (auto c : ast_.children(fmt_node)) {
+                        if (ast_.node(c).kind == NodeKind::string_lit) {
+                            emit_print_str(ast_.string_at(ast_.node(c).a));
+                        } else {
+                            emit_print_value(c);
+                        }
+                    }
+                    if (bi == sema::Builtin::println) cb_->call(rt_index(abi::Rt::print_nl));
+                    return ValType::empty;
+                }
                 const auto fmt = ast_.string_at(ast_.node(fmt_node).a);
                 std::size_t arg_index = 2;
                 std::size_t chunk_start = 0;

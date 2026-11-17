@@ -36,6 +36,7 @@ enum class NodeKind : std::uint8_t {
     index,
     deref,
     address_of,
+    interp_string,  // 字符串插值："前(a)$后" → children 交替 [string_lit | 表达式]
 };
 
 /// 运算符（含复合赋值）。
@@ -244,6 +245,7 @@ private:
             case NodeKind::index: return "index";
             case NodeKind::deref: return "deref";
             case NodeKind::address_of: return "addrof";
+            case NodeKind::interp_string: return "interp";
         }
         return "?";
     }

@@ -17,6 +17,7 @@ cupel_add_unit_test(cupel_unit_syntax
     syntax/parse_control_flow_test.cpp
     syntax/parse_unsafe_test.cpp
     syntax/parse_error_recovery_test.cpp
+    syntax/parse_interp_string_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_wasm

@@ -555,6 +555,20 @@ private:
             case NodeKind::string_lit:
                 n.type = t_prim(Prim::string_);
                 return n.type;
+            case NodeKind::interp_string: {
+                // 插值串的类型是 string；子节点交替是"字面块 | 表达式"，
+                // 表达式子节点各自独立求类型（不需要上下文期望类型）。
+                for (auto c : ast_.children(e)) {
+                    if (ast_.node(c).kind == NodeKind::string_lit) continue;
+                    const auto t = analyze_expr(c, kInvalidTypeId);
+                    if (t != kInvalidTypeId && ast_.type(t).prim == Prim::void_) {
+                        error_at(ErrCode::sema_void_misuse, c,
+                                 "字符串插值里不能是 void 表达式");
+                    }
+                }
+                n.type = t_prim(Prim::string_);
+                return n.type;
+            }
             case NodeKind::name: {
                 const auto name = n.a;
                 if (auto b = lookup(name)) {
@@ -851,9 +865,13 @@ private:
                     return kInvalidTypeId;
                 }
                 const auto fmt = cs[1];
-                if (ast_.node(fmt).kind != NodeKind::string_lit) {
+                if (ast_.node(fmt).kind != NodeKind::string_lit &&
+                    ast_.node(fmt).kind != NodeKind::interp_string) {
                     error_at(ErrCode::sema_type_mismatch, fmt,
                              "v0.1 的 println 只接受字符串字面量作为格式串");
+                } else if (ast_.node(fmt).kind == NodeKind::interp_string) {
+                    // 插值串本身要过一遍分析，否则里面的表达式没有类型信息
+                    (void)analyze_expr(fmt, kInvalidTypeId);
                 }
                 for (std::size_t i = 2; i < cs.size(); ++i) {
                     const auto t = analyze_expr(cs[i], kInvalidTypeId);

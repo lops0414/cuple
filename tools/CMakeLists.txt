@@ -23,3 +23,7 @@ target_link_libraries(cupel-bench PRIVATE cupel_driver cupel_flags)
 # 文档示例门禁（§20.3）：docs 下 ```cpp2 run 代码块必须能编译、能运行、输出与期望一致
 add_executable(cupel-doccheck doccheck.cpp)
 target_link_libraries(cupel-doccheck PRIVATE cupel_driver cupel_flags)
+
+# 示例语料门禁（§25.3 门禁 1+2）：examples/*.cp2 必须能跑，输出与头注释逐行一致
+add_executable(cupel-docexec docexec.cpp)
+target_link_libraries(cupel-docexec PRIVATE cupel_driver cupel_flags)

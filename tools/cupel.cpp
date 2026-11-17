@@ -12,19 +12,24 @@ struct Options {
     std::string input{};
     bool stats{false};
     bool dump_wasm{false};
+    bool check_only{false};
     cupel::interp::RunOptions run{};
 };
 
 void usage() {
     std::println("cupel —— Cupel 运行器 v0.1.0（编译 + 内置 VM 执行）");
     std::println("");
-    std::println("用法：cupel <src.cpp2> [选项]");
+    std::println("用法：cupel <脚本.cp2> [选项]      有参数 → 直跑脚本（§24.1）");
+    std::println("      cupel                      无参数 → REPL（v0.2 交付）");
     std::println("");
     std::println("选项：");
+    std::println("  --check           只做词法/语法/语义/校验，不执行");
     std::println("  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println("  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println("  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
     std::println("  -h, --help        显示本帮助");
+    std::println("");
+    std::println("退出码：0 成功 / 1 运行时错误 / 2 用法错误 / 65 编译期诊断");
 }
 
 }  // namespace
@@ -45,6 +50,10 @@ int main(int argc, char** argv) {
             opt.dump_wasm = true;
             continue;
         }
+        if (a == "--check") {
+            opt.check_only = true;
+            continue;
+        }
         if (a.starts_with("--max-steps=")) {
             opt.run.max_steps = std::stoull(std::string{a.substr(12)});
             continue;
@@ -57,6 +66,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.input.empty()) {
+        // §24.1 的 REPL 形态在 v0.2 交付（§24.3 需要会话模块 + 保留线性内存）；
+        // v0.1 明确告知而不是"静默等 stdin"，否则管道用法会挂住。
+        std::println("cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cp2>");
         usage();
         return 2;
     }
@@ -65,7 +77,11 @@ int main(int argc, char** argv) {
     if (!compiled.ok()) {
         cupel::driver::print_diagnostics(compiled.diagnostics, *compiled.source);
         std::println("cupel: 编译失败（{} 条诊断）", compiled.diagnostics.size());
-        return 1;
+        return 65;  // §24.1：编译期诊断用 EX_DATAERR
+    }
+    if (opt.check_only) {
+        std::println("cupel: {} 通过检查（{} 字节 wasm）", opt.input, compiled.wasm.size());
+        return 0;
     }
 
     if (opt.dump_wasm) {

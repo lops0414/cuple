@@ -281,6 +281,14 @@ private:
     auto parse_prefix() -> coro::Task<NodeId>;
     auto parse_if_expression() -> coro::Task<NodeId>;
 
+    // —— 字符串插值（§2.1 `(expr)$`）——
+    /// 字面量 token → `string_lit`，或（含 `(expr)$` 时）`interp_string`
+    /// 其子节点按"字面块 / 表达式"交替排列。
+    auto make_string_node(const Token& t) -> NodeId;
+    /// 在**共享 AST** 上就地解析一段表达式文本（插值内容）。
+    /// 用独立 Parser 实例 + 独立 arena，因此不污染父解析器的游标与深度状态。
+    auto parse_interp_fragment(std::string_view text, const Token& at) -> NodeId;
+
     // —— 非递归辅助（类型与参数表：深度由 parse_type 自身预算保护）——
     [[nodiscard]] auto parse_type() -> TypeId;
     /// 游标 index 处是否像"类型起点"（用于 '->' 后的类型/表达式消歧）。
@@ -728,9 +736,7 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
         }
         case Tok::string_lit: {
             take();
-            auto node = ast_->make(NodeKind::string_lit, span_of(t));
-            ast_->node(node).a = string_value(t);
-            co_return node;
+            co_return make_string_node(t);
         }
         case Tok::kw_true:
         case Tok::kw_false: {
@@ -783,11 +789,90 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
     }
 }
 
+auto Parser::make_string_node(const Token& t) -> NodeId {
+    const auto value_index = string_value(t);
+    // 先拷出来：后面 add_string 可能让 Ast 的字符串池重分配，view 会悬垂
+    const std::string text{ast_->string_at(value_index)};
+
+    // 快速路径：没有 '(' 就绝不可能有插值，直接产普通字面量（占绝大多数）
+    if (text.find('(') == std::string::npos) {
+        auto node = ast_->make(NodeKind::string_lit, span_of(t));
+        ast_->node(node).a = value_index;
+        return node;
+    }
+
+    auto node = ast_->make(NodeKind::interp_string, span_of(t));
+    std::size_t chunk_start = 0;
+    std::size_t i = 0;
+    bool any = false;
+    while (i < text.size()) {
+        if (text[i] != '(') {
+            ++i;
+            continue;
+        }
+        // 配对右括号：插值里的表达式可以自带括号，必须按层数匹配
+        std::size_t depth = 0;
+        std::size_t j = i;
+        for (; j < text.size(); ++j) {
+            if (text[j] == '(') {
+                ++depth;
+            } else if (text[j] == ')') {
+                --depth;
+                if (depth == 0) break;
+            }
+        }
+        // 只有 `(...)$` 才是插值；`(a)` 这类普通括号按字面量处理
+        if (j >= text.size() || j + 1 >= text.size() || text[j + 1] != '$') {
+            ++i;
+            continue;
+        }
+        any = true;
+        if (i > chunk_start) {
+            auto chunk = ast_->make(NodeKind::string_lit, span_of(t));
+            ast_->node(chunk).a = ast_->add_string(text.substr(chunk_start, i - chunk_start));
+            ast_->add_child(node, chunk);
+        }
+        auto expr = parse_interp_fragment(std::string_view{text}.substr(i + 1, j - i - 1), t);
+        if (expr != kNoNode) ast_->add_child(node, expr);
+        i = j + 2;
+        chunk_start = i;
+    }
+
+    if (!any) {
+        // 只有普通括号，没有 `$`：退回普通字面量，删除已建节点（不回收，仅不使用）
+        auto lit = ast_->make(NodeKind::string_lit, span_of(t));
+        ast_->node(lit).a = value_index;
+        return lit;
+    }
+    if (chunk_start < text.size()) {
+        auto chunk = ast_->make(NodeKind::string_lit, span_of(t));
+        ast_->node(chunk).a = ast_->add_string(text.substr(chunk_start));
+        ast_->add_child(node, chunk);
+    }
+    return node;
+}
+
+auto Parser::parse_interp_fragment(std::string_view text, const Token& at) -> NodeId {
+    auto src = std::make_shared<SourceFile>(std::string{text}, "<interp>");
+    Parser sub{tokenize(src), opt_};
+    sub.ast_ = ast_;         // 共享 AST：子表达式直接挂在父节点旁边
+    sub.depth_ = depth_;     // 继承深度预算，禁止用插值套插值绕过 §2.4.6-E
+    coro::ArenaScope scope{sub.arena_};
+    auto id = sub.parse_expression(0).run();
+    for (auto& d : sub.ts_.diagnostics) diags_.push_back(std::move(d));
+    for (auto& d : sub.diags_) diags_.push_back(std::move(d));
+    if (id == kNoNode) return kNoNode;
+    if (!sub.at_end()) {
+        report(ErrCode::syn_unexpected_token, at, "字符串插值里必须是单个表达式");
+        return id;
+    }
+    return id;
+}
+
 auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
     DepthGuard g{this};
     auto lhs = co_await parse_prefix();
     if (lhs == kNoNode) co_return kNoNode;
-
     for (;;) {
         const auto op_tok = peek();
         const auto bp = binding_power(op_tok.kind);

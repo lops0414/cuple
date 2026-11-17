@@ -40,3 +40,4 @@ ref/wasm-spec/
 # 本地构建/配置日志（临时产物，不是交付物）
 *_log.txt
 b_utf8.txt
+fatal_trap.txt

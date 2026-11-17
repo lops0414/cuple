@@ -1516,7 +1516,9 @@ main: () -> int = {
 
 | 日期 | 参照文件 | 章节/行 | 偏差描述 | 决策 |
 |---|---|---|---|---|
-| — | — | — | （暂无，随施工填充）| — |
+| 2026-11-18 | — | §18.7 | 致命设施落在 `modules/cupel.core.fatal.cppm`，设计稿写在 `Tests/support/cupel.test.fatal.cppm` | 工具侧同样会触发 CRT 弹窗（实测 `std::array::operator[]` 越界把 `cupel.exe` 弹框挂死），设施必须产品侧可用；`cupel.test` 与全部 `tools/*.cpp` 都 import 同一模块，测试侧行为不变 |
+| 2026-11-18 | — | §18.7.8 | 新增 `Tests/support/cupel.test.child.cppm`（子进程夹具） | 平台头只许出现在全局模块片段（§17.5），把 `CreateProcess`/`fork` 关进支持模块，测试 TU 只见 std 类型 API |
+| 2026-11-18 | — | §18.4 | `cupel.test` 落在 `Tests/support/` 而非 `modules/` | 测试框架不是产品域：放 `modules/` 会被 `check_deps` 算进依赖图，也会诱使业务代码依赖它 |
 
 ---
 

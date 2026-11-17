@@ -1,0 +1,16 @@
+# 统一行尾（§17.1）：仓库内一律 LF，检出时由各平台自行处理
+* text=auto eol=lf
+
+*.cppm      text eol=lf diff=cpp
+*.cpp       text eol=lf diff=cpp
+*.hpp       text eol=lf diff=cpp
+*.cmake     text eol=lf
+*.tsv       text eol=lf
+*.md        text eol=lf
+*.json      text eol=lf
+
+*.wasm      binary
+*.exe       binary
+*.lib       binary
+*.obj       binary
+*.pdb       binary

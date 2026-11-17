@@ -1,0 +1,21 @@
+// ===========================================================================
+// 01_hello.cp2 —— 最小可运行程序
+// 特性：FEAT-MAIN-001 / FEAT-STR-INTERP-001（字符串插值）/ 进程退出码
+// 运行：cupel examples/01_hello.cp2
+// 期望输出：
+//   hello, world
+//   sum = 7
+//   exit code = 0
+// ===========================================================================
+import std;
+
+main: () -> int = {
+    name := "world";                        // := 推导类型（std::string）
+    std::println("hello, (name)$");         // (expr)$ 是 cpp2 的字符串插值，不是 format 串
+
+    a: int = 3;
+    b := 4;
+    std::println("sum = (a + b)$");
+
+    return 0;
+}

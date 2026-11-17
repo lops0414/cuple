@@ -1,0 +1,1 @@
+(file (func main:int32 (block (decl a (binary - (binary + (int 1) (binary * (int 2) (int 3))) (binary / (int 4) (int 2)))) (decl b (binary * (binary + (int 1) (int 2)) (int 3))) (exprstmt (call (name std::println) (string "a={} b={}") (name a) (name b))) (return (name a)))))

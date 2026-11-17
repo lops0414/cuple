@@ -1,0 +1,390 @@
+// cupel.syntax:ast —— 手写 AST（arena 索引，零 new）。
+// 设计依据：draft §2.4.3「AST 构建零冗余：std::vector 索引而非指针」。
+// 约定：节点一旦分配不可移动；子节点用 first_child / next_sibling 单链，parent 由 last_child 维护。
+export module cupel.syntax:ast;
+
+import std;
+import cupel.core;
+
+export namespace cupel::syntax {
+
+/// 节点种类（v0.1 子集；新增种类必须同步 feature_map.tsv）。
+enum class NodeKind : std::uint8_t {
+    file = 0,
+    import_decl,
+    func_decl,
+    param,
+    decl,        // 局部变量声明
+    return_stmt,
+    break_stmt,
+    continue_stmt,
+    expr_stmt,
+    while_stmt,
+    unsafe_block,
+    block,
+    if_expr,
+    int_lit,
+    float_lit,
+    bool_lit,
+    string_lit,
+    name,
+    unary,
+    binary,
+    assign,
+    call,
+    member,
+    index,
+    deref,
+    address_of,
+};
+
+/// 运算符（含复合赋值）。
+enum class Op : std::uint8_t {
+    none = 0,
+    add, sub, mul, div, mod,
+    shl, shr,
+    bit_and, bit_or, bit_xor,
+    logical_and, logical_or,
+    eq, ne, lt, le, gt, ge,
+    neg, logical_not, bit_not,
+    assign,
+    add_assign, sub_assign, mul_assign, div_assign, mod_assign,
+};
+
+/// 参数/变量修饰符（cppfront 语义，§2.1）。
+enum class Pass : std::uint8_t { in = 0, inout, move_, out, forward, copy };
+
+/// 内建标量类型 + 受控指针。v0.1 不含 class（其布局见 §4，v0.2 交付）。
+enum class Prim : std::uint8_t {
+    invalid = 0,
+    void_,
+    bool_,
+    int8, int16, int32, int64,
+    uint8, uint16, uint32, uint64,
+    float32, float64,
+    char8, char16,
+    string_,
+    pointer,
+    type_,
+};
+
+/// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
+struct TypeRef {
+    Prim prim{Prim::invalid};
+    std::uint32_t pointee{0};
+
+    [[nodiscard]] constexpr auto is_pointer() const noexcept -> bool { return prim == Prim::pointer; }
+    [[nodiscard]] constexpr auto operator==(const TypeRef&) const noexcept -> bool = default;
+};
+
+using TypeId = std::uint32_t;
+inline constexpr TypeId kInvalidType = 0;
+
+/// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
+struct Node {
+    NodeKind kind{NodeKind::file};
+    Op op{Op::none};
+    Pass pass{Pass::in};
+    std::uint8_t flags{};          // bit0: 类型推导声明；bit1: 返回值省略
+    std::uint32_t first_child{};
+    std::uint32_t last_child{};
+    std::uint32_t next_sibling{};
+    std::uint32_t a{};             // 名字 id / 字面量池下标 / 修饰符
+    std::uint32_t b{};             // 第二个载荷（如声明的类型 id、if 的 else 分支）
+    Span span{};
+    TypeId type{kInvalidType};
+};
+
+using NodeId = std::uint32_t;
+inline constexpr NodeId kNoNode = 0;
+
+/// AST 容器：节点 arena + 字符串/浮点字面量池 + 类型池。
+class Ast {
+public:
+    Ast() {
+        nodes_.push_back(Node{});  // 0 号哨兵，kNoNode
+        names_.push_back(std::string{});  // 0 号哨兵
+        types_.push_back(TypeRef{});
+    }
+
+    // —— 节点 ——
+    [[nodiscard]] auto make(NodeKind kind, Span span) -> NodeId {
+        Node n{};
+        n.kind = kind;
+        n.span = span;
+        nodes_.push_back(n);
+        return static_cast<NodeId>(nodes_.size() - 1);
+    }
+
+    [[nodiscard]] auto node(NodeId id) noexcept -> Node& { return nodes_[id]; }
+    [[nodiscard]] auto node(NodeId id) const noexcept -> const Node& { return nodes_[id]; }
+    [[nodiscard]] auto node_count() const noexcept -> std::size_t { return nodes_.size(); }
+
+    /// 追加子节点（维护 last_child，均摊 O(1)）。
+    void add_child(NodeId parent, NodeId child) {
+        if (parent == kNoNode || child == kNoNode) return;
+        auto& p = nodes_[parent];
+        if (p.last_child == kNoNode) {
+            p.first_child = child;
+            p.last_child = child;
+        } else {
+            nodes_[p.last_child].next_sibling = child;
+            p.last_child = child;
+        }
+    }
+
+    [[nodiscard]] auto children(NodeId id) const -> std::vector<NodeId> {
+        std::vector<NodeId> out;
+        if (id == kNoNode) return out;
+        for (auto c = nodes_[id].first_child; c != kNoNode; c = nodes_[c].next_sibling) {
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto child_count(NodeId id) const noexcept -> std::uint32_t {
+        std::uint32_t n = 0;
+        if (id == kNoNode) return 0;
+        for (auto c = nodes_[id].first_child; c != kNoNode; c = nodes_[c].next_sibling) ++n;
+        return n;
+    }
+
+    [[nodiscard]] auto root() const noexcept -> NodeId { return root_; }
+    void set_root(NodeId id) noexcept { root_ = id; }
+
+    // —— 名字 interning ——
+    [[nodiscard]] auto intern(std::string_view s) -> std::uint32_t {
+        if (s.empty()) return 0;
+        if (auto it = name_index_.find(std::string{s}); it != name_index_.end()) return it->second;
+        names_.push_back(std::string{s});
+        auto id = static_cast<std::uint32_t>(names_.size() - 1);
+        name_index_.emplace(names_.back(), id);
+        return id;
+    }
+
+    [[nodiscard]] auto name_text(std::uint32_t id) const noexcept -> std::string_view {
+        return id < names_.size() ? std::string_view{names_[id]} : std::string_view{};
+    }
+
+    // —— 字面量池 ——
+    [[nodiscard]] auto add_int(std::int64_t v) -> std::uint32_t {
+        ints_.push_back(v);
+        return static_cast<std::uint32_t>(ints_.size() - 1);
+    }
+    [[nodiscard]] auto int_at(std::uint32_t i) const noexcept -> std::int64_t { return ints_[i]; }
+
+    [[nodiscard]] auto add_float(double v) -> std::uint32_t {
+        floats_.push_back(v);
+        return static_cast<std::uint32_t>(floats_.size() - 1);
+    }
+    [[nodiscard]] auto float_at(std::uint32_t i) const noexcept -> double { return floats_[i]; }
+
+    [[nodiscard]] auto add_string(std::string_view s) -> std::uint32_t {
+        for (std::uint32_t i = 0; i < strings_.size(); ++i) {
+            if (strings_[i] == s) return i;
+        }
+        strings_.push_back(std::string{s});
+        return static_cast<std::uint32_t>(strings_.size() - 1);
+    }
+    [[nodiscard]] auto string_at(std::uint32_t i) const noexcept -> std::string_view {
+        return i < strings_.size() ? std::string_view{strings_[i]} : std::string_view{};
+    }
+
+    // —— 类型池（去重）——
+    [[nodiscard]] auto add_type(TypeRef t) -> TypeId {
+        for (TypeId i = 1; i < types_.size(); ++i) {
+            if (types_[i] == t) return i;
+        }
+        types_.push_back(t);
+        return static_cast<TypeId>(types_.size() - 1);
+    }
+    [[nodiscard]] auto type(TypeId id) const noexcept -> TypeRef {
+        return id < types_.size() ? types_[id] : TypeRef{};
+    }
+
+    /// 稳定的 s-expression dump，供 Golden 快照与调试使用（顺序固定、不含地址）。
+    [[nodiscard]] auto dump() const -> std::string {
+        std::string out;
+        dump_node(out, root_);
+        return out;
+    }
+
+    [[nodiscard]] auto dump_from(NodeId id) const -> std::string {
+        std::string out;
+        dump_node(out, id);
+        return out;
+    }
+
+private:
+    static auto kind_name(NodeKind k) -> std::string_view {
+        switch (k) {
+            case NodeKind::file: return "file";
+            case NodeKind::import_decl: return "import";
+            case NodeKind::func_decl: return "func";
+            case NodeKind::param: return "param";
+            case NodeKind::decl: return "decl";
+            case NodeKind::return_stmt: return "return";
+            case NodeKind::break_stmt: return "break";
+            case NodeKind::continue_stmt: return "continue";
+            case NodeKind::expr_stmt: return "exprstmt";
+            case NodeKind::while_stmt: return "while";
+            case NodeKind::unsafe_block: return "unsafe";
+            case NodeKind::block: return "block";
+            case NodeKind::if_expr: return "if";
+            case NodeKind::int_lit: return "int";
+            case NodeKind::float_lit: return "float";
+            case NodeKind::bool_lit: return "bool";
+            case NodeKind::string_lit: return "string";
+            case NodeKind::name: return "name";
+            case NodeKind::unary: return "unary";
+            case NodeKind::binary: return "binary";
+            case NodeKind::assign: return "assign";
+            case NodeKind::call: return "call";
+            case NodeKind::member: return "member";
+            case NodeKind::index: return "index";
+            case NodeKind::deref: return "deref";
+            case NodeKind::address_of: return "addrof";
+        }
+        return "?";
+    }
+
+    static auto op_name(Op o) -> std::string_view {
+        switch (o) {
+            case Op::none: return "none";
+            case Op::add: return "+";
+            case Op::sub: return "-";
+            case Op::mul: return "*";
+            case Op::div: return "/";
+            case Op::mod: return "%";
+            case Op::shl: return "<<";
+            case Op::shr: return ">>";
+            case Op::bit_and: return "&";
+            case Op::bit_or: return "|";
+            case Op::bit_xor: return "^";
+            case Op::logical_and: return "&&";
+            case Op::logical_or: return "||";
+            case Op::eq: return "==";
+            case Op::ne: return "!=";
+            case Op::lt: return "<";
+            case Op::le: return "<=";
+            case Op::gt: return ">";
+            case Op::ge: return ">=";
+            case Op::neg: return "neg";
+            case Op::logical_not: return "not";
+            case Op::bit_not: return "bnot";
+            case Op::assign: return "=";
+            case Op::add_assign: return "+=";
+            case Op::sub_assign: return "-=";
+            case Op::mul_assign: return "*=";
+            case Op::div_assign: return "/=";
+            case Op::mod_assign: return "%=";
+        }
+        return "?";
+    }
+
+    static auto prim_name(Prim p) -> std::string_view {
+        switch (p) {
+            case Prim::invalid: return "invalid";
+            case Prim::void_: return "void";
+            case Prim::bool_: return "bool";
+            case Prim::int8: return "int8";
+            case Prim::int16: return "int16";
+            case Prim::int32: return "int32";
+            case Prim::int64: return "int64";
+            case Prim::uint8: return "uint8";
+            case Prim::uint16: return "uint16";
+            case Prim::uint32: return "uint32";
+            case Prim::uint64: return "uint64";
+            case Prim::float32: return "float32";
+            case Prim::float64: return "float64";
+            case Prim::char8: return "char8";
+            case Prim::char16: return "char16";
+            case Prim::string_: return "string";
+            case Prim::pointer: return "*";
+            case Prim::type_: return "type";
+        }
+        return "?";
+    }
+
+    auto type_name(TypeId id) const -> std::string {
+        if (id == kInvalidType || id >= types_.size()) return "?";
+        auto t = types_[id];
+        if (t.prim == Prim::pointer) return "*" + type_name(t.pointee);
+        return std::string{prim_name(t.prim)};
+    }
+
+    void dump_node(std::string& out, NodeId id) const {
+        if (id == kNoNode) return;
+        const auto& n = nodes_[id];
+        out += '(';
+        out += kind_name(n.kind);
+        switch (n.kind) {
+            case NodeKind::name:
+            case NodeKind::member:
+                out += ' ';
+                out += name_text(n.a);
+                break;
+            case NodeKind::int_lit:
+                out += ' ';
+                out += std::to_string(ints_[n.a]);
+                break;
+            case NodeKind::float_lit:
+                out += ' ';
+                out += std::format("{}", floats_[n.a]);
+                break;
+            case NodeKind::bool_lit:
+                out += n.a ? " true" : " false";
+                break;
+            case NodeKind::string_lit:
+                out += " \"";
+                out += strings_[n.a];
+                out += '"';
+                break;
+            case NodeKind::unary:
+            case NodeKind::binary:
+            case NodeKind::assign:
+                out += ' ';
+                out += op_name(n.op);
+                break;
+            case NodeKind::decl:
+            case NodeKind::param:
+            case NodeKind::func_decl:
+                out += ' ';
+                out += name_text(n.a);
+                if (n.b != kInvalidType) {
+                    out += ':';
+                    out += type_name(n.b);
+                }
+                break;
+            case NodeKind::import_decl:
+                out += ' ';
+                out += name_text(n.a);
+                break;
+            default:
+                break;
+        }
+        if (n.type != kInvalidType && n.kind != NodeKind::func_decl && n.kind != NodeKind::param &&
+            n.kind != NodeKind::decl) {
+            out += " :";
+            out += type_name(n.type);
+        }
+        if (nodes_[id].first_child != kNoNode) {
+            for (auto c = nodes_[id].first_child; c != kNoNode; c = nodes_[c].next_sibling) {
+                out += ' ';
+                dump_node(out, c);
+            }
+        }
+        out += ')';
+    }
+
+    std::vector<Node> nodes_{};
+    std::vector<std::string> names_{};
+    std::unordered_map<std::string, std::uint32_t> name_index_{};
+    std::vector<std::int64_t> ints_{};
+    std::vector<double> floats_{};
+    std::vector<std::string> strings_{};
+    std::vector<TypeRef> types_{};
+    NodeId root_{kNoNode};
+};
+
+}  // namespace cupel::syntax

@@ -1,0 +1,106 @@
+// ===========================================================================
+// 03_exceptions.cp2 —— cppfront 原本的异常模型（不是 error code，也不是 Go 的 panic）
+// 特性：FEAT-EXC-001（throw 必须带括号）/ FEAT-EXC-002（catch 用 cpp2 参数语法）
+//       FEAT-EXC-003（catch(_) 兜底）/ FEAT-EXC-004（展开时析构）/ FEAT-EXC-005（rethrow()）
+//       FEAT-ERR-001（expected 用于"预期内的失败"，异常用于"意外"）
+// 运行：cupel examples/03_exceptions.cp2
+// ===========================================================================
+import std;
+
+// 异常载荷可以是任意可复制类型；这里用 @value 保证拷贝/移动/比较都是生成的
+ParseError: @value type = {
+    line  : i64 = 0;
+    column: i64 = 0;
+    what  : std::string = "";
+}
+
+Resource: @value type = {
+    name: std::string = "";
+
+    operator=: (out this, n: std::string) = { name = n; }
+
+    operator=: (move this) = { std::println("  [dtor] (name)$ in unwind"); }
+}
+
+// ---------------------------------------------------------------------------
+// 1) throw 必须带括号：throw(x)。裸写 `throw x;` 是编译错误（cppfront 明文禁止）。
+// ---------------------------------------------------------------------------
+parse_int: (s: std::string) -> i64 = {
+    if s.size() == 0 {
+        throw(ParseError{ .line = 1, .column = 1, .what = "empty input" });
+    }
+    // as 转换失败也走异常通道（cpp2 语义：as 是"失败即抛"的显式转换）
+    value := s as i64;
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// 2) 嵌套作用域 + 异常：每一层的析构都必须执行，顺序严格 LIFO
+// ---------------------------------------------------------------------------
+nested: () = {
+    a := Resource("outer");
+    b := Resource("inner");
+    throw(ParseError{ .what = "nested fail" });
+}
+
+// ---------------------------------------------------------------------------
+// 3) 重抛：cppfront 不允许裸 `throw;`（源码 parse.h 明确报错），
+//    因此 cupel 提供 rethrow() 这个运行时内建函数（是函数，不是新语法），
+//    它保留原始异常对象与栈回溯，不产生拷贝。
+// ---------------------------------------------------------------------------
+log_and_rethrow: () = {
+    try {
+        nested();
+    }
+    catch(e: ParseError) {
+        std::println("  [log] parse failed: (e.what)$ at (e.line)$:(e.column)$");
+        rethrow();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) 两级错误通道：
+//    · expected<T, E> —— 预期内的失败（找不到文件、解析失败），调用方必须处理
+//    · throw        —— 意外的、跨越多层调用的失败（不变量被破坏、资源耗尽）
+// ---------------------------------------------------------------------------
+read_port: (s: std::string) -> std::expected<i64, std::string> = {
+    if s == "http" { return 80; }
+    if s == "https" { return 443; }
+    return std::unexpected("unknown scheme: " + s);
+}
+
+main: () -> int = {
+    // --- 逐个 catch 分支，按书写顺序匹配第一个可转换类型 ---
+    try {
+        v := parse_int("42");
+        std::println("parse_int(\"42\") = (v)$");
+        w := parse_int("");
+        std::println("unreachable: (w)$");
+    }
+    catch(e: ParseError) {
+        std::println("caught ParseError: (e.what)$");
+    }
+    catch(e: i64) {
+        std::println("caught i64: (e)$");
+    }
+    catch(_) {                                  // 兜底：catch(_) 捕获任何异常
+        std::println("caught something else");
+    }
+
+    try {
+        log_and_rethrow();
+    }
+    catch(e: ParseError) {
+        std::println("outer caught after rethrow(): (e.what)$");
+    }
+
+    // --- expected：预期内失败不付出异常代价，也不需要 try ---
+    p := read_port("gopher");
+    if p.has_value() {
+        std::println("port = (p.value())$");
+    }
+    else {
+        std::println("expected error: (p.error())$");
+    }
+    return 0;
+}

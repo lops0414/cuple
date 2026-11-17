@@ -1,0 +1,7 @@
+// golden: 算术优先级与本地变量（Pratt 结合性 → 指令选择）
+main: () -> int = {
+    a := 1 + 2 * 3 - 4 / 2;
+    b := (1 + 2) * 3;
+    std::println("a={} b={}", a, b);
+    return a;
+}

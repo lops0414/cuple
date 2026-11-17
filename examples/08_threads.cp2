@@ -1,0 +1,99 @@
+// ===========================================================================
+// 08_threads.cp2 —— 真线程 + 同步原语（项目基底，§6）
+// 特性：FEAT-THR-001（spawn/join）/ FEAT-THR-002（atomic + 内存序）
+//       FEAT-THR-003（mutex + RAII 锁守卫）/ FEAT-THR-004（condition_variable）
+//       FEAT-THR-005（shared 显式共享）/ FEAT-THR-006（thread_local 默认隔离）
+// 运行：cupel examples/08_threads.cp2
+// 输出：不确定顺序，以断言为准（check(...) 全过 + 退出码 0 即通过）
+// ===========================================================================
+import std;
+import std.thread;
+
+// ---------------------------------------------------------------------------
+// 默认隔离：普通全局变量每线程一份（映射 per-instance global），零成本
+// ---------------------------------------------------------------------------
+per_thread_hits: i64 = 0;
+
+// 显式共享：必须写 shared，落在共享线性内存，访问需锁或原子
+shared total: std::atomic<i64> = 0;
+shared queue_mutex: std::mutex = ();
+shared queue_ready: std::condition_variable = ();
+shared produced: i64 = 0;
+shared consumed: i64 = 0;
+
+// ---------------------------------------------------------------------------
+// 无锁路径：atomic + 内存序
+// ---------------------------------------------------------------------------
+bump_atomic: (n: i64) = {
+    for 0 ..< n do (_) {
+        total.fetch_add(1, std::memory_order::relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 加锁路径：mutex + RAII 守卫（scoped_lock 析构即解锁；
+// 跳出作用域、提前 return、抛异常，三条路径都必然解锁）
+// ---------------------------------------------------------------------------
+bump_locked: (n: i64) = {
+    for 0 ..< n do (_) {
+        guard := std::scoped_lock(queue_mutex);   // RAII，不需要手工 unlock（也没有 defer 可用）
+        produced += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 生产者 / 消费者：condition_variable 必须持锁等待（编译期检查）
+// ---------------------------------------------------------------------------
+producer: (count: i64) = {
+    for 0 ..< count do (i) {
+        {
+            guard := std::scoped_lock(queue_mutex);
+            produced += 1;
+            per_thread_hits += 1;              // 线程局部：各线程各算各的
+        }
+        queue_ready.notify_one();
+    }
+}
+
+consumer: (count: i64) -> i64 = {
+    got: i64 = 0;
+    for 0 ..< count do (_) {
+        // wait 需要可解锁/重锁的 unique_lock（与 std::condition_variable 语义一致）
+        guard := std::unique_lock(queue_mutex);
+        // wait 解锁—睡眠—唤醒后重新加锁，谓词在持锁状态下求值
+        queue_ready.wait(guard, []() -> bool { return produced > consumed; });
+        consumed += 1;
+        got += 1;
+    }
+    return got;
+}
+
+main: () -> int = {
+    // --- 1) 两个真线程各自原子累加 10 万次 ---
+    t1 := thread::spawn(bump_atomic, 100000);
+    t2 := thread::spawn(bump_atomic, 100000);
+    t1.join();
+    t2.join();
+    std::println("atomic total = (total.load())$  (expect 200000)");
+    check(total.load() == 200000, "atomic 累加不得丢更新");
+
+    // --- 2) 加锁累加 ---
+    t3 := thread::spawn(bump_locked, 50000);
+    t3.join();
+    std::println("locked produced = (produced)$  (expect 50000)");
+    check(produced == 50000, "持锁累加结果错误");
+
+    // --- 3) 生产者/消费者 ---
+    p := thread::spawn(producer, 1000);
+    c := thread::spawn(consumer, 1000);
+    c.join();
+    p.join();
+    std::println("consumed = (consumed)$  (expect 1000)");
+    check(consumed == 1000, "消费者收到数量不符");
+    check(produced == 51000, "生产者写入数量不符");
+
+    // --- 4) 主线程的线程局部变量仍是自己的那份 ---
+    std::println("main thread per_thread_hits = (per_thread_hits)$  (expect 0)");
+    check(per_thread_hits == 0, "线程局部变量被其它线程污染");
+    return 0;
+}

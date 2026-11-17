@@ -1,0 +1,890 @@
+// cupel.syntax:parser —— 手写递归下降 + Pratt（对称协程形态，§2.4.3 / §2.4.6）。
+// 每个文法产生式 = 一个 Task<NodeId> 协程，递归用 co_await 走对称转移，因此极深嵌套不爆原生栈。
+// 表达式优先级只有 Pratt 一条路径：禁止 parse_term/parse_factor 式分层写法（§2.4.6-D）。
+export module cupel.syntax:parser;
+
+import std;
+import cupel.core;
+import :ast;
+import :lex;
+import :coro;
+
+export namespace cupel::syntax {
+
+/// 解析预算（§2.4.6-E）：超限给诊断而不是崩栈/OOM。
+struct ParseOptions {
+    std::uint32_t max_depth = 65536;          // 语法嵌套层数上限
+    std::size_t max_bytes = 256u * 1024u * 1024u;  // arena 字节预算
+};
+
+/// 解析产物：AST + 诊断。允许 ok=false 时 ast 部分可用（错误恢复）。
+struct ParseResult {
+    std::shared_ptr<Ast> ast{};
+    std::vector<Diagnostic> diagnostics{};
+    std::uint32_t max_depth_seen{};
+
+    [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
+};
+
+/// 从源码直接解析（内部先做批量词法）。
+[[nodiscard]] auto parse(std::shared_ptr<const SourceFile> src, ParseOptions opt = {}) -> ParseResult;
+
+/// 从已有 token 流解析（单测与 golden 用）。
+[[nodiscard]] auto parse_tokens(TokenStream ts, ParseOptions opt = {}) -> ParseResult;
+
+namespace detail {
+
+/// 绑定力（binding power）：一处定义，全语言生效。
+/// 数值顺序对齐 ref/cppfront/source/parse.h 的 expression(precedence) 层级。
+struct BindingPower {
+    int left{};
+    int right{};
+};
+
+inline constexpr BindingPower kNoBinding{0, 0};
+inline constexpr int kAssignBp = 5;      // 右结合：left == right
+inline constexpr int kPrefixBp = 120;    // 一元前缀只吃 postfix（130）
+inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
+
+[[nodiscard]] constexpr auto binding_power(Tok k) noexcept -> BindingPower {
+    switch (k) {
+        // 右结合：递归入口取 kAssignBp - 1，下一层仍能吃下同优先级运算符
+        case Tok::eq:
+        case Tok::plus_eq:
+        case Tok::minus_eq:
+        case Tok::star_eq:
+        case Tok::slash_eq:
+        case Tok::percent_eq: return {kAssignBp, kAssignBp - 1};
+        case Tok::pipe_pipe: return {10, 11};
+        case Tok::amp_amp: return {20, 21};
+        case Tok::pipe: return {30, 31};
+        case Tok::caret: return {40, 41};
+        case Tok::amp: return {50, 51};
+        case Tok::eq_eq:
+        case Tok::bang_eq: return {60, 61};
+        case Tok::lt:
+        case Tok::lt_eq:
+        case Tok::gt:
+        case Tok::gt_eq:
+        case Tok::spaceship: return {70, 71};
+        case Tok::shl:
+        case Tok::shr: return {80, 81};
+        case Tok::plus:
+        case Tok::minus: return {90, 91};
+        case Tok::star:
+        case Tok::slash:
+        case Tok::percent: return {100, 101};
+        case Tok::l_paren:
+        case Tok::l_square:
+        case Tok::dot: return {kPostfixBp, kPostfixBp};
+        default: return kNoBinding;
+    }
+}
+
+/// 中缀记号 → 运算符。
+[[nodiscard]] constexpr auto to_op(Tok k) noexcept -> Op {
+    switch (k) {
+        case Tok::plus: return Op::add;
+        case Tok::minus: return Op::sub;
+        case Tok::star: return Op::mul;
+        case Tok::slash: return Op::div;
+        case Tok::percent: return Op::mod;
+        case Tok::shl: return Op::shl;
+        case Tok::shr: return Op::shr;
+        case Tok::amp: return Op::bit_and;
+        case Tok::pipe: return Op::bit_or;
+        case Tok::caret: return Op::bit_xor;
+        case Tok::amp_amp: return Op::logical_and;
+        case Tok::pipe_pipe: return Op::logical_or;
+        case Tok::eq_eq: return Op::eq;
+        case Tok::bang_eq: return Op::ne;
+        case Tok::lt: return Op::lt;
+        case Tok::lt_eq: return Op::le;
+        case Tok::gt: return Op::gt;
+        case Tok::gt_eq: return Op::ge;
+        case Tok::eq: return Op::assign;
+        case Tok::plus_eq: return Op::add_assign;
+        case Tok::minus_eq: return Op::sub_assign;
+        case Tok::star_eq: return Op::mul_assign;
+        case Tok::slash_eq: return Op::div_assign;
+        case Tok::percent_eq: return Op::mod_assign;
+        default: return Op::none;
+    }
+}
+
+/// 内建类型关键字 → Prim。
+[[nodiscard]] constexpr auto prim_of(Tok k) noexcept -> Prim {
+    switch (k) {
+        case Tok::kw_void: return Prim::void_;
+        case Tok::kw_bool: return Prim::bool_;
+        case Tok::kw_int8: return Prim::int8;
+        case Tok::kw_int16: return Prim::int16;
+        case Tok::kw_int32: return Prim::int32;
+        case Tok::kw_int64: return Prim::int64;
+        case Tok::kw_uint8: return Prim::uint8;
+        case Tok::kw_uint16: return Prim::uint16;
+        case Tok::kw_uint32: return Prim::uint32;
+        case Tok::kw_uint64: return Prim::uint64;
+        case Tok::kw_float32: return Prim::float32;
+        case Tok::kw_float64: return Prim::float64;
+        case Tok::kw_char8: return Prim::char8;
+        case Tok::kw_char16: return Prim::char16;
+        case Tok::kw_string: return Prim::string_;
+        case Tok::kw_type: return Prim::type_;
+        case Tok::kw_int: return Prim::int32;
+        case Tok::kw_uint: return Prim::uint32;
+        case Tok::kw_f32: return Prim::float32;
+        case Tok::kw_f64: return Prim::float64;
+        case Tok::kw_i8: return Prim::int8;
+        case Tok::kw_i16: return Prim::int16;
+        case Tok::kw_i32: return Prim::int32;
+        case Tok::kw_i64: return Prim::int64;
+        case Tok::kw_u8: return Prim::uint8;
+        case Tok::kw_u16: return Prim::uint16;
+        case Tok::kw_u32: return Prim::uint32;
+        case Tok::kw_u64: return Prim::uint64;
+        default: return Prim::invalid;
+    }
+}
+
+/// 语法分析器：持有 token 游标与 AST。单个实例只服务一次解析（无全局状态）。
+class Parser {
+public:
+    Parser(TokenStream ts, ParseOptions opt)
+        : ts_(std::move(ts)), ast_(std::make_shared<Ast>()), opt_(opt) {}
+
+    [[nodiscard]] auto run() -> ParseResult {
+        coro::ArenaScope scope{arena_};
+        auto root = parse_file();
+        auto id = root.run();
+        ast_->set_root(id);
+        ParseResult r{};
+        r.ast = ast_;
+        r.diagnostics = std::move(diags_);
+        r.max_depth_seen = max_depth_seen_;
+        for (auto& d : ts_.diagnostics) r.diagnostics.push_back(d);
+        return r;
+    }
+
+    [[nodiscard]] auto arena_bytes() const noexcept -> std::size_t { return arena_.bytes_used(); }
+
+private:
+    // —— 游标 ——
+    [[nodiscard]] auto peek(std::uint32_t ahead = 0) const noexcept -> const Token& {
+        const auto i = cursor_ + ahead;
+        return i < ts_.tokens.size() ? ts_.tokens[i] : ts_.tokens.back();
+    }
+    [[nodiscard]] auto kind(std::uint32_t ahead = 0) const noexcept -> Tok { return peek(ahead).kind; }
+    auto take() noexcept -> Token {
+        if (cursor_ >= ts_.tokens.size()) return ts_.tokens.back();
+        return ts_.tokens[cursor_++];
+    }
+    [[nodiscard]] auto check(Tok k) const noexcept -> bool { return kind() == k; }
+    [[nodiscard]] auto at_end() const noexcept -> bool { return kind() == Tok::eof; }
+
+    auto match(Tok k) noexcept -> bool {
+        if (check(k)) {
+            take();
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] auto span_of(const Token& t) const noexcept -> Span {
+        return Span{t.off, static_cast<std::uint32_t>(t.off + t.len)};
+    }
+
+    void report(ErrCode code, const Token& t, std::string msg) {
+        if (diags_.size() < kMaxDiagnostics) {
+            auto pos = ts_.src ? ts_.src->pos_of(t.off) : SourcePos{};
+            diags_.push_back(Diagnostic{code, pos, span_of(t), std::move(msg)});
+        }
+    }
+
+    void error_expected(Tok expected) {
+        std::string msg = "期望 '";
+        msg += tok_name(expected);
+        msg += "'，实际是 '";
+        msg += tok_name(kind());
+        msg += "'";
+        report(ErrCode::syn_expected_token, peek(), std::move(msg));
+    }
+
+    auto expect(Tok expected) noexcept -> bool {
+        if (match(expected)) return true;
+        error_expected(expected);
+        return false;
+    }
+
+    /// 深度预算（§2.4.6-E）；超限后不再深入，直接返回空节点。
+    struct DepthGuard {
+        Parser* p;
+        bool ok;
+        explicit DepthGuard(Parser* self) : p(self) {
+            ++p->depth_;
+            if (p->depth_ > p->max_depth_seen_) p->max_depth_seen_ = p->depth_;
+            ok = p->depth_ <= p->opt_.max_depth;
+            if (!ok && !p->depth_reported_) {
+                p->depth_reported_ = true;
+                p->report(ErrCode::syn_nesting_too_deep, p->peek(),
+                          std::format("嵌套过深：上限 {} 层", p->opt_.max_depth));
+            }
+        }
+        ~DepthGuard() { --p->depth_; }
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+    };
+
+    [[nodiscard]] auto budget_ok() -> bool {
+        if (arena_.bytes_used() > opt_.max_bytes) {
+            if (!budget_reported_) {
+                budget_reported_ = true;
+                report(ErrCode::syn_parse_budget, peek(), "解析内存预算耗尽");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // —— 词法辅助：字面量求值 ——
+    [[nodiscard]] auto int_value(const Token& t) -> std::int64_t {
+        std::int64_t v = 0;
+        if (parse_int_literal(ts_.text_of(t), v) != ErrCode::none) return 0;
+        return v;
+    }
+    [[nodiscard]] auto float_value(const Token& t) -> double {
+        double v = 0;
+        if (parse_float_literal(ts_.text_of(t), v) != ErrCode::none) return 0;
+        return v;
+    }
+    [[nodiscard]] auto string_value(const Token& t) -> std::uint32_t {
+        auto text = ts_.text_of(t);
+        if (text.size() >= 2 && (text.front() == '"') && text.back() == '"') {
+            text = text.substr(1, text.size() - 2);
+        }
+        std::string tmp;
+        const bool raw = (t.flags & kTokIsRawString) != 0;
+        if (unescape_string(text, tmp, raw) != ErrCode::none) tmp = std::string{text};
+        return ast_->add_string(tmp);
+    }
+
+    // —— 产生式（全部为协程）——
+    auto parse_file() -> coro::Task<NodeId>;
+    auto parse_item() -> coro::Task<NodeId>;
+    auto parse_declaration() -> coro::Task<NodeId>;
+    auto parse_stmt() -> coro::Task<NodeId>;
+    auto parse_block() -> coro::Task<NodeId>;
+    auto parse_unsafe_block() -> coro::Task<NodeId>;
+    auto parse_while() -> coro::Task<NodeId>;
+    auto parse_if() -> coro::Task<NodeId>;
+    auto parse_expression(int min_bp) -> coro::Task<NodeId>;
+    auto parse_prefix() -> coro::Task<NodeId>;
+    auto parse_if_expression() -> coro::Task<NodeId>;
+
+    // —— 非递归辅助（类型与参数表：深度由 parse_type 自身预算保护）——
+    [[nodiscard]] auto parse_type() -> TypeId;
+    /// 游标 index 处是否像"类型起点"（用于 '->' 后的类型/表达式消歧）。
+    [[nodiscard]] auto type_starts_at(std::size_t index) const noexcept -> bool;
+    [[nodiscard]] auto parse_param_list(NodeId func) -> bool;
+    void parse_sync();  // panic-mode 同步
+
+    static constexpr std::size_t kMaxDiagnostics = 64;
+
+    TokenStream ts_{};
+    std::shared_ptr<Ast> ast_{};
+    ParseOptions opt_{};
+    coro::Arena arena_{};
+    std::vector<Diagnostic> diags_{};
+    std::uint32_t cursor_{};
+    std::uint32_t depth_{};
+    std::uint32_t max_depth_seen_{};
+    bool depth_reported_{};
+    bool budget_reported_{};
+};
+
+}  // namespace detail
+
+// ————————————————————————————————————————————————————————————————
+// 实现
+// ————————————————————————————————————————————————————————————————
+
+namespace detail {
+
+auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
+    if (index >= ts_.tokens.size()) return false;
+    const auto k = ts_.tokens[index].kind;
+    if (prim_of(k) != Prim::invalid) return true;
+    if (k == Tok::star || k == Tok::kw_const) return true;
+    return false;
+}
+
+auto Parser::parse_type() -> TypeId {
+    if (!budget_ok()) return kInvalidType;
+    switch (kind()) {
+        case Tok::star: {
+            take();
+            auto inner = parse_type();
+            TypeRef t{};
+            t.prim = Prim::pointer;
+            t.pointee = inner;
+            return ast_->add_type(t);
+        }
+        case Tok::kw_const: {
+            take();
+            return parse_type();  // v0.1：const 只作标记，不改变类型标识
+        }
+        default: break;
+    }
+    if (auto p = prim_of(kind()); p != Prim::invalid) {
+        take();
+        TypeRef t{};
+        t.prim = p;
+        return ast_->add_type(t);
+    }
+    if (check(Tok::identifier)) {
+        auto t = take();
+        const auto text = ts_.text_of(t);
+        // v0.1 只有内建类型；未识别的类型名报错但继续（错误恢复友好）
+        report(ErrCode::sema_type_mismatch, t,
+               std::format("未知类型 '{}'（v0.1 仅支持内建标量类型）", text));
+        return kInvalidType;
+    }
+    report(ErrCode::syn_unexpected_token, peek(),
+           std::format("期望类型，实际是 '{}'", tok_name(kind())));
+    take();
+    return kInvalidType;
+}
+
+auto Parser::parse_param_list(NodeId func) -> bool {
+    if (!expect(Tok::l_paren)) return false;
+    if (match(Tok::r_paren)) return true;
+    for (;;) {
+        if (check(Tok::r_paren)) break;
+        const auto start_tok = peek();
+        Pass pass = Pass::in;
+        switch (kind()) {
+            case Tok::kw_in: pass = Pass::in; take(); break;
+            case Tok::kw_inout: pass = Pass::inout; take(); break;
+            case Tok::kw_move: pass = Pass::move_; take(); break;
+            case Tok::kw_out: pass = Pass::out; take(); break;
+            case Tok::kw_forward: pass = Pass::forward; take(); break;
+            case Tok::kw_copy: pass = Pass::copy; take(); break;
+            default: break;
+        }
+        if (!check(Tok::identifier)) {
+            report(ErrCode::syn_bad_parameter, peek(), "参数缺少名字");
+            parse_sync();
+            return false;
+        }
+        auto name_tok = take();
+        TypeId type = kInvalidType;
+        if (match(Tok::colon)) {
+            type = parse_type();
+        }
+        auto p = ast_->make(NodeKind::param, span_of(start_tok));
+        ast_->node(p).a = ast_->intern(ts_.text_of(name_tok));
+        ast_->node(p).b = type;
+        ast_->node(p).pass = pass;
+        ast_->add_child(func, p);
+        if (!match(Tok::comma)) break;
+    }
+    return expect(Tok::r_paren);
+}
+
+auto Parser::parse_file() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto start = peek();
+    auto file = ast_->make(NodeKind::file, span_of(start));
+    while (!at_end() && budget_ok()) {
+        const auto before = diags_.size();
+        const auto pos_before = cursor_;
+        auto item = co_await parse_item();
+        if (item != kNoNode) {
+            ast_->add_child(file, item);
+        } else if (diags_.size() != before) {
+            parse_sync();
+        }
+        // 进度不变式：每一轮至少消耗一个 token（否则任何解析缺陷都会变成死循环）
+        if (cursor_ == pos_before && !at_end()) (void)take();
+    }
+    co_return file;
+}
+
+auto Parser::parse_item() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    if (check(Tok::kw_module)) {
+        take();
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return kNoNode;  // module; 声明在单文件编译里无副作用
+    }
+    if (check(Tok::kw_import)) {
+        const auto t = take();
+        auto node = ast_->make(NodeKind::import_decl, span_of(t));
+        std::string name;
+        while (check(Tok::identifier) || check(Tok::kw_type)) {
+            name += std::string{ts_.text_of(take())};
+            if (match(Tok::colon_colon)) name += "::";
+            else if (match(Tok::dot)) name += '.';
+            else break;
+        }
+        if (name.empty()) {
+            report(ErrCode::syn_unexpected_token, peek(), "import 后缺少模块名");
+            parse_sync();
+            co_return kNoNode;
+        }
+        ast_->node(node).a = ast_->intern(name);
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return node;
+    }
+    co_return co_await parse_declaration();
+}
+
+auto Parser::parse_declaration() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    if (!check(Tok::identifier)) {
+        report(ErrCode::syn_invalid_decl, peek(), "期望声明（identifier: type = ...）");
+        co_return kNoNode;
+    }
+    const auto name_tok = take();
+    const auto name = ast_->intern(ts_.text_of(name_tok));
+
+    // y := 42   （类型推导）
+    if (check(Tok::colon_eq)) {
+        take();
+        auto init = co_await parse_expression(0);
+        auto node = ast_->make(NodeKind::decl, span_of(name_tok));
+        ast_->node(node).a = name;
+        ast_->node(node).flags |= 1u;  // 推导
+        if (init != kNoNode) ast_->add_child(node, init);
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return node;
+    }
+
+    if (!expect(Tok::colon)) co_return kNoNode;
+
+    // f: (params) -> ret = body
+    if (check(Tok::l_paren)) {
+        auto fn = ast_->make(NodeKind::func_decl, span_of(name_tok));
+        ast_->node(fn).a = name;
+        if (!parse_param_list(fn)) co_return kNoNode;
+
+        // '->' 之后二选一：返回类型（后跟 '='）或表达式体简写（cpp2 的 g: (x:int) -> x*x 形态）
+        if (kind() == Tok::arrow && !type_starts_at(cursor_ + 1)) {
+            take();  // '->'
+            auto e = co_await parse_expression(0);
+            if (e == kNoNode) co_return kNoNode;
+            auto block = ast_->make(NodeKind::block, ast_->node(e).span);
+            auto stmt = ast_->make(NodeKind::expr_stmt, ast_->node(e).span);
+            ast_->node(stmt).flags |= 2u;
+            ast_->add_child(stmt, e);
+            ast_->add_child(block, stmt);
+            ast_->add_child(fn, block);
+            ast_->node(fn).flags |= 2u;  // 返回类型由表达式推导
+            TypeRef v{};
+            v.prim = Prim::void_;
+            ast_->node(fn).b = ast_->add_type(v);
+            match(Tok::semicolon);
+            co_return fn;
+        }
+
+        TypeId ret = kInvalidType;
+        if (match(Tok::arrow)) ret = parse_type();
+        if (ret == kInvalidType) {
+            TypeRef v{};
+            v.prim = Prim::void_;
+            ret = ast_->add_type(v);
+        }
+        ast_->node(fn).b = ret;
+        if (match(Tok::eq)) {
+            // 函数体：块或表达式
+            if (check(Tok::l_brace)) {
+                auto body = co_await parse_block();
+                if (body != kNoNode) ast_->add_child(fn, body);
+                match(Tok::semicolon);  // 函数定义后允许一个可选 ';'（容错写法）
+            } else if (check(Tok::kw_unsafe)) {
+                // f: () = unsafe { ... }：整个函数体都是 unsafe 的（§2.1）
+                auto body = co_await parse_unsafe_block();
+                if (body != kNoNode) ast_->add_child(fn, body);
+                match(Tok::semicolon);
+            } else {
+                auto e = co_await parse_expression(0);
+                auto block = ast_->make(NodeKind::block, span_of(name_tok));
+                if (e != kNoNode) {
+                    auto stmt = ast_->make(NodeKind::expr_stmt, ast_->node(e).span);
+                    ast_->add_child(stmt, e);
+                    ast_->add_child(block, stmt);
+                }
+                ast_->add_child(fn, block);
+                if (!expect(Tok::semicolon)) co_return kNoNode;
+            }
+        } else if (match(Tok::semicolon)) {
+            // 仅声明，v0.1 不支持外部定义
+            report(ErrCode::low_unsupported, peek(), "v0.1 不支持只声明不定义的函数");
+            co_return kNoNode;
+        } else {
+            error_expected(Tok::eq);
+            co_return kNoNode;
+        }
+        co_return fn;
+    }
+
+    // x: int = 42
+    auto type = parse_type();
+    auto node = ast_->make(NodeKind::decl, span_of(name_tok));
+    ast_->node(node).a = name;
+    ast_->node(node).b = type;
+    if (match(Tok::eq)) {
+        auto init = co_await parse_expression(0);
+        if (init != kNoNode) ast_->add_child(node, init);
+    }
+    if (!expect(Tok::semicolon)) co_return kNoNode;
+    co_return node;
+}
+
+auto Parser::parse_stmt() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    if (!budget_ok()) co_return kNoNode;
+
+    if (check(Tok::l_brace)) co_return co_await parse_block();
+
+    if (check(Tok::kw_while)) co_return co_await parse_while();
+
+    if (check(Tok::kw_if)) {
+        auto e = co_await parse_if_expression();
+        match(Tok::semicolon);
+        co_return e;
+    }
+
+    if (check(Tok::kw_return)) {
+        const auto t = take();
+        auto node = ast_->make(NodeKind::return_stmt, span_of(t));
+        if (!check(Tok::semicolon)) {
+            auto e = co_await parse_expression(0);
+            if (e != kNoNode) ast_->add_child(node, e);
+        }
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return node;
+    }
+
+    if (check(Tok::kw_break) || check(Tok::kw_continue)) {
+        const bool is_break = check(Tok::kw_break);
+        const auto t = take();
+        auto node = ast_->make(is_break ? NodeKind::break_stmt : NodeKind::continue_stmt, span_of(t));
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return node;
+    }
+
+    if (check(Tok::kw_unsafe)) co_return co_await parse_unsafe_block();
+
+    if (check(Tok::kw_defer)) {
+        report(ErrCode::low_unsupported, peek(), "defer 在 v0.1 子集中尚未实现（见 docs/features）");
+        parse_sync();
+        co_return kNoNode;
+    }
+
+    // 声明还是表达式：identifier 后跟 ':' / ':=' 即为声明
+    if (check(Tok::identifier) && (kind(1) == Tok::colon || kind(1) == Tok::colon_eq)) {
+        co_return co_await parse_declaration();
+    }
+
+    auto e = co_await parse_expression(0);
+    if (e == kNoNode) co_return kNoNode;
+    auto node = ast_->make(NodeKind::expr_stmt, ast_->node(e).span);
+    ast_->add_child(node, e);
+    if (match(Tok::semicolon)) co_return node;
+    // cpp2 表达式导向：块/函数体的最后一个表达式可以不带 ';'，它就是该块的值
+    if (check(Tok::r_brace)) {
+        ast_->node(node).flags |= 2u;  // tail value
+        co_return node;
+    }
+    error_expected(Tok::semicolon);
+    co_return kNoNode;
+}
+
+/// `unsafe { ... }`：语句位置与函数体位置共用（§2.1 unsafe 隔离）。
+auto Parser::parse_unsafe_block() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // 'unsafe'
+    auto node = ast_->make(NodeKind::unsafe_block, span_of(t));
+    if (!check(Tok::l_brace)) {
+        error_expected(Tok::l_brace);
+        co_return kNoNode;
+    }
+    auto body = co_await parse_block();
+    if (body != kNoNode) ast_->add_child(node, body);
+    co_return node;
+}
+
+auto Parser::parse_block() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto start = peek();
+    if (!expect(Tok::l_brace)) co_return kNoNode;
+    auto block = ast_->make(NodeKind::block, span_of(start));
+    while (!check(Tok::r_brace) && !at_end()) {
+        const auto before = diags_.size();
+        const auto pos_before = cursor_;
+        auto stmt = co_await parse_stmt();
+        if (stmt != kNoNode) {
+            ast_->add_child(block, stmt);
+        } else if (diags_.size() != before) {
+            parse_sync();
+            if (check(Tok::eof)) break;
+        }
+        // 进度不变式（同上）：保证坏输入不会把解析器卡住
+        if (cursor_ == pos_before && !check(Tok::r_brace) && !at_end()) (void)take();
+    }
+    expect(Tok::r_brace);
+    co_return block;
+}
+
+auto Parser::parse_while() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // while
+    auto node = ast_->make(NodeKind::while_stmt, span_of(t));
+    auto cond = co_await parse_expression(0);
+    if (cond == kNoNode) co_return kNoNode;
+    ast_->add_child(node, cond);
+    if (!check(Tok::l_brace)) {
+        error_expected(Tok::l_brace);
+        co_return kNoNode;
+    }
+    auto body = co_await parse_block();
+    if (body == kNoNode) co_return kNoNode;
+    ast_->add_child(node, body);
+    co_return node;
+}
+
+auto Parser::parse_if() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // if
+    auto node = ast_->make(NodeKind::if_expr, span_of(t));
+    auto cond = co_await parse_expression(0);
+    if (cond == kNoNode) co_return kNoNode;
+    ast_->add_child(node, cond);
+    if (!check(Tok::l_brace)) {
+        error_expected(Tok::l_brace);
+        co_return kNoNode;
+    }
+    auto then_block = co_await parse_block();
+    if (then_block == kNoNode) co_return kNoNode;
+    ast_->add_child(node, then_block);
+    if (match(Tok::kw_else)) {
+        if (check(Tok::kw_if)) {
+            auto nested = co_await parse_if();
+            if (nested != kNoNode) ast_->add_child(node, nested);
+        } else if (check(Tok::l_brace)) {
+            auto else_block = co_await parse_block();
+            if (else_block != kNoNode) ast_->add_child(node, else_block);
+        } else {
+            error_expected(Tok::l_brace);
+            co_return kNoNode;
+        }
+    }
+    co_return node;
+}
+
+auto Parser::parse_if_expression() -> coro::Task<NodeId> { co_return co_await parse_if(); }
+
+auto Parser::parse_prefix() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = peek();
+    switch (t.kind) {
+        case Tok::minus:
+        case Tok::plus:
+        case Tok::bang:
+        case Tok::tilde:
+        case Tok::star:
+        case Tok::amp: {
+            take();
+            auto operand = co_await parse_expression(kPrefixBp);
+            if (operand == kNoNode) co_return kNoNode;
+            NodeKind nk = NodeKind::unary;
+            Op op = Op::none;
+            switch (t.kind) {
+                case Tok::minus: op = Op::neg; break;
+                case Tok::plus: co_return operand;  // 一元 + 是恒等
+                case Tok::bang: op = Op::logical_not; break;
+                case Tok::tilde: op = Op::bit_not; break;
+                case Tok::star: nk = NodeKind::deref; break;
+                case Tok::amp: nk = NodeKind::address_of; break;
+                default: break;
+            }
+            auto node = ast_->make(nk, span_of(t));
+            ast_->node(node).op = op;
+            ast_->add_child(node, operand);
+            co_return node;
+        }
+        case Tok::int_lit: {
+            take();
+            auto node = ast_->make(NodeKind::int_lit, span_of(t));
+            ast_->node(node).a = ast_->add_int(int_value(t));
+            co_return node;
+        }
+        case Tok::float_lit: {
+            take();
+            auto node = ast_->make(NodeKind::float_lit, span_of(t));
+            ast_->node(node).a = ast_->add_float(float_value(t));
+            co_return node;
+        }
+        case Tok::string_lit: {
+            take();
+            auto node = ast_->make(NodeKind::string_lit, span_of(t));
+            ast_->node(node).a = string_value(t);
+            co_return node;
+        }
+        case Tok::kw_true:
+        case Tok::kw_false: {
+            take();
+            auto node = ast_->make(NodeKind::bool_lit, span_of(t));
+            ast_->node(node).a = (t.kind == Tok::kw_true) ? 1u : 0u;
+            co_return node;
+        }
+        case Tok::kw_if: co_return co_await parse_if_expression();
+        case Tok::l_paren: {
+            take();
+            auto inner = co_await parse_expression(0);
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+            co_return inner;
+        }
+        case Tok::identifier: {
+            take();
+            std::string name{ts_.text_of(t)};
+            // 限定名：std::println / a::b::c
+            while (match(Tok::colon_colon)) {
+                if (!check(Tok::identifier)) {
+                    error_expected(Tok::identifier);
+                    co_return kNoNode;
+                }
+                name += "::";
+                name += std::string{ts_.text_of(take())};
+            }
+            auto node = ast_->make(NodeKind::name, span_of(t));
+            ast_->node(node).a = ast_->intern(name);
+            co_return node;
+        }
+        case Tok::kw_unsafe: {
+            // unsafe { } 作为表达式：v0.1 只支持语句位置。
+            // 注意必须 take()：否则游标不前进，外层循环会无限重试（§2.4.4 健壮性）。
+            take();
+            report(ErrCode::low_unsupported, t, "unsafe 块只能出现在语句位置");
+            co_return kNoNode;
+        }
+        case Tok::error:
+            take();
+            co_return kNoNode;
+        case Tok::eof:
+            report(ErrCode::syn_unexpected_eof, t, "输入意外结束");
+            co_return kNoNode;
+        default:
+            report(ErrCode::syn_unexpected_token, t,
+                   std::format("意外的记号 '{}'", tok_name(t.kind)));
+            take();
+            co_return kNoNode;
+    }
+}
+
+auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    auto lhs = co_await parse_prefix();
+    if (lhs == kNoNode) co_return kNoNode;
+
+    for (;;) {
+        const auto op_tok = peek();
+        const auto bp = binding_power(op_tok.kind);
+        if (bp.left == 0 || bp.left <= min_bp) break;
+
+        // 尾缀：调用 / 索引 / 成员（不走递归，同一个循环里吃掉）
+        if (op_tok.kind == Tok::l_paren) {
+            take();
+            auto call = ast_->make(NodeKind::call, ast_->node(lhs).span);
+            ast_->add_child(call, lhs);
+            if (!check(Tok::r_paren)) {
+                for (;;) {
+                    auto arg = co_await parse_expression(0);
+                    if (arg == kNoNode) co_return kNoNode;
+                    ast_->add_child(call, arg);
+                    if (!match(Tok::comma)) break;
+                }
+            }
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+            lhs = call;
+            continue;
+        }
+        if (op_tok.kind == Tok::l_square) {
+            take();
+            auto idx = co_await parse_expression(0);
+            if (idx == kNoNode) co_return kNoNode;
+            if (!expect(Tok::r_square)) co_return kNoNode;
+            auto node = ast_->make(NodeKind::index, ast_->node(lhs).span);
+            ast_->add_child(node, lhs);
+            ast_->add_child(node, idx);
+            lhs = node;
+            continue;
+        }
+        if (op_tok.kind == Tok::dot) {
+            take();
+            if (!check(Tok::identifier)) {
+                error_expected(Tok::identifier);
+                co_return kNoNode;
+            }
+            auto member_tok = take();
+            auto node = ast_->make(NodeKind::member, ast_->node(lhs).span);
+            ast_->node(node).a = ast_->intern(ts_.text_of(member_tok));
+            ast_->add_child(node, lhs);
+            lhs = node;
+            continue;
+        }
+
+        // 中缀
+        take();
+        const auto op = to_op(op_tok.kind);
+        auto rhs = co_await parse_expression(bp.right);
+        if (rhs == kNoNode) co_return kNoNode;
+        const bool is_assign = bp.left == kAssignBp;
+        auto node = ast_->make(is_assign ? NodeKind::assign : NodeKind::binary,
+                               ast_->node(lhs).span);
+        ast_->node(node).op = op;
+        ast_->add_child(node, lhs);
+        ast_->add_child(node, rhs);
+        lhs = node;
+    }
+    co_return lhs;
+}
+
+void Parser::parse_sync() {
+    // panic-mode：跳到同步集（';' '}' 或顶层声明起点），跳过一个记号避免死循环
+    int brace_depth = 0;
+    while (!at_end()) {
+        switch (kind()) {
+            case Tok::semicolon:
+                take();
+                return;
+            case Tok::l_brace:
+                ++brace_depth;
+                take();
+                continue;
+            case Tok::r_brace:
+                if (brace_depth == 0) return;
+                --brace_depth;
+                take();
+                continue;
+            default:
+                take();
+                continue;
+        }
+    }
+}
+
+}  // namespace detail
+
+auto parse_tokens(TokenStream ts, ParseOptions opt) -> ParseResult {
+    detail::Parser p{std::move(ts), opt};
+    return p.run();
+}
+
+auto parse(std::shared_ptr<const SourceFile> src, ParseOptions opt) -> ParseResult {
+    auto ts = tokenize(std::move(src));
+    return parse_tokens(std::move(ts), opt);
+}
+
+}  // namespace cupel::syntax

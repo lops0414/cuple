@@ -1,0 +1,1 @@
+(file (func main:int32 (block (exprstmt (call (name std::println) (string "hello cupel"))) (return (int 0)))))

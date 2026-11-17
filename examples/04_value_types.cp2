@@ -1,0 +1,90 @@
+// ===========================================================================
+// 04_value_types.cp2 —— 值语义：默认就在栈上，默认就没有堆
+// 特性：FEAT-VAL-001（@value 生成 4 个特殊函数 + <=>）/ FEAT-VAL-002（手写 operator=）
+//       FEAT-VAL-003（拷贝/移动计数）/ FEAT-VAL-004（按值返回无堆分配）
+// 运行：cupel examples/04_value_types.cp2
+// ===========================================================================
+import std;
+
+ctor_count: i64 = 0;      // 非局部可变全局（每线程一份，见 §6.3）
+dtor_count: i64 = 0;
+
+// ---------------------------------------------------------------------------
+// 1) @value：编译器生成默认构造、拷贝、移动、<=>，并保证公有析构、无虚函数。
+//    布局与 C++ 结构体逐位一致 ⇒ 没有任何对象头、注册表或引用计数。
+// ---------------------------------------------------------------------------
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// 2) 手写 operator=：cpp2 的构造/赋值/析构全部叫 operator=，靠 this 的修饰符区分
+//      (out this, ...)   → 构造函数（也可当赋值用）
+//      (inout this, ...) → 赋值运算符
+//      (move this)       → 析构函数
+//    手写成员逐一赋值时，body 必须以成员 = 值的序列开头（cpp2 的 memberwise 规则）。
+// ---------------------------------------------------------------------------
+Tracked: type = {
+    id: i64 = 0;
+
+    operator=: (out this) = {
+        id = 0;
+        ctor_count += 1;
+    }
+
+    operator=: (out this, that) = {          // 拷贝构造
+        id = that.id;
+        ctor_count += 1;
+    }
+
+    operator=: (inout this, that) = {        // 赋值
+        id = that.id;
+    }
+
+    operator=: (move this) = {               // 析构
+        dtor_count += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3) 按值返回：返回的是栈上对象，调用方接收处无堆分配（NRVO 直接构造到目的槽）
+// ---------------------------------------------------------------------------
+make_vec: (x: f64, y: f64) -> Vec2 = {
+    return Vec2{ .x = x, .y = y };
+}
+
+// ---------------------------------------------------------------------------
+// 4) 传值与传引用：in（默认，廉价可拷贝则按值）/ inout / in_ref 三种写法
+// ---------------------------------------------------------------------------
+len_sq: (v: Vec2) -> f64 = { return v.x*v.x + v.y*v.y; }
+scale: (inout v: Vec2, k: f64) = { v.x *= k; v.y *= k; }
+
+main: () -> int = {
+    // @value 生成的 <=> 让比较直接可用
+    a := make_vec(3.0, 4.0);
+    b := make_vec(1.0, 2.0);
+
+    std::println("len_sq(a) = (len_sq(a))$");
+    if a < b { std::println("a < b"); } else { std::println("a >= b"); }
+
+    scale(a, 2.0);
+    std::println("after scale: a.x = (a.x)$, a.y = (a.y)$");
+
+    // 值语义放进容器：容器里存的是对象本体，不是句柄；销毁随容器析构确定发生
+    {
+        xs := std::vector<Tracked>();
+        xs.push_back(Tracked{});       // 拷贝构造 ×1
+        xs.push_back(Tracked{});       // 拷贝构造 ×1（再可能伴随扩容搬移）
+        std::println("ctors so far = (ctor_count)$");
+    }                                   // ← 容器析构：内部元素逐一析构，此刻必有计数
+    std::println("dtors after scope = (dtor_count)$");
+
+    // 断言：作用域结束后，构造数必然等于析构数（这是 RAII 的可观测定义）
+    if ctor_count != dtor_count {
+        std::println("BUG: ctor (ctor_count)$ != dtor (dtor_count)$");
+        return 1;
+    }
+    std::println("RAII invariant holds: (ctor_count)$ == (dtor_count)$");
+    return 0;
+}

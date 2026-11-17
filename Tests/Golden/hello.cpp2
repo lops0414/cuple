@@ -1,0 +1,5 @@
+// golden: 最小可用程序（println + 字符串池布局）
+main: () -> int = {
+    std::println("hello cupel");
+    return 0;
+}

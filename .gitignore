@@ -1,0 +1,42 @@
+# 构建产物（所有预设都落在 build/<preset>，见 CMakePresets.json）
+build/
+out/
+*.obj
+*.o
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.wasm
+*.wat
+compile_commands.json
+
+# 编辑器/IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.cache/
+
+# 工具与检测
+*.gcda
+*.gcno
+*.gcov
+coverage/
+cp*_profraw
+asan*.log
+tsan*.log
+
+# 系统噪声
+Thumbs.db
+.DS_Store
+
+# 参考资料：独立 clone 的上游仓库，不能进本仓库（§22 语义对齐时只读引用）
+ref/cppfront/
+ref/wasm-spec/
+
+# 本地构建/配置日志（临时产物，不是交付物）
+*_log.txt
+b_utf8.txt

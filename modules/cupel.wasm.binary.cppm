@@ -1,0 +1,1160 @@
+// cupel.wasm:binary —— 二进制编码器与解码器（1:1 复刻 registry 顺序与 LEB128 规则）。
+// spec: wasm-spec/document/core/binary/modules.rst（section 顺序与 id）
+// spec: wasm-spec/document/core/binary/instructions.rst（指令与立即数编码）
+// spec: wasm-spec/document/core/binary/values.rst（LEB128）
+export module cupel.wasm:binary;
+
+import std;
+import cupel.core;
+import :types;
+
+export namespace cupel::wasm {
+
+/// 字节常量（避免魔法数字散落）。
+inline constexpr std::uint8_t kSectionType = 1;
+inline constexpr std::uint8_t kSectionImport = 2;
+inline constexpr std::uint8_t kSectionFunction = 3;
+inline constexpr std::uint8_t kSectionTable = 4;
+inline constexpr std::uint8_t kSectionMemory = 5;
+inline constexpr std::uint8_t kSectionGlobal = 6;
+inline constexpr std::uint8_t kSectionExport = 7;
+inline constexpr std::uint8_t kSectionStart = 8;
+inline constexpr std::uint8_t kSectionCode = 10;
+inline constexpr std::uint8_t kSectionData = 11;
+inline constexpr std::uint8_t kSectionCustom = 0;
+
+inline constexpr std::uint8_t kFuncTypePrefix = 0x60;
+
+/// 编码器：逐步累积一个模块，最后 finish() 产出标准 .wasm 字节。
+/// 设计上只做"记账 + 序列化"，不含任何语义决策（语义在 lower 阶段）。
+class ModuleBuilder {
+public:
+    /// 构建期函数：code 是尚未解码的字节序列（与解码后的 Func 区分）。
+    struct BuildFunc {
+        std::uint32_t type_index{};
+        FuncType type{};
+        std::vector<ValType> locals{};
+        std::vector<std::byte> code{};
+    };
+
+    /// 注册（或复用）函数类型，返回类型索引。
+    [[nodiscard]] auto add_type(FuncType t) -> std::uint32_t {
+        for (std::uint32_t i = 0; i < types_.size(); ++i) {
+            if (types_[i] == t) return i;
+        }
+        types_.push_back(std::move(t));
+        return static_cast<std::uint32_t>(types_.size() - 1);
+    }
+
+    /// 注册导入函数，返回函数索引（导入函数索引从 0 开始）。
+    [[nodiscard]] auto import_func(std::string module, std::string name, FuncType t)
+        -> std::uint32_t {
+        const auto type_idx = add_type(std::move(t));
+        imports_.push_back(Import{std::move(module), std::move(name), types_[type_idx]});
+        return static_cast<std::uint32_t>(imports_.size() - 1);
+    }
+
+    /// 声明本地函数（body 稍后由 CodeBuilder 填），返回函数索引。
+    [[nodiscard]] auto declare_func(FuncType t) -> std::uint32_t {
+        const auto type_idx = add_type(std::move(t));
+        BuildFunc f{};
+        f.type_index = type_idx;
+        f.type = types_[type_idx];
+        funcs_.push_back(std::move(f));
+        return static_cast<std::uint32_t>(imports_.size() + funcs_.size() - 1);
+    }
+
+    /// 填函数体：locals 是局部变量（不含参数）的类型列表，code 是已编码的指令字节。
+    void define_func(std::uint32_t func_index, std::vector<ValType> locals,
+                     std::vector<std::byte> code) {
+        auto& f = funcs_[func_index - imports_.size()];
+        f.locals = std::move(locals);
+        f.code = std::move(code);
+    }
+
+    void add_export(std::string name, ExternKind kind, std::uint32_t index) {
+        exports_.push_back(Export{std::move(name), kind, index});
+    }
+
+    void set_start(std::uint32_t func_index) { start_ = func_index; }
+
+    void set_memory(std::uint32_t min_pages, std::uint32_t max_pages, bool shared = false) {
+        memory_min_ = min_pages;
+        memory_max_ = max_pages;
+        has_memory_ = true;
+        shared_ = shared;
+    }
+
+    void add_global(Global g) { globals_.push_back(std::move(g)); }
+
+    void add_data(std::uint32_t offset, std::vector<std::uint8_t> bytes) {
+        data_.push_back(DataSegment{offset, std::move(bytes)});
+    }
+
+    /// 自定义节：cupel.gcmap（§5.4-3），合法 custom section，不破坏 wasm 兼容性。
+    void add_custom_section(std::string name, std::vector<std::uint8_t> payload) {
+        custom_.emplace_back(std::move(name), std::move(payload));
+    }
+
+    [[nodiscard]] auto func_count() const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(imports_.size() + funcs_.size());
+    }
+
+    [[nodiscard]] auto import_count() const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(imports_.size());
+    }
+
+    /// 产出标准 wasm 二进制（section 顺序严格按规范）。
+    [[nodiscard]] auto finish() const -> std::vector<std::byte>;
+
+private:
+    [[nodiscard]] auto encode_types() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_imports() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_functions() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_memory() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_globals() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_exports() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_code() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_data() const -> std::vector<std::byte>;
+
+    std::vector<FuncType> types_{};
+    std::vector<Import> imports_{};
+    std::vector<BuildFunc> funcs_{};
+    std::vector<Export> exports_{};
+    std::vector<Global> globals_{};
+    std::vector<DataSegment> data_{};
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> custom_{};
+    std::uint32_t memory_min_{0};
+    std::uint32_t memory_max_{0};
+    bool has_memory_{false};
+    bool shared_{false};
+    std::uint32_t start_{0};
+};
+
+/// 指令发射器：只负责把 opcode + 立即数写成字节。
+class CodeBuilder {
+public:
+    void op(Op o) { raw_.push_back(static_cast<std::byte>(o)); }
+
+    void u32(std::uint32_t v) {
+        do {
+            auto b = static_cast<std::byte>(v & 0x7F);
+            v >>= 7;
+            if (v != 0) b |= std::byte{0x80};
+            raw_.push_back(b);
+        } while (v != 0);
+    }
+
+    void s64(std::int64_t value) {
+        bool more = true;
+        while (more) {
+            auto byte = static_cast<std::uint8_t>(value & 0x7F);
+            value >>= 7;
+            const bool sign = (byte & 0x40) != 0;
+            if ((value == 0 && !sign) || (value == -1 && sign)) more = false;
+            else byte |= 0x80;
+            raw_.push_back(static_cast<std::byte>(byte));
+        }
+    }
+
+    void s32(std::int32_t v) { s64(static_cast<std::int64_t>(v)); }
+
+    void f32(float v) {
+        std::uint32_t u{};
+        std::memcpy(&u, &v, sizeof u);
+        for (int i = 0; i < 4; ++i) raw_.push_back(static_cast<std::byte>((u >> (8 * i)) & 0xFF));
+    }
+
+    void f64(double v) {
+        std::uint64_t u{};
+        std::memcpy(&u, &v, sizeof u);
+        for (int i = 0; i < 8; ++i) raw_.push_back(static_cast<std::byte>((u >> (8 * i)) & 0xFF));
+    }
+
+    // —— 便捷发射 ——
+    void block(ValType result) {
+        op(Op::block);
+        raw_.push_back(static_cast<std::byte>(result));
+    }
+    void loop(ValType result) {
+        op(Op::loop);
+        raw_.push_back(static_cast<std::byte>(result));
+    }
+    void if_(ValType result) {
+        op(Op::if_);
+        raw_.push_back(static_cast<std::byte>(result));
+    }
+    void else_() { op(Op::else_); }
+    void end() { op(Op::end); }
+    void nop() { op(Op::nop); }
+    void drop() { op(Op::drop); }
+    void select() { op(Op::select); }
+    void unreachable() { op(Op::unreachable); }
+    void return_() { op(Op::return_); }
+
+    /// memory.size / memory.grow 带一个"保留的 memidx 立即数"（规范强制为 0x00）。
+    /// 用 op(Op::memory_grow) 单独发射会漏掉这个字节，解码器会把下一条指令吃掉，
+    /// 所以这两个指令必须走专用入口（§3.3 立即数表的唯一例外）。
+    void memory_size() {
+        op(Op::memory_size);
+        raw_.push_back(std::byte{0x00});
+    }
+    void memory_grow() {
+        op(Op::memory_grow);
+        raw_.push_back(std::byte{0x00});
+    }
+    void br(std::uint32_t depth) {
+        op(Op::br);
+        u32(depth);
+    }
+    void br_if(std::uint32_t depth) {
+        op(Op::br_if);
+        u32(depth);
+    }
+    void call(std::uint32_t func_index) {
+        op(Op::call);
+        u32(func_index);
+    }
+    void local_get(std::uint32_t idx) {
+        op(Op::local_get);
+        u32(idx);
+    }
+    void local_set(std::uint32_t idx) {
+        op(Op::local_set);
+        u32(idx);
+    }
+    void local_tee(std::uint32_t idx) {
+        op(Op::local_tee);
+        u32(idx);
+    }
+    void global_get(std::uint32_t idx) {
+        op(Op::global_get);
+        u32(idx);
+    }
+    void global_set(std::uint32_t idx) {
+        op(Op::global_set);
+        u32(idx);
+    }
+    void i32_const(std::int32_t v) {
+        op(Op::i32_const);
+        s32(v);
+    }
+    void i64_const(std::int64_t v) {
+        op(Op::i64_const);
+        s64(v);
+    }
+    void f32_const(float v) {
+        op(Op::f32_const);
+        f32(v);
+    }
+    void f64_const(double v) {
+        op(Op::f64_const);
+        f64(v);
+    }
+    void load(Op o, std::uint32_t align, std::uint32_t offset) {
+        op(o);
+        u32(align);
+        u32(offset);
+    }
+
+    [[nodiscard]] auto bytes() const noexcept -> const std::vector<std::byte>& { return raw_; }
+    [[nodiscard]] auto take() && -> std::vector<std::byte> { return std::move(raw_); }
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return raw_.size(); }
+
+private:
+    std::vector<std::byte> raw_{};
+};
+
+/// 解码：字节 → 平坦化模块。失败返回诊断（不抛异常）。
+[[nodiscard]] auto decode(std::span<const std::byte> bytes) -> Result<WasmModule>;
+
+/// 生成 wat 文本反汇编（cupel-wat 用；只覆盖已解码信息，语义等价）。
+[[nodiscard]] auto disassemble(const WasmModule& module) -> std::string;
+
+}  // namespace cupel::wasm
+
+// ————————————————————————————————————————————————————————————————
+// 编码实现
+// ————————————————————————————————————————————————————————————————
+
+namespace cupel::wasm {
+
+namespace {
+
+void push_u32(std::vector<std::byte>& out, std::uint32_t v) {
+    do {
+        auto b = static_cast<std::byte>(v & 0x7F);
+        v >>= 7;
+        if (v != 0) b |= std::byte{0x80};
+        out.push_back(b);
+    } while (v != 0);
+}
+
+void push_name(std::vector<std::byte>& out, std::string_view s) {
+    push_u32(out, static_cast<std::uint32_t>(s.size()));
+    for (char c : s) out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(c)));
+}
+
+/// 写入一个 section：id + 长度 + 载荷。载荷为空时不写（规范允许省略）。
+void push_section(std::vector<std::byte>& out, std::uint8_t id, const std::vector<std::byte>& body) {
+    if (body.empty()) return;
+    out.push_back(static_cast<std::byte>(id));
+    push_u32(out, static_cast<std::uint32_t>(body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+}  // namespace
+
+auto ModuleBuilder::encode_types() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(types_.size()));
+    for (const auto& t : types_) {
+        body.push_back(static_cast<std::byte>(kFuncTypePrefix));
+        push_u32(body, static_cast<std::uint32_t>(t.params.size()));
+        for (auto p : t.params) body.push_back(static_cast<std::byte>(p));
+        push_u32(body, static_cast<std::uint32_t>(t.results.size()));
+        for (auto r : t.results) body.push_back(static_cast<std::byte>(r));
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_imports() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(imports_.size()));
+    for (const auto& imp : imports_) {
+        push_name(body, imp.module);
+        push_name(body, imp.name);
+        body.push_back(std::byte{0x00});  // kind = func
+        // 类型索引：导入记录里存的是类型副本，这里回查索引
+        std::uint32_t type_idx = 0;
+        for (std::uint32_t i = 0; i < types_.size(); ++i) {
+            if (types_[i] == imp.type) {
+                type_idx = i;
+                break;
+            }
+        }
+        push_u32(body, type_idx);
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_functions() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(funcs_.size()));
+    for (const auto& f : funcs_) push_u32(body, f.type_index);
+    return body;
+}
+
+auto ModuleBuilder::encode_memory() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    if (!has_memory_) return body;
+    push_u32(body, 1);
+    if (shared_) {
+        // threads 提案：shared 标志 0x03，且必须声明 max（规范强制）
+        body.push_back(std::byte{0x03});
+        push_u32(body, memory_min_);
+        push_u32(body, memory_max_);
+    } else if (memory_max_ != 0) {
+        body.push_back(std::byte{0x01});
+        push_u32(body, memory_min_);
+        push_u32(body, memory_max_);
+    } else {
+        body.push_back(std::byte{0x00});
+        push_u32(body, memory_min_);
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_globals() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(globals_.size()));
+    for (const auto& g : globals_) {
+        body.push_back(static_cast<std::byte>(g.type));
+        body.push_back(g.mut ? std::byte{0x01} : std::byte{0x00});
+        if (g.type == ValType::i64) {
+            body.push_back(static_cast<std::byte>(Op::i64_const));
+            std::vector<std::byte> tmp;
+            std::int64_t v = static_cast<std::int64_t>(g.init);
+            bool more = true;
+            while (more) {
+                auto byte = static_cast<std::uint8_t>(v & 0x7F);
+                v >>= 7;
+                const bool sign = (byte & 0x40) != 0;
+                if ((v == 0 && !sign) || (v == -1 && sign)) more = false;
+                else byte |= 0x80;
+                tmp.push_back(static_cast<std::byte>(byte));
+            }
+            body.insert(body.end(), tmp.begin(), tmp.end());
+        } else {
+            body.push_back(static_cast<std::byte>(Op::i32_const));
+            push_u32(body, static_cast<std::uint32_t>(g.init));
+        }
+        body.push_back(static_cast<std::byte>(Op::end));
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_exports() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(exports_.size()));
+    for (const auto& e : exports_) {
+        push_name(body, e.name);
+        body.push_back(static_cast<std::byte>(e.kind));
+        push_u32(body, e.index);
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_code() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(funcs_.size()));
+    for (const auto& f : funcs_) {
+        std::vector<std::byte> entry;
+        // locals 按"连续同类压缩"
+        std::vector<std::pair<std::uint32_t, ValType>> runs;
+        for (auto l : f.locals) {
+            if (!runs.empty() && runs.back().second == l) ++runs.back().first;
+            else runs.emplace_back(1, l);
+        }
+        push_u32(entry, static_cast<std::uint32_t>(runs.size()));
+        for (auto& [count, type] : runs) {
+            push_u32(entry, count);
+            entry.push_back(static_cast<std::byte>(type));
+        }
+        entry.insert(entry.end(), f.code.begin(), f.code.end());
+        push_u32(body, static_cast<std::uint32_t>(entry.size()));
+        body.insert(body.end(), entry.begin(), entry.end());
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_data() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(data_.size()));
+    for (const auto& d : data_) {
+        push_u32(body, 0);  // flags = 0：active，内存 0
+        body.push_back(static_cast<std::byte>(Op::i32_const));
+        push_u32(body, d.offset);
+        body.push_back(static_cast<std::byte>(Op::end));
+        push_u32(body, static_cast<std::uint32_t>(d.bytes.size()));
+        for (auto b : d.bytes) body.push_back(static_cast<std::byte>(b));
+    }
+    return body;
+}
+
+auto ModuleBuilder::finish() const -> std::vector<std::byte> {
+    std::vector<std::byte> out;
+    out.push_back(std::byte{0x00});
+    out.push_back(std::byte{0x61});
+    out.push_back(std::byte{0x73});
+    out.push_back(std::byte{0x6D});
+    out.push_back(std::byte{0x01});
+    out.push_back(std::byte{0x00});
+    out.push_back(std::byte{0x00});
+    out.push_back(std::byte{0x00});
+
+    // 空 section 一律省略：既合法又能让"空模块"恰好是 8 字节（§19 体积基线）。
+    if (!types_.empty()) push_section(out, kSectionType, encode_types());
+    if (!imports_.empty()) push_section(out, kSectionImport, encode_imports());
+    if (!funcs_.empty()) push_section(out, kSectionFunction, encode_functions());
+    if (has_memory_) push_section(out, kSectionMemory, encode_memory());
+    if (!globals_.empty()) push_section(out, kSectionGlobal, encode_globals());
+    if (!exports_.empty()) push_section(out, kSectionExport, encode_exports());
+    if (start_ != 0) {
+        std::vector<std::byte> body;
+        push_u32(body, start_);
+        push_section(out, kSectionStart, body);
+    }
+    if (!funcs_.empty()) push_section(out, kSectionCode, encode_code());
+    if (!data_.empty()) push_section(out, kSectionData, encode_data());
+    for (const auto& [name, payload] : custom_) {
+        std::vector<std::byte> body;
+        push_name(body, name);
+        for (auto b : payload) body.push_back(static_cast<std::byte>(b));
+        push_section(out, kSectionCustom, body);
+    }
+    return out;
+}
+
+}  // namespace cupel::wasm
+
+// ————————————————————————————————————————————————————————————————
+// 解码实现
+// ————————————————————————————————————————————————————————————————
+
+namespace cupel::wasm {
+
+namespace {
+
+struct Reader {
+    std::span<const std::byte> in;
+    std::uint32_t pos{};
+    ErrCode err{ErrCode::none};
+
+    [[nodiscard]] auto ok() const noexcept -> bool { return err == ErrCode::none; }
+    [[nodiscard]] auto at_end() const noexcept -> bool { return pos >= in.size(); }
+    [[nodiscard]] auto remaining() const noexcept -> std::size_t { return in.size() - pos; }
+
+    auto fail(ErrCode c) -> void {
+        if (err == ErrCode::none) err = c;
+    }
+
+    auto u8() -> std::uint8_t {
+        if (pos >= in.size()) {
+            fail(ErrCode::wasm_truncated);
+            return 0;
+        }
+        return static_cast<std::uint8_t>(in[pos++]);
+    }
+
+    auto u32() -> std::uint32_t {
+        std::uint32_t result = 0;
+        std::uint32_t shift = 0;
+        for (int i = 0; i < 5; ++i) {
+            const auto b = u8();
+            if (!ok()) return 0;
+            result |= static_cast<std::uint32_t>(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return result;
+            shift += 7;
+            if (i == 4) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
+            }
+        }
+        return result;
+    }
+
+    auto s64() -> std::int64_t {
+        std::uint64_t result = 0;
+        std::uint32_t shift = 0;
+        std::uint8_t b = 0;
+        for (int i = 0; i < 10; ++i) {
+            b = u8();
+            if (!ok()) return 0;
+            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            shift += 7;
+            if ((b & 0x80) == 0) break;
+            if (i == 9) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
+            }
+        }
+        if (shift < 64 && (b & 0x40) != 0) result |= (~0ull) << shift;
+        return static_cast<std::int64_t>(result);
+    }
+
+    auto f32() -> float {
+        std::uint32_t u = 0;
+        for (int i = 0; i < 4; ++i) u |= static_cast<std::uint32_t>(u8()) << (8 * i);
+        float v{};
+        std::memcpy(&v, &u, sizeof v);
+        return v;
+    }
+
+    auto f64() -> double {
+        std::uint64_t u = 0;
+        for (int i = 0; i < 8; ++i) u |= static_cast<std::uint64_t>(u8()) << (8 * i);
+        double v{};
+        std::memcpy(&v, &u, sizeof v);
+        return v;
+    }
+
+    auto name() -> std::string {
+        const auto len = u32();
+        if (!ok() || pos + len > in.size()) {
+            fail(ErrCode::wasm_truncated);
+            return {};
+        }
+        std::string s;
+        s.reserve(len);
+        for (std::uint32_t i = 0; i < len; ++i) {
+            s.push_back(static_cast<char>(static_cast<std::uint8_t>(in[pos++])));
+        }
+        return s;
+    }
+
+    auto raw(std::uint32_t n) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out;
+        if (pos + n > in.size()) {
+            fail(ErrCode::wasm_truncated);
+            return out;
+        }
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            out.push_back(static_cast<std::uint8_t>(in[pos++]));
+        }
+        return out;
+    }
+};
+
+/// 每条指令的立即数分类（决定解码时读几个字段）。
+enum class Imm : std::uint8_t {
+    none,
+    blocktype,
+    label,
+    funcidx,
+    typeidx_table,
+    localidx,
+    globalidx,
+    memarg,
+    memidx,
+    const_i32,
+    const_i64,
+    const_f32,
+    const_f64,
+    br_table,
+};
+
+[[nodiscard]] constexpr auto imm_of(Op op) noexcept -> Imm {
+    switch (op) {
+        case Op::block:
+        case Op::loop:
+        case Op::if_: return Imm::blocktype;
+        case Op::br:
+        case Op::br_if: return Imm::label;
+        case Op::br_table: return Imm::br_table;
+        case Op::call: return Imm::funcidx;
+        case Op::call_indirect: return Imm::typeidx_table;
+        case Op::local_get:
+        case Op::local_set:
+        case Op::local_tee: return Imm::localidx;
+        case Op::global_get:
+        case Op::global_set: return Imm::globalidx;
+        case Op::i32_load:
+        case Op::i64_load:
+        case Op::f32_load:
+        case Op::f64_load:
+        case Op::i32_load8_s:
+        case Op::i32_load8_u:
+        case Op::i32_load16_s:
+        case Op::i32_load16_u:
+        case Op::i64_load8_s:
+        case Op::i64_load8_u:
+        case Op::i64_load16_s:
+        case Op::i64_load16_u:
+        case Op::i64_load32_s:
+        case Op::i64_load32_u:
+        case Op::i32_store:
+        case Op::i64_store:
+        case Op::f32_store:
+        case Op::f64_store:
+        case Op::i32_store8:
+        case Op::i32_store16:
+        case Op::i64_store8:
+        case Op::i64_store16:
+        case Op::i64_store32: return Imm::memarg;
+        case Op::memory_size:
+        case Op::memory_grow: return Imm::memidx;
+        case Op::i32_const: return Imm::const_i32;
+        case Op::i64_const: return Imm::const_i64;
+        case Op::f32_const: return Imm::const_f32;
+        case Op::f64_const: return Imm::const_f64;
+        default: return Imm::none;
+    }
+}
+
+struct RawInstr {
+    Op op{Op::nop};
+    std::uint32_t u1{};
+    std::uint32_t u2{};
+    std::int64_t imm{};
+    double fimm{};
+    ValType blocktype{ValType::empty};
+};
+
+struct PendingBr {
+    std::uint32_t instr{};
+    std::uint32_t ctrl{};
+};
+
+struct OpenStruct {
+    std::uint32_t ctrl{};
+    std::uint32_t start_pc{};
+    std::uint32_t else_instr{0xFFFF'FFFFu};
+};
+
+/// 解码一个函数体：局部变量声明 + 指令序列 → 平坦化 code + ctrl 表。
+/// `why` 用于回传失败原因（例如非法 memidx），空表示无附加信息。
+[[nodiscard]] auto decode_body(Reader& r, Func& f, std::string& why) -> bool {
+    const auto local_run_count = r.u32();
+    if (!r.ok()) return false;
+    for (std::uint32_t i = 0; i < local_run_count; ++i) {
+        const auto count = r.u32();
+        const auto t = static_cast<ValType>(r.u8());
+        if (!r.ok()) return false;
+        for (std::uint32_t k = 0; k < count; ++k) f.locals.push_back(t);
+    }
+
+    // 参数在前，局部在后（规范：索引空间 = params ++ locals）
+    f.local_types_flat = f.type.params;
+    for (auto l : f.locals) f.local_types_flat.push_back(l);
+
+    std::vector<OpenStruct> open;
+    std::vector<PendingBr> pending;
+
+    auto emit = [&](Instr ins) -> std::uint32_t {
+        f.code.push_back(ins);
+        return static_cast<std::uint32_t>(f.code.size() - 1);
+    };
+
+    for (;;) {
+        const auto byte = r.u8();
+        if (!r.ok()) return false;
+        if (!op_is_known(byte)) {
+            r.fail(ErrCode::wasm_bad_opcode);
+            return false;
+        }
+        const auto op = static_cast<Op>(byte);
+        RawInstr raw{};
+        raw.op = op;
+
+        switch (imm_of(op)) {
+            case Imm::none: break;
+            case Imm::blocktype: {
+                const auto bt = r.u8();
+                raw.blocktype = (bt == 0x40) ? ValType::empty : static_cast<ValType>(bt);
+                break;
+            }
+            case Imm::label: raw.u1 = r.u32(); break;
+            case Imm::funcidx: raw.u1 = r.u32(); break;
+            case Imm::typeidx_table:
+                raw.u1 = r.u32();
+                raw.u2 = r.u32();
+                break;
+            case Imm::localidx: raw.u1 = r.u32(); break;
+            case Imm::globalidx: raw.u1 = r.u32(); break;
+            case Imm::memarg:
+                raw.u1 = r.u32();  // align
+                raw.u2 = r.u32();  // offset
+                break;
+            case Imm::memidx: raw.u1 = r.u32(); break;
+            case Imm::const_i32: raw.imm = r.s64(); break;
+            case Imm::const_i64: raw.imm = r.s64(); break;
+            case Imm::const_f32: raw.fimm = r.f32(); break;
+            case Imm::const_f64: raw.fimm = r.f64(); break;
+            case Imm::br_table: {
+                const auto n = r.u32();
+                for (std::uint32_t i = 0; i < n; ++i) (void)r.u32();
+                (void)r.u32();
+                r.fail(ErrCode::wasm_bad_opcode);  // v0.1 不降低 br_table
+                return false;
+            }
+        }
+        if (!r.ok()) return false;
+
+        switch (op) {
+            case Op::block:
+            case Op::loop:
+            case Op::if_: {
+                CtrlInfo ci{};
+                ci.kind = (op == Op::block)    ? CtrlInfo::Kind::block
+                          : (op == Op::loop)   ? CtrlInfo::Kind::loop
+                                               : CtrlInfo::Kind::if_;
+                ci.arity = (raw.blocktype == ValType::empty) ? 0 : 1;
+                ci.result = raw.blocktype;
+                f.ctrl.push_back(ci);
+                const auto ci_index = static_cast<std::uint32_t>(f.ctrl.size() - 1);
+                Instr ins{};
+                ins.op = op;
+                ins.a = ci_index;
+                const auto pc = emit(ins);
+                if (op == Op::loop) f.ctrl[ci_index].jump_pc = pc + 1;
+                open.push_back(OpenStruct{ci_index, pc, 0xFFFF'FFFFu});
+                break;
+            }
+            case Op::else_: {
+                if (open.empty()) {
+                    r.fail(ErrCode::wasm_bad_section);
+                    return false;
+                }
+                auto& top = open.back();
+                Instr ins{};
+                ins.op = Op::else_;
+                const auto pc = emit(ins);
+                f.ctrl[top.ctrl].else_pc = pc;
+                top.else_instr = pc;
+                break;
+            }
+            case Op::end: {
+                const auto pc = static_cast<std::uint32_t>(f.code.size());
+                Instr ins{};
+                ins.op = Op::end;
+                emit(ins);
+                if (open.empty()) {
+                    // 函数体终结 end
+                    return true;
+                }
+                auto top = open.back();
+                open.pop_back();
+                auto& ci = f.ctrl[top.ctrl];
+                ci.end_pc = pc;
+                if (ci.kind != CtrlInfo::Kind::loop) ci.jump_pc = pc + 1;
+                if (top.else_instr != 0xFFFF'FFFFu) {
+                    f.code[top.else_instr].a = ci.end_pc;  // else → 跳到 end
+                }
+                for (auto& p : pending) {
+                    if (p.ctrl == top.ctrl) f.code[p.instr].a = ci.jump_pc;
+                }
+                break;
+            }
+            case Op::br:
+            case Op::br_if: {
+                Instr ins{};
+                ins.op = op;
+                if (raw.u1 >= open.size()) {
+                    r.fail(ErrCode::wasm_bad_section);
+                    return false;
+                }
+                const auto target_ctrl = open[open.size() - 1 - raw.u1].ctrl;
+                ins.a = 0;  // 待回填
+                ins.b = raw.u1;  // 需要弹出的帧数
+                const auto pc = emit(ins);
+                pending.push_back(PendingBr{pc, target_ctrl});
+                break;
+            }
+            case Op::call:
+            case Op::local_get:
+            case Op::local_set:
+            case Op::local_tee:
+            case Op::global_get:
+            case Op::global_set: {
+                Instr ins{};
+                ins.op = op;
+                ins.a = raw.u1;
+                emit(ins);
+                break;
+            }
+            case Op::i32_const: {
+                Instr ins{};
+                ins.op = op;
+                ins.a = f.consts.add_i32(static_cast<std::int32_t>(raw.imm));
+                emit(ins);
+                break;
+            }
+            case Op::i64_const: {
+                Instr ins{};
+                ins.op = op;
+                ins.a = f.consts.add_i64(raw.imm);
+                emit(ins);
+                break;
+            }
+            case Op::f32_const: {
+                Instr ins{};
+                ins.op = op;
+                ins.a = f.consts.add_f32(static_cast<float>(raw.fimm));
+                emit(ins);
+                break;
+            }
+            case Op::f64_const: {
+                Instr ins{};
+                ins.op = op;
+                ins.a = f.consts.add_f64(raw.fimm);
+                emit(ins);
+                break;
+            }
+            case Op::memory_size:
+            case Op::memory_grow: {
+                // 保留立即数必须为 0：多内存提案未启用，任何非零 memidx 都是非法模块。
+                if (raw.u1 != 0) {
+                    why = std::format("{} 的 memidx 必须为 0，实际 {}", op_name(op), raw.u1);
+                    r.fail(ErrCode::wasm_bad_section);
+                    return false;
+                }
+                Instr ins{};
+                ins.op = op;
+                emit(ins);
+                break;
+            }
+            default: {
+                Instr ins{};
+                ins.op = op;
+                if (imm_of(op) == Imm::memarg) {
+                    ins.a = raw.u2;  // offset
+                    ins.b = raw.u1;  // align
+                }
+                emit(ins);
+                break;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
+    Reader r{bytes};
+    WasmModule mod{};
+
+    if (bytes.size() < 8) {
+        return fail<WasmModule>(ErrCode::wasm_truncated, SourcePos{},
+                                std::format("模块长度 {} 不足 8 字节", bytes.size()));
+    }
+    const std::uint8_t magic[4] = {0x00, 0x61, 0x73, 0x6D};
+    for (int i = 0; i < 4; ++i) {
+        if (static_cast<std::uint8_t>(bytes[i]) != magic[i]) {
+            return fail<WasmModule>(ErrCode::wasm_magic_mismatch, SourcePos{}, "魔数不是 \\0asm");
+        }
+    }
+    const std::uint8_t version[4] = {0x01, 0x00, 0x00, 0x00};
+    for (int i = 0; i < 4; ++i) {
+        if (static_cast<std::uint8_t>(bytes[4 + i]) != version[i]) {
+            return fail<WasmModule>(ErrCode::wasm_magic_mismatch, SourcePos{}, "版本不是 1");
+        }
+    }
+    r.pos = 8;
+
+    std::vector<std::uint32_t> pending_func_types;
+    std::uint8_t last_section = 0;
+
+    while (!r.at_end()) {
+        const auto id = r.u8();
+        const auto size = r.u32();
+        if (!r.ok()) break;
+        if (id != kSectionCustom) {
+            if (id <= last_section) {
+                return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                        "section 顺序非法（必须严格递增）");
+            }
+            last_section = id;
+        }
+        if (r.pos + size > r.in.size()) {
+            return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                    std::format("section {} 长度越界", id));
+        }
+        Reader sub{r.in.subspan(r.pos, size)};
+        r.pos += size;
+
+        switch (id) {
+            case kSectionType: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    const auto prefix = sub.u8();
+                    if (prefix != kFuncTypePrefix) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "只支持 0x60 functype");
+                    }
+                    FuncType ft{};
+                    const auto pc = sub.u32();
+                    for (std::uint32_t k = 0; k < pc; ++k) {
+                        ft.params.push_back(static_cast<ValType>(sub.u8()));
+                    }
+                    const auto rc = sub.u32();
+                    for (std::uint32_t k = 0; k < rc; ++k) {
+                        ft.results.push_back(static_cast<ValType>(sub.u8()));
+                    }
+                    mod.types.push_back(std::move(ft));
+                }
+                break;
+            }
+            case kSectionImport: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    Import imp{};
+                    imp.module = sub.name();
+                    imp.name = sub.name();
+                    const auto kind = sub.u8();
+                    if (kind != 0x00) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "v0.1 只支持函数导入");
+                    }
+                    const auto type_idx = sub.u32();
+                    if (type_idx >= mod.types.size()) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "导入的类型索引越界");
+                    }
+                    imp.type = mod.types[type_idx];
+                    mod.imports.push_back(std::move(imp));
+                }
+                break;
+            }
+            case kSectionFunction: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) pending_func_types.push_back(sub.u32());
+                break;
+            }
+            case kSectionMemory: {
+                const auto n = sub.u32();
+                if (n > 1) {
+                    return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                            "v0.1 只支持 1 个内存");
+                }
+                if (n == 1) {
+                    const auto flags = sub.u8();
+                    mod.memory_min_pages = sub.u32();
+                    if (flags == 0x01 || flags == 0x03) mod.memory_max_pages = sub.u32();
+                    mod.shared_memory = (flags == 0x03);
+                    mod.has_memory = true;
+                }
+                break;
+            }
+            case kSectionGlobal: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    Global g{};
+                    g.type = static_cast<ValType>(sub.u8());
+                    g.mut = sub.u8() != 0;
+                    // init expr: i32.const / i64.const + end
+                    const auto opb = sub.u8();
+                    if (opb == static_cast<std::uint8_t>(Op::i32_const)) {
+                        g.init = static_cast<std::uint32_t>(sub.s64());
+                    } else if (opb == static_cast<std::uint8_t>(Op::i64_const)) {
+                        g.init = static_cast<std::uint64_t>(sub.s64());
+                    }
+                    (void)sub.u8();  // end
+                    mod.globals.push_back(g);
+                }
+                break;
+            }
+            case kSectionExport: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    Export e{};
+                    e.name = sub.name();
+                    e.kind = static_cast<ExternKind>(sub.u8());
+                    e.index = sub.u32();
+                    mod.exports.push_back(std::move(e));
+                }
+                break;
+            }
+            case kSectionStart: (void)sub.u32(); break;
+            case kSectionCode: {
+                const auto n = sub.u32();
+                if (n != pending_func_types.size()) {
+                    return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                            "code 段条数与 function 段不一致");
+                }
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    const auto body_size = sub.u32();
+                    if (sub.pos + body_size > sub.in.size()) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "函数体长度越界");
+                    }
+                    Reader body{sub.in.subspan(sub.pos, body_size)};
+                    sub.pos += body_size;
+                    Func f{};
+                    f.type_index = pending_func_types[i];
+                    if (f.type_index >= mod.types.size()) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "函数类型索引越界");
+                    }
+                    f.type = mod.types[f.type_index];
+                    std::string why{};
+                    if (!decode_body(body, f, why)) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_opcode, SourcePos{},
+                                                why.empty() ? std::string{"函数体解码失败"}
+                                                            : why);
+                    }
+                    mod.funcs.push_back(std::move(f));
+                }
+                break;
+            }
+            case kSectionData: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    const auto flags = sub.u32();
+                    DataSegment d{};
+                    if (flags == 0) {
+                        const auto opb = sub.u8();
+                        if (opb == static_cast<std::uint8_t>(Op::i32_const)) {
+                            d.offset = static_cast<std::uint32_t>(sub.s64());
+                        }
+                        (void)sub.u8();  // end
+                    }
+                    const auto len = sub.u32();
+                    d.bytes = sub.raw(len);
+                    mod.data.push_back(std::move(d));
+                }
+                break;
+            }
+            default: break;  // 自定义节等
+        }
+        if (!sub.ok()) break;
+    }
+
+    if (!r.ok()) {
+        return fail<WasmModule>(r.err, SourcePos{}, "字节流解析失败");
+    }
+    return mod;
+}
+
+auto disassemble(const WasmModule& module) -> std::string {
+    std::string out;
+    out += "(module\n";
+    for (std::uint32_t i = 0; i < module.types.size(); ++i) {
+        out += std::format("  (type $t{} {})\n", i, module.types[i].to_string());
+    }
+    for (std::uint32_t i = 0; i < module.imports.size(); ++i) {
+        const auto& imp = module.imports[i];
+        out += std::format("  (import \"{}\" \"{}\" (func ${} {}))\n", imp.module, imp.name, i,
+                           imp.type.to_string());
+    }
+    if (module.has_memory) {
+        out += std::format("  (memory {} {})\n", module.memory_min_pages, module.memory_max_pages);
+    }
+    for (const auto& g : module.globals) {
+        out += std::format("  (global {} (mut {}) (i32.const {}))\n", g.mut ? "true" : "false",
+                           valtype_name(g.type),
+                           static_cast<std::int32_t>(static_cast<std::uint32_t>(g.init)));
+    }
+    for (std::uint32_t i = 0; i < module.funcs.size(); ++i) {
+        const auto& f = module.funcs[i];
+        out += std::format("  (func ${} (type $t{})", i + module.imports.size(), f.type_index);
+        for (const auto& l : f.locals) out += std::format(" (local {})", valtype_name(l));
+        out += '\n';
+        int indent = 2;
+        for (std::uint32_t pc = 0; pc < f.code.size(); ++pc) {
+            const auto& ins = f.code[pc];
+            if (ins.op == Op::end || ins.op == Op::else_) indent = indent > 0 ? indent - 1 : 0;
+            out += std::string(static_cast<std::size_t>(indent * 2), ' ');
+            out += std::format("{}", op_name(ins.op));
+            switch (ins.op) {
+                case Op::i32_const:
+                    out += std::format(" {}", f.consts.get_i32(ins.a));
+                    break;
+                case Op::i64_const:
+                    out += std::format(" {}", f.consts.get_i64(ins.a));
+                    break;
+                case Op::f32_const:
+                    out += std::format(" {}", f.consts.get_f32(ins.a));
+                    break;
+                case Op::f64_const:
+                    out += std::format(" {}", f.consts.get_f64(ins.a));
+                    break;
+                case Op::call:
+                case Op::local_get:
+                case Op::local_set:
+                case Op::local_tee:
+                case Op::global_get:
+                case Op::global_set:
+                    out += std::format(" ${}", ins.a);
+                    break;
+                case Op::br:
+                case Op::br_if:
+                    out += std::format(" @{}(pop {})", ins.a, ins.b);
+                    break;
+                case Op::block:
+                case Op::loop:
+                case Op::if_:
+                    out += std::format(" (result {})", f.ctrl[ins.a].arity ? "value" : "()");
+                    break;
+                default: break;
+            }
+            out += '\n';
+            if (ins.op == Op::block || ins.op == Op::loop || ins.op == Op::if_ || ins.op == Op::else_) {
+                ++indent;
+            }
+        }
+        out += "  )\n";
+    }
+    for (const auto& e : module.exports) {
+        out += std::format("  (export \"{}\" ({} {}))\n", e.name,
+                           e.kind == ExternKind::func ? "func" : "?", e.index);
+    }
+    for (const auto& d : module.data) {
+        out += std::format("  (data (i32.const {}) \"{} bytes\")\n", d.offset, d.bytes.size());
+    }
+    out += ")\n";
+    return out;
+}
+
+}  // namespace cupel::wasm

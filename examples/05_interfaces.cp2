@@ -1,0 +1,61 @@
+// ===========================================================================
+// 05_interfaces.cp2 —— 动态多态也不需要 GC：虚析构 + 智能指针即可
+// 特性：FEAT-IFACE-001（@interface 自动纯虚 + 虚析构）/ FEAT-IFACE-002（this: Base 继承）
+//       FEAT-IFACE-003（override this）/ FEAT-VAL-005（unique_ptr 作为独占所有权）
+// 运行：cupel examples/05_interfaces.cp2
+// ===========================================================================
+import std;
+
+// ---------------------------------------------------------------------------
+// @interface = 全部函数纯虚 + 自动生成虚析构（若未手写）。
+// 有虚析构，"通过基类指针 delete 派生对象"才正确 —— 这是 RAII 在
+// 动态多态世界里成立的前提，也是我们不需要 GC 来回收图形对象的原因。
+// ---------------------------------------------------------------------------
+Shape: @interface type = {
+    name: (this) -> std::string;
+    area: (this) -> f64;
+}
+
+Circle: type = {
+    this: Shape = ();                 // 基类写成名为 this 的成员
+    r: f64 = 0.0;
+
+    operator=: (out this, radius: f64) = { r = radius; }
+
+    name: (override this) -> std::string = { return "circle"; }
+    area: (override this) -> f64 = { return 3.14159265358979 * r * r; }
+}
+
+Rect: type = {
+    this: Shape = ();
+    w: f64 = 0.0;
+    h: f64 = 0.0;
+
+    operator=: (out this, w_: f64, h_: f64) = { w = w_; h = h_; }
+
+    name: (override this) -> std::string = { return "rect"; }
+    area: (override this) -> f64 = { return w * h; }
+}
+
+// ---------------------------------------------------------------------------
+// 独占所有权：unique_ptr 是 @value 语义的 RAII 句柄，
+// 作用域结束时 delete 派生对象 → 虚析构 → 派生析构执行。全程无 GC。
+// ---------------------------------------------------------------------------
+total_area: (in shapes: std::vector<std::unique_ptr<Shape>>) -> f64 = {
+    sum: f64 = 0.0;
+    for shapes do (s) {
+        std::println("  ((s->name())$): (s->area():.2f)$");
+        sum += s->area();
+    }
+    return sum;
+}
+
+main: () -> int = {
+    shapes := std::vector<std::unique_ptr<Shape>>();
+    shapes.push_back(std::make_unique<Circle>(1.0));
+    shapes.push_back(std::make_unique<Rect>(2.0, 3.0));
+
+    t := total_area(shapes);
+    std::println("total area = (t:.2f)$");
+    return 0;                          // 容器析构 → 每个 unique_ptr 析构 → 虚析构
+}

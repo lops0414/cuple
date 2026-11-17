@@ -1,0 +1,131 @@
+// ===========================================================================
+// 02_raii.cp2 —— 零开销 RAII：cupel 唯一的销毁机制
+// 特性：FEAT-RAII-001（析构时机）/ FEAT-RAII-002（逆序）/ FEAT-RAII-003（栈展开）
+//       FEAT-RAII-004（作用域是唯一清理机制：没有 defer）/ FEAT-RAII-005（move 转移所有权）
+// 运行：cupel examples/02_raii.cp2
+// 期望输出（逐字节比对，tools/docexec 门禁）：
+//   --- scope A begins ---
+//   --- scope A ends ---
+//   [dtor] level-2 (inner) released
+//   [dtor] level-1 (outer) released
+//   [step] wrote 1 line, now throwing
+//   [dtor] logfile closed, 1 lines
+//   caught: boom
+//   critical section (locked)
+//   lock released at block end
+//   [dtor] logfile closed, 2 lines
+//   (source moved out, nothing left to close)
+// ===========================================================================
+import std;
+
+// ---------------------------------------------------------------------------
+// 一个最小的 RAII 资源：@value ⇒ 值语义（可拷贝可移动），编译器生成 4 个特殊函数，
+// 用户只接管需要的那几个。没有对象头、没有注册表、没有引用计数。
+// ---------------------------------------------------------------------------
+Guard: @value type = {
+    tag   : std::string = "";
+    open_ : bool = true;
+
+    operator=: (out this, t: std::string) = {
+        tag   = t;
+        open_  = true;
+    }
+
+    // ★ cpp2 中析构的唯一写法：operator=(move this)。
+    //   没有 "~T()"，也没有独立的"析构"关键字——销毁也是 operator=。
+    operator=: (move this) = {
+        if open_ {
+            open_ = false;
+            std::println("[dtor] (tag)$ released");
+        }
+    }
+}
+
+// 成员按声明顺序销毁；本类型的析构承担"落盘 + 关闭"。
+// 析构是 noexcept：在析构里 throw 是编译错误（§23.3 第 4 条）。
+LogFile: @value type = {
+    file : std::fs::File = ();
+    lines: i64 = 0;
+
+    operator=: (out this, path: std::string) = {
+        file  = std::fs::File.open(path);   // 失败即 throw(FileError)，对象不算构造成功
+        lines = 0;
+    }
+
+    operator=: (move this) = {
+        if file.is_open() {
+            file.write("-- closed by dtor\n");
+            file.close();
+        }
+        std::println("[dtor] logfile closed, (lines)$ lines");
+    }
+
+    write: (inout this, s: std::string) = {
+        file.write(s);
+        lines += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1) 作用域逆序销毁：与 C++ 完全一致，且零开销（无注册、无屏障、无对象头）
+// ---------------------------------------------------------------------------
+scope_a: () = {
+    std::println("--- scope A begins ---");
+    outer := Guard("level-1 (outer)");
+    inner := Guard("level-2 (inner)");
+    std::println("--- scope A ends ---");
+    // 函数体结束：inner 先销毁，outer 后销毁
+}
+
+// ---------------------------------------------------------------------------
+// 2) 异常路径：栈展开时析构照常执行 —— 这就是"不是 GC 语言"的根本标志
+// ---------------------------------------------------------------------------
+unwind: () = {
+    f := LogFile("/tmp/cupel-raii.log");
+    f.write("partial line\n");
+    std::println("[step] wrote 1 line, now throwing");
+    throw("boom");                     // 展开过程中 f 的析构必须执行
+}
+
+// ---------------------------------------------------------------------------
+// 3) 没有 defer：cppfront 的关键字表里没有这个关键字（lex.h:1142-1161），
+//    C++23 也没有 std::scope_exit（那是 C++26 的 <scope>）。
+//    所以 cupel 不新增语法：需要"离开作用域时做某事"，就给它一个对象，
+//    或者直接用作用域本身 —— 清理时刻仍由作用域唯一决定。
+// ---------------------------------------------------------------------------
+critical: () = {
+    m := std::mutex();
+    {
+        g := std::unique_lock(m);                    // 块开始加锁
+        std::println("critical section (locked)");
+    }                                                // 块结束自动解锁，时刻确定
+    std::println("lock released at block end");
+}
+
+// ---------------------------------------------------------------------------
+// 4) move 参数：所有权转交。cpp2 的 "definite last use" 分析会在此后禁止再使用 f，
+//    因此给 move 参数传值不需要写 std::move，也不可能误用已移动对象。
+// ---------------------------------------------------------------------------
+consume: (move f: LogFile) = {
+    f.write("written by callee\n");    // 计数在 move 之后继续累加（对象本体已转到 callee）
+}   // 返回时 f 在此析构 → 打印 "[dtor] logfile closed, 2 lines"
+
+main: () -> int = {
+    scope_a();
+
+    try {
+        unwind();
+    }
+    catch(e: std::string) {
+        std::println("caught: (e)$");
+    }
+
+    critical();
+
+    f := LogFile("/tmp/cupel-move.log");
+    f.write("first line\n");
+    consume(f);                        // 最后一次使用 f：自动 move
+    // f.write("...");                 // ← 编译错误：使用已移动的对象（definite last use）
+    std::println("(source moved out, nothing left to close)");
+    return 0;
+}

@@ -1,0 +1,22 @@
+# cupel 代码风格（§17.6）：LLVM 基底 + 4 空格 + 100 列 + 指针靠左
+---
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: c++23
+IndentWidth: 4
+ColumnLimit: 100
+PointerAlignment: Left
+ReferenceAlignment: Left
+AccessModifierOffset: -4
+AlwaysBreakTemplateDeclarations: Yes
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+BreakBeforeBraces: Attach
+FixNamespaceComments: true
+IndentCaseLabels: false
+NamespaceIndentation: None
+SortIncludes: false          # 本项目禁止 #include 标准头，排序无意义且会打乱 module; 片段
+SpacesBeforeTrailingComments: 1
+TabWidth: 4
+UseTab: Never

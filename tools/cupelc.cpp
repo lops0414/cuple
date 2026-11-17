@@ -1,0 +1,179 @@
+// cupelc —— 编译器 CLI（§1.3 AOT 编译通路）。
+// 用法：cupelc <src.cpp2> [-o out.wasm] [--emit=wasm|wat|ast|tokens] [--check] [--stats]
+// 产物是**标准 wasm 模块**：任何符合规范的校验器/反汇编器都应接受。
+import std;
+import cupel.core;
+import cupel.syntax;
+import cupel.wasm;
+import cupel.driver;
+
+namespace {
+
+struct Options {
+    std::string input{};
+    std::string output{};
+    std::string emit{"wasm"};
+    bool check_only{false};
+    bool stats{false};
+    std::uint32_t max_depth{65536};
+};
+
+void usage() {
+    std::println("cupelc —— Cupel 编译器 v0.1.0（语法复刻 cppfront，字节码 1:1 对齐 wasm Core）");
+    std::println("");
+    std::println("用法：cupelc <src.cpp2> [选项]");
+    std::println("");
+    std::println("选项：");
+    std::println("  -o <path>        输出文件（默认由输入名推导；--emit=ast/tokens 走 stdout）");
+    std::println("  --emit=<kind>    wasm | wat | ast | tokens（默认 wasm）");
+    std::println("  --check          只做语法/语义检查，不产出文件");
+    std::println("  --stats          输出 AST 节点数、代码大小等统计");
+    std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
+    std::println("  -h, --help       显示本帮助");
+}
+
+/// 由输入路径推导输出名：foo.cpp2 → foo.wasm / foo.wat。
+[[nodiscard]] auto derive_output(const std::string& input, std::string_view ext) -> std::string {
+    auto slash = input.find_last_of("/\\");
+    const auto dot = input.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        return input.substr(0, dot) + std::string{ext};
+    }
+    return input + std::string{ext};
+}
+
+[[nodiscard]] auto write_binary(const std::string& path, std::span<const std::byte> bytes) -> bool {
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    if (!out) return false;
+    if (!bytes.empty()) {
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    return static_cast<bool>(out);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt{};
+    for (int i = 1; i < argc; ++i) {
+        std::string_view a{argv[i]};
+        if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        }
+        if (a == "--check") {
+            opt.check_only = true;
+            continue;
+        }
+        if (a == "--stats") {
+            opt.stats = true;
+            continue;
+        }
+        if (a.starts_with("--emit=")) {
+            opt.emit = std::string{a.substr(7)};
+            continue;
+        }
+        if (a.starts_with("--max-nesting=")) {
+            opt.max_depth = static_cast<std::uint32_t>(std::stoul(std::string{a.substr(14)}));
+            continue;
+        }
+        if (a == "-o") {
+            if (i + 1 < argc) opt.output = argv[++i];
+            continue;
+        }
+        if (!a.empty() && a.front() != '-') {
+            opt.input = std::string{a};
+            continue;
+        }
+        std::println("cupelc: 未知选项 '{}'（-h 查看帮助）", a);
+        return 2;
+    }
+
+    if (opt.input.empty()) {
+        usage();
+        return 2;
+    }
+    if (opt.emit != "wasm" && opt.emit != "wat" && opt.emit != "ast" && opt.emit != "tokens") {
+        std::println("cupelc: --emit={} 不支持（可选 wasm|wat|ast|tokens）", opt.emit);
+        return 2;
+    }
+
+    // tokens / ast 两种发射不依赖后端：即使语义有错也应打印出来（调试用）。
+    if (opt.emit == "tokens" || opt.emit == "ast") {
+        auto text = cupel::driver::read_file(opt.input);
+        if (!text) {
+            std::println("cupelc: 无法读取输入文件 '{}'", opt.input);
+            return 2;
+        }
+        auto src = std::make_shared<cupel::SourceFile>(std::move(*text), opt.input);
+        if (opt.emit == "tokens") {
+            auto ts = cupel::syntax::tokenize(src);
+            std::print("{}", ts.dump());
+        } else {
+            cupel::syntax::ParseOptions popt{};
+            popt.max_depth = opt.max_depth;
+            auto parsed = cupel::syntax::parse(src, popt);
+            if (parsed.ast) std::println("{}", parsed.ast->dump());
+            if (!parsed.diagnostics.empty()) {
+                cupel::driver::print_diagnostics(parsed.diagnostics, *src);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    cupel::driver::CompileOptions copt{};
+    copt.max_depth = opt.max_depth;
+    auto result = cupel::driver::compile_file(opt.input, copt);
+
+    if (!result.ok()) {
+        cupel::driver::print_diagnostics(result.diagnostics, *result.source);
+        std::println("cupelc: 编译失败（{} 条诊断）", result.diagnostics.size());
+        return 1;
+    }
+
+    if (opt.check_only) {
+        std::println("cupelc: '{}' 通过检查（{} 字节 wasm）", opt.input, result.wasm.size());
+        return 0;
+    }
+
+    if (opt.emit == "wat") {
+        auto decoded = cupel::wasm::decode(result.wasm);
+        if (!decoded) {
+            std::println("cupelc: 解码失败：{}", decoded.error().message);
+            return 1;
+        }
+        auto text = cupel::wasm::disassemble(*decoded);
+        if (opt.output.empty()) {
+            std::print("{}", text);
+        } else {
+            std::ofstream out{opt.output, std::ios::binary | std::ios::trunc};
+            out << text;
+            if (!out) {
+                std::println("cupelc: 无法写入 '{}'", opt.output);
+                return 1;
+            }
+            std::println("cupelc: 已写入 {}（{} 字节）", opt.output, text.size());
+        }
+        return 0;
+    }
+
+    const auto out_path =
+        opt.output.empty() ? derive_output(opt.input, ".wasm") : opt.output;
+    if (!write_binary(out_path, result.wasm)) {
+        std::println("cupelc: 无法写入 '{}'", out_path);
+        return 1;
+    }
+
+    if (opt.stats) {
+        auto decoded = cupel::wasm::decode(result.wasm);
+        const auto nodes = result.ast ? result.ast->node_count() : 0;
+        std::println("cupelc: AST 节点 {}，函数 {}，导入 {}，导出 {}", nodes,
+                     decoded ? decoded->funcs.size() : 0,
+                     decoded ? decoded->imports.size() : 0,
+                     decoded ? decoded->exports.size() : 0);
+    }
+    std::println("cupelc: 已写入 {}（{} 字节）", out_path, result.wasm.size());
+    return 0;
+}

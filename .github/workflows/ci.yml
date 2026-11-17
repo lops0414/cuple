@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gate:
+    # §17.7 第 5、6 步：依赖审计 + feature_map 完整性先跑（几秒，失败最快反馈）
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 依赖审计（§17.5 禁止标准头 include / 禁止 import cupel 伞模块）
+        run: python3 tools/ci/check_include.py
+      - name: 模块依赖方向审计（§17.2）
+        run: python3 tools/ci/check_deps.py
+      - name: feature_map 完整性（§18.5）
+        run: python3 tools/ci/check_feature_map.py
+
+  build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset ci）
+        run: cmake --preset ci
+      - name: 构建
+        run: cmake --build --preset ci
+      - name: Unit + Golden + Integration（§17.7 第 3 步）
+        run: ctest --preset ci
+
+  asan:
+    # §21.12：asan 预设下全 Tests/Unit 必须 0 报告
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset asan）
+        run: cmake --preset asan
+      - name: 构建
+        run: cmake --build --preset asan
+      - name: 测试（CUPEL_GC_STRESS=1）
+        run: ctest --preset asan

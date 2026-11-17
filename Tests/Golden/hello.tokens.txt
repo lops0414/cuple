@@ -1,0 +1,20 @@
+identifier:main
+:
+(
+)
+->
+int
+=
+{
+identifier:std
+::
+identifier:println
+(
+string-literal:"hello cupel"
+)
+;
+return
+int-literal:0
+;
+}
+<eof>

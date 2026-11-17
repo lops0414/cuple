@@ -1,0 +1,59 @@
+(module
+  (type $t0 (i32) -> i32)
+  (type $t1 () -> i32)
+  (memory 1 17)
+  (func $0 (type $t0) (local i32)
+    i32.const 0
+    local_set $1
+    block (result ())
+      loop (result ())
+        local_get $0
+        i32.const 0
+        i32.gt_s
+        i32.eqz
+        br_if @28(pop 1)
+        local_get $0
+        i32.const 1
+        i32.sub
+        local_tee $0
+        drop
+        local_get $0
+        i32.const 3
+        i32.eq
+        if (result ())
+          br @4(pop 1)
+        end
+        local_get $1
+        local_get $0
+        i32.add
+        local_tee $1
+        drop
+        br @4(pop 0)
+      end
+    end
+    local_get $1
+    return
+    i32.const 0
+  end
+  )
+  (func $1 (type $t1) (local i32)
+    i32.const 1
+    i32.const 2
+    i32.lt_s
+    if (result value)
+      i32.const 10
+    else
+      i32.const 20
+    end
+    local_set $0
+    i32.const 5
+    call $0
+    local_get $0
+    i32.add
+    return
+    i32.const 0
+  end
+  )
+  (export "_start" (func 1))
+  (export "main" (func 1))
+)

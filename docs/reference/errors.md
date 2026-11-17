@@ -1,0 +1,125 @@
+# 错误码参考
+
+> 适用版本：v0.1　｜　来源：`modules/cupel.core.types.cppm`（`ErrCode` / `to_code_string` / `describe`）
+
+**契约**：错误码一经发布即冻结。测试用例断言"错误码 + 位置"，改号等于破坏兼容（§18.2）。
+新增错误必须占用新号段，不允许复用已废弃的号。
+
+## 1. 编号规则
+
+```
+E_<域>_<四位数字>
+域 ∈ LEX | SYN | SEMA | LOW | WASM | RT
+```
+
+| 段 | 号段 | 产生阶段 | 谁报出 |
+|---|---|---|---|
+| `E_LEX_00xx` | 1–99 | 词法分析 | `cupel.syntax:lex` |
+| `E_SYN_01xx` | 100–199 | 语法分析 | `cupel.syntax:parser` |
+| `E_SEMA_02xx` | 200–299 | 语义分析 | `cupel.sema` |
+| `E_LOW_03xx` | 300–349 | 降级 / 编码 | `cupel.lower` |
+| `E_WASM_03xx` | 350–399 | 二进制解码 / 校验 | `cupel.wasm:binary`、`cupel.wasm:validate` |
+| `E_RT_04xx` | 400–499 | 运行时 | `cupel.interp` |
+
+诊断的统一格式（`Diagnostic::format`）：
+
+```
+E_SEMA_0202: 'f' 需要 1 个实参，实际 2 (2:21)
+```
+
+CLI 前缀源码位置后更直观（`cupel run` 的默认输出）：
+
+```
+file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
+  main: () -> int = { f(1, 2); return 0; }
+                      ^
+```
+
+## 2. 词法 `E_LEX_00xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_LEX_0001` | `lex_illegal_char` | 源码中出现非法字符 | 全角括号 `（）`、不可见控制字符 |
+| `E_LEX_0002` | `lex_number_overflow` | 数值字面量超出类型范围 | 往 `i32` 里写 `99999999999999` |
+| `E_LEX_0003` | `lex_unterminated_string` | 字符串未闭合 | 行尾缺 `"` |
+| `E_LEX_0004` | `lex_bad_escape` | 未知转义序列 | `"\q"` |
+| `E_LEX_0005` | `lex_bad_number` | 数字格式非法 | `0x` 后无数字、`1.2.3` |
+| `E_LEX_0006` | `lex_unterminated_comment` | 块注释未闭合 | `/*` 无对应 `*/`（块注释不嵌套）|
+
+## 3. 语法 `E_SYN_01xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_SYN_0100` | `syn_unexpected_token` | 意外的记号 | `x := { ... }`（块不能当右值）|
+| `E_SYN_0101` | `syn_expected_token` | 缺少期望的记号 | 语句漏 `;`、缺 `)` |
+| `E_SYN_0102` | `syn_nesting_too_deep` | 嵌套超预算 | 默认 `max_depth` 之上继续嵌套 |
+| `E_SYN_0103` | `syn_parse_budget` | 解析内存预算耗尽 | 超大输入触发 `memory_budget` |
+| `E_SYN_0104` | `syn_invalid_decl` | 声明形态非法 | 顶层写了不是声明的语句 |
+| `E_SYN_0105` | `syn_unexpected_eof` | 输入意外结束 | 文件截断在表达式中间 |
+| `E_SYN_0106` | `syn_bad_assignment_target` | 赋值左侧不是可赋值目标 | 字面量/调用结果作左值 |
+| `E_SYN_0107` | `syn_bad_parameter` | 参数形态非法 | 参数缺少名字 |
+
+## 4. 语义 `E_SEMA_02xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_SEMA_0200` | `sema_unknown_identifier` | 引用了未声明的标识符 | 变量名拼错、调用不存在的函数 |
+| `E_SEMA_0201` | `sema_type_mismatch` | 类型不匹配 / 未知类型 | `y: int = 1.0`、`x: foo = 1` |
+| `E_SEMA_0202` | `sema_arity_mismatch` | 实参个数不符 | `f(1, 2)` 而 `f` 只有一个形参 |
+| `E_SEMA_0203` | `sema_call_non_function` | 调用目标不是函数 | `x := 1; x();` |
+| `E_SEMA_0204` | `sema_duplicate_symbol` | 同作用域重复声明 | 同名函数/变量（v0.1 无重载）|
+| `E_SEMA_0205` | `sema_inout_const` | inout 实参不是变量 | 保留：v0.2 启用 `inout` 时生效 |
+| `E_SEMA_0206` | `sema_unsafe_required` | 该操作必须在 `unsafe` 块内 | 块外 `*p` / `&x` |
+| `E_SEMA_0207` | `sema_void_misuse` | `void` 表达式被当值用 | 保留 |
+| `E_SEMA_0208` | `sema_missing_return` | 非 `void` 函数缺返回值 | 块尾既不是值也没有 `return` |
+| `E_SEMA_0209` | `sema_bad_main` | `main` 签名不合约定 | 带参数、返回非 `int`/`void` |
+
+## 5. 降级 `E_LOW_03xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_LOW_0300` | `low_unsupported` | 该构造在 v0.1 子集中尚未实现 | `for`、`is`/`as`、`defer`、`class`、`inout/out/forward/copy`、只声明不定义的函数、块当右值 |
+
+> `E_LOW_0300` 是**故意的**门：v0.1 选择了"明确的子集"而不是"半成品语义"。
+> 每条 `E_LOW_0300` 的 message 都必须给出替代写法或里程碑（§2.4.4 健壮性要求）。
+
+## 6. 二进制 `E_WASM_03xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_WASM_0301` | `wasm_magic_mismatch` | 魔数/版本不符 | 拿 ELF 当 wasm 喂 |
+| `E_WASM_0302` | `wasm_bad_section` | section 顺序或长度非法 | 自定义节出现在 code 之后 |
+| `E_WASM_0303` | `wasm_bad_opcode` | 未知 opcode | 手改字节、或超前提案指令 |
+| `E_WASM_0304` | `wasm_validate_failed` | 类型栈校验失败 | 栈高度/类型与 opcode 要求的签名不符 |
+| `E_WASM_0305` | `wasm_truncated` | 字节流截断 | LEB128 只读了一半 |
+
+## 7. 运行时 `E_RT_04xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_RT_0400` | `rt_trap` | 通用 trap | 显式调用内建 `trap` |
+| `E_RT_0401` | `rt_div_by_zero` | 整数除以零 | `1 / n` 且 `n == 0` |
+| `E_RT_0402` | `rt_oob` | 线性内存越界 | 访问超出 `memory.size` 的地址 |
+| `E_RT_0403` | `rt_stack_overflow` | 调用栈深度超限 | 无限递归（默认上限 100000 帧）|
+| `E_RT_0404` | `rt_missing_import` | 导入无实现 | 宿主未提供 `cupel.print_str` |
+| `E_RT_0405` | `rt_bad_handle` | 句柄 generation 过期 | 使用已回收对象的句柄（v0.3 GC 启用后）|
+
+运行时错误统一以 `cupel: 运行时错误 E_RT_04xx：<说明>` 打到 stderr，退出码 1；
+`main` 正常返回时退出码就是返回值。
+
+## 8. 错误处理策略（为什么没有异常）
+
+| 阶段 | 遇到错误怎么办 |
+|---|---|
+| 词法/语法 | **恢复后继续**：坏语句跳到同步点，一个文件里的多处错误一次报全 |
+| 语义 | 继续分析，把 `kInvalidTypeId` 当"已知坏"向上传播，避免级联噪声 |
+| 降级 | 报错后停止产出该函数体，但其余函数照常降级（便于一次看到所有不支持点）|
+| 运行时 | trap：停止执行，保留调用栈信息供定位 |
+
+不存在异常机制（`throw`/`catch` 不在语义里），因此也没有"异常穿越 wasm 帧"的问题（§9 风险 7）。
+
+## 9. 相关文档
+
+- 语法参考：[grammar.md](grammar.md)
+- 内建函数：[builtins.md](builtins.md)
+- 字节码与指令：[bytecode.md](bytecode.md)

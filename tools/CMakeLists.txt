@@ -1,0 +1,25 @@
+# cupel 工具集（§17.1：cupelc / cupel / cupel-wat / cupel-golden 各自独立 target）
+
+# 编译器：源码 → 标准 wasm
+add_executable(cupelc cupelc.cpp)
+target_link_libraries(cupelc PRIVATE cupel_driver cupel_flags)
+
+# 运行器：编译 + 内置 VM 执行
+add_executable(cupel cupel.cpp)
+target_link_libraries(cupel PRIVATE cupel_driver cupel_flags)
+
+# 反汇编器：wasm → wat
+add_executable(cupel-wat cupel-wat.cpp)
+target_link_libraries(cupel-wat PRIVATE cupel_driver cupel_flags)
+
+# 快照工具：Tests/Golden 的 token/AST/wat 文本比对
+add_executable(cupel-golden cupel-golden.cpp)
+target_link_libraries(cupel-golden PRIVATE cupel_driver cupel_flags)
+
+# 基准工具在 v0.1 只做冒烟（§19 的完整套件随 GC/JIT 里程碑接入）
+add_executable(cupel-bench cupel-bench.cpp)
+target_link_libraries(cupel-bench PRIVATE cupel_driver cupel_flags)
+
+# 文档示例门禁（§20.3）：docs 下 ```cpp2 run 代码块必须能编译、能运行、输出与期望一致
+add_executable(cupel-doccheck doccheck.cpp)
+target_link_libraries(cupel-doccheck PRIVATE cupel_driver cupel_flags)

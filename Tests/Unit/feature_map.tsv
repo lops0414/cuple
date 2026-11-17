@@ -1,0 +1,130 @@
+feature_id	章节	特性	状态	测试文件	用例数
+CORE-LEB-001	§3.1	u32 LEB128 编解码与边界（0/127/128/max）	done	Tests/Unit/core/leb128_test.cpp	5
+CORE-LEB-002	§3.1	有符号 LEB128（s32 最小值 / s64 极值）	done	Tests/Unit/core/leb128_test.cpp	4
+CORE-LEB-003	§3.1	冗余编码与截断必须拒绝、解码偏移被尊重	done	Tests/Unit/core/leb128_test.cpp	2
+SYN-LEX-001	§2.1	整数字面量（含 '_' 分隔与二/八/十六进制）	done	Tests/Unit/syntax/lex_number_test.cpp	4
+SYN-LEX-002	§2.1	浮点字面量（小数/指数/f32 后缀，且 .. 不被误判）	done	Tests/Unit/syntax/lex_number_test.cpp	3
+SYN-LEX-003	§2.1	数字溢出与非法进制诊断（E_LEX_0002/0005）	done	Tests/Unit/syntax/lex_number_test.cpp	3
+SYN-LEX-004	§2.1	最长 munch：':=' 与 ':' 精确区分	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
+SYN-LEX-005	§2.1	复合赋值与 '<=>' 三字符运算符	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
+SYN-LEX-006	§2.1	'...' / '..' / '.'、限定名 a::b 与比较-移位歧义	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
+SYN-LEX-007	§2.1	非法字符跳过与块注释未闭合诊断	done	Tests/Unit/syntax/lex_punctuator_test.cpp	2
+SYN-LEX-008	§2.4.3	字符串字面量：转义、十六进制转义、raw、u8 前缀	done	Tests/Unit/syntax/lex_string_test.cpp	4
+SYN-LEX-009	§2.4.3	字符串负向：非法转义 E_LEX_0004 / 未闭合 E_LEX_0003	done	Tests/Unit/syntax/lex_string_test.cpp	3
+SYN-DECL-001	§2.1	类型右置声明 `x: int = 42` 与类型推导 `x := 42`	done	Tests/Unit/syntax/parser_decl_test.cpp	2
+SYN-DECL-002	§2.1	函数体两种写法：`= expr` 与 `= { ... }`	done	Tests/Unit/syntax/parser_decl_test.cpp	2
+SYN-FUNC-001	§2.1	参数修饰符 in/inout/move/out 与多参数	done	Tests/Unit/syntax/parser_decl_test.cpp	2
+SYN-FUNC-002	§2.1	局部函数声明（嵌套 func_decl）	done	Tests/Unit/syntax/parser_decl_test.cpp	1
+SYN-IMP-001	§2.1	import / module 声明与限定导入名	done	Tests/Unit/syntax/parser_decl_test.cpp	2
+SYN-ERR-001	§2.4.4	缺少分号 → E_SYN_0101 且位置精确	done	Tests/Unit/syntax/parser_decl_test.cpp	1
+SYN-TYPE-001	§2.2	未知类型名（解析期拒绝，仅内建标量）	done	Tests/Unit/syntax/parser_decl_test.cpp	1
+SYN-EXPR-001	§2.2	算术优先级与结合性（含括号）	done	Tests/Unit/syntax/pratt_precedence_test.cpp	3
+SYN-EXPR-002	§2.2	比较/逻辑/位运算层级与移位位置	done	Tests/Unit/syntax/pratt_precedence_test.cpp	4
+SYN-EXPR-003	§2.2	一元前缀与后缀链（call/index/member 平铺）	done	Tests/Unit/syntax/pratt_precedence_test.cpp	4
+SYN-EXPR-004	§2.2	赋值右结合	done	Tests/Unit/syntax/pratt_precedence_test.cpp	1
+SYN-EXPR-005	§2.2	if 作为前缀表达式	done	Tests/Unit/syntax/pratt_precedence_test.cpp	1
+SYN-EXPR-006	§2.4.5	嵌套深度预算（2000 层合法 / 超限 E_SYN_0102）	done	Tests/Unit/syntax/pratt_precedence_test.cpp	2
+SYN-CORO-001	§2.4.6	分段 arena：分配解锁、LIFO 回退、非 LIFO 记账、reset 归零	done	Tests/Unit/syntax/coro_arena_test.cpp	5
+SYN-CORO-002	§2.4.6	对称转移 Task / Generator 与 2k 层 co_await 不增长原生栈	done	Tests/Unit/syntax/coro_arena_test.cpp	4
+SYN-CORO-003	§2.4.6	ArenaScope 绑定/嵌套/恢复与兜底 arena 稳定性	done	Tests/Unit/syntax/coro_arena_test.cpp	4
+SYN-DEEP-001	§2.4.5	1k/50k 层括号与 500 层块嵌套不崩栈	done	Tests/Unit/syntax/deep_nesting_test.cpp	3
+SYN-DEEP-002	§2.4.6	深度预算超限报 E_SYN_0102	done	Tests/Unit/syntax/deep_nesting_test.cpp	1
+SYN-DEEP-003	§2.4.5	2k 层调用链、2k 个顶层声明、括号不配对的诊断	done	Tests/Unit/syntax/deep_nesting_test.cpp	3
+SYN-TOK-001	§2.4.2	token 扁平数组 + eof 哨兵、1–3 token 前瞻	done	Tests/Unit/syntax/token_stream_rewind_test.cpp	3
+SYN-TOK-002	§2.4.2	O(1) 回退（下标复位）与同一 token 流可重复解析	done	Tests/Unit/syntax/token_stream_rewind_test.cpp	2
+SYN-TOK-003	§2.4.2	源码位置可回溯与 token dump 幂等	done	Tests/Unit/syntax/token_stream_rewind_test.cpp	1
+SYN-FUNC-003	§2.1	函数体简写规范化为 block+表达式语句	done	Tests/Unit/syntax/parse_function_test.cpp	3
+SYN-FUNC-004	§2.1	参数修饰符透传、局部函数、unsafe 函数体	done	Tests/Unit/syntax/parse_function_test.cpp	3
+SYN-FUNC-005	§2.1	前向引用、多实参调用、只声明不定义报 E_LOW_0300	done	Tests/Unit/syntax/parse_function_test.cpp	2
+SYN-CTRL-001	§2.1	if 作为表达式（含 else 与 else-if 链）	done	Tests/Unit/syntax/parse_control_flow_test.cpp	4
+SYN-CTRL-002	§2.1	while / break / continue / 嵌套循环	done	Tests/Unit/syntax/parse_control_flow_test.cpp	4
+SYN-CTRL-003	§2.1	块尾裸 if 即块值、is/as 属未实现子集	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
+SYN-UNSAFE-002	§2.1	unsafe 块结构（语句位置、单内层块、表达式位置拒绝）	done	Tests/Unit/syntax/parse_unsafe_test.cpp	3
+SYN-UNSAFE-003	§2.1	指针语法在解析层中立；语义层 E_SEMA_0206 隔离	done	Tests/Unit/syntax/parse_unsafe_test.cpp	5
+SYN-REC-001	§2.4.4	一次编译报告多个错误、错误不吞掉后续声明	done	Tests/Unit/syntax/parse_error_recovery_test.cpp	3
+SYN-REC-002	§2.4.4	畸形输入的诊断码与位置（EOF/未知类型/if 条件）	done	Tests/Unit/syntax/parse_error_recovery_test.cpp	4
+SYN-REC-003	§2.4.4	空输入/纯注释合法、垃圾输入在有限步内收敛	done	Tests/Unit/syntax/parse_error_recovery_test.cpp	3
+SYN-CTRL-004	§2.1	is / as 契约与转换运算	pending	Tests/Unit/syntax/parse_control_flow_test.cpp	0
+SYN-CLASS-001	§2.1	class / this / operator= / protected	pending	Tests/Unit/syntax/parse_function_test.cpp	0
+SEM-SCOPE-001	§2.2	作用域、未声明标识符、同作用域重复声明、内层遮蔽	done	Tests/Unit/sema/scope_test.cpp	4
+SEM-PASS-001	§2.1	传参修饰符子集：in/move 接受，inout/out/forward/copy 编译期拒绝（E_LOW_0300）	done	Tests/Unit/sema/scope_test.cpp	2
+SEM-PASS-002	§2.1	省略修饰符的参数默认按 in 传递	done	Tests/Unit/sema/scope_test.cpp	1
+SEM-UNSAFE-001	§2.1	unsafe 隔离：块外解引用/取址必须报 E_SEMA_020x	done	Tests/Unit/sema/scope_test.cpp	3
+SEM-MAIN-001	§1.3	main 检测与签名约束	done	Tests/Unit/sema/scope_test.cpp	2
+SEM-FUNC-001	§2.2	前向引用与递归调用	done	Tests/Unit/sema/scope_test.cpp	1
+SEM-TYPE-001	§2.2	数值可赋值性（禁止 float→int 收窄）	done	Tests/Unit/sema/type_test.cpp	3
+SEM-TYPE-002	§2.3	标量 → wasm 槽位映射（i64/f64）	done	Tests/Unit/sema/type_test.cpp	2
+SEM-CALL-001	§2.2	实参个数不符与调用非函数	done	Tests/Unit/sema/type_test.cpp	2
+SEM-TYPE-003	§2.2	未知类型名	done	Tests/Unit/sema/type_test.cpp	1
+SEM-TYPE-004	§2.2	返回类型不匹配与缺少 return	done	Tests/Unit/sema/type_test.cpp	2
+SEM-TYPE-005	§2.2	if 表达式分支类型统一	done	Tests/Unit/sema/type_test.cpp	2
+SEM-BUILTIN-001	§8	println 实参约束（格式串必须字面量）	done	Tests/Unit/sema/type_test.cpp	2
+RT-OBJ-001	§4.2	对象头 8 字节位布局与三色位/epoch 往返	done	Tests/Unit/rt/heap_test.cpp	5
+RT-HEAP-001	§4.1	64 KiB Slab 分段 bump 分配与对齐	done	Tests/Unit/rt/heap_test.cpp	2
+RT-HEAP-002	§4.1	quarantine 淘汰后 bump 才回退（栈顶回收）	done	Tests/Unit/rt/heap_test.cpp	2
+RT-HEAP-003	§4.1	重复回收被红区戳挡住、reset 回收全部 slab	done	Tests/Unit/rt/heap_test.cpp	2
+RT-HEAP-004	§4.3	4 字节句柄往返、外部指针无句柄、统计口径	done	Tests/Unit/rt/heap_test.cpp	4
+RT-HEAP-005	§21.2	红区抓上溢/下溢与 freed 对象的 poison 状态	done	Tests/Unit/rt/heap_test.cpp	3
+RT-HEAP-006	§21.3	quarantine 期间禁止地址复用与预算淘汰	done	Tests/Unit/rt/heap_test.cpp	2
+RT-HEAP-007	§21.4	make<T> 契约：未毒化 + 逐位归零 + start_lifetime_as	done	Tests/Unit/rt/heap_test.cpp	2
+RT-MEM-001	§3.4	64 KiB 页语义、grow 返回旧页数、超上限返回 -1	done	Tests/Unit/rt/memory_test.cpp	4
+RT-MEM-002	§21.6	越界判定不得被 i32 地址回绕绕过	done	Tests/Unit/rt/memory_test.cpp	2
+RT-MEM-003	§3.4	小端读写与数据段写入、扩容保留内容、移动语义	done	Tests/Unit/rt/memory_test.cpp	4
+RT-MEM-004	§21.6	有效页之外一页为剧毒警戒区	done	Tests/Unit/rt/memory_test.cpp	2
+WASM-BIN-001	§3.1	魔数/版本/section 顺序与空模块 8 字节基线	done	Tests/Unit/wasm/binary_section_test.cpp	6
+WASM-BIN-002	§3.1	section 长度越界拒绝	done	Tests/Unit/wasm/binary_section_test.cpp	1
+WASM-BIN-003	§3.2	未知 opcode 拒绝	done	Tests/Unit/wasm/binary_section_test.cpp	1
+WASM-BIN-004	§5.4	custom section（cupel.gcmap）不破坏解码	done	Tests/Unit/wasm/binary_section_test.cpp	1
+WASM-BIN-005	§3.2	opcode 表与规范字节逐条对照	done	Tests/Unit/wasm/binary_section_test.cpp	1
+WASM-ENC-001	§3.2	常量池：i32 负数/极值、i64 高位、f64 位精确	done	Tests/Unit/wasm/binary_instr_test.cpp	4
+WASM-ENC-002	§3.3	block/loop/if/else/end 目标与 br 目标回填	done	Tests/Unit/wasm/binary_instr_test.cpp	3
+WASM-ENC-003	§3.2	memarg（align/offset）落位	done	Tests/Unit/wasm/binary_instr_test.cpp	1
+WASM-ENC-004	§3.2	局部索引 LEB 多字节与 params 先于 locals	done	Tests/Unit/wasm/binary_instr_test.cpp	2
+WASM-VAL-001	§3.3	类型栈：基本正/负向（混型、下溢、缺返回值）	done	Tests/Unit/wasm/validate_stack_test.cpp	4
+WASM-VAL-002	§3.3	局部索引越界、无内存段却用内存指令	done	Tests/Unit/wasm/validate_stack_test.cpp	3
+WASM-VAL-003	§3.3	call 实参个数与函数索引校验	done	Tests/Unit/wasm/validate_stack_test.cpp	2
+WASM-VAL-004	§3.3	block 结果类型必须被产出	done	Tests/Unit/wasm/validate_stack_test.cpp	2
+WASM-VAL-005	§3.3	unreachable 后的多态栈语义	done	Tests/Unit/wasm/validate_stack_test.cpp	1
+WASM-VAL-006	§3.3	br 的 arity 校验	done	Tests/Unit/wasm/validate_stack_test.cpp	1
+WASM-RT-001	§3.1	编码→解码全节往返与整体校验	done	Tests/Unit/wasm/module_roundtrip_test.cpp	2
+WASM-RT-002	§7	反汇编输出稳定可读	done	Tests/Unit/wasm/module_roundtrip_test.cpp	1
+WASM-RT-003	§6.4	shared memory 标志（0x03）往返	done	Tests/Unit/wasm/module_roundtrip_test.cpp	1
+WASM-RT-004	§3.1	函数类型查找与签名一致	done	Tests/Unit/wasm/module_roundtrip_test.cpp	1
+LOW-CTRL-001	§12	if / else 降级与 else 标记抑制	done	Tests/Unit/lower/control_flow_test.cpp	2
+LOW-CTRL-002	§12	while → block + loop + br_if + br	done	Tests/Unit/lower/control_flow_test.cpp	1
+LOW-CTRL-003	§12	函数调用/递归与 _start/main 导出	done	Tests/Unit/lower/control_flow_test.cpp	2
+LOW-CTRL-004	§12	lower 产物必须通过 decode + validate 自检	done	Tests/Unit/lower/control_flow_test.cpp	1
+LOW-CTRL-005	§12	块尾表达式成为返回值	done	Tests/Unit/lower/control_flow_test.cpp	1
+LOW-CTRL-006	§12	运算符按类型选择有/无符号与 f64 指令	done	Tests/Unit/lower/control_flow_test.cpp	3
+LOW-CTRL-007	§12	&& / || 短路求值降级为 if	done	Tests/Unit/lower/control_flow_test.cpp	1
+LOW-PRINT-001	§8	println 导入集合与长度前缀字符串池	done	Tests/Unit/lower/print_lower_test.cpp	3
+LOW-PRINT-002	§8	print 不追加换行（不导入 print_nl）	done	Tests/Unit/lower/print_lower_test.cpp	1
+LOW-PRINT-003	§8	'{{' 转义为字面量花括号	done	Tests/Unit/lower/print_lower_test.cpp	1
+LOW-PRINT-004	§8	按实参类型精确选择 print_* 导入	done	Tests/Unit/lower/print_lower_test.cpp	1
+LOW-PRINT-005	§8	重复导入去重	done	Tests/Unit/lower/print_lower_test.cpp	1
+INT-ARITH-001	§7	i32 加/减/乘	done	Tests/Unit/interp/arith_test.cpp	2
+INT-ARITH-002	§7	有符号除/取余的截断语义与除零/INT_MIN 陷阱	done	Tests/Unit/interp/arith_test.cpp	2
+INT-ARITH-003	§7	移位计数掩码与 clz/ctz/popcnt	done	Tests/Unit/interp/arith_test.cpp	2
+INT-ARITH-004	§7	i64 高位保留与 i32.wrap_i64	done	Tests/Unit/interp/arith_test.cpp	2
+INT-FLOAT-001	§7	f64 sqrt / min / max（NaN 与 ±0 规则）	done	Tests/Unit/interp/arith_test.cpp	2
+INT-CONV-001	§7	浮点截断越界必须 trap	done	Tests/Unit/interp/arith_test.cpp	1
+INT-MEM-001	§7	内存读写、符号扩展、越界 trap、memory.grow	done	Tests/Unit/interp/arith_test.cpp	4
+INT-GLOBAL-001	§5.3	全局变量跨 invoke 保持	done	Tests/Unit/interp/arith_test.cpp	1
+INT-SELECT-001	§7	select 按条件选择	done	Tests/Unit/interp/arith_test.cpp	1
+INT-CTRL-001	§7	loop 累加	done	Tests/Unit/interp/control_test.cpp	1
+INT-CTRL-002	§7	if / else 两条路径（含有 else 与无 else）	done	Tests/Unit/interp/control_test.cpp	2
+INT-CTRL-003	§7	br 跨层跳出与带值 br	done	Tests/Unit/interp/control_test.cpp	2
+INT-CTRL-004	§7	unreachable trap 与指令预算	done	Tests/Unit/interp/control_test.cpp	2
+INT-CTRL-005	§7	嵌套循环用 br 1 实现 continue	done	Tests/Unit/interp/control_test.cpp	1
+INT-CALL-001	§7	实参传递与递归阶乘	done	Tests/Unit/interp/call_test.cpp	2
+INT-CALL-002	§7	无限递归命中帧预算（rt_stack_overflow）	done	Tests/Unit/interp/call_test.cpp	1
+INT-HOST-001	§9	内建导入 print_i32/print_str/print_nl/print_bool/print_f64	done	Tests/Unit/interp/call_test.cpp	4
+INT-CALL-003	§9	未知导入模块与缺失入口导出必须报错	done	Tests/Unit/interp/call_test.cpp	2
+INT-CALL-004	§7	i32 返回值符号扩展	done	Tests/Unit/interp/call_test.cpp	1
+E2E-001	§14	hello world 与 println 实参顺序替换	done	Tests/Unit/interp/e2e_test.cpp	2
+E2E-007	§14	格式串花括号转义 {{ 与 }} 就地展开为字面量	done	Tests/Unit/interp/e2e_test.cpp	1
+E2E-002	§14	算术表达式求值与递归 fib(10)=55	done	Tests/Unit/interp/e2e_test.cpp	2
+E2E-003	§14	while 累加与 if-else 表达式取值	done	Tests/Unit/interp/e2e_test.cpp	2
+E2E-004	§14	bool / std::sqrt / i64 / 全标量打印	done	Tests/Unit/interp/e2e_test.cpp	4
+E2E-005	§14	多函数组合调用	done	Tests/Unit/interp/e2e_test.cpp	1
+E2E-006	§10	语法错误与语义错误必须报诊断而非崩溃	done	Tests/Unit/interp/e2e_test.cpp	2

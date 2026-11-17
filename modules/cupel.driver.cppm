@@ -1,0 +1,148 @@
+// cupel.driver —— 编译驱动：把前端/中端/后端各域串成一条流水线，供 CLI 与测试复用。
+// 依赖方向：位于 cupel.lower / cupel.interp 之上，不被任何领域模块 import（只有 tools/ 用它）。
+// 设计依据：draft §1.3 三条执行通路、§10 错误模型（诊断收集而非抛异常）、§12 流水线。
+export module cupel.driver;
+
+import std;
+import cupel.core;
+import cupel.syntax;
+import cupel.sema;
+import cupel.lower;
+import cupel.wasm;
+import cupel.interp;
+
+export namespace cupel::driver {
+
+/// 编译选项：一处控制整条流水线的可调参数。
+struct CompileOptions {
+    std::uint32_t max_depth{65536};        // 语法嵌套上限（§2.4 协程帧预算）
+    lower::LowerOptions lower{};           // 内存页数、是否写 gcmap 自定义节
+    bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
+};
+
+/// 编译结果。诊断非空即失败；wasm 为空。
+struct CompileResult {
+    std::shared_ptr<cupel::SourceFile> source{};
+    std::shared_ptr<syntax::Ast> ast{};
+    std::vector<Diagnostic> diagnostics{};
+    std::vector<std::byte> wasm{};
+    bool has_main{false};
+
+    [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
+};
+
+/// 读入整个文件（二进制安全；返回 nullopt 表示打开失败）。
+[[nodiscard]] auto read_file(const std::string& path) -> std::optional<std::string>;
+
+/// 从内存文本走完整流水线：词法/语法 → 语义 → 降级 → 自校验。
+[[nodiscard]] auto compile_text(std::string text, std::string name, CompileOptions opt = {})
+    -> CompileResult;
+
+/// 从文件走完整流水线（读失败时在 diagnostics 里给出一条 rt 级诊断）。
+[[nodiscard]] auto compile_file(const std::string& path, CompileOptions opt = {})
+    -> CompileResult;
+
+/// 把诊断按 "path:line:col: E_XXX_0000 message" + 源码行 + 脱字符打印到 stdout。
+void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src);
+
+/// 诊断行文本截断宽度（超长行不刷屏）。
+inline constexpr std::size_t kMaxDiagLineWidth = 160;
+
+}  // namespace cupel::driver
+
+// ————————————————————————————————————————————————————————————————
+// 实现
+// ————————————————————————————————————————————————————————————————
+
+namespace cupel::driver {
+
+auto read_file(const std::string& path) -> std::optional<std::string> {
+    std::ifstream in{path, std::ios::binary};
+    if (!in) return std::nullopt;
+    std::string text{};
+    in.seekg(0, std::ios::end);
+    const auto n = in.tellg();
+    if (n > 0) text.resize(static_cast<std::size_t>(n));
+    in.seekg(0, std::ios::beg);
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!in && !in.eof()) return std::nullopt;
+    return text;
+}
+
+auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {
+    CompileResult r{};
+    r.source = std::make_shared<SourceFile>(std::move(text), std::move(name));
+
+    syntax::ParseOptions popt{};
+    popt.max_depth = opt.max_depth;
+    auto parsed = syntax::parse(r.source, popt);
+    r.ast = std::move(parsed.ast);
+    r.diagnostics = std::move(parsed.diagnostics);
+    if (!r.diagnostics.empty() || !r.ast) {
+        if (r.diagnostics.empty()) {
+            r.diagnostics.push_back(Diagnostic{ErrCode::syn_unexpected_eof, SourcePos{}, Span{0, 0},
+                                               "解析器未产出 AST"});
+        }
+        return r;
+    }
+
+    auto sema = sema::analyze(*r.ast, r.source.get());
+    r.has_main = sema.has_main;
+    for (const auto& d : sema.diagnostics) r.diagnostics.push_back(d);
+    if (!r.diagnostics.empty()) return r;
+
+    auto lowered = lower::lower(*r.ast, sema, opt.lower);
+    for (const auto& d : lowered.diagnostics) r.diagnostics.push_back(d);
+    if (!r.diagnostics.empty()) return r;
+    r.wasm = std::move(lowered.wasm);
+
+    // 自校验：流水线自身产出的模块必须是合法 wasm（§18.5 CI 不变式）。
+    if (opt.self_check) {
+        auto decoded = wasm::decode(r.wasm);
+        if (!decoded) {
+            r.diagnostics.push_back(Diagnostic{ErrCode::wasm_bad_section, SourcePos{}, Span{0, 0},
+                                               std::format("内部错误：lowering 产物无法解码：{}",
+                                                           decoded.error().message)});
+            return r;
+        }
+        if (auto st = wasm::validate(*decoded)) {
+            r.diagnostics.push_back(Diagnostic{
+                ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
+                std::format("内部错误：lowering 产物未通过类型栈校验：{}", st->message)});
+            return r;
+        }
+    }
+    return r;
+}
+
+auto compile_file(const std::string& path, CompileOptions opt) -> CompileResult {
+    auto text = read_file(path);
+    if (!text) {
+        CompileResult r{};
+        r.source = std::make_shared<SourceFile>(std::string{}, path);
+        r.diagnostics.push_back(Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                                           std::format("无法读取输入文件 '{}'", path)});
+        return r;
+    }
+    return compile_text(std::move(*text), path, opt);
+}
+
+void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src) {
+    for (const auto& d : diags) {
+        std::println("{}:{}:{}: {} {}", src.path(), d.pos.line, d.pos.col,
+                     to_code_string(d.code), d.message);
+        auto line = std::string{src.line_text(d.pos.line)};
+        if (line.empty()) continue;
+        const bool trunc = line.size() > kMaxDiagLineWidth;
+        if (trunc) line.resize(kMaxDiagLineWidth);
+        std::println("  {}{}", line, trunc ? " ..." : "");
+        const auto col = d.pos.col > 0 ? d.pos.col - 1 : 0;
+        if (col <= line.size()) {
+            std::string caret(col, ' ');
+            caret += '^';
+            std::println("  {}", caret);
+        }
+    }
+}
+
+}  // namespace cupel::driver

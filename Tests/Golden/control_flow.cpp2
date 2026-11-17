@@ -1,0 +1,15 @@
+// golden: 结构化控制流（if 表达式 / while / break / continue → block+loop+br_if）
+count_down: (n: int) -> int = {
+    total := 0;
+    while n > 0 {
+        n = n - 1;
+        if n == 3 { continue; }
+        total = total + n;
+    }
+    return total;
+}
+
+main: () -> int = {
+    x := if 1 < 2 { 10; } else { 20; };
+    return count_down(5) + x;
+}

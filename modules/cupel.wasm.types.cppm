@@ -1,0 +1,617 @@
+// cupel.wasm:types —— 字节码层公共定义：值类型、指令集（1:1 复刻 Core 规范 opcode）、
+// 解码后的平坦化模块表示。
+// spec: wasm-spec/document/core/binary/instructions.rst（opcode 字节值逐条照抄）
+// spec: wasm-spec/document/core/binary/types.rst（valtype / functype 编码）
+export module cupel.wasm:types;
+
+import std;
+import cupel.core;
+
+export namespace cupel::wasm {
+
+/// 值类型。字节值与规范一致（负数 SLEB 的短编码）。
+enum class ValType : std::uint8_t {
+    i32 = 0x7F,
+    i64 = 0x7E,
+    f32 = 0x7D,
+    f64 = 0x7C,
+    empty = 0x40,  // 块类型 "无结果"
+};
+
+[[nodiscard]] auto valtype_name(ValType t) noexcept -> std::string_view;
+[[nodiscard]] auto valtype_byte(ValType t) noexcept -> std::uint8_t;
+
+/// 核心指令集。**枚举值即 opcode 字节**，因此编译期即对齐规范，无需查表。
+enum class Op : std::uint8_t {
+    unreachable = 0x00,
+    nop = 0x01,
+    block = 0x02,
+    loop = 0x03,
+    if_ = 0x04,
+    else_ = 0x05,
+    end = 0x0B,
+    br = 0x0C,
+    br_if = 0x0D,
+    br_table = 0x0E,
+    return_ = 0x0F,
+    call = 0x10,
+    call_indirect = 0x11,
+    drop = 0x1A,
+    select = 0x1B,
+    local_get = 0x20,
+    local_set = 0x21,
+    local_tee = 0x22,
+    global_get = 0x23,
+    global_set = 0x24,
+    i32_load = 0x28,
+    i64_load = 0x29,
+    f32_load = 0x2A,
+    f64_load = 0x2B,
+    i32_load8_s = 0x2C,
+    i32_load8_u = 0x2D,
+    i32_load16_s = 0x2E,
+    i32_load16_u = 0x2F,
+    i64_load8_s = 0x30,
+    i64_load8_u = 0x31,
+    i64_load16_s = 0x32,
+    i64_load16_u = 0x33,
+    i64_load32_s = 0x34,
+    i64_load32_u = 0x35,
+    i32_store = 0x36,
+    i64_store = 0x37,
+    f32_store = 0x38,
+    f64_store = 0x39,
+    i32_store8 = 0x3A,
+    i32_store16 = 0x3B,
+    i64_store8 = 0x3C,
+    i64_store16 = 0x3D,
+    i64_store32 = 0x3E,
+    memory_size = 0x3F,
+    memory_grow = 0x40,
+    i32_const = 0x41,
+    i64_const = 0x42,
+    f32_const = 0x43,
+    f64_const = 0x44,
+    i32_eqz = 0x45,
+    i32_eq = 0x46,
+    i32_ne = 0x47,
+    i32_lt_s = 0x48,
+    i32_lt_u = 0x49,
+    i32_gt_s = 0x4A,
+    i32_gt_u = 0x4B,
+    i32_le_s = 0x4C,
+    i32_le_u = 0x4D,
+    i32_ge_s = 0x4E,
+    i32_ge_u = 0x4F,
+    i64_eqz = 0x50,
+    i64_eq = 0x51,
+    i64_ne = 0x52,
+    i64_lt_s = 0x53,
+    i64_lt_u = 0x54,
+    i64_gt_s = 0x55,
+    i64_gt_u = 0x56,
+    i64_le_s = 0x57,
+    i64_le_u = 0x58,
+    i64_ge_s = 0x59,
+    i64_ge_u = 0x5A,
+    f32_eq = 0x5B,
+    f32_ne = 0x5C,
+    f32_lt = 0x5D,
+    f32_gt = 0x5E,
+    f32_le = 0x5F,
+    f32_ge = 0x60,
+    f64_eq = 0x61,
+    f64_ne = 0x62,
+    f64_lt = 0x63,
+    f64_gt = 0x64,
+    f64_le = 0x65,
+    f64_ge = 0x66,
+    i32_clz = 0x67,
+    i32_ctz = 0x68,
+    i32_popcnt = 0x69,
+    i32_add = 0x6A,
+    i32_sub = 0x6B,
+    i32_mul = 0x6C,
+    i32_div_s = 0x6D,
+    i32_div_u = 0x6E,
+    i32_rem_s = 0x6F,
+    i32_rem_u = 0x70,
+    i32_and = 0x71,
+    i32_or = 0x72,
+    i32_xor = 0x73,
+    i32_shl = 0x74,
+    i32_shr_s = 0x75,
+    i32_shr_u = 0x76,
+    i32_rotl = 0x77,
+    i32_rotr = 0x78,
+    i64_clz = 0x79,
+    i64_ctz = 0x7A,
+    i64_popcnt = 0x7B,
+    i64_add = 0x7C,
+    i64_sub = 0x7D,
+    i64_mul = 0x7E,
+    i64_div_s = 0x7F,
+    i64_div_u = 0x80,
+    i64_rem_s = 0x81,
+    i64_rem_u = 0x82,
+    i64_and = 0x83,
+    i64_or = 0x84,
+    i64_xor = 0x85,
+    i64_shl = 0x86,
+    i64_shr_s = 0x87,
+    i64_shr_u = 0x88,
+    i64_rotl = 0x89,
+    i64_rotr = 0x8A,
+    f32_abs = 0x8B,
+    f32_neg = 0x8C,
+    f32_ceil = 0x8D,
+    f32_floor = 0x8E,
+    f32_trunc = 0x8F,
+    f32_nearest = 0x90,
+    f32_sqrt = 0x91,
+    f32_add = 0x92,
+    f32_sub = 0x93,
+    f32_mul = 0x94,
+    f32_div = 0x95,
+    f32_min = 0x96,
+    f32_max = 0x97,
+    f32_copysign = 0x98,
+    f64_abs = 0x99,
+    f64_neg = 0x9A,
+    f64_ceil = 0x9B,
+    f64_floor = 0x9C,
+    f64_trunc = 0x9D,
+    f64_nearest = 0x9E,
+    f64_sqrt = 0x9F,
+    f64_add = 0xA0,
+    f64_sub = 0xA1,
+    f64_mul = 0xA2,
+    f64_div = 0xA3,
+    f64_min = 0xA4,
+    f64_max = 0xA5,
+    f64_copysign = 0xA6,
+    i32_wrap_i64 = 0xA7,
+    i32_trunc_f32_s = 0xA8,
+    i32_trunc_f32_u = 0xA9,
+    i32_trunc_f64_s = 0xAA,
+    i32_trunc_f64_u = 0xAB,
+    i64_extend_i32_s = 0xAC,
+    i64_extend_i32_u = 0xAD,
+    i64_trunc_f32_s = 0xAE,
+    i64_trunc_f32_u = 0xAF,
+    i64_trunc_f64_s = 0xB0,
+    i64_trunc_f64_u = 0xB1,
+    f32_convert_i32_s = 0xB2,
+    f32_convert_i32_u = 0xB3,
+    f32_convert_i64_s = 0xB4,
+    f32_convert_i64_u = 0xB5,
+    f32_demote_f64 = 0xB6,
+    f64_convert_i32_s = 0xB7,
+    f64_convert_i32_u = 0xB8,
+    f64_convert_i64_s = 0xB9,
+    f64_convert_i64_u = 0xBA,
+    f64_promote_f32 = 0xBB,
+    i32_reinterpret_f32 = 0xBC,
+    i64_reinterpret_f64 = 0xBD,
+    f32_reinterpret_i32 = 0xBE,
+    f64_reinterpret_i64 = 0xBF,
+    i32_extend8_s = 0xC0,
+    i32_extend16_s = 0xC1,
+    i64_extend8_s = 0xC2,
+    i64_extend16_s = 0xC3,
+    i64_extend32_s = 0xC4,
+};
+
+/// 指令名（wat 反汇编与诊断共用）。
+[[nodiscard]] auto op_name(Op op) noexcept -> std::string_view;
+
+/// 该字节是否是已实现的合法 opcode（未实现的扩展一律视为非法，见 §3.3）。
+[[nodiscard]] auto op_is_known(std::uint8_t byte) noexcept -> bool;
+
+/// 函数类型：(param...) -> (result...)（v0.1 最多 1 个返回值，多值留给 v0.2）。
+struct FuncType {
+    std::vector<ValType> params{};
+    std::vector<ValType> results{};
+
+    [[nodiscard]] auto operator==(const FuncType&) const noexcept -> bool = default;
+    [[nodiscard]] auto to_string() const -> std::string;
+};
+
+/// 平坦化指令：a/b 是预解析后的立即数（local 索引、跳转目标、常量池下标等）。
+/// 加载期一次性解码（§19.5 优化 ①），运行期不再碰 LEB128。
+struct Instr {
+    Op op{Op::nop};
+    std::uint32_t a{};
+    std::uint32_t b{};
+};
+
+/// 控制结构元信息（block/loop/if/else 共享，按 Instr.a 索引）。
+struct CtrlInfo {
+    enum class Kind : std::uint8_t { block, loop, if_, else_ } kind{Kind::block};
+    std::uint32_t end_pc{};      // 'end' 指令下标
+    std::uint32_t else_pc{0};    // if 的 else 指令下标（0 表示没有 else）
+    std::uint32_t jump_pc{};     // 作为 br 目标时的落点（block/if = end+1，loop = 起始+1）
+    std::uint32_t arity{};       // 该结构的结果个数（0 或 1）
+    ValType result{ValType::empty};  // 该结构的 blocktype（arity 为 1 时即结果类型）
+};
+
+/// 常量池：i32/i64/f32/f64 常量统一放这里，Instr.a 存池下标。
+struct ConstPool {
+    std::vector<std::uint64_t> bits{};  // 按位存储，按需 reinterpret
+
+    [[nodiscard]] auto get_i32(std::uint32_t i) const noexcept -> std::int32_t {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(bits[i]));
+    }
+    [[nodiscard]] auto get_i64(std::uint32_t i) const noexcept -> std::int64_t {
+        return static_cast<std::int64_t>(bits[i]);
+    }
+    [[nodiscard]] auto get_f32(std::uint32_t i) const noexcept -> float {
+        const auto u = static_cast<std::uint32_t>(bits[i]);
+        float f{};
+        std::memcpy(&f, &u, sizeof f);
+        return f;
+    }
+    [[nodiscard]] auto get_f64(std::uint32_t i) const noexcept -> double {
+        double d{};
+        const auto u = bits[i];
+        std::memcpy(&d, &u, sizeof d);
+        return d;
+    }
+    [[nodiscard]] auto add_i32(std::int32_t v) -> std::uint32_t {
+        bits.push_back(static_cast<std::uint32_t>(v));
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+    [[nodiscard]] auto add_i64(std::int64_t v) -> std::uint32_t {
+        bits.push_back(static_cast<std::uint64_t>(v));
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+    [[nodiscard]] auto add_f32(float v) -> std::uint32_t {
+        std::uint32_t u{};
+        std::memcpy(&u, &v, sizeof u);
+        bits.push_back(u);
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+    [[nodiscard]] auto add_f64(double v) -> std::uint32_t {
+        std::uint64_t u{};
+        std::memcpy(&u, &v, sizeof u);
+        bits.push_back(u);
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+};
+
+/// 导入项（v0.1 只有函数导入：std::println 系列走这里）。
+struct Import {
+    std::string module{};
+    std::string name{};
+    FuncType type{};
+};
+
+/// 一个已解码函数的全部内容。
+struct Func {
+    std::uint32_t type_index{};
+    FuncType type{};
+    std::vector<ValType> locals{};      // 不含参数（参数在 locals 之前）
+    std::vector<Instr> code{};
+    std::vector<CtrlInfo> ctrl{};
+    ConstPool consts{};
+    std::vector<ValType> local_types_flat{};  // 参数 + 局部，便于运行期建帧
+
+    [[nodiscard]] auto total_locals() const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(type.params.size() + locals.size());
+    }
+};
+
+/// 导出项。
+enum class ExternKind : std::uint8_t { func = 0, table = 1, memory = 2, global = 3 };
+
+struct Export {
+    std::string name{};
+    ExternKind kind{ExternKind::func};
+    std::uint32_t index{};
+};
+
+/// 全局变量（v0.1 只支持 i32 初值常量）。
+struct Global {
+    ValType type{ValType::i32};
+    bool mut{};
+    std::uint64_t init{};
+};
+
+/// 数据段：线性内存 [offset, offset+bytes)。
+struct DataSegment {
+    std::uint32_t offset{};
+    std::vector<std::uint8_t> bytes{};
+};
+
+/// 解码后的完整模块（运行期与校验器共用同一表示）。
+struct WasmModule {
+    std::vector<FuncType> types{};
+    std::vector<Import> imports{};
+    std::vector<Func> funcs{};
+    std::vector<Export> exports{};
+    std::vector<Global> globals{};
+    std::vector<DataSegment> data{};
+    std::uint32_t memory_min_pages{0};
+    std::uint32_t memory_max_pages{0};
+    bool has_memory{false};
+    bool shared_memory{false};
+
+    /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
+    [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(imports.size());
+    }
+
+    [[nodiscard]] auto func_type(std::uint32_t func_index) const -> const FuncType& {
+        if (func_index < imports.size()) return imports[func_index].type;
+        return funcs[func_index - imports.size()].type;
+    }
+
+    [[nodiscard]] auto find_export(std::string_view name) const -> const Export* {
+        for (const auto& e : exports) {
+            if (e.name == name) return &e;
+        }
+        return nullptr;
+    }
+};
+
+}  // namespace cupel::wasm
+
+export namespace cupel::wasm {
+
+auto valtype_name(ValType t) noexcept -> std::string_view {
+    switch (t) {
+        case ValType::i32: return "i32";
+        case ValType::i64: return "i64";
+        case ValType::f32: return "f32";
+        case ValType::f64: return "f64";
+        case ValType::empty: return "()";
+    }
+    return "?";
+}
+
+auto valtype_byte(ValType t) noexcept -> std::uint8_t { return static_cast<std::uint8_t>(t); }
+
+auto op_name(Op op) noexcept -> std::string_view {
+    switch (op) {
+        case Op::unreachable: return "unreachable";
+        case Op::nop: return "nop";
+        case Op::block: return "block";
+        case Op::loop: return "loop";
+        case Op::if_: return "if";
+        case Op::else_: return "else";
+        case Op::end: return "end";
+        case Op::br: return "br";
+        case Op::br_if: return "br_if";
+        case Op::br_table: return "br_table";
+        case Op::return_: return "return";
+        case Op::call: return "call";
+        case Op::call_indirect: return "call_indirect";
+        case Op::drop: return "drop";
+        case Op::select: return "select";
+        case Op::local_get: return "local_get";
+        case Op::local_set: return "local_set";
+        case Op::local_tee: return "local_tee";
+        case Op::global_get: return "global_get";
+        case Op::global_set: return "global_set";
+        case Op::i32_load: return "i32.load";
+        case Op::i64_load: return "i64.load";
+        case Op::f32_load: return "f32.load";
+        case Op::f64_load: return "f64.load";
+        case Op::i32_load8_s: return "i32.load8_s";
+        case Op::i32_load8_u: return "i32.load8_u";
+        case Op::i32_load16_s: return "i32.load16_s";
+        case Op::i32_load16_u: return "i32.load16_u";
+        case Op::i64_load8_s: return "i64.load8_s";
+        case Op::i64_load8_u: return "i64.load8_u";
+        case Op::i64_load16_s: return "i64.load16_s";
+        case Op::i64_load16_u: return "i64.load16_u";
+        case Op::i64_load32_s: return "i64.load32_s";
+        case Op::i64_load32_u: return "i64.load32_u";
+        case Op::i32_store: return "i32.store";
+        case Op::i64_store: return "i64.store";
+        case Op::f32_store: return "f32.store";
+        case Op::f64_store: return "f64.store";
+        case Op::i32_store8: return "i32.store8";
+        case Op::i32_store16: return "i32.store16";
+        case Op::i64_store8: return "i64.store8";
+        case Op::i64_store16: return "i64.store16";
+        case Op::i64_store32: return "i64.store32";
+        case Op::memory_size: return "memory_size";
+        case Op::memory_grow: return "memory_grow";
+        case Op::i32_const: return "i32.const";
+        case Op::i64_const: return "i64.const";
+        case Op::f32_const: return "f32.const";
+        case Op::f64_const: return "f64.const";
+        case Op::i32_eqz: return "i32.eqz";
+        case Op::i32_eq: return "i32.eq";
+        case Op::i32_ne: return "i32.ne";
+        case Op::i32_lt_s: return "i32.lt_s";
+        case Op::i32_lt_u: return "i32.lt_u";
+        case Op::i32_gt_s: return "i32.gt_s";
+        case Op::i32_gt_u: return "i32.gt_u";
+        case Op::i32_le_s: return "i32.le_s";
+        case Op::i32_le_u: return "i32.le_u";
+        case Op::i32_ge_s: return "i32.ge_s";
+        case Op::i32_ge_u: return "i32.ge_u";
+        case Op::i64_eqz: return "i64.eqz";
+        case Op::i64_eq: return "i64.eq";
+        case Op::i64_ne: return "i64.ne";
+        case Op::i64_lt_s: return "i64.lt_s";
+        case Op::i64_lt_u: return "i64.lt_u";
+        case Op::i64_gt_s: return "i64.gt_s";
+        case Op::i64_gt_u: return "i64.gt_u";
+        case Op::i64_le_s: return "i64.le_s";
+        case Op::i64_le_u: return "i64.le_u";
+        case Op::i64_ge_s: return "i64.ge_s";
+        case Op::i64_ge_u: return "i64.ge_u";
+        case Op::f32_eq: return "f32.eq";
+        case Op::f32_ne: return "f32.ne";
+        case Op::f32_lt: return "f32.lt";
+        case Op::f32_gt: return "f32.gt";
+        case Op::f32_le: return "f32.le";
+        case Op::f32_ge: return "f32.ge";
+        case Op::f64_eq: return "f64.eq";
+        case Op::f64_ne: return "f64.ne";
+        case Op::f64_lt: return "f64.lt";
+        case Op::f64_gt: return "f64.gt";
+        case Op::f64_le: return "f64.le";
+        case Op::f64_ge: return "f64.ge";
+        case Op::i32_clz: return "i32.clz";
+        case Op::i32_ctz: return "i32.ctz";
+        case Op::i32_popcnt: return "i32.popcnt";
+        case Op::i32_add: return "i32.add";
+        case Op::i32_sub: return "i32.sub";
+        case Op::i32_mul: return "i32.mul";
+        case Op::i32_div_s: return "i32.div_s";
+        case Op::i32_div_u: return "i32.div_u";
+        case Op::i32_rem_s: return "i32.rem_s";
+        case Op::i32_rem_u: return "i32.rem_u";
+        case Op::i32_and: return "i32.and";
+        case Op::i32_or: return "i32.or";
+        case Op::i32_xor: return "i32.xor";
+        case Op::i32_shl: return "i32.shl";
+        case Op::i32_shr_s: return "i32.shr_s";
+        case Op::i32_shr_u: return "i32.shr_u";
+        case Op::i32_rotl: return "i32.rotl";
+        case Op::i32_rotr: return "i32.rotr";
+        case Op::i64_clz: return "i64.clz";
+        case Op::i64_ctz: return "i64.ctz";
+        case Op::i64_popcnt: return "i64.popcnt";
+        case Op::i64_add: return "i64.add";
+        case Op::i64_sub: return "i64.sub";
+        case Op::i64_mul: return "i64.mul";
+        case Op::i64_div_s: return "i64.div_s";
+        case Op::i64_div_u: return "i64.div_u";
+        case Op::i64_rem_s: return "i64.rem_s";
+        case Op::i64_rem_u: return "i64.rem_u";
+        case Op::i64_and: return "i64.and";
+        case Op::i64_or: return "i64.or";
+        case Op::i64_xor: return "i64.xor";
+        case Op::i64_shl: return "i64.shl";
+        case Op::i64_shr_s: return "i64.shr_s";
+        case Op::i64_shr_u: return "i64.shr_u";
+        case Op::i64_rotl: return "i64.rotl";
+        case Op::i64_rotr: return "i64.rotr";
+        case Op::f32_abs: return "f32.abs";
+        case Op::f32_neg: return "f32.neg";
+        case Op::f32_ceil: return "f32.ceil";
+        case Op::f32_floor: return "f32.floor";
+        case Op::f32_trunc: return "f32.trunc";
+        case Op::f32_nearest: return "f32.nearest";
+        case Op::f32_sqrt: return "f32.sqrt";
+        case Op::f32_add: return "f32.add";
+        case Op::f32_sub: return "f32.sub";
+        case Op::f32_mul: return "f32.mul";
+        case Op::f32_div: return "f32.div";
+        case Op::f32_min: return "f32.min";
+        case Op::f32_max: return "f32.max";
+        case Op::f32_copysign: return "f32.copysign";
+        case Op::f64_abs: return "f64.abs";
+        case Op::f64_neg: return "f64.neg";
+        case Op::f64_ceil: return "f64.ceil";
+        case Op::f64_floor: return "f64.floor";
+        case Op::f64_trunc: return "f64.trunc";
+        case Op::f64_nearest: return "f64.nearest";
+        case Op::f64_sqrt: return "f64.sqrt";
+        case Op::f64_add: return "f64.add";
+        case Op::f64_sub: return "f64.sub";
+        case Op::f64_mul: return "f64.mul";
+        case Op::f64_div: return "f64.div";
+        case Op::f64_min: return "f64.min";
+        case Op::f64_max: return "f64.max";
+        case Op::f64_copysign: return "f64.copysign";
+        case Op::i32_wrap_i64: return "i32.wrap_i64";
+        case Op::i32_trunc_f32_s: return "i32.trunc_f32.s";
+        case Op::i32_trunc_f32_u: return "i32.trunc_f32.u";
+        case Op::i32_trunc_f64_s: return "i32.trunc_f64.s";
+        case Op::i32_trunc_f64_u: return "i32.trunc_f64.u";
+        case Op::i64_extend_i32_s: return "i64.extend_i32.s";
+        case Op::i64_extend_i32_u: return "i64.extend_i32.u";
+        case Op::i64_trunc_f32_s: return "i64.trunc_f32.s";
+        case Op::i64_trunc_f32_u: return "i64.trunc_f32.u";
+        case Op::i64_trunc_f64_s: return "i64.trunc_f64.s";
+        case Op::i64_trunc_f64_u: return "i64.trunc_f64.u";
+        case Op::f32_convert_i32_s: return "f32.convert_i32.s";
+        case Op::f32_convert_i32_u: return "f32.convert_i32.u";
+        case Op::f32_convert_i64_s: return "f32.convert_i64.s";
+        case Op::f32_convert_i64_u: return "f32.convert_i64.u";
+        case Op::f32_demote_f64: return "f32.demote_f64";
+        case Op::f64_convert_i32_s: return "f64.convert_i32.s";
+        case Op::f64_convert_i32_u: return "f64.convert_i32.u";
+        case Op::f64_convert_i64_s: return "f64.convert_i64.s";
+        case Op::f64_convert_i64_u: return "f64.convert_i64.u";
+        case Op::f64_promote_f32: return "f64.promote_f32";
+        case Op::i32_reinterpret_f32: return "i32.reinterpret_f32";
+        case Op::i64_reinterpret_f64: return "i64.reinterpret_f64";
+        case Op::f32_reinterpret_i32: return "f32.reinterpret_i32";
+        case Op::f64_reinterpret_i64: return "f64.reinterpret_i64";
+        case Op::i32_extend8_s: return "i32.extend8_s";
+        case Op::i32_extend16_s: return "i32.extend16_s";
+        case Op::i64_extend8_s: return "i64.extend8_s";
+        case Op::i64_extend16_s: return "i64.extend16_s";
+        case Op::i64_extend32_s: return "i64.extend32_s";
+    }
+    return "?";
+}
+
+auto op_is_known(std::uint8_t byte) noexcept -> bool {
+    static constexpr bool kKnown[256] = {
+    true , true , true , true , true , true , false, false,
+    false, false, false, true , true , true , true , true ,
+    true , true , false, false, false, false, false, false,
+    false, false, true , true , false, false, false, false,
+    true , true , true , true , true , false, false, false,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , true , true , true ,
+    true , true , true , true , true , false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false
+    };
+    return kKnown[byte];
+}
+
+auto FuncType::to_string() const -> std::string {
+    std::string out{"("};
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        if (i != 0) out += ',';
+        out += valtype_name(params[i]);
+    }
+    out += ") -> ";
+    if (results.empty()) {
+        out += "()";
+    } else if (results.size() == 1) {
+        out += valtype_name(results[0]);
+    } else {
+        out += "(";
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            if (i != 0) out += ',';
+            out += valtype_name(results[i]);
+        }
+        out += ")";
+    }
+    return out;
+}
+
+}  // namespace cupel::wasm

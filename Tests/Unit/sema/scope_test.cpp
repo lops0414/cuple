@@ -1,0 +1,114 @@
+// 语义层：作用域、重复声明、inout 绑定、unsafe 隔离、main 签名（§2.1 / §10）。
+import std;
+import cupel.core;
+import cupel.syntax;
+import cupel.sema;
+import cupel.test;
+#include "framework.hpp"
+#include "sema/helper.hpp"
+
+using namespace cupel;
+using namespace cupel_test;
+
+CUPEL_TEST(sema_scope, empty_program_is_ok) {
+    Analyzed a{""};
+    CUPEL_CHECK(a.ok());
+    CUPEL_CHECK(!a.sema.has_main);
+}
+
+CUPEL_TEST(sema_scope, unknown_identifier_is_reported) {
+    Analyzed a{"f: () = {\n    y;\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_unknown_identifier));
+    CUPEL_CHECK(a.diags().front().pos.line == 2u);
+}
+
+CUPEL_TEST(sema_scope, duplicate_declaration_in_same_scope) {
+    Analyzed a{"f: () = {\n    x := 1;\n    x := 2;\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_duplicate_symbol));
+    CUPEL_CHECK(a.diags().front().pos.line == 3u);
+}
+
+CUPEL_TEST(sema_scope, shadowing_in_inner_block_is_allowed) {
+    Analyzed a{"f: () = {\n    x := 1;\n    if x > 0 { x := 2; }\n}\n"};
+    CUPEL_CHECK(a.ok());
+}
+
+// v0.1 的传参语义只有 in / move 两种（§2.1 传参表；§15.4 差异登记）。
+// inout / out / forward / copy 必须编译期明确拒绝：静默接受会让调用点拿到
+// "调用成功但值没写回"的坏程序，比编译失败难查得多。
+CUPEL_TEST(sema_scope, unimplemented_pass_modes_are_rejected) {
+    for (const auto* pass : {"inout", "out", "forward", "copy"}) {
+        Analyzed a{std::format("f: ({} x: int) = {{\n    x = 1;\n}}\n", pass)};
+        CUPEL_CHECK(!a.ok());
+        CUPEL_CHECK(a.has(ErrCode::low_unsupported));
+    }
+}
+
+CUPEL_TEST(sema_scope, implemented_pass_modes_are_accepted) {
+    for (const auto* pass : {"in", "move"}) {
+        Analyzed a{std::format(
+            "f: ({} x: int) = {{\n"
+            "    y := x;\n"
+            "}}\n",
+            pass)};
+        CUPEL_CHECK(a.ok());
+    }
+}
+
+CUPEL_TEST(sema_scope, parameter_without_pass_modifier_is_in) {
+    Analyzed a{"f: (x: int) = {\n    y := x;\n}\n"};
+    CUPEL_CHECK(a.ok());
+    CUPEL_CHECK_EQ(a.sema.funcs[0].param_count, 1u);
+}
+
+CUPEL_TEST(sema_scope, deref_outside_unsafe_is_rejected) {
+    Analyzed a{"f: () = {\n    x := 1;\n    *x;\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_unsafe_required));
+}
+
+CUPEL_TEST(sema_scope, address_of_outside_unsafe_is_rejected) {
+    Analyzed a{"f: () = {\n    x := 1;\n    &x;\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_unsafe_required));
+}
+
+CUPEL_TEST(sema_scope, unsafe_block_permits_pointer_ops) {
+    Analyzed a{
+        "f: () = unsafe {\n"
+        "    x := 1;\n"
+        "    p := &x;\n"
+        "    *p;\n"
+        "}\n"};
+    CUPEL_CHECK(a.ok());
+}
+
+CUPEL_TEST(sema_scope, main_is_detected) {
+    Analyzed a{"main: () = {\n}\n"};
+    CUPEL_CHECK(a.ok());
+    CUPEL_CHECK(a.sema.has_main);
+}
+
+CUPEL_TEST(sema_scope, main_with_parameters_is_rejected) {
+    Analyzed a{"main: (argc: int) = {\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_bad_main));
+}
+
+CUPEL_TEST(sema_scope, functions_are_callable_before_definition) {
+    // 递归 + 前向引用都要能在同一次分析里解析
+    Analyzed a{
+        "fib: (n: int) -> int = {\n"
+        "    if n < 2 { return n; }\n"
+        "    return fib(n - 1) + fib(n - 2);\n"
+        "}\n"
+        "main: () = {\n"
+        "    x := fib(10);\n"
+        "}\n"};
+    CUPEL_CHECK(a.ok());
+    CUPEL_CHECK_EQ(a.sema.funcs.size(), std::size_t{2});
+    CUPEL_CHECK_EQ(a.sema.funcs[0].param_count, 1u);
+    CUPEL_CHECK_EQ(a.sema.funcs[0].local_count, 1u);
+}

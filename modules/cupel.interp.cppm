@@ -1,0 +1,1371 @@
+// cupel.interp —— wasm 执行引擎（栈机解释器）。
+// 设计依据：draft §7（switch 分发、加载期已平坦化）+ §19.5-①（预解码到 Instr 数组）。
+// 校验在 load() 阶段完成，因此解释循环内不做类型检查，只做规范要求的 trap 检查
+// （除零、整数溢出、内存越界、调用栈/预算耗尽）。
+//
+// 关键约定（与 cupel.wasm.binary 的 decode_body 严格对齐）：
+//   · Instr.a/b 已预解析：local/global/const 池下标、call 的函数索引；
+//   · block/loop/if 的 Instr.a = ctrl 表下标，else 的 Instr.a = 所属 if 的 end_pc；
+//   · br/br_if 的 Instr.a = 目标落点 pc（已回填），Instr.b = 标签深度；
+//   · 载入/存储的 Instr.a = memarg.offset，Instr.b = memarg.align（仅用于校验）。
+// 帧模型：显式帧栈 + 扁平操作数栈 + 扁平局部栈，不依赖 C++ 递归，
+// 因此深递归只会撞 RunOptions::max_frames（可控 trap），而不是宿主栈溢出。
+export module cupel.interp;
+
+import std;
+import cupel.core;
+import cupel.wasm;
+import cupel.abi;
+import cupel.rt;
+
+export namespace cupel::interp {
+
+/// 执行预算：脚本会跑不可信代码，必须能在有限步内被打断（§6.4）。
+struct RunOptions {
+    std::uint64_t max_steps{200'000'000};    // 指令预算
+    std::uint32_t max_frames{100'000};       // 调用栈深度上限
+    std::size_t max_stack_values{1u << 20};  // 操作数栈上限
+};
+
+/// 一次执行的统计信息（供 CLI 输出与测试断言）。
+struct RunStats {
+    std::uint64_t steps{};
+    std::uint32_t max_frames{};
+    std::uint32_t peak_stack{};
+};
+
+/// 虚拟机：一个实例 = 一份独立的线性内存 + 全局变量 + 执行栈。
+/// 多个实例可以并存（§6.3 实例隔离），同一实例不适合并发调用。
+class Vm {
+public:
+    Vm() = default;
+    Vm(Vm&&) = default;
+    auto operator=(Vm&&) -> Vm& = default;
+
+    /// 加载：解码 → 校验 → 实例化。任一步失败返回诊断，不抛异常（§10）。
+    [[nodiscard]] static auto load(std::vector<std::byte> bytes) -> Result<Vm>;
+
+    /// 加载已解码模块（测试与嵌入场景，跳过解码）。
+    [[nodiscard]] static auto load_module(wasm::WasmModule module) -> Result<Vm>;
+
+    /// 执行导出函数（默认 "_start"），返回其整数返回值（void 视为 0）。
+    [[nodiscard]] auto run(std::string_view entry = "_start", RunOptions options = {})
+        -> Result<std::int64_t>;
+
+    /// 直接按函数索引调用（单元测试用来单点验证指令语义）。
+    /// 实参按值类型逐个以 64 位槽传入（i32 取低 32 位，f32/f64 传位模式）。
+    [[nodiscard]] auto invoke(std::uint32_t func_index, std::span<const std::uint64_t> args,
+                              RunOptions options = {}) -> Result<std::uint64_t>;
+
+    /// 捕获的 stdout 内容（CLI 负责转发到真实 stdout）。
+    [[nodiscard]] auto output() const noexcept -> std::string_view { return output_; }
+    void clear_output() { output_.clear(); }
+
+    [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
+    [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
+    [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return memory_.size_bytes(); }
+    [[nodiscard]] auto memory() const noexcept -> std::span<const std::uint8_t> {
+        return memory_.bytes();
+    }
+
+private:
+    /// 控制帧：一个进入中的 block/loop/if。height 用于 br 时恢复操作数栈。
+    struct CtrlFrame {
+        const wasm::CtrlInfo* info{};
+        std::uint32_t height{};
+    };
+
+    /// 调用帧。
+    struct Frame {
+        const wasm::Func* fn{};
+        std::uint32_t pc{};
+        std::uint32_t local_base{};  // 在 locals_ 中的起点
+        std::uint32_t ctrl_base{};   // 在 ctrls_ 中的起点
+        std::uint32_t stack_base{};  // 进入时的操作数栈高度（返回值落到这里）
+    };
+
+    auto instantiate() -> Status;
+    auto exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt)
+        -> Result<std::uint64_t>;
+    /// 弹出一个帧并把返回值交还给调用者；返回 true 表示整个执行结束。
+    auto finish_frame(std::uint64_t& result) -> bool;
+    auto invoke_host(std::uint32_t import_index) -> Status;
+    auto host_print_str(std::uint32_t hdr) -> Status;
+
+    auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
+    [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
+        -> std::uint64_t;
+    auto store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, std::uint64_t v)
+        -> void;
+
+    auto push(std::uint64_t v) { stack_.push_back(v); }
+    [[nodiscard]] auto pop() -> std::uint64_t {
+        const auto v = stack_.back();
+        stack_.pop_back();
+        return v;
+    }
+
+    wasm::WasmModule module_{};
+    /// 线性内存走 cupel.rt（§4/§21.6）：64 KiB 页语义 + 末尾警戒页毒化都收敛在那里，
+    /// 解释器只负责"先 in_bounds 再读写"，不再自己索引 vector。
+    rt::LinearMemory memory_{};
+    std::vector<std::uint64_t> globals_{};
+    std::string output_{};
+    RunStats stats_{};
+
+    // —— 执行期状态（run 开始时清空）——
+    std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
+    std::vector<CtrlFrame> ctrls_{};
+    std::vector<Frame> frames_{};
+    std::optional<Diagnostic> trap_{};
+};
+
+}  // namespace cupel::interp
+
+// ============================================================================
+// 实现
+// ============================================================================
+namespace cupel::interp {
+
+namespace {
+
+// 页大小与上限由 cupel.rt:memory 定义（§4/§21.6），这里不再重复一份常量。
+
+[[nodiscard]] auto as_u32(std::uint64_t v) noexcept -> std::uint32_t {
+    return static_cast<std::uint32_t>(v);
+}
+[[nodiscard]] auto as_i32(std::uint64_t v) noexcept -> std::int32_t {
+    return static_cast<std::int32_t>(static_cast<std::uint32_t>(v));
+}
+[[nodiscard]] auto as_i64(std::uint64_t v) noexcept -> std::int64_t {
+    return static_cast<std::int64_t>(v);
+}
+[[nodiscard]] auto zero_extend(std::uint32_t v) noexcept -> std::uint64_t { return v; }
+
+[[nodiscard]] auto bits_of_f32(float f) noexcept -> std::uint64_t {
+    std::uint32_t u{};
+    std::memcpy(&u, &f, sizeof u);
+    return u;
+}
+[[nodiscard]] auto f32_of_bits(std::uint64_t v) noexcept -> float {
+    const auto u = as_u32(v);
+    float f{};
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+[[nodiscard]] auto bits_of_f64(double d) noexcept -> std::uint64_t {
+    std::uint64_t u{};
+    std::memcpy(&u, &d, sizeof u);
+    return u;
+}
+[[nodiscard]] auto f64_of_bits(std::uint64_t v) noexcept -> double {
+    double d{};
+    std::memcpy(&d, &v, sizeof d);
+    return d;
+}
+
+/// wasm 的整数截断：NaN 与超范围一律 trap（不是 saturating）。
+template <class I, class F>
+[[nodiscard]] auto trunc_in_range(F v) noexcept -> bool {
+    const auto d = static_cast<double>(v);
+    if (!std::isfinite(d)) return false;
+    const auto n = std::trunc(d);
+    if constexpr (std::is_signed_v<I>) {
+        return n >= static_cast<double>(std::numeric_limits<I>::min()) &&
+               n <= static_cast<double>(std::numeric_limits<I>::max());
+    } else {
+        // 无符号上限不能用 double(max) 比较：double(UINT64_MAX) 会向上取整到 2^64。
+        return n > -1.0 && n < 18446744073709551616.0;
+    }
+}
+
+/// wasm 的 min/max：NaN 传播，±0 取负零（fmin/fmax 语义不同，不能用 std::min）。
+template <class T>
+[[nodiscard]] auto wasm_min(T a, T b) noexcept -> T {
+    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
+    if (a == b) return std::signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+template <class T>
+[[nodiscard]] auto wasm_max(T a, T b) noexcept -> T {
+    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
+    if (a == b) return std::signbit(a) ? b : a;
+    return a > b ? a : b;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 加载
+// ---------------------------------------------------------------------------
+
+auto Vm::load(std::vector<std::byte> bytes) -> Result<Vm> {
+    auto decoded = wasm::decode(bytes);
+    if (!decoded) return std::unexpected(decoded.error());
+    return load_module(std::move(*decoded));
+}
+
+auto Vm::load_module(wasm::WasmModule module) -> Result<Vm> {
+    if (auto st = wasm::validate(module)) return std::unexpected(*st);
+
+    Vm vm;
+    vm.module_ = std::move(module);
+    if (auto st = vm.instantiate()) return std::unexpected(*st);
+    return vm;
+}
+
+auto Vm::instantiate() -> Status {
+    // 1) 线性内存：页数上限来自 memory 段（未声明 max 时按规范上限 65536 页）
+    std::uint32_t min_pages = 0;
+    std::uint32_t max_pages = rt::kMaxPages;
+    if (module_.has_memory) {
+        if (module_.memory_min_pages > rt::kMaxPages) {
+            return failure(ErrCode::wasm_bad_section, SourcePos{},
+                           std::format("初始内存页数 {} 超过规范上限 {}", module_.memory_min_pages,
+                                       rt::kMaxPages));
+        }
+        min_pages = module_.memory_min_pages;
+        if (module_.memory_max_pages != 0) max_pages = module_.memory_max_pages;
+        if (max_pages > rt::kMaxPages) max_pages = rt::kMaxPages;
+        if (min_pages > max_pages) {
+            return failure(ErrCode::wasm_bad_section, SourcePos{},
+                           std::format("内存下限 {} 页大于上限 {} 页", min_pages, max_pages));
+        }
+    }
+    memory_ = rt::LinearMemory{min_pages, max_pages};
+
+    // 2) 数据段（越界即实例化失败，规范要求 trap）
+    for (const auto& seg : module_.data) {
+        const auto begin = static_cast<std::uint64_t>(seg.offset);
+        if (!memory_.in_bounds(begin, static_cast<std::uint32_t>(seg.bytes.size()))) {
+            return failure(ErrCode::rt_oob, SourcePos{},
+                           std::format("数据段 [{:#x}, {:#x}) 超出初始内存 {} 字节", begin,
+                                       begin + seg.bytes.size(), memory_.size_bytes()));
+        }
+        memory_.write_bytes(begin, seg.bytes);
+    }
+
+    // 3) 全局变量（初值在解码期已求值为常量）
+    globals_.clear();
+    globals_.reserve(module_.globals.size());
+    for (const auto& g : module_.globals) globals_.push_back(g.init);
+
+    return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t> {
+    const auto* e = module_.find_export(entry);
+    if (e == nullptr) {
+        return fail<std::int64_t>(ErrCode::rt_trap, SourcePos{},
+                                  std::format("找不到导出项 '{}'", entry));
+    }
+    if (e->kind != wasm::ExternKind::func) {
+        return fail<std::int64_t>(ErrCode::rt_trap, SourcePos{},
+                                  std::format("导出项 '{}' 不是函数", entry));
+    }
+    auto raw = invoke(e->index, {}, options);
+    if (!raw) return std::unexpected(raw.error());
+
+    const auto& ft = module_.func_type(e->index);
+    if (ft.results.empty()) return std::int64_t{0};
+    switch (ft.results[0]) {
+        case wasm::ValType::i32: return static_cast<std::int64_t>(as_i32(*raw));
+        case wasm::ValType::i64: return as_i64(*raw);
+        case wasm::ValType::f32: return static_cast<std::int64_t>(f32_of_bits(*raw));
+        case wasm::ValType::f64: return static_cast<std::int64_t>(f64_of_bits(*raw));
+        case wasm::ValType::empty: return std::int64_t{0};
+    }
+    return std::int64_t{0};
+}
+
+auto Vm::invoke(std::uint32_t func_index, std::span<const std::uint64_t> args,
+                RunOptions options) -> Result<std::uint64_t> {
+    if (func_index >= module_.imported_func_count() + module_.funcs.size()) {
+        return fail<std::uint64_t>(ErrCode::rt_trap, SourcePos{},
+                                   std::format("函数索引 {} 超出范围", func_index));
+    }
+    if (func_index < module_.imported_func_count()) {
+        return fail<std::uint64_t>(ErrCode::rt_missing_import, SourcePos{},
+                                   std::format("函数 {} 是导入函数，不能作为入口", func_index));
+    }
+    const auto& ft = module_.funcs[func_index - module_.imported_func_count()].type;
+    if (args.size() != ft.params.size()) {
+        return fail<std::uint64_t>(
+            ErrCode::rt_trap, SourcePos{},
+            std::format("入口实参个数 {} 与签名 {} 不符", args.size(), ft.to_string()));
+    }
+    output_.clear();
+    return exec(func_index, args, options);
+}
+
+// ---------------------------------------------------------------------------
+// 内存访问
+// ---------------------------------------------------------------------------
+
+auto Vm::check_range(std::uint64_t addr, std::uint32_t n) -> bool {
+    if (!memory_.in_bounds(addr, n)) {
+        trap_ = Diagnostic{ErrCode::rt_oob, SourcePos{},
+                           Span{0, 0},
+                           std::format("线性内存越界：访问 [{:#x}, {:#x})，当前大小 {:#x}", addr,
+                                       addr + n, memory_.size_bytes())};
+        return false;
+    }
+    return true;
+}
+
+auto Vm::load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n) -> std::uint64_t {
+    const auto a = static_cast<std::uint64_t>(addr) + offset;
+    if (!check_range(a, n)) return 0;
+    return memory_.read(a, n);
+}
+
+auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, std::uint64_t v)
+    -> void {
+    const auto a = static_cast<std::uint64_t>(addr) + offset;
+    if (!check_range(a, n)) return;
+    memory_.write(a, n, v);
+}
+
+// ---------------------------------------------------------------------------
+// 帧
+// ---------------------------------------------------------------------------
+
+auto Vm::finish_frame(std::uint64_t& result) -> bool {
+    auto& top = frames_.back();
+    const auto arity = top.fn->type.results.size();
+    if (arity != 0 && stack_.size() <= top.stack_base) {
+        trap_ = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                           "函数返回时操作数栈为空（缺少返回值）"};
+        frames_.clear();
+        return true;
+    }
+    const auto rv = arity != 0 ? stack_.back() : std::uint64_t{0};
+    stack_.resize(top.stack_base);
+    locals_.resize(top.local_base);
+    ctrls_.resize(top.ctrl_base);
+    frames_.pop_back();
+
+    if (frames_.empty()) {
+        result = rv;
+        return true;
+    }
+    if (arity != 0) stack_.push_back(rv);
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 宿主导入（§9 ABI）
+// ---------------------------------------------------------------------------
+
+auto Vm::host_print_str(std::uint32_t hdr) -> Status {
+    const auto len = static_cast<std::uint32_t>(load_mem(hdr, 0, abi::kStringLenBytes));
+    if (trap_) return trap_;
+    const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
+    if (!check_range(begin, len)) return trap_;
+    output_.append(reinterpret_cast<const char*>(memory_.bytes().data() + begin), len);
+    return std::nullopt;
+}
+
+auto Vm::invoke_host(std::uint32_t import_index) -> Status {
+    const auto& imp = module_.imports[import_index];
+    if (imp.module != abi::kRuntimeModule) {
+        return failure(ErrCode::rt_missing_import, SourcePos{},
+                       std::format("未知导入模块 '{}'（只提供 '{}'）", imp.module,
+                                   abi::kRuntimeModule));
+    }
+    for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
+                          abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
+                          abi::Rt::trap}) {
+        if (imp.name != abi::rt_name(rt)) continue;
+        switch (rt) {
+            case abi::Rt::print_str: {
+                const auto hdr = as_u32(pop());
+                return host_print_str(hdr);
+            }
+            case abi::Rt::print_i32: {
+                output_ += std::to_string(as_i32(pop()));
+                return std::nullopt;
+            }
+            case abi::Rt::print_i64: {
+                output_ += std::to_string(as_i64(pop()));
+                return std::nullopt;
+            }
+            case abi::Rt::print_f64: {
+                output_ += std::format("{}", f64_of_bits(pop()));
+                return std::nullopt;
+            }
+            case abi::Rt::print_bool: {
+                output_ += (as_u32(pop()) != 0) ? "true" : "false";
+                return std::nullopt;
+            }
+            case abi::Rt::print_nl: {
+                output_ += '\n';
+                return std::nullopt;
+            }
+            case abi::Rt::trap: {
+                const auto code = as_i32(pop());
+                return failure(ErrCode::rt_trap, SourcePos{},
+                               std::format("脚本调用 trap({})", code));
+            }
+        }
+    }
+    return failure(ErrCode::rt_missing_import, SourcePos{},
+                   std::format("未知导入 '{}.{}'", imp.module, imp.name));
+}
+
+// ---------------------------------------------------------------------------
+// 解释循环
+// ---------------------------------------------------------------------------
+
+auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt)
+    -> Result<std::uint64_t> {
+    const auto imported = module_.imported_func_count();
+
+    stack_.clear();
+    locals_.clear();
+    ctrls_.clear();
+    frames_.clear();
+    trap_.reset();
+    stats_ = {};
+
+    const auto& entry_fn = module_.funcs[entry - imported];
+    locals_.assign(entry_fn.total_locals(), 0);
+    for (std::size_t i = 0; i < args.size() && i < locals_.size(); ++i) locals_[i] = args[i];
+    frames_.push_back(Frame{&entry_fn, 0, 0, 0, 0});
+    stats_.max_frames = 1;
+
+    auto result = std::uint64_t{0};
+    auto done = false;
+
+    auto trap_now = [this](ErrCode code, std::string msg) {
+        trap_ = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};
+    };
+
+    while (!frames_.empty()) {
+        auto& fr = frames_.back();
+
+        if (fr.pc >= fr.fn->code.size()) {
+            trap_now(ErrCode::rt_trap, "pc 超出函数体范围（缺少 end）");
+            break;
+        }
+        if (++stats_.steps > opt.max_steps) {
+            trap_now(ErrCode::rt_trap, std::format("指令预算耗尽（上限 {} 步）", opt.max_steps));
+            break;
+        }
+
+        const auto ins = fr.fn->code[fr.pc];
+        const auto& consts = fr.fn->consts;
+
+        // 常用取值助手（均假设校验已通过）
+        const auto pop_u32 = [this] { return as_u32(pop()); };
+        const auto pop_i32 = [this] { return as_i32(pop()); };
+        const auto pop_f32 = [this] { return f32_of_bits(pop()); };
+        const auto pop_f64 = [this] { return f64_of_bits(pop()); };
+
+        // 执行 br：按标签深度恢复栈并跳到预解析落点。
+        const auto do_br = [&] {
+            if (ins.b >= ctrls_.size() - fr.ctrl_base) {
+                trap_now(ErrCode::rt_trap, std::format("br 标签深度 {} 越界", ins.b));
+                return;
+            }
+            const auto idx = ctrls_.size() - 1 - ins.b;
+            const auto height = ctrls_[idx].height;
+            const auto arity = ctrls_[idx].info->arity;
+            const auto is_loop = ctrls_[idx].info->kind == wasm::CtrlInfo::Kind::loop;
+
+            auto saved = std::uint64_t{0};
+            if (arity != 0) {
+                if (stack_.size() <= height) {
+                    trap_now(ErrCode::rt_trap, "br 目标是带返回值结构，但操作数栈为空");
+                    return;
+                }
+                saved = stack_.back();
+            }
+            stack_.resize(height);
+            if (arity != 0) stack_.push_back(saved);
+
+            ctrls_.resize(is_loop ? static_cast<std::size_t>(idx) + 1
+                                  : static_cast<std::size_t>(idx));
+            fr.pc = ins.a;
+        };
+
+        switch (ins.op) {
+            case wasm::Op::unreachable:
+                trap_now(ErrCode::rt_trap, "执行到 unreachable");
+                break;
+
+            case wasm::Op::nop:
+                ++fr.pc;
+                break;
+
+            // —— 控制结构 ——
+            case wasm::Op::block:
+            case wasm::Op::loop: {
+                ctrls_.push_back(
+                    CtrlFrame{&fr.fn->ctrl[ins.a], static_cast<std::uint32_t>(stack_.size())});
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::if_: {
+                const auto cond = pop_u32();
+                const auto& ci = fr.fn->ctrl[ins.a];
+                ctrls_.push_back(CtrlFrame{&ci, static_cast<std::uint32_t>(stack_.size())});
+                if (cond != 0) {
+                    ++fr.pc;
+                } else {
+                    // 有 else → 落到 else 体的第一条指令（跳过 else 标记本身）
+                    // 无 else → 直接落到 end（由 end 弹帧）
+                    fr.pc = ci.else_pc != 0 ? ci.else_pc + 1 : ci.end_pc;
+                }
+                break;
+            }
+            case wasm::Op::else_:
+                ctrls_.pop_back();
+                fr.pc = ins.a + 1;  // ins.a 已回填为该 if 的 end_pc
+                break;
+            case wasm::Op::end: {
+                if (ctrls_.size() > fr.ctrl_base) {
+                    ctrls_.pop_back();
+                    ++fr.pc;
+                } else if (finish_frame(result)) {
+                    done = true;
+                }
+                break;
+            }
+            case wasm::Op::br:
+                do_br();
+                break;
+            case wasm::Op::br_if: {
+                const auto cond = pop_u32();
+                if (cond != 0) {
+                    do_br();
+                } else {
+                    ++fr.pc;
+                }
+                break;
+            }
+            case wasm::Op::return_:
+                if (finish_frame(result)) done = true;
+                break;
+
+            // —— 调用 ——
+            case wasm::Op::call: {
+                const auto target = ins.a;
+                const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+                if (target >= total) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("call 目标索引 {} 超出函数空间 {}", target, total));
+                    break;
+                }
+                ++fr.pc;  // 返回点
+                if (target < imported) {
+                    if (auto st = invoke_host(target)) trap_ = *st;
+                    break;
+                }
+                const auto& callee = module_.funcs[target - imported];
+                const auto nparams = callee.type.params.size();
+                if (stack_.size() < nparams) {
+                    trap_now(ErrCode::rt_trap, "call 实参不足");
+                    break;
+                }
+                if (frames_.size() >= opt.max_frames) {
+                    trap_now(ErrCode::rt_stack_overflow,
+                             std::format("调用栈深度超过上限 {}（疑似无限递归）", opt.max_frames));
+                    break;
+                }
+
+                const auto local_base = static_cast<std::uint32_t>(locals_.size());
+                const auto stack_base = static_cast<std::uint32_t>(stack_.size() - nparams);
+                const auto ctrl_base = static_cast<std::uint32_t>(ctrls_.size());
+
+                locals_.resize(local_base + callee.total_locals(), 0);
+                for (std::size_t k = 0; k < nparams; ++k) {
+                    locals_[local_base + k] = stack_[stack_base + k];
+                }
+                stack_.resize(stack_base);
+
+                frames_.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
+                stats_.max_frames =
+                    std::max(stats_.max_frames, static_cast<std::uint32_t>(frames_.size()));
+                // fr 已失效，此分支结束即重新取 frames_.back()
+                break;
+            }
+
+            // —— 局部/全局 ——
+            case wasm::Op::local_get:
+            case wasm::Op::local_set:
+            case wasm::Op::local_tee: {
+                const auto idx = fr.local_base + ins.a;
+                if (idx >= locals_.size()) {
+                    trap_now(ErrCode::rt_trap, std::format("局部变量索引 {} 越界", ins.a));
+                    break;
+                }
+                if (ins.op == wasm::Op::local_get) {
+                    push(locals_[idx]);
+                } else {
+                    const auto v = pop();
+                    locals_[idx] = v;
+                    if (ins.op == wasm::Op::local_tee) push(v);
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::global_get:
+            case wasm::Op::global_set: {
+                if (ins.a >= globals_.size()) {
+                    trap_now(ErrCode::rt_trap, std::format("全局变量索引 {} 越界", ins.a));
+                    break;
+                }
+                if (ins.op == wasm::Op::global_get) {
+                    push(globals_[ins.a]);
+                } else {
+                    globals_[ins.a] = pop();
+                }
+                ++fr.pc;
+                break;
+            }
+
+            // —— 常量 ——
+            case wasm::Op::i32_const:
+                push(zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.a))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_const:
+                push(static_cast<std::uint64_t>(consts.get_i64(ins.a)));
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_const:
+                push(bits_of_f32(consts.get_f32(ins.a)));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_const:
+                push(bits_of_f64(consts.get_f64(ins.a)));
+                ++fr.pc;
+                break;
+
+            // —— 载入（Instr.a = offset）——
+            case wasm::Op::i32_load: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 4);
+                if (!trap_) push(zero_extend(static_cast<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 8);
+                if (!trap_) push(v);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f32_load: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 4);
+                if (!trap_) push(v);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f64_load: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 8);
+                if (!trap_) push(v);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_load8_s: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 1);
+                if (!trap_) {
+                    const auto s = static_cast<std::int32_t>(static_cast<std::int8_t>(v & 0xFF));
+                    push(zero_extend(static_cast<std::uint32_t>(s)));
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_load8_u: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 1);
+                if (!trap_) push(zero_extend(static_cast<std::uint32_t>(v & 0xFF)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_load16_s: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 2);
+                if (!trap_) {
+                    const auto s = static_cast<std::int32_t>(static_cast<std::int16_t>(v & 0xFFFF));
+                    push(zero_extend(static_cast<std::uint32_t>(s)));
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_load16_u: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 2);
+                if (!trap_) push(zero_extend(static_cast<std::uint32_t>(v & 0xFFFF)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load8_s: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 1);
+                if (!trap_) push(static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int8_t>(v & 0xFF))));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load8_u: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 1);
+                if (!trap_) push(v & 0xFF);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load16_s: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 2);
+                if (!trap_) push(static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int16_t>(v & 0xFFFF))));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load16_u: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 2);
+                if (!trap_) push(v & 0xFFFF);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load32_s: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 4);
+                if (!trap_) push(static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(v & 0xFFFF'FFFFu))));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_load32_u: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 4);
+                if (!trap_) push(v & 0xFFFF'FFFFu);
+                ++fr.pc;
+                break;
+            }
+
+            // —— 存储（先取值再取地址：栈上是 [addr, value]）——
+            case wasm::Op::i32_store:
+            case wasm::Op::i64_store:
+            case wasm::Op::f32_store:
+            case wasm::Op::f64_store: {
+                const auto v = pop();
+                const auto addr = pop_u32();
+                const auto n = (ins.op == wasm::Op::i32_store || ins.op == wasm::Op::f32_store)
+                                   ? 4u
+                                   : 8u;
+                store_mem(addr, ins.a, n, v);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_store8:
+            case wasm::Op::i32_store16:
+            case wasm::Op::i64_store8:
+            case wasm::Op::i64_store16:
+            case wasm::Op::i64_store32: {
+                const auto v = pop();
+                const auto addr = pop_u32();
+                const auto n = (ins.op == wasm::Op::i32_store8 || ins.op == wasm::Op::i64_store8)
+                                   ? 1u
+                                   : (ins.op == wasm::Op::i32_store16 ||
+                                      ins.op == wasm::Op::i64_store16)
+                                         ? 2u
+                                         : 4u;
+                store_mem(addr, ins.a, n, v);
+                ++fr.pc;
+                break;
+            }
+
+            case wasm::Op::memory_size:
+                push(static_cast<std::uint64_t>(memory_.pages()));
+                ++fr.pc;
+                break;
+            case wasm::Op::memory_grow: {
+                const auto delta = pop_u32();
+                const auto old = memory_.grow(delta);  // 上限由 memory 段决定（§3.4）
+                push(old < 0 ? static_cast<std::uint64_t>(0xFFFF'FFFFu)
+                             : zero_extend(static_cast<std::uint32_t>(old)));
+                ++fr.pc;
+                break;
+            }
+
+            case wasm::Op::select: {
+                const auto cond = pop_u32();
+                const auto b = pop();
+                const auto a = pop();
+                push(cond != 0 ? a : b);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::drop:
+                (void)pop();
+                ++fr.pc;
+                break;
+
+            // —— i32 比较 ——
+            case wasm::Op::i32_eqz:
+                push(pop_u32() == 0 ? 1u : 0u);
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_eq:
+            case wasm::Op::i32_ne:
+            case wasm::Op::i32_lt_s:
+            case wasm::Op::i32_lt_u:
+            case wasm::Op::i32_gt_s:
+            case wasm::Op::i32_gt_u:
+            case wasm::Op::i32_le_s:
+            case wasm::Op::i32_le_u:
+            case wasm::Op::i32_ge_s:
+            case wasm::Op::i32_ge_u: {
+                const auto b = pop_u32();
+                const auto a = pop_u32();
+                const auto sa = static_cast<std::int32_t>(a);
+                const auto sb = static_cast<std::int32_t>(b);
+                bool r = false;
+                switch (ins.op) {
+                    case wasm::Op::i32_eq: r = a == b; break;
+                    case wasm::Op::i32_ne: r = a != b; break;
+                    case wasm::Op::i32_lt_s: r = sa < sb; break;
+                    case wasm::Op::i32_lt_u: r = a < b; break;
+                    case wasm::Op::i32_gt_s: r = sa > sb; break;
+                    case wasm::Op::i32_gt_u: r = a > b; break;
+                    case wasm::Op::i32_le_s: r = sa <= sb; break;
+                    case wasm::Op::i32_le_u: r = a <= b; break;
+                    case wasm::Op::i32_ge_s: r = sa >= sb; break;
+                    case wasm::Op::i32_ge_u: r = a >= b; break;
+                    default: break;
+                }
+                push(r ? 1u : 0u);
+                ++fr.pc;
+                break;
+            }
+
+            // —— i64 比较 ——
+            case wasm::Op::i64_eqz:
+                push(pop() == 0 ? 1u : 0u);
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_eq:
+            case wasm::Op::i64_ne:
+            case wasm::Op::i64_lt_s:
+            case wasm::Op::i64_lt_u:
+            case wasm::Op::i64_gt_s:
+            case wasm::Op::i64_gt_u:
+            case wasm::Op::i64_le_s:
+            case wasm::Op::i64_le_u:
+            case wasm::Op::i64_ge_s:
+            case wasm::Op::i64_ge_u: {
+                const auto b = pop();
+                const auto a = pop();
+                const auto sa = as_i64(a);
+                const auto sb = as_i64(b);
+                bool r = false;
+                switch (ins.op) {
+                    case wasm::Op::i64_eq: r = a == b; break;
+                    case wasm::Op::i64_ne: r = a != b; break;
+                    case wasm::Op::i64_lt_s: r = sa < sb; break;
+                    case wasm::Op::i64_lt_u: r = a < b; break;
+                    case wasm::Op::i64_gt_s: r = sa > sb; break;
+                    case wasm::Op::i64_gt_u: r = a > b; break;
+                    case wasm::Op::i64_le_s: r = sa <= sb; break;
+                    case wasm::Op::i64_le_u: r = a <= b; break;
+                    case wasm::Op::i64_ge_s: r = sa >= sb; break;
+                    case wasm::Op::i64_ge_u: r = a >= b; break;
+                    default: break;
+                }
+                push(r ? 1u : 0u);
+                ++fr.pc;
+                break;
+            }
+
+            // —— f32/f64 比较 ——
+            case wasm::Op::f32_eq:
+            case wasm::Op::f32_ne:
+            case wasm::Op::f32_lt:
+            case wasm::Op::f32_gt:
+            case wasm::Op::f32_le:
+            case wasm::Op::f32_ge: {
+                const auto b = pop_f32();
+                const auto a = pop_f32();
+                bool r = false;
+                switch (ins.op) {
+                    case wasm::Op::f32_eq: r = a == b; break;
+                    case wasm::Op::f32_ne: r = a != b; break;
+                    case wasm::Op::f32_lt: r = a < b; break;
+                    case wasm::Op::f32_gt: r = a > b; break;
+                    case wasm::Op::f32_le: r = a <= b; break;
+                    case wasm::Op::f32_ge: r = a >= b; break;
+                    default: break;
+                }
+                push(r ? 1u : 0u);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f64_eq:
+            case wasm::Op::f64_ne:
+            case wasm::Op::f64_lt:
+            case wasm::Op::f64_gt:
+            case wasm::Op::f64_le:
+            case wasm::Op::f64_ge: {
+                const auto b = pop_f64();
+                const auto a = pop_f64();
+                bool r = false;
+                switch (ins.op) {
+                    case wasm::Op::f64_eq: r = a == b; break;
+                    case wasm::Op::f64_ne: r = a != b; break;
+                    case wasm::Op::f64_lt: r = a < b; break;
+                    case wasm::Op::f64_gt: r = a > b; break;
+                    case wasm::Op::f64_le: r = a <= b; break;
+                    case wasm::Op::f64_ge: r = a >= b; break;
+                    default: break;
+                }
+                push(r ? 1u : 0u);
+                ++fr.pc;
+                break;
+            }
+
+            // —— i32 位运算/算术 ——
+            case wasm::Op::i32_clz:
+                push(std::countl_zero(pop_u32()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_ctz:
+                push(std::countr_zero(pop_u32()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_popcnt:
+                push(static_cast<std::uint64_t>(std::popcount(pop_u32())));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_add:
+            case wasm::Op::i32_sub:
+            case wasm::Op::i32_mul:
+            case wasm::Op::i32_and:
+            case wasm::Op::i32_or:
+            case wasm::Op::i32_xor:
+            case wasm::Op::i32_shl:
+            case wasm::Op::i32_shr_s:
+            case wasm::Op::i32_shr_u:
+            case wasm::Op::i32_rotl:
+            case wasm::Op::i32_rotr: {
+                const auto b = pop_u32();
+                const auto a = pop_u32();
+                std::uint32_t r = 0;
+                switch (ins.op) {
+                    case wasm::Op::i32_add: r = a + b; break;
+                    case wasm::Op::i32_sub: r = a - b; break;
+                    case wasm::Op::i32_mul: r = a * b; break;
+                    case wasm::Op::i32_and: r = a & b; break;
+                    case wasm::Op::i32_or: r = a | b; break;
+                    case wasm::Op::i32_xor: r = a ^ b; break;
+                    case wasm::Op::i32_shl: r = a << (b & 31u); break;
+                    case wasm::Op::i32_shr_s:
+                        r = static_cast<std::uint32_t>(static_cast<std::int32_t>(a) >>
+                                                       static_cast<int>(b & 31u));
+                        break;
+                    case wasm::Op::i32_shr_u: r = a >> (b & 31u); break;
+                    case wasm::Op::i32_rotl: r = std::rotl(a, static_cast<int>(b & 31u)); break;
+                    case wasm::Op::i32_rotr: r = std::rotr(a, static_cast<int>(b & 31u)); break;
+                    default: break;
+                }
+                push(zero_extend(r));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_div_s:
+            case wasm::Op::i32_div_u:
+            case wasm::Op::i32_rem_s:
+            case wasm::Op::i32_rem_u: {
+                const auto b = pop_u32();
+                const auto a = pop_u32();
+                if (b == 0) {
+                    trap_now(ErrCode::rt_div_by_zero, std::format("{} 除零", wasm::op_name(ins.op)));
+                    break;
+                }
+                std::uint32_t r = 0;
+                if (ins.op == wasm::Op::i32_div_u) {
+                    r = a / b;
+                } else if (ins.op == wasm::Op::i32_rem_u) {
+                    r = a % b;
+                } else {
+                    const auto sa = static_cast<std::int32_t>(a);
+                    const auto sb = static_cast<std::int32_t>(b);
+                    if (sa == std::numeric_limits<std::int32_t>::min() && sb == -1) {
+                        // div 溢出 trap；rem 按规范定义为 0
+                        if (ins.op == wasm::Op::i32_div_s) {
+                            trap_now(ErrCode::rt_trap, "i32.div_s 溢出（INT32_MIN / -1）");
+                            break;
+                        }
+                        r = 0;
+                    } else if (ins.op == wasm::Op::i32_div_s) {
+                        r = static_cast<std::uint32_t>(sa / sb);
+                    } else {
+                        r = static_cast<std::uint32_t>(sa % sb);
+                    }
+                }
+                push(zero_extend(r));
+                ++fr.pc;
+                break;
+            }
+
+            // —— i64 位运算/算术 ——
+            case wasm::Op::i64_clz:
+                push(std::countl_zero(pop()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_ctz:
+                push(std::countr_zero(pop()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_popcnt:
+                push(static_cast<std::uint64_t>(std::popcount(pop())));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_add:
+            case wasm::Op::i64_sub:
+            case wasm::Op::i64_mul:
+            case wasm::Op::i64_and:
+            case wasm::Op::i64_or:
+            case wasm::Op::i64_xor:
+            case wasm::Op::i64_shl:
+            case wasm::Op::i64_shr_s:
+            case wasm::Op::i64_shr_u:
+            case wasm::Op::i64_rotl:
+            case wasm::Op::i64_rotr: {
+                const auto b = pop();
+                const auto a = pop();
+                std::uint64_t r = 0;
+                switch (ins.op) {
+                    case wasm::Op::i64_add: r = a + b; break;
+                    case wasm::Op::i64_sub: r = a - b; break;
+                    case wasm::Op::i64_mul: r = a * b; break;
+                    case wasm::Op::i64_and: r = a & b; break;
+                    case wasm::Op::i64_or: r = a | b; break;
+                    case wasm::Op::i64_xor: r = a ^ b; break;
+                    case wasm::Op::i64_shl: r = a << (b & 63u); break;
+                    case wasm::Op::i64_shr_s:
+                        r = static_cast<std::uint64_t>(as_i64(a) >> static_cast<int>(b & 63u));
+                        break;
+                    case wasm::Op::i64_shr_u: r = a >> (b & 63u); break;
+                    case wasm::Op::i64_rotl: r = std::rotl(a, static_cast<int>(b & 63u)); break;
+                    case wasm::Op::i64_rotr: r = std::rotr(a, static_cast<int>(b & 63u)); break;
+                    default: break;
+                }
+                push(r);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_div_s:
+            case wasm::Op::i64_div_u:
+            case wasm::Op::i64_rem_s:
+            case wasm::Op::i64_rem_u: {
+                const auto b = pop();
+                const auto a = pop();
+                if (b == 0) {
+                    trap_now(ErrCode::rt_div_by_zero, std::format("{} 除零", wasm::op_name(ins.op)));
+                    break;
+                }
+                std::uint64_t r = 0;
+                if (ins.op == wasm::Op::i64_div_u) {
+                    r = a / b;
+                } else if (ins.op == wasm::Op::i64_rem_u) {
+                    r = a % b;
+                } else {
+                    const auto sa = as_i64(a);
+                    const auto sb = as_i64(b);
+                    if (sa == std::numeric_limits<std::int64_t>::min() && sb == -1) {
+                        if (ins.op == wasm::Op::i64_div_s) {
+                            trap_now(ErrCode::rt_trap, "i64.div_s 溢出（INT64_MIN / -1）");
+                            break;
+                        }
+                        r = 0;
+                    } else if (ins.op == wasm::Op::i64_div_s) {
+                        r = static_cast<std::uint64_t>(sa / sb);
+                    } else {
+                        r = static_cast<std::uint64_t>(sa % sb);
+                    }
+                }
+                push(r);
+                ++fr.pc;
+                break;
+            }
+
+            // —— f32 运算 ——
+            case wasm::Op::f32_abs:
+            case wasm::Op::f32_neg:
+            case wasm::Op::f32_ceil:
+            case wasm::Op::f32_floor:
+            case wasm::Op::f32_trunc:
+            case wasm::Op::f32_nearest:
+            case wasm::Op::f32_sqrt: {
+                const auto a = pop_f32();
+                float r = 0.0F;
+                switch (ins.op) {
+                    case wasm::Op::f32_abs: r = std::fabs(a); break;
+                    case wasm::Op::f32_neg: r = -a; break;
+                    case wasm::Op::f32_ceil: r = std::ceil(a); break;
+                    case wasm::Op::f32_floor: r = std::floor(a); break;
+                    case wasm::Op::f32_trunc: r = std::trunc(a); break;
+                    case wasm::Op::f32_nearest: r = std::nearbyint(a); break;
+                    case wasm::Op::f32_sqrt: r = std::sqrt(a); break;
+                    default: break;
+                }
+                push(bits_of_f32(r));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f32_add:
+            case wasm::Op::f32_sub:
+            case wasm::Op::f32_mul:
+            case wasm::Op::f32_div:
+            case wasm::Op::f32_min:
+            case wasm::Op::f32_max:
+            case wasm::Op::f32_copysign: {
+                const auto b = pop_f32();
+                const auto a = pop_f32();
+                float r = 0.0F;
+                switch (ins.op) {
+                    case wasm::Op::f32_add: r = a + b; break;
+                    case wasm::Op::f32_sub: r = a - b; break;
+                    case wasm::Op::f32_mul: r = a * b; break;
+                    case wasm::Op::f32_div: r = a / b; break;
+                    case wasm::Op::f32_min: r = wasm_min(a, b); break;
+                    case wasm::Op::f32_max: r = wasm_max(a, b); break;
+                    case wasm::Op::f32_copysign: r = std::copysign(a, b); break;
+                    default: break;
+                }
+                push(bits_of_f32(r));
+                ++fr.pc;
+                break;
+            }
+
+            // —— f64 运算 ——
+            case wasm::Op::f64_abs:
+            case wasm::Op::f64_neg:
+            case wasm::Op::f64_ceil:
+            case wasm::Op::f64_floor:
+            case wasm::Op::f64_trunc:
+            case wasm::Op::f64_nearest:
+            case wasm::Op::f64_sqrt: {
+                const auto a = pop_f64();
+                double r = 0.0;
+                switch (ins.op) {
+                    case wasm::Op::f64_abs: r = std::fabs(a); break;
+                    case wasm::Op::f64_neg: r = -a; break;
+                    case wasm::Op::f64_ceil: r = std::ceil(a); break;
+                    case wasm::Op::f64_floor: r = std::floor(a); break;
+                    case wasm::Op::f64_trunc: r = std::trunc(a); break;
+                    case wasm::Op::f64_nearest: r = std::nearbyint(a); break;
+                    case wasm::Op::f64_sqrt: r = std::sqrt(a); break;
+                    default: break;
+                }
+                push(bits_of_f64(r));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f64_add:
+            case wasm::Op::f64_sub:
+            case wasm::Op::f64_mul:
+            case wasm::Op::f64_div:
+            case wasm::Op::f64_min:
+            case wasm::Op::f64_max:
+            case wasm::Op::f64_copysign: {
+                const auto b = pop_f64();
+                const auto a = pop_f64();
+                double r = 0.0;
+                switch (ins.op) {
+                    case wasm::Op::f64_add: r = a + b; break;
+                    case wasm::Op::f64_sub: r = a - b; break;
+                    case wasm::Op::f64_mul: r = a * b; break;
+                    case wasm::Op::f64_div: r = a / b; break;
+                    case wasm::Op::f64_min: r = wasm_min(a, b); break;
+                    case wasm::Op::f64_max: r = wasm_max(a, b); break;
+                    case wasm::Op::f64_copysign: r = std::copysign(a, b); break;
+                    default: break;
+                }
+                push(bits_of_f64(r));
+                ++fr.pc;
+                break;
+            }
+
+            // —— 转换 ——
+            case wasm::Op::i32_wrap_i64:
+                push(zero_extend(static_cast<std::uint32_t>(pop())));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_extend_i32_s:
+                push(static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(pop_u32()))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_extend_i32_u:
+                push(zero_extend(pop_u32()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_extend8_s:
+                push(zero_extend(static_cast<std::uint32_t>(
+                    static_cast<std::int32_t>(static_cast<std::int8_t>(pop_u32() & 0xFF)))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_extend16_s:
+                push(zero_extend(static_cast<std::uint32_t>(
+                    static_cast<std::int32_t>(static_cast<std::int16_t>(pop_u32() & 0xFFFF)))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_extend8_s:
+                push(static_cast<std::uint64_t>(
+                    static_cast<std::int64_t>(static_cast<std::int8_t>(pop() & 0xFF))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_extend16_s:
+                push(static_cast<std::uint64_t>(
+                    static_cast<std::int64_t>(static_cast<std::int16_t>(pop() & 0xFFFF))));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_extend32_s:
+                push(static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(static_cast<std::uint32_t>(pop() & 0xFFFF'FFFFu)))));
+                ++fr.pc;
+                break;
+
+            case wasm::Op::i32_trunc_f32_s:
+            case wasm::Op::i32_trunc_f32_u: {
+                const auto v = pop_f32();
+                const auto is_s = ins.op == wasm::Op::i32_trunc_f32_s;
+                if (is_s ? !trunc_in_range<std::int32_t>(v) : !trunc_in_range<std::uint32_t>(v)) {
+                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    break;
+                }
+                push(zero_extend(is_s ? static_cast<std::uint32_t>(static_cast<std::int32_t>(v))
+                                      : static_cast<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_trunc_f64_s:
+            case wasm::Op::i32_trunc_f64_u: {
+                const auto v = pop_f64();
+                const auto is_s = ins.op == wasm::Op::i32_trunc_f64_s;
+                if (is_s ? !trunc_in_range<std::int32_t>(v) : !trunc_in_range<std::uint32_t>(v)) {
+                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    break;
+                }
+                push(zero_extend(is_s ? static_cast<std::uint32_t>(static_cast<std::int32_t>(v))
+                                      : static_cast<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_f32_s:
+            case wasm::Op::i64_trunc_f32_u: {
+                const auto v = static_cast<double>(pop_f32());
+                const auto is_s = ins.op == wasm::Op::i64_trunc_f32_s;
+                if (is_s ? !trunc_in_range<std::int64_t>(v) : !trunc_in_range<std::uint64_t>(v)) {
+                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    break;
+                }
+                push(is_s ? static_cast<std::uint64_t>(static_cast<std::int64_t>(v))
+                          : static_cast<std::uint64_t>(v));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_f64_s:
+            case wasm::Op::i64_trunc_f64_u: {
+                const auto v = pop_f64();
+                const auto is_s = ins.op == wasm::Op::i64_trunc_f64_s;
+                if (is_s ? !trunc_in_range<std::int64_t>(v) : !trunc_in_range<std::uint64_t>(v)) {
+                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    break;
+                }
+                push(is_s ? static_cast<std::uint64_t>(static_cast<std::int64_t>(v))
+                          : static_cast<std::uint64_t>(v));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::f32_convert_i32_s:
+                push(bits_of_f32(static_cast<float>(static_cast<std::int32_t>(pop_u32()))));
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_convert_i32_u:
+                push(bits_of_f32(static_cast<float>(pop_u32())));
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_convert_i64_s:
+                push(bits_of_f32(static_cast<float>(as_i64(pop()))));
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_convert_i64_u:
+                push(bits_of_f32(static_cast<float>(pop())));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_convert_i32_s:
+                push(bits_of_f64(static_cast<double>(static_cast<std::int32_t>(pop_u32()))));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_convert_i32_u:
+                push(bits_of_f64(static_cast<double>(pop_u32())));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_convert_i64_s:
+                push(bits_of_f64(static_cast<double>(as_i64(pop()))));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_convert_i64_u:
+                push(bits_of_f64(static_cast<double>(pop())));
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_demote_f64:
+                push(bits_of_f32(static_cast<float>(pop_f64())));
+                ++fr.pc;
+                break;
+            case wasm::Op::f64_promote_f32:
+                push(bits_of_f64(static_cast<double>(pop_f32())));
+                ++fr.pc;
+                break;
+            case wasm::Op::i32_reinterpret_f32:
+                push(zero_extend(pop_u32()));
+                ++fr.pc;
+                break;
+            case wasm::Op::i64_reinterpret_f64:
+            case wasm::Op::f64_reinterpret_i64:
+                push(pop());
+                ++fr.pc;
+                break;
+            case wasm::Op::f32_reinterpret_i32:
+                push(zero_extend(pop_u32()));
+                ++fr.pc;
+                break;
+
+            case wasm::Op::br_table:
+            case wasm::Op::call_indirect:
+                trap_now(ErrCode::rt_trap,
+                         std::format("{} 在 v0.1 未实现（解码阶段本应拒绝）", wasm::op_name(ins.op)));
+                break;
+        }
+
+        if (trap_) break;
+        if (done) break;
+        if (stack_.size() > opt.max_stack_values) {
+            trap_now(ErrCode::rt_stack_overflow,
+                     std::format("操作数栈超过上限 {} 个值", opt.max_stack_values));
+            break;
+        }
+        stats_.peak_stack =
+            std::max(stats_.peak_stack, static_cast<std::uint32_t>(stack_.size()));
+    }
+
+    if (trap_) return std::unexpected(*trap_);
+    return result;
+}
+
+}  // namespace cupel::interp

@@ -59,6 +59,7 @@ CUPEL_TEST(sema_type, calling_a_non_function) {
 CUPEL_TEST(sema_type, unknown_type_name) {
     Analyzed a{"f: () = {\n    x: foo = 1;\n}\n"};
     CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::sema_type_mismatch));
 }
 
 CUPEL_TEST(sema_type, return_value_type_must_match) {

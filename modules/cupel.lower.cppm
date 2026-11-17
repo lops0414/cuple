@@ -84,7 +84,14 @@ public:
         auto pages = static_cast<std::uint32_t>((need + 0xFFFFu) / 0x10000u);
         if (pages == 0) pages = 1;
         pages = std::max(pages, opt_.memory_pages);
+        // 帧区（阴影栈）放在数据段之后：对象实例、成员字段都在这里（§4 对象模型）
+        frame_base_ = static_cast<std::uint32_t>((need + 15u) & ~15ull);
+        const std::uint64_t frame_bytes = std::max<std::uint64_t>(max_frame_bytes_, 64 * 1024);
+        pages = std::max(pages, static_cast<std::uint32_t>(
+                                    (frame_base_ + frame_bytes + 0xFFFFull) / 0x10000ull) + 1);
         mb_.set_memory(pages, pages + 16);
+        // 全局 0 号：帧指针（i32，可变）。函数序言/尾声维护它。
+        mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
 
         // 4) 导出 main（_start 是脚本入口；同时保留 main 便于宿主按名调用）
         if (auto it = main_index(); it) {
@@ -116,7 +123,10 @@ private:
         needed_.fill(false);
         walk_calls(ast_.root());
         for (auto r : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
-                       abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl}) {
+                       abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
+                       abi::Rt::file_open, abi::Rt::file_write, abi::Rt::file_close,
+                       abi::Rt::file_is_open, abi::Rt::str_size, abi::Rt::mutex_new,
+                       abi::Rt::mutex_lock, abi::Rt::mutex_unlock}) {
             if (!needed_[static_cast<std::size_t>(r)]) continue;
             rt_index_[static_cast<std::size_t>(r)] =
                 mb_.import_func(std::string{abi::kRuntimeModule}, std::string{abi::rt_name(r)},
@@ -191,6 +201,31 @@ private:
                         case sema::Builtin::print:
                             prescan_print_args(c);
                             break;
+                        case sema::Builtin::file_open:
+                            needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
+                            break;
+                        case sema::Builtin::file_write:
+                            needed_[static_cast<std::size_t>(abi::Rt::file_write)] = true;
+                            break;
+                        case sema::Builtin::file_close:
+                            needed_[static_cast<std::size_t>(abi::Rt::file_close)] = true;
+                            break;
+                        case sema::Builtin::file_is_open:
+                            needed_[static_cast<std::size_t>(abi::Rt::file_is_open)] = true;
+                            break;
+                        case sema::Builtin::string_size:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_size)] = true;
+                            break;
+                        case sema::Builtin::mutex_new:
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_new)] = true;
+                            break;
+                        case sema::Builtin::mutex_lock:
+                        case sema::Builtin::lock_new:
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_lock)] = true;
+                            break;
+                        case sema::Builtin::mutex_unlock:
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
+                            break;
                         default: break;
                     }
                 }
@@ -258,19 +293,203 @@ private:
         return static_cast<int>(ctrl_.size());
     }
 
+    // —— 对象帧（§4 对象模型 / §22.7 RAII）——
+    static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
+
+    struct ObjSlot {
+        NodeId decl{kNoNode};
+        TypeId type{};
+        std::uint32_t ptr_slot{kNoSlot};   // 局部槽：用户类型存地址，宿主句柄存句柄
+        std::uint32_t live_local{kNoSlot};  // 生命周期标志（1 = 需要析构）
+        std::uint32_t offset{};
+        bool live_init{false};              // 进入函数时已构造（move 参数）
+        bool is_host{false};
+    };
+
+    std::vector<ObjSlot> obj_slots_{};
+    std::unordered_map<NodeId, std::uint32_t> obj_of_decl_{};
+    std::vector<std::vector<std::uint32_t>> scopes_{};
+    std::uint32_t frame_size_{0};
+    std::uint32_t fp_local_{kNoSlot};
+    std::uint32_t extra_locals_{0};
+    std::uint32_t cur_this_slot_{kNoSlot};
+    std::uint32_t max_frame_bytes_{0};
+    std::uint32_t frame_base_{0};
+
+    [[nodiscard]] auto next_local(std::uint32_t base) -> std::uint32_t {
+        return base + extra_locals_++;
+    }
+
+    [[nodiscard]] static auto log2_align(std::uint32_t size) noexcept -> std::uint32_t {
+        switch (size) {
+            case 1: return 0;
+            case 2: return 1;
+            case 8: return 3;
+            default: return 2;
+        }
+    }
+
+    [[nodiscard]] static auto load_op(std::uint32_t size, Prim p) noexcept -> WOp {
+        if (p == Prim::float32) return WOp::f32_load;
+        if (p == Prim::float64) return WOp::f64_load;
+        if (p == Prim::int64 || p == Prim::uint64) return WOp::i64_load;
+        if (size == 1) return WOp::i32_load8_u;
+        if (size == 2) return WOp::i32_load16_u;
+        return WOp::i32_load;
+    }
+
+    [[nodiscard]] static auto store_op(std::uint32_t size, Prim p) noexcept -> WOp {
+        if (p == Prim::float32) return WOp::f32_store;
+        if (p == Prim::float64) return WOp::f64_store;
+        if (p == Prim::int64 || p == Prim::uint64) return WOp::i64_store;
+        if (size == 1) return WOp::i32_store8;
+        if (size == 2) return WOp::i32_store16;
+        return WOp::i32_store;
+    }
+
+    /// 对象地址 = 指针槽 + 字段偏移（地址已在栈上）。
+    void emit_field_arg(std::uint32_t offset) {
+        if (offset == 0) return;
+        cb_->i32_const(static_cast<std::int32_t>(offset));
+        cb_->op(WOp::i32_add);
+    }
+
+    void emit_load_field(Prim prim, std::uint32_t size, std::uint32_t offset) {
+        cb_->load(load_op(size, prim), log2_align(size), offset);
+    }
+
+    /// 递归析构：先成员（逆序），再自身 dtor。push_addr 负责把对象地址压栈。
+    void emit_destroy_value(TypeId t, const std::function<void()>& push_addr) {
+        const auto tidx = type_idx(t);
+        if (tidx == sema::kNoType) return;
+        const auto& ti = sema_.types[tidx];
+        for (auto it = ti.members.rbegin(); it != ti.members.rend(); ++it) {
+            const auto m = type_idx(it->type);
+            if (m == sema::kNoType) continue;
+            const auto off = it->offset;
+            emit_destroy_value(it->type, [&, off] {
+                push_addr();
+                emit_field_arg(off);
+            });
+        }
+        if (ti.dtor != kNoNode) {
+            if (auto f = func_index_.find(ti.dtor); f != func_index_.end()) {
+                push_addr();
+                cb_->call(f->second);
+            }
+        }
+    }
+
+    /// 销毁一个作用域槽（带生命周期标志，天然幂等）。
+    void emit_destroy_slot(const ObjSlot& o) {
+        if (o.live_local == kNoSlot) return;
+        cb_->local_get(o.live_local);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        cb_->i32_const(0);
+        cb_->local_set(o.live_local);  // 先清标志：dtor 内再抛也不会重复析构
+        if (o.is_host) {
+            cb_->local_get(o.ptr_slot);
+            cb_->call(rt_index(abi::Rt::mutex_unlock));
+        } else {
+            emit_destroy_value(o.type, [&] { cb_->local_get(o.ptr_slot); });
+        }
+        cb_->end();
+        pop_ctrl();
+    }
+
+    /// 销毁 scopes_[from..] （由内向外、每层逆序）。
+    void emit_destroy_scopes_from(std::size_t from) {
+        for (auto i = scopes_.size(); i > from; --i) {
+            const auto& level = scopes_[i - 1];
+            for (auto it = level.rbegin(); it != level.rend(); ++it) emit_destroy_slot(obj_slots_[*it]);
+        }
+    }
+
+    void emit_frame_restore() {
+        if (fp_local_ == kNoSlot) return;
+        cb_->local_get(fp_local_);
+        cb_->global_set(0);
+    }
+
     // —— 函数 ——
+    [[nodiscard]] auto type_idx(TypeId t) const -> std::uint32_t {
+        const auto r = ast_.type(t);
+        if (r.prim != Prim::user) return sema::kNoType;
+        return sema_.type_of_name(r.pointee);
+    }
+
+    [[nodiscard]] auto type_info(TypeId t) const -> const sema::TypeInfo* {
+        const auto idx = type_idx(t);
+        return idx == sema::kNoType ? nullptr : &sema_.types[idx];
+    }
+
+    /// 预扫描：为对象变量（用户类型）与锁守卫分配帧偏移与生命周期标志。
+    void collect_frame_slots(NodeId id) {
+        for (auto c : ast_.children(id)) {
+            const auto& n = ast_.node(c);
+            if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数的帧不属于本函数
+            if (n.kind == NodeKind::param) {
+                if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::move_ &&
+                    ast_.type(n.b).prim == Prim::user) {
+                    add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true);
+                }
+            } else if (n.kind == NodeKind::decl) {
+                const auto t = ast_.type(n.b);
+                if (t.prim == Prim::user) add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                else if (t.prim == Prim::lock_) add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+            }
+            collect_frame_slots(c);
+        }
+    }
+
+    void add_frame_slot(NodeId decl, TypeId type, std::uint32_t ptr_slot, bool live_init) {
+        if (obj_of_decl_.contains(decl)) return;
+        const auto base = static_cast<std::uint32_t>(current_func_->slot_types.size());
+        ObjSlot o{};
+        o.decl = decl;
+        o.type = type;
+        o.ptr_slot = ptr_slot;
+        o.live_init = live_init;
+        o.is_host = ast_.type(type).prim != Prim::user;
+        std::uint32_t size = 4;
+        std::uint32_t align = 4;
+        if (!o.is_host) {
+            if (const auto* ti = type_info(type)) {
+                size = ti->size;
+                align = ti->align;
+            }
+        }
+        frame_size_ = (frame_size_ + align - 1) / align * align;
+        o.offset = frame_size_;
+        frame_size_ += size;
+        o.live_local = next_local(base);
+        obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
+        obj_slots_.push_back(o);
+    }
+
     void lower_function(const sema::FuncInfo& info) {
         const auto index = func_index_[info.decl];
         CodeBuilder cb{};
         cb_ = &cb;
         ctrl_.clear();
         loop_stack_.clear();
+        scopes_.clear();
+        obj_slots_.clear();
+        obj_of_decl_.clear();
         current_return_ = info.return_type;
         current_func_ = &info;
+        frame_size_ = 0;
+        extra_locals_ = 0;
+        cur_this_slot_ = kNoSlot;
 
-        std::vector<ValType> locals;
-        for (std::uint32_t i = info.param_count; i < info.slot_types.size(); ++i) {
-            locals.push_back(info.slot_types[i]);
+        // this 槽（隐式接收者，永远是第一个参数）
+        for (auto c : ast_.children(info.decl)) {
+            if (ast_.node(c).kind == NodeKind::param &&
+                (ast_.node(c).flags & kFlagThisParam) != 0) {
+                cur_this_slot_ = sema_.symbols[c].index;
+                break;
+            }
         }
 
         // 函数体：最后一个 block 子节点（`= unsafe { ... }` 直接取内层块：
@@ -285,6 +504,42 @@ private:
                 body = inner.empty() ? kNoNode : inner.front();
             }
         }
+
+        const auto base = static_cast<std::uint32_t>(info.slot_types.size());
+        fp_local_ = next_local(base);
+        if (body != kNoNode) collect_frame_slots(body);
+
+        std::vector<ValType> locals;
+        for (std::uint32_t i = info.param_count; i < info.slot_types.size(); ++i) {
+            locals.push_back(info.slot_types[i]);
+        }
+        for (std::uint32_t i = 0; i < extra_locals_; ++i) locals.push_back(ValType::i32);
+
+        // 序言：保存帧指针、抬升到本帧、算出每个对象槽的地址
+        if (frame_size_ > 0) {
+            cb.global_get(0);
+            cb.local_set(fp_local_);
+            cb.local_get(fp_local_);
+            cb.i32_const(static_cast<std::int32_t>(frame_size_));
+            cb.op(WOp::i32_add);
+            cb.global_set(0);
+            for (const auto& o : obj_slots_) {
+                if (o.ptr_slot == kNoSlot || o.is_host) continue;
+                cb.local_get(fp_local_);
+                cb.i32_const(static_cast<std::int32_t>(o.offset));
+                cb.op(WOp::i32_add);
+                cb.local_set(o.ptr_slot);
+            }
+            max_frame_bytes_ = std::max(max_frame_bytes_, frame_size_);
+        }
+        for (const auto& o : obj_slots_) {
+            if (o.live_local == kNoSlot) continue;
+            cb.i32_const(o.live_init ? 1 : 0);
+            cb.local_set(o.live_local);
+        }
+
+        scopes_.clear();
+        scopes_.emplace_back();
         const bool want_value = !is_void(ast_, info.return_type);
         if (body != kNoNode) {
             if (want_value) {
@@ -295,18 +550,138 @@ private:
         } else if (want_value) {
             cb.i32_const(0);  // 空体 + 非 void：给一个确定值（sema 已报警）
         }
+        // 尾部清理：隐式返回路径也要析构（栈上的返回值不受影响，析构是栈平衡的）
+        emit_destroy_scopes_from(0);
+        emit_frame_restore();
         cb.end();
 
         cb_ = nullptr;
         current_func_ = nullptr;
+        cur_this_slot_ = kNoSlot;
         mb_.define_func(index, std::move(locals), std::move(cb).take());
+    }
+
+    /// 对象声明 `g := Guard("x")`：分配（帧内偏移）→ 零初始化 + 默认成员值 → 构造 → 置活。
+    void lower_object_decl(NodeId s, const Node& n) {
+        auto it = obj_of_decl_.find(s);
+        if (it == obj_of_decl_.end()) return;
+        const auto oi = it->second;
+        const auto& o = obj_slots_[oi];
+        NodeId init = n.first_child;
+
+        if (o.is_host) {
+            // std::unique_lock(m)：构造即加锁，作用域出口解锁（RAII 由宿主原语承担）
+            if (init != kNoNode) {
+                auto cs = ast_.children(init);
+                const auto got = lower_expr(cs.size() > 1 ? cs[1] : kNoNode, ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->local_set(o.ptr_slot);
+                cb_->local_get(o.ptr_slot);
+                cb_->call(rt_index(abi::Rt::mutex_lock));
+            }
+            cb_->i32_const(1);
+            cb_->local_set(o.live_local);
+            scopes_.back().push_back(oi);
+            return;
+        }
+
+        const auto* ti = type_info(o.type);
+        const auto size = ti ? ti->size : 4u;
+
+        // 1) 零初始化（对象存储落在阴影栈上，必须先清）
+        std::uint32_t off = 0;
+        while (size - off >= 8) {
+            cb_->local_get(o.ptr_slot);
+            cb_->i64_const(0);
+            cb_->load(WOp::i64_store, 3, off);
+            off += 8;
+        }
+        while (size - off >= 4) {
+            cb_->local_get(o.ptr_slot);
+            cb_->i32_const(0);
+            cb_->load(WOp::i32_store, 2, off);
+            off += 4;
+        }
+        while (off < size) {
+            cb_->local_get(o.ptr_slot);
+            cb_->i32_const(0);
+            cb_->load(WOp::i32_store8, 0, off);
+            ++off;
+        }
+
+        // 2) 成员默认值（`tag: std::string = ""`）
+        if (ti != nullptr) {
+            for (const auto& m : ti->members) {
+                if (m.init == kNoNode) continue;
+                const auto prim = ast_.type(m.type).prim;
+                const auto want = sema::to_valtype(ast_.type(m.type));
+                cb_->local_get(o.ptr_slot);
+                const auto got = lower_expr(m.init, want);
+                coerce(*cb_, got, want);
+                cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
+            }
+        }
+
+        // 3) 构造函数
+        if (init != kNoNode && ast_.node(init).kind == NodeKind::call) {
+            auto cs = ast_.children(init);
+            const auto sym = sema_.symbols[cs[0]];
+            if (sym.kind == sema::SymKind::ctor) {
+                if (sym.index != kNoNode) {
+                    if (auto f = func_index_.find(sym.index); f != func_index_.end()) {
+                        cb_->local_get(o.ptr_slot);
+                        auto params = ctor_params(sym.index);
+                        for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
+                            const auto want =
+                                i < params.size() ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
+                                                  : ValType::i32;
+                            const auto got = lower_expr(cs[i + 1], want);
+                            coerce(*cb_, got, want);
+                        }
+                        cb_->call(f->second);
+                    }
+                }
+            } else if (ast_.node(init).kind == NodeKind::name &&
+                       sema_.symbols[init].kind == sema::SymKind::local) {
+                // `g := other`：成员逐一复制（@value 值语义；对象本体仍是各自独立存储）
+                const auto src = sema_.symbols[init].index;
+                if (ti != nullptr) {
+                    for (const auto& m : ti->members) {
+                        const auto prim = ast_.type(m.type).prim;
+                        cb_->local_get(o.ptr_slot);
+                        cb_->local_get(src);
+                        cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
+                        cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
+                    }
+                }
+            } else {
+                error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
+            }
+        }
+
+        cb_->i32_const(1);
+        cb_->local_set(o.live_local);
+        scopes_.back().push_back(oi);
+    }
+
+    [[nodiscard]] auto ctor_params(NodeId fn) const -> std::vector<NodeId> {
+        std::vector<NodeId> out;
+        for (auto c : ast_.children(fn)) {
+            if (ast_.node(c).kind != NodeKind::param) continue;
+            if ((ast_.node(c).flags & kFlagThisParam) != 0) continue;
+            out.push_back(c);
+        }
+        return out;
     }
 
     /// 以语句方式降级一个块（不产生值）。
     void lower_block_stmts(NodeId block) {
+        scopes_.emplace_back();
         for (auto c : ast_.children(block)) {
             if (lower_stmt(c)) break;  // 遇到 return/break/continue 后的代码是死代码
         }
+        emit_destroy_scopes_from(scopes_.size() - 1);
+        scopes_.pop_back();
     }
 
     /// 以值方式降级一个块：最后一条表达式语句的值即为块值。
@@ -316,6 +691,16 @@ private:
             emit_default(want);
             return;
         }
+        scopes_.emplace_back();
+        const auto scope = scopes_.size() - 1;
+        struct ScopeExit {
+            Lowerer* self;
+            std::size_t scope;
+            ~ScopeExit() {
+                self->emit_destroy_scopes_from(scope);
+                self->scopes_.pop_back();
+            }
+        } exit_guard{this, scope};
         bool emitted = false;
         for (std::size_t i = 0; i < stmts.size(); ++i) {
             const bool is_last = (i + 1 == stmts.size());
@@ -365,6 +750,11 @@ private:
         const auto& n = ast_.node(s);
         switch (n.kind) {
             case NodeKind::decl: {
+                const auto dt = ast_.type(n.b);
+                if (dt.prim == Prim::user || dt.prim == Prim::lock_) {
+                    lower_object_decl(s, n);
+                    return false;
+                }
                 const auto sym = sema_.symbols[s];
                 auto init = n.first_child;
                 if (init != kNoNode) {
@@ -384,6 +774,9 @@ private:
                     const auto got = lower_expr(e, want);
                     coerce(*cb_, got, want);
                 }
+                // 提前返回：作用域内的对象先析构，再恢复帧指针（§22.7 逆序销毁）
+                emit_destroy_scopes_from(0);
+                emit_frame_restore();
                 cb_->op(WOp::return_);
                 return true;
             }
@@ -405,6 +798,7 @@ private:
                     error(ErrCode::low_unsupported, s, "break 不在循环内");
                     return false;
                 }
+                emit_destroy_scopes_from(loop_stack_.back().scope_depth);
                 cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_stack_.back().exit_level));
                 return true;
             }
@@ -413,6 +807,7 @@ private:
                     error(ErrCode::low_unsupported, s, "continue 不在循环内");
                     return false;
                 }
+                emit_destroy_scopes_from(loop_stack_.back().scope_depth);
                 cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_stack_.back().cont_level));
                 return true;
             }
@@ -451,7 +846,7 @@ private:
         const auto loop_level = level();
         cb_->loop(ValType::empty);
         push_ctrl();
-        loop_stack_.push_back(LoopCtx{exit_level, loop_level});
+        loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size()});
 
         const auto got = lower_expr(cs[0], ValType::i32);
         coerce(*cb_, got, ValType::i32);
@@ -518,6 +913,19 @@ private:
             }
             case NodeKind::name: {
                 const auto sym = sema_.symbols[e];
+                if (sym.kind == sema::SymKind::member) {
+                    // 成员函数里的裸成员名：通过 this 读取
+                    const auto owner = current_func_->owner_type;
+                    if (owner == sema::kNoType || cur_this_slot_ == kNoSlot) {
+                        error(ErrCode::low_unsupported, e, "成员访问缺少 this");
+                        emit_default(want);
+                        return want;
+                    }
+                    const auto& mem = sema_.types[owner].members[sym.index];
+                    cb_->local_get(cur_this_slot_);
+                    emit_load_field(ast_.type(mem.type).prim, mem.size, mem.offset);
+                    return sema::to_valtype(ast_.type(mem.type));
+                }
                 if (sym.kind != sema::SymKind::local) {
                     error(ErrCode::low_unsupported, e, "该标识符不能作为值使用");
                     cb_->i32_const(0);
@@ -525,6 +933,19 @@ private:
                 }
                 cb_->local_get(sym.index);
                 return sema::to_valtype(ast_.type(n.type));
+            }
+            case NodeKind::member: {
+                const auto lhs = n.first_child;
+                const auto* ti = type_info(ast_.node(lhs).type);
+                if (ti == nullptr) {
+                    error(ErrCode::low_unsupported, e, "成员访问的目标不是对象");
+                    emit_default(want);
+                    return want;
+                }
+                const auto& mem = ti->members[sema_.symbols[e].index];
+                (void)lower_expr(lhs, ValType::i32);  // 对象地址
+                emit_load_field(ast_.type(mem.type).prim, mem.size, mem.offset);
+                return sema::to_valtype(ast_.type(mem.type));
             }
             case NodeKind::unary: return lower_unary(e, want);
             case NodeKind::binary: return lower_binary(e, want);
@@ -753,8 +1174,17 @@ private:
         const auto& n = ast_.node(e);
         const auto lhs = n.first_child;
         const auto rhs = ast_.node(lhs).next_sibling;
+
+        // 成员左值：`this.f = v` 与 `obj.f = v`（§2.1 成员赋值）
+        const bool lhs_is_member = (ast_.node(lhs).kind == NodeKind::member) ||
+                                   (ast_.node(lhs).kind == NodeKind::name &&
+                                    sema_.symbols[lhs].kind == sema::SymKind::member);
+        if (lhs_is_member) {
+            return lower_member_assign(e, lhs, rhs, want);
+        }
+
         if (ast_.node(lhs).kind != NodeKind::name) {
-            error(ErrCode::low_unsupported, e, "v0.1 只支持对局部变量赋值");
+            error(ErrCode::low_unsupported, e, "v0.1 只支持对局部变量与成员赋值");
             emit_default(want);
             return want;
         }
@@ -771,6 +1201,71 @@ private:
         }
         cb_->local_tee(sym.index);
         return t;
+    }
+
+    /// 成员赋值：地址 + 值 + store（复合赋值通过重复求地址保持栈形状）。
+    auto lower_member_assign(NodeId e, NodeId lhs, NodeId rhs, ValType want) -> ValType {
+        const auto& n = ast_.node(e);
+        const auto& ln = ast_.node(lhs);
+        std::uint32_t offset = 0;
+        std::uint32_t size = 4;
+        Prim prim = Prim::int32;
+
+        const bool via_this = (ln.kind == NodeKind::name);
+        if (via_this) {
+            const auto owner = current_func_->owner_type;
+            if (owner == sema::kNoType || cur_this_slot_ == kNoSlot) {
+                error(ErrCode::low_unsupported, e, "成员赋值缺少 this");
+                emit_default(want);
+                return want;
+            }
+            const auto& mem = sema_.types[owner].members[sema_.symbols[lhs].index];
+            offset = mem.offset;
+            size = mem.size;
+            prim = ast_.type(mem.type).prim;
+        } else {
+            const auto* ti = type_info(ast_.node(ln.first_child).type);
+            if (ti == nullptr) {
+                error(ErrCode::low_unsupported, e, "成员赋值的目标不是对象");
+                emit_default(want);
+                return want;
+            }
+            const auto& mem = ti->members[sema_.symbols[lhs].index];
+            offset = mem.offset;
+            size = mem.size;
+            prim = ast_.type(mem.type).prim;
+        }
+
+        const auto push_addr = [&] {
+            if (via_this) {
+                cb_->local_get(cur_this_slot_);
+            } else {
+                (void)lower_expr(ln.first_child, ValType::i32);
+            }
+        };
+        const auto t = sema::to_valtype(ast_.type(ln.type));
+
+        if (n.op == Op::assign) {
+            push_addr();
+            const auto got = lower_expr(rhs, t);
+            coerce(*cb_, got, t);
+            cb_->load(store_op(size, prim), log2_align(size), offset);
+        } else {
+            // 复合赋值：地址算两次（左值表达式在 v0.1 里无副作用，见 §15.4）
+            push_addr();
+            push_addr();
+            cb_->load(load_op(size, prim), log2_align(size), offset);
+            const auto got = lower_expr(rhs, t);
+            coerce(*cb_, got, t);
+            cb_->op(arith_op(compound_to_binary(n.op), t));
+            cb_->load(store_op(size, prim), log2_align(size), offset);
+        }
+        if (want != ValType::empty) {
+            push_addr();
+            cb_->load(load_op(size, prim), log2_align(size), offset);
+            return t;
+        }
+        return ValType::empty;
     }
 
     static auto compound_to_binary(cupel::syntax::Op op) -> cupel::syntax::Op {
@@ -858,6 +1353,17 @@ private:
             const auto bi = static_cast<sema::Builtin>(sym.index);
             return lower_builtin_call(e, bi, cs);
         }
+        // 成员函数：先压接收者，再落实参
+        if (sym.kind == sema::SymKind::method) {
+            return lower_method_call(e, callee, cs, sym.index);
+        }
+        if (sym.kind == sema::SymKind::ctor) {
+            // 构造只能在声明位置发生（需要确定的存储，§22.4 零开销）
+            error(ErrCode::low_unsupported, e,
+                  "对象构造必须直接用于变量声明（`x := T(...)`）");
+            emit_default(want);
+            return want;
+        }
         if (sym.kind != sema::SymKind::func) {
             error(ErrCode::sema_call_non_function, callee, "调用目标不是函数");
             emit_default(want);
@@ -878,6 +1384,35 @@ private:
         }
         cb_->call(it->second);
         return ft.results.empty() ? ValType::empty : ft.results[0];
+    }
+
+    auto lower_method_call(NodeId e, NodeId callee, const std::vector<NodeId>& cs,
+                           std::uint32_t decl) -> ValType {
+        auto fit = func_index_.find(decl);
+        if (fit == func_index_.end()) {
+            error(ErrCode::low_unsupported, callee, "内部错误：成员函数索引缺失");
+            return ValType::empty;
+        }
+        const auto& fn = ast_.node(callee);
+        if (fn.kind == NodeKind::member) {
+            (void)lower_expr(fn.first_child, ValType::i32);  // 接收者地址
+        } else {
+            if (cur_this_slot_ == kNoSlot) {
+                error(ErrCode::low_unsupported, callee, "隐式 this 调用只能出现在成员函数里");
+                return ValType::empty;
+            }
+            cb_->local_get(cur_this_slot_);
+        }
+        const auto params = ctor_params(decl);  // 与"去掉 this 的形参表"同形
+        for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
+            const auto want =
+                i < params.size() ? sema::to_valtype(ast_.type(ast_.node(params[i]).b)) : ValType::i32;
+            const auto got = lower_expr(cs[i + 1], want);
+            coerce(*cb_, got, want);
+        }
+        cb_->call(fit->second);
+        const auto ret = ast_.node(decl).b;
+        return is_void(ast_, ret) ? ValType::empty : sema::to_valtype(ast_.type(ret));
     }
 
     auto lower_builtin_call(NodeId e, sema::Builtin bi, const std::vector<NodeId>& cs)
@@ -939,6 +1474,67 @@ private:
                 cb_->op(WOp::f64_sqrt);
                 return ValType::f64;
             }
+            case sema::Builtin::file_open: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::file_open));
+                return ValType::i32;
+            }
+            case sema::Builtin::file_write:
+            case sema::Builtin::file_close:
+            case sema::Builtin::file_is_open:
+            case sema::Builtin::string_size:
+            case sema::Builtin::mutex_lock:
+            case sema::Builtin::mutex_unlock: {
+                // 接收者：成员调用取 lhs，否则用 0 号实参
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (bi == sema::Builtin::file_write) {
+                    if (cs.size() > 1) lower_expr(cs[1], ValType::i32);
+                    else cb_->i32_const(0);
+                    cb_->call(rt_index(abi::Rt::file_write));
+                    return ValType::empty;
+                }
+                abi::Rt r = abi::Rt::file_close;
+                switch (bi) {
+                    case sema::Builtin::file_close: r = abi::Rt::file_close; break;
+                    case sema::Builtin::file_is_open: r = abi::Rt::file_is_open; break;
+                    case sema::Builtin::string_size: r = abi::Rt::str_size; break;
+                    case sema::Builtin::mutex_lock: r = abi::Rt::mutex_lock; break;
+                    default: r = abi::Rt::mutex_unlock; break;
+                }
+                cb_->call(rt_index(r));
+                return (bi == sema::Builtin::file_is_open || bi == sema::Builtin::string_size)
+                           ? ValType::i32
+                           : ValType::empty;
+            }
+            case sema::Builtin::mutex_new: {
+                cb_->call(rt_index(abi::Rt::mutex_new));
+                return ValType::i32;
+            }
+            case sema::Builtin::lock_new: {
+                // std::unique_lock(m)：句柄即互斥量本身，构造时加锁
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::mutex_lock));
+                return ValType::i32;
+            }
             case sema::Builtin::none: break;
         }
         return ValType::empty;
@@ -994,6 +1590,7 @@ private:
     struct LoopCtx {
         int exit_level{};
         int cont_level{};
+        std::size_t scope_depth{};  // 进入循环时的作用域深度（break/continue 的清理边界）
     };
 
     Ast& ast_;
@@ -1003,7 +1600,7 @@ private:
     std::vector<Diagnostic> diags_{};
     ModuleBuilder mb_{};
 
-    std::array<bool, 7> needed_{};
+    std::array<bool, 15> needed_{};
     std::array<std::uint32_t, 7> rt_index_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 

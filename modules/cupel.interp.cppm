@@ -91,6 +91,11 @@ private:
     auto finish_frame(std::uint64_t& result) -> bool;
     auto invoke_host(std::uint32_t import_index) -> Status;
     auto host_print_str(std::uint32_t hdr) -> Status;
+    /// 宿主资源表（§8 标准库映射的 v0.1 子集）：句柄 = 表下标 + 1，0 表示无效。
+    auto host_file_open(std::uint32_t path_hdr) -> std::uint32_t;
+    void host_file_write(std::uint32_t handle, std::uint32_t str_hdr);
+    void host_file_close(std::uint32_t handle);
+    [[nodiscard]] auto host_file_is_open(std::uint32_t handle) const -> bool;
 
     auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
     [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
@@ -114,6 +119,8 @@ private:
     RunStats stats_{};
 
     // —— 执行期状态（run 开始时清空）——
+    std::vector<std::unique_ptr<std::ofstream>> files_{};
+    std::vector<std::unique_ptr<std::mutex>> mutexes_{};
     std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
     std::vector<CtrlFrame> ctrls_{};
     std::vector<Frame> frames_{};
@@ -370,6 +377,40 @@ auto Vm::host_print_str(std::uint32_t hdr) -> Status {
     return std::nullopt;
 }
 
+auto Vm::host_file_open(std::uint32_t path_hdr) -> std::uint32_t {
+    const auto len = static_cast<std::uint32_t>(load_mem(path_hdr, 0, abi::kStringLenBytes));
+    const auto begin = static_cast<std::uint64_t>(path_hdr) + abi::kStringLenBytes;
+    if (!check_range(begin, len)) return 0;
+    std::string path{reinterpret_cast<const char*>(memory_.bytes().data() + begin), len};
+    auto f = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc);
+    if (!f->is_open()) return 0;
+    files_.push_back(std::move(f));
+    return static_cast<std::uint32_t>(files_.size());
+}
+
+void Vm::host_file_write(std::uint32_t handle, std::uint32_t str_hdr) {
+    if (handle == 0 || handle > files_.size()) return;
+    const auto len = static_cast<std::uint32_t>(load_mem(str_hdr, 0, abi::kStringLenBytes));
+    const auto begin = static_cast<std::uint64_t>(str_hdr) + abi::kStringLenBytes;
+    if (!check_range(begin, len)) return;
+    auto& f = files_[handle - 1];
+    if (!f || !f->is_open()) return;
+    f->write(reinterpret_cast<const char*>(memory_.bytes().data() + begin), len);
+    f->flush();
+}
+
+void Vm::host_file_close(std::uint32_t handle) {
+    if (handle == 0 || handle > files_.size()) return;
+    auto& f = files_[handle - 1];
+    if (f && f->is_open()) f->close();
+}
+
+auto Vm::host_file_is_open(std::uint32_t handle) const -> bool {
+    if (handle == 0 || handle > files_.size()) return false;
+    const auto& f = files_[handle - 1];
+    return f && f->is_open();
+}
+
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     const auto& imp = module_.imports[import_index];
     if (imp.module != abi::kRuntimeModule) {
@@ -379,7 +420,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
-                          abi::Rt::trap}) {
+                          abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
+                          abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
+                          abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -410,6 +453,45 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto code = as_i32(pop());
                 return failure(ErrCode::rt_trap, SourcePos{},
                                std::format("脚本调用 trap({})", code));
+            }
+            case abi::Rt::file_open: {
+                push(host_file_open(as_u32(pop())));
+                return std::nullopt;
+            }
+            case abi::Rt::file_write: {
+                const auto hdr = as_u32(pop());
+                const auto h = as_u32(pop());
+                host_file_write(h, hdr);
+                return std::nullopt;
+            }
+            case abi::Rt::file_close: {
+                host_file_close(as_u32(pop()));
+                return std::nullopt;
+            }
+            case abi::Rt::file_is_open: {
+                push(host_file_is_open(as_u32(pop())) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_size: {
+                const auto hdr = as_u32(pop());
+                push(static_cast<std::uint64_t>(
+                    load_mem(hdr, 0, abi::kStringLenBytes)));
+                return std::nullopt;
+            }
+            case abi::Rt::mutex_new: {
+                mutexes_.push_back(std::make_unique<std::mutex>());
+                push(static_cast<std::uint64_t>(mutexes_.size()));
+                return std::nullopt;
+            }
+            case abi::Rt::mutex_lock: {
+                const auto h = as_u32(pop());
+                if (h != 0 && h <= mutexes_.size()) mutexes_[h - 1]->lock();
+                return std::nullopt;
+            }
+            case abi::Rt::mutex_unlock: {
+                const auto h = as_u32(pop());
+                if (h != 0 && h <= mutexes_.size()) mutexes_[h - 1]->unlock();
+                return std::nullopt;
             }
         }
     }

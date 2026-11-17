@@ -147,6 +147,21 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     }
 }
 
+/// 可出现在限定名/类型名位置上的记号（标识符 + 内建类型关键字）。
+[[nodiscard]] constexpr auto is_name_tok(Tok k) noexcept -> bool {
+    if (k == Tok::identifier) return true;
+    return prim_of(k) != Prim::invalid;
+}
+
+/// 标准库类型名（含 `std::` 限定）→ Prim。这些是编译器内建的宿主句柄类型（§8）。
+[[nodiscard]] constexpr auto std_type_of(std::string_view name) noexcept -> Prim {
+    if (name == "std::string") return Prim::string_;
+    if (name == "std::fs::File") return Prim::file_;
+    if (name == "std::mutex") return Prim::mutex_;
+    if (name == "std::unique_lock") return Prim::lock_;
+    return Prim::invalid;
+}
+
 /// 语法分析器：持有 token 游标与 AST。单个实例只服务一次解析（无全局状态）。
 class Parser {
 public:
@@ -272,6 +287,10 @@ private:
     auto parse_file() -> coro::Task<NodeId>;
     auto parse_item() -> coro::Task<NodeId>;
     auto parse_declaration() -> coro::Task<NodeId>;
+    /// `T: [@value] type = { 成员 / 成员函数 }`（§2.1 类型定义）
+    auto parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro::Task<NodeId>;
+    auto parse_throw() -> coro::Task<NodeId>;
+    auto parse_try() -> coro::Task<NodeId>;
     auto parse_stmt() -> coro::Task<NodeId>;
     auto parse_block() -> coro::Task<NodeId>;
     auto parse_unsafe_block() -> coro::Task<NodeId>;
@@ -305,6 +324,7 @@ private:
     std::vector<Diagnostic> diags_{};
     std::uint32_t cursor_{};
     std::uint32_t depth_{};
+    bool in_type_body_{false};
     std::uint32_t max_depth_seen_{};
     bool depth_reported_{};
     bool budget_reported_{};
@@ -323,7 +343,16 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
     const auto k = ts_.tokens[index].kind;
     if (prim_of(k) != Prim::invalid) return true;
     if (k == Tok::star || k == Tok::kw_const) return true;
-    return false;
+    if (k != Tok::identifier) return false;
+    // 用户类型名（含 `std::` 限定名）：只有整串名字后面紧跟 '=' 或 ';' 才是类型，
+    // 否则是表达式（`f: (x:int) -> x * x` 的简写体，§2.1）。
+    std::size_t i = index + 1;
+    while (i + 1 < ts_.tokens.size() && ts_.tokens[i].kind == Tok::colon_colon &&
+           is_name_tok(ts_.tokens[i + 1].kind)) {
+        i += 2;
+    }
+    if (i >= ts_.tokens.size()) return false;
+    return ts_.tokens[i].kind == Tok::eq || ts_.tokens[i].kind == Tok::semicolon;
 }
 
 auto Parser::parse_type() -> TypeId {
@@ -351,11 +380,27 @@ auto Parser::parse_type() -> TypeId {
     }
     if (check(Tok::identifier)) {
         auto t = take();
-        const auto text = ts_.text_of(t);
-        // v0.1 只有内建类型；未识别的类型名报错但继续（错误恢复友好）
-        report(ErrCode::sema_type_mismatch, t,
-               std::format("未知类型 '{}'（v0.1 仅支持内建标量类型）", text));
-        return kInvalidType;
+        std::string text{ts_.text_of(t)};
+        // 限定名：std::string / std::fs::File / 用户命名空间
+        while (check(Tok::colon_colon)) {
+            take();
+            if (!is_name_tok(kind())) {
+                error_expected(Tok::identifier);
+                return kInvalidType;
+            }
+            text += "::";
+            text += ts_.text_of(take());
+        }
+        if (auto p = std_type_of(text); p != Prim::invalid) {
+            TypeRef r{};
+            r.prim = p;
+            return ast_->add_type(r);
+        }
+        // 未识别的名字交给 sema：它才持有类型声明表（单遍解析无法前向判定）
+        TypeRef r{};
+        r.prim = Prim::user;
+        r.pointee = ast_->intern(text);
+        return ast_->add_type(r);
     }
     report(ErrCode::syn_unexpected_token, peek(),
            std::format("期望类型，实际是 '{}'", tok_name(kind())));
@@ -378,6 +423,18 @@ auto Parser::parse_param_list(NodeId func) -> bool {
             case Tok::kw_forward: pass = Pass::forward; take(); break;
             case Tok::kw_copy: pass = Pass::copy; take(); break;
             default: break;
+        }
+        if (check(Tok::kw_this)) {
+            // `this` 是隐式接收者：类型由所属类型决定，sema 填
+            const auto t = take();
+            auto p = ast_->make(NodeKind::param, span_of(t));
+            ast_->node(p).a = ast_->intern("this");
+            ast_->node(p).b = kInvalidType;
+            ast_->node(p).pass = pass;
+            ast_->node(p).flags |= kFlagThisParam;
+            ast_->add_child(func, p);
+            if (!match(Tok::comma)) break;
+            continue;
         }
         if (!check(Tok::identifier)) {
             report(ErrCode::syn_bad_parameter, peek(), "参数缺少名字");
@@ -454,7 +511,13 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         co_return kNoNode;
     }
     const auto name_tok = take();
-    const auto name = ast_->intern(ts_.text_of(name_tok));
+    auto name = ast_->intern(ts_.text_of(name_tok));
+
+    // operator= : 特殊成员函数（构造/析构/赋值都是它，§2.1）
+    if (ts_.text_of(name_tok) == "operator" && check(Tok::eq)) {
+        take();
+        name = ast_->intern("operator=");
+    }
 
     // y := 42   （类型推导）
     if (check(Tok::colon_eq)) {
@@ -469,6 +532,11 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     }
 
     if (!expect(Tok::colon)) co_return kNoNode;
+
+    // T: [@value] type = { ... } —— 只在文件作用域（类型不能嵌套定义）
+    if (!in_type_body_ && (check(Tok::at) || check(Tok::kw_type))) {
+        co_return co_await parse_type_decl(name, name_tok);
+    }
 
     // f: (params) -> ret = body
     if (check(Tok::l_paren)) {
@@ -549,6 +617,98 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     co_return node;
 }
 
+auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    auto node = ast_->make(NodeKind::type_decl, span_of(name_tok));
+    ast_->node(node).a = name;
+    while (check(Tok::at)) {
+        take();
+        if (!check(Tok::identifier)) {
+            error_expected(Tok::identifier);
+            co_return kNoNode;
+        }
+        const auto ann = take();
+        const auto text = ts_.text_of(ann);
+        if (text == "value") ast_->node(node).flags |= kFlagValueType;
+        else if (text == "interface") ast_->node(node).flags |= kFlagInterface;
+        else {
+            report(ErrCode::low_unsupported, ann,
+                   std::format("未知注解 '@{}'（v0.1 支持 @value / @interface）", text));
+        }
+    }
+    if (!expect(Tok::kw_type)) co_return kNoNode;
+    if (match(Tok::semicolon)) {  // 前置声明
+        ast_->node(node).flags |= kFlagForward;
+        co_return node;
+    }
+    if (!expect(Tok::eq)) co_return kNoNode;
+    if (!check(Tok::l_brace)) {
+        error_expected(Tok::l_brace);
+        co_return kNoNode;
+    }
+    take();
+    const bool prev = in_type_body_;
+    in_type_body_ = true;
+    while (!check(Tok::r_brace) && !at_end() && budget_ok()) {
+        const auto before = cursor_;
+        const auto before_diags = diags_.size();
+        auto m = co_await parse_declaration();
+        if (m != kNoNode) ast_->add_child(node, m);
+        else if (diags_.size() != before_diags) parse_sync();
+        if (cursor_ == before && !at_end()) (void)take();
+    }
+    in_type_body_ = prev;
+    if (!expect(Tok::r_brace)) co_return kNoNode;
+    match(Tok::semicolon);
+    co_return node;
+}
+
+auto Parser::parse_throw() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // throw
+    auto node = ast_->make(NodeKind::throw_stmt, span_of(t));
+    if (!expect(Tok::l_paren)) co_return kNoNode;
+    auto e = co_await parse_expression(0);
+    if (e != kNoNode) ast_->add_child(node, e);
+    if (!expect(Tok::r_paren)) co_return kNoNode;
+    match(Tok::semicolon);
+    co_return node;
+}
+
+auto Parser::parse_try() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // try
+    auto node = ast_->make(NodeKind::try_stmt, span_of(t));
+    if (!check(Tok::l_brace)) {
+        error_expected(Tok::l_brace);
+        co_return kNoNode;
+    }
+    auto body = co_await parse_block();
+    if (body != kNoNode) ast_->add_child(node, body);
+    while (check(Tok::identifier) && ts_.text_of(peek()) == "catch") {
+        const auto ct = take();
+        auto clause = ast_->make(NodeKind::catch_clause, span_of(ct));
+        if (!expect(Tok::l_paren)) co_return kNoNode;
+        if (!check(Tok::identifier)) {
+            error_expected(Tok::identifier);
+            co_return kNoNode;
+        }
+        auto var = take();
+        ast_->node(clause).a = ast_->intern(ts_.text_of(var));
+        if (!expect(Tok::colon)) co_return kNoNode;
+        ast_->node(clause).b = parse_type();
+        if (!expect(Tok::r_paren)) co_return kNoNode;
+        if (!check(Tok::l_brace)) {
+            error_expected(Tok::l_brace);
+            co_return kNoNode;
+        }
+        auto blk = co_await parse_block();
+        if (blk != kNoNode) ast_->add_child(clause, blk);
+        ast_->add_child(node, clause);
+    }
+    co_return node;
+}
+
 auto Parser::parse_stmt() -> coro::Task<NodeId> {
     DepthGuard g{this};
     if (!budget_ok()) co_return kNoNode;
@@ -583,6 +743,14 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
     }
 
     if (check(Tok::kw_unsafe)) co_return co_await parse_unsafe_block();
+
+    // throw(e) / try { } catch(e: T) { }：v0.1 用标识符识别（cpp2 里它们是库函数形态）
+    if (check(Tok::identifier) && kind(1) == Tok::l_paren && ts_.text_of(peek()) == "throw") {
+        co_return co_await parse_throw();
+    }
+    if (check(Tok::identifier) && kind(1) == Tok::l_brace && ts_.text_of(peek()) == "try") {
+        co_return co_await parse_try();
+    }
 
     if (check(Tok::kw_defer)) {
         report(ErrCode::low_unsupported, peek(), "defer 在 v0.1 子集中尚未实现（见 docs/features）");

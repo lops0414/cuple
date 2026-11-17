@@ -37,6 +37,10 @@ enum class NodeKind : std::uint8_t {
     deref,
     address_of,
     interp_string,  // 字符串插值："前(a)$后" → children 交替 [string_lit | 表达式]
+    type_decl,      // 类型定义：`T: [@value] type = { 成员/成员函数 }`
+    throw_stmt,     // `throw(e)`（§23.1）
+    try_stmt,       // `try { } catch(e: T) { }`：children = [try-block, catch_clause*]
+    catch_clause,   // `catch(e: T) { }`：a = 异常变量名，b = 类型，child0 = 块
 };
 
 /// 运算符（含复合赋值）。
@@ -67,6 +71,12 @@ enum class Prim : std::uint8_t {
     string_,
     pointer,
     type_,
+    // 用户自定义类型：pointee 存 type_decl 的 NodeId（§4 对象模型，v0.1 子集）
+    user,
+    // 宿主原生资源句柄（§8 标准库映射）：不透明 i32 句柄，由运行时导入操作
+    file_,
+    mutex_,
+    lock_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -81,12 +91,20 @@ struct TypeRef {
 using TypeId = std::uint32_t;
 inline constexpr TypeId kInvalidType = 0;
 
+/// 节点标志位（Node::flags）。
+inline constexpr std::uint8_t kFlagInferred = 1u << 0;   // 声明用 `:=` 推导类型
+inline constexpr std::uint8_t kFlagTailValue = 1u << 1;  // 表达式语句是所在块的值
+inline constexpr std::uint8_t kFlagValueType = 1u << 2;  // 类型声明带 `@value`
+inline constexpr std::uint8_t kFlagThisParam = 1u << 3;  // 参数是 `this`
+inline constexpr std::uint8_t kFlagForward = 1u << 4;    // 类型声明是前置声明（`T: type;`）
+inline constexpr std::uint8_t kFlagInterface = 1u << 5;  // 类型声明带 `@interface`（§8 动态派发）
+
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
     NodeKind kind{NodeKind::file};
     Op op{Op::none};
     Pass pass{Pass::in};
-    std::uint8_t flags{};          // bit0: 类型推导声明；bit1: 返回值省略
+    std::uint8_t flags{};          // 见 kFlag* 常量（类型推导 / 块尾值 / @value / this 参数）
     std::uint32_t first_child{};
     std::uint32_t last_child{};
     std::uint32_t next_sibling{};
@@ -246,6 +264,10 @@ private:
             case NodeKind::deref: return "deref";
             case NodeKind::address_of: return "addrof";
             case NodeKind::interp_string: return "interp";
+            case NodeKind::type_decl: return "type";
+            case NodeKind::throw_stmt: return "throw";
+            case NodeKind::try_stmt: return "try";
+            case NodeKind::catch_clause: return "catch";
         }
         return "?";
     }
@@ -304,6 +326,10 @@ private:
             case Prim::string_: return "string";
             case Prim::pointer: return "*";
             case Prim::type_: return "type";
+            case Prim::user: return "user";
+            case Prim::file_: return "std::fs::File";
+            case Prim::mutex_: return "std::mutex";
+            case Prim::lock_: return "std::unique_lock";
         }
         return "?";
     }
@@ -312,6 +338,7 @@ private:
         if (id == kInvalidType || id >= types_.size()) return "?";
         auto t = types_[id];
         if (t.prim == Prim::pointer) return "*" + type_name(t.pointee);
+        if (t.prim == Prim::user) return std::string{name_text(nodes_[t.pointee].a)};
         return std::string{prim_name(t.prim)};
     }
 
@@ -359,8 +386,10 @@ private:
                 }
                 break;
             case NodeKind::import_decl:
+            case NodeKind::type_decl:
                 out += ' ';
                 out += name_text(n.a);
+                if ((n.flags & kFlagValueType) != 0) out += " @value";
                 break;
             default:
                 break;

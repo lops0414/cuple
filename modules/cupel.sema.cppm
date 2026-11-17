@@ -16,6 +16,9 @@ enum class SymKind : std::uint8_t {
     func,     // 用户函数 → index 是函数声明的 NodeId（wasm 索引在 lowering 分配）
     builtin,  // 内建（std::println 等）→ index 是 Builtin 枚举值
     global,   // 模块级变量（v0.1 用 wasm global 承载）
+    member,   // 成员变量 → index 是类型内的字段序号
+    method,   // 成员函数（隐式 this）→ index 是函数声明的 NodeId
+    ctor,     // 构造调用 → index 是选中的 `operator=(out this, ...)` 声明（0 = 全部默认）
 };
 
 struct Symbol {
@@ -29,6 +32,16 @@ enum class Builtin : std::uint8_t {
     println,
     print,
     sqrt_f64,
+    // 宿主句柄类型的内建操作（§8 标准库映射；§9 互操作 ABI）
+    file_open,     // std::fs::File.open(path) -> File
+    file_write,    // file.write(s) -> void
+    file_close,    // file.close() -> void
+    file_is_open,  // file.is_open() -> bool
+    string_size,   // s.size() -> int
+    mutex_new,     // std::mutex() -> mutex
+    mutex_lock,    // m.lock() -> void
+    mutex_unlock,  // m.unlock() -> void
+    lock_new,      // std::unique_lock(m) -> unique_lock（构造即加锁，析构即解锁）
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -40,14 +53,51 @@ struct FuncInfo {
     cupel::syntax::TypeId return_type{};
     std::vector<cupel::wasm::ValType> slot_types{};  // 槽号 → wasm 类型
     std::vector<cupel::syntax::TypeId> slot_ast_types{};
+    std::uint32_t owner_type{0xFFFFFFFFu};  // 成员函数：所属类型下标（npos = 自由函数）
 };
+
+/// 一个成员变量的布局（§4 对象模型：字段按声明顺序、自然对齐）。
+struct MemberLayout {
+    std::uint32_t name{};
+    cupel::syntax::TypeId type{};
+    std::uint32_t offset{};
+    std::uint32_t size{};
+    cupel::syntax::NodeId init{};
+};
+
+/// 一个用户类型（`T: type = { ... }`）的元信息。
+struct TypeInfo {
+    cupel::syntax::NodeId decl{};
+    std::uint32_t name{};
+    std::uint32_t size{0};
+    std::uint32_t align{1};
+    bool is_value{false};      // @value：值语义（拷贝/移动由编译器生成）
+    bool is_interface{false};  // @interface：动态派发（v0.4 交付，v0.1 只登记）
+    bool laid_out{false};
+    bool laying_out{false};
+    std::vector<MemberLayout> members{};
+    std::vector<cupel::syntax::NodeId> methods{};  // 全部成员函数（不含 ctor/dtor）
+    std::vector<cupel::syntax::NodeId> ctors{};    // `operator=(out this, ...)`
+    cupel::syntax::NodeId dtor{};                  // `operator=(move this)`
+};
+
+inline constexpr std::uint32_t kNoType = 0xFFFFFFFFu;
 
 /// 语义分析产物。
 struct SemaResult {
     std::vector<Symbol> symbols{};        // 按 NodeId 索引
     std::vector<FuncInfo> funcs{};
+    std::vector<TypeInfo> types{};        // 用户类型表
     std::vector<Diagnostic> diagnostics{};
     bool has_main{false};
+
+    /// 名字 → 类型下标（找不到返回 kNoType）。
+    [[nodiscard]] auto type_of_name(std::uint32_t name) const noexcept -> std::uint32_t {
+        for (std::uint32_t i = 0; i < types.size(); ++i) {
+            if (types[i].name == name) return i;
+        }
+        return kNoType;
+    }
 
     [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
 };
@@ -115,6 +165,7 @@ struct SlotBinding {
     std::uint32_t slot{};
     TypeId type{};
     bool is_param{};
+    SymKind kind{SymKind::local};
 };
 
 class Analyzer {
@@ -124,9 +175,11 @@ public:
     }
 
     [[nodiscard]] auto run() -> SemaResult {
+        collect_types();
         collect_functions();
         check_main();
-        for (auto fn : func_order_) analyze_function(fn);
+        // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
+        for (auto fn : func_order_) analyze_function(fn, owner_type_of(fn));
         return std::move(result_);
     }
 
@@ -189,6 +242,10 @@ private:
             case Prim::string_: return "string";
             case Prim::pointer: return "*" + tname(t.pointee);
             case Prim::type_: return "type";
+            case Prim::user: return std::string{ast_.name_text(t.pointee)};
+            case Prim::file_: return "std::fs::File";
+            case Prim::mutex_: return "std::mutex";
+            case Prim::lock_: return "std::unique_lock";
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -247,6 +304,230 @@ private:
         return slot;
     }
 
+    // —— 类型表（§2.1 类型定义；§4 布局）——
+    void collect_types() {
+        collect_types_in(ast_.root());
+        for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
+    }
+
+    void collect_types_in(NodeId parent) {
+        for (auto c = ast_.node(parent).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind == NodeKind::type_decl) {
+                auto& n = ast_.node(c);
+                if ((n.flags & kFlagForward) != 0) continue;
+                if (types_by_name_.contains(n.a)) {
+                    error_at(ErrCode::sema_duplicate_symbol, c,
+                             std::format("类型 '{}' 重复定义", ast_.name_text(n.a)));
+                    continue;
+                }
+                TypeInfo ti{};
+                ti.decl = c;
+                ti.name = n.a;
+                ti.is_value = (n.flags & kFlagValueType) != 0;
+                ti.is_interface = (n.flags & kFlagInterface) != 0;
+                const auto idx = static_cast<std::uint32_t>(result_.types.size());
+                types_by_name_.emplace(n.a, idx);
+                type_by_decl_.emplace(c, idx);
+                result_.types.push_back(std::move(ti));
+                for (auto m : ast_.children(c)) {
+                    if (ast_.node(m).kind != NodeKind::func_decl) continue;
+                    func_owner_.emplace(m, idx);
+                    func_order_.push_back(m);  // 成员函数同样要过一遍分析流程
+                }
+            }
+            collect_types_in(c);
+        }
+    }
+
+    [[nodiscard]] auto owner_type_of(NodeId fn) const -> std::uint32_t {
+        if (auto it = func_owner_.find(fn); it != func_owner_.end()) return it->second;
+        return kNoType;
+    }
+
+    [[nodiscard]] auto type_index_of(TypeId t) const -> std::uint32_t {
+        const auto r = ast_.type(t);
+        if (r.prim != Prim::user) return kNoType;
+        if (auto it = types_by_name_.find(r.pointee); it != types_by_name_.end()) return it->second;
+        return kNoType;
+    }
+
+    [[nodiscard]] static auto prim_size(Prim p) noexcept -> std::uint32_t {
+        switch (p) {
+            case Prim::bool_:
+            case Prim::int8:
+            case Prim::uint8:
+            case Prim::char8: return 1;
+            case Prim::int16:
+            case Prim::uint16:
+            case Prim::char16: return 2;
+            case Prim::int64:
+            case Prim::uint64:
+            case Prim::float64: return 8;
+            case Prim::void_: return 0;
+            default: return 4;
+        }
+    }
+
+    /// 大小与对齐（用户类型按布局递归求值；未定义类型按句柄宽度占位）。
+    [[nodiscard]] auto size_align_of(TypeId t) -> std::pair<std::uint32_t, std::uint32_t> {
+        const auto r = ast_.type(t);
+        if (r.prim == Prim::user) {
+            auto it = types_by_name_.find(r.pointee);
+            if (it == types_by_name_.end()) return {4, 4};
+            layout_type(it->second);
+            return {result_.types[it->second].size, result_.types[it->second].align};
+        }
+        const auto sz = prim_size(r.prim);
+        const auto al = std::max<std::uint32_t>(sz, 1);
+        return {sz, al};
+    }
+
+    void layout_type(std::uint32_t idx) {
+        if (idx >= result_.types.size()) return;
+        auto& ti = result_.types[idx];
+        if (ti.laid_out || ti.laying_out) return;
+        ti.laying_out = true;
+        std::uint32_t off = 0;
+        std::uint32_t align = 1;
+        for (auto m : ast_.children(ti.decl)) {
+            auto& mn = ast_.node(m);
+            if (mn.kind == NodeKind::func_decl) {
+                classify_member_function(idx, m);
+                continue;
+            }
+            if (mn.kind != NodeKind::decl) continue;
+            if (mn.b == kInvalidType) {
+                error_at(ErrCode::sema_type_mismatch, m, "成员变量缺少类型");
+                continue;
+            }
+            auto [sz, al] = size_align_of(mn.b);
+            for (const auto& e : ti.members) {
+                if (e.name == mn.a) {
+                    error_at(ErrCode::sema_duplicate_symbol, m,
+                             std::format("成员 '{}' 重复声明", ast_.name_text(mn.a)));
+                }
+            }
+            align = std::max(align, al);
+            off = (off + al - 1) / al * al;
+            MemberLayout ml{};
+            ml.name = mn.a;
+            ml.type = mn.b;
+            ml.offset = off;
+            ml.size = sz;
+            ml.init = mn.first_child;
+            ti.members.push_back(ml);
+            off += sz;
+        }
+        ti.align = align;
+        ti.size = (off + align - 1) / align * align;
+        if (ti.size == 0) ti.size = align;
+        ti.laying_out = false;
+        ti.laid_out = true;
+    }
+
+    /// `operator=` 的重载按 this 修饰符分流：out=构造，move=析构，其余=赋值/观察。
+    void classify_member_function(std::uint32_t idx, NodeId fn) {
+        auto& ti = result_.types[idx];
+        const auto fname = ast_.name_text(ast_.node(fn).a);
+        auto params = param_nodes(fn);
+        const bool first_is_this = !params.empty() &&
+                                   (ast_.node(params[0]).flags & kFlagThisParam) != 0;
+        if (!first_is_this) {
+            if (fname == "operator=") {
+                error_at(ErrCode::sema_type_mismatch, fn,
+                         "operator= 的第一个参数必须是 this");
+            }
+            ti.methods.push_back(fn);
+            return;
+        }
+        if (fname != "operator=") {
+            ti.methods.push_back(fn);
+            return;
+        }
+        switch (ast_.node(params[0]).pass) {
+            case Pass::out: ti.ctors.push_back(fn); break;
+            case Pass::move_: ti.dtor = fn; break;
+            default: ti.methods.push_back(fn); break;  // inout this / in this：赋值算普通成员函数
+        }
+    }
+
+    [[nodiscard]] auto param_nodes(NodeId fn) const -> std::vector<NodeId> {
+        std::vector<NodeId> out;
+        for (auto c : ast_.children(fn)) {
+            if (ast_.node(c).kind == NodeKind::param) out.push_back(c);
+        }
+        return out;
+    }
+
+    [[nodiscard]] auto find_member(std::uint32_t tidx, std::uint32_t name) const
+        -> const MemberLayout* {
+        if (tidx == kNoType || tidx >= result_.types.size()) return nullptr;
+        for (const auto& m : result_.types[tidx].members) {
+            if (m.name == name) return &m;
+        }
+        return nullptr;
+    }
+
+    /// 按"实参个数"选成员函数（v0.1 不做重载决议，同元数多选一）。
+    [[nodiscard]] auto find_method(std::uint32_t tidx, std::uint32_t name, std::size_t argc,
+                                   bool skip_this) const -> NodeId {
+        if (tidx == kNoType || tidx >= result_.types.size()) return kNoNode;
+        NodeId fallback = kNoNode;
+        for (auto m : result_.types[tidx].methods) {
+            if (ast_.node(m).a != name) continue;
+            auto params = param_nodes(m);
+            if (skip_this && !params.empty() &&
+                (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                params.erase(params.begin());
+            }
+            if (params.size() == argc) return m;
+            if (fallback == kNoNode) fallback = m;
+        }
+        return fallback;
+    }
+
+    [[nodiscard]] auto find_any_method(std::uint32_t tidx, std::uint32_t name) const -> NodeId {
+        if (tidx == kNoType || tidx >= result_.types.size()) return kNoNode;
+        for (auto m : result_.types[tidx].methods) {
+            if (ast_.node(m).a == name) return m;
+        }
+        return kNoNode;
+    }
+
+    /// 按实参个数选构造函数；0 个实参且没有匹配的 ctor 时返回 kNoNode（走默认初始化）。
+    [[nodiscard]] auto find_ctor(std::uint32_t tidx, std::size_t argc) const -> NodeId {
+        if (tidx == kNoType || tidx >= result_.types.size()) return kNoNode;
+        for (auto c : result_.types[tidx].ctors) {
+            auto params = param_nodes(c);
+            if (!params.empty() && (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                params.erase(params.begin());
+            }
+            if (params.size() == argc) return c;
+        }
+        return kNoNode;
+    }
+
+    /// 类型名必须在文件里定义过（`std::` 句柄类型由 parser 已归一为 Prim）。
+    void check_declared_type(TypeId t, NodeId at) {
+        if (t == kInvalidType) return;
+        const auto r = ast_.type(t);
+        if (r.prim == Prim::pointer) {
+            if (r.pointee != kInvalidType) check_declared_type(r.pointee, at);
+            return;
+        }
+        if (r.prim != Prim::user) return;
+        if (types_by_name_.contains(r.pointee)) return;
+        error_at(ErrCode::sema_type_mismatch, at,
+                 std::format("未知类型 '{}'", ast_.name_text(r.pointee)));
+    }
+
+    [[nodiscard]] auto t_user(std::uint32_t tidx) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::user;
+        r.pointee = result_.types[tidx].name;
+        return ast_.add_type(r);
+    }
+
     // —— 预扫描：所有函数声明（支持前向引用与递归）——
     void collect_functions() {
         collect_functions_in(ast_.root());
@@ -255,6 +536,7 @@ private:
     /// 深度优先遍历整棵树：局部函数也必须在全局符号表里（cpp2 里函数声明是静态的）。
     void collect_functions_in(NodeId parent) {
         for (auto c = ast_.node(parent).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind == NodeKind::type_decl) continue;  // 成员函数不是自由函数
             if (ast_.node(c).kind == NodeKind::func_decl) {
                 const auto name = ast_.node(c).a;
                 if (functions_.contains(name)) {
@@ -287,23 +569,44 @@ private:
         }
     }
 
-    void analyze_function(NodeId fn) {
+    void analyze_function(NodeId fn, std::uint32_t owner) {
         FuncInfo info{};
         info.decl = fn;
         info.return_type = ast_.node(fn).b;
+        info.owner_type = owner;
         result_.funcs.push_back(std::move(info));
         current_func_ = &result_.funcs.back();
         current_return_ = ast_.node(fn).b;
+        current_type_ = owner;
 
         scopes_.clear();
         scopes_.emplace_back();  // 参数作用域
         for (auto c : ast_.children(fn)) {
             if (ast_.node(c).kind != NodeKind::param) continue;
+            if ((ast_.node(c).flags & kFlagThisParam) != 0) {
+                // `this`：隐式接收者，类型 = 指向所属类型的指针（§2.1）
+                if (current_type_ == kNoType) {
+                    error_at(ErrCode::sema_type_mismatch, c, "this 只能出现在成员函数里");
+                    continue;
+                }
+                if (current_func_->param_count != 0) {
+                    error_at(ErrCode::sema_type_mismatch, c, "this 必须是第一个参数");
+                }
+                if (!param_nodes(fn).empty() && param_nodes(fn)[0] != c) {
+                    error_at(ErrCode::sema_type_mismatch, c, "this 必须是第一个参数");
+                }
+                const auto pt = t_ptr(t_user(current_type_));
+                ast_.node(c).b = pt;
+                ++current_func_->param_count;
+                declare(ast_.node(c).a, pt, true, c);
+                continue;
+            }
             const auto ptype = ast_.node(c).b;
             if (ptype == kInvalidTypeId) {
                 error_at(ErrCode::sema_type_mismatch, c, "参数缺少类型");
                 continue;
             }
+            check_declared_type(ptype, c);
             ++current_func_->param_count;
             // v0.1 只实现 in / move 两种传参语义（§2.1 传参表；§15.4 差异登记）。
             // inout / out 的"写回"在标准 wasm 1.0 里没有低成本实现（需要多值返回或
@@ -454,6 +757,7 @@ private:
                              std::format("'{}' 声明为 {}，初始化器是 {}", ast_.name_text(name),
                                          tname(declared), tname(init_type)));
                 }
+                check_declared_type(declared, s);
                 n.type = declared;
                 declare(name, declared, false, s);
                 return kInvalidTypeId;
@@ -575,6 +879,21 @@ private:
                     result_.symbols[e] = Symbol{SymKind::local, b->slot};
                     n.type = b->type;
                     return n.type;
+                }
+                // 成员函数里的裸名字：先成员，再方法（cpp2 的隐式 this，§2.1）
+                if (current_type_ != kNoType) {
+                    if (const auto* m = find_member(current_type_, name)) {
+                        result_.symbols[e] = Symbol{
+                            SymKind::member,
+                            static_cast<std::uint32_t>(m - result_.types[current_type_].members.data())};
+                        n.type = m->type;
+                        return n.type;
+                    }
+                    if (auto md = find_any_method(current_type_, name); md != kNoNode) {
+                        result_.symbols[e] = Symbol{SymKind::method, md};
+                        n.type = kInvalidTypeId;
+                        return kInvalidTypeId;
+                    }
                 }
                 if (auto f = functions_.find(name); f != functions_.end()) {
                     // 函数名作为值：v0.1 只允许直接调用（call 里特判）
@@ -713,12 +1032,36 @@ private:
                 if (cs.empty()) return kInvalidTypeId;
                 const auto callee = cs[0];
                 auto& cn = ast_.node(callee);
+                const auto argc = cs.size() - 1;
+
+                // obj.m(...) / Type.m(...)
+                if (cn.kind == NodeKind::member) return analyze_member_call(e, callee, cs);
                 if (cn.kind != NodeKind::name) {
                     error_at(ErrCode::sema_call_non_function, callee,
-                             "v0.1 只支持按名字直接调用函数");
+                             "v0.1 只支持按名字调用函数、构造类型或成员函数");
                     return kInvalidTypeId;
                 }
                 const auto name = cn.a;
+
+                // 宿主句柄类型的构造：std::mutex() / std::unique_lock(m)
+                if (is_host_type_name(name)) return analyze_host_ctor(e, callee, cs);
+
+                // T(...)：构造（cpp2 里构造就是调用类型名）
+                if (auto t = types_by_name_.find(name); t != types_by_name_.end()) {
+                    return analyze_ctor_call(e, t->second, cs);
+                }
+
+                // 未限定的成员函数调用（隐式 this）
+                if (current_type_ != kNoType) {
+                    if (auto md = find_method(current_type_, name, argc, true); md != kNoNode) {
+                        result_.symbols[callee] = Symbol{SymKind::method, md};
+                        check_call_args(e, md, cs, true);
+                        const auto ret = ast_.node(md).b;
+                        n.type = ret;
+                        return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+                    }
+                }
+
                 const auto f = functions_.find(name);
                 if (f == functions_.end()) {
                     if (auto bi = builtin_of(ast_.name_text(name))) {
@@ -736,34 +1079,7 @@ private:
                 }
                 const auto decl = f->second;
                 result_.symbols[callee] = Symbol{SymKind::func, decl};
-                // 形参表
-                std::vector<NodeId> params;
-                for (auto c : ast_.children(decl)) {
-                    if (ast_.node(c).kind == NodeKind::param) params.push_back(c);
-                }
-                const auto argc = cs.size() - 1;
-                if (argc != params.size()) {
-                    error_at(ErrCode::sema_arity_mismatch, e,
-                             std::format("'{}' 需要 {} 个实参，实际 {}", ast_.name_text(name),
-                                         params.size(), argc));
-                }
-                for (std::size_t i = 0; i < argc; ++i) {
-                    const auto ptype = (i < params.size()) ? ast_.node(params[i]).b : kInvalidTypeId;
-                    const auto at = analyze_expr(cs[i + 1], ptype);
-                    if (i < params.size() && ptype != kInvalidTypeId && at != kInvalidTypeId &&
-                        !assignable(ptype, at)) {
-                        error_at(ErrCode::sema_type_mismatch, cs[i + 1],
-                                 std::format("第 {} 个实参应为 {}，实际 {}", i + 1, tname(ptype),
-                                             tname(at)));
-                    }
-                    // inout 实参必须是变量（E_SEMA_0205）
-                    if (i < params.size() && ast_.node(params[i]).pass == Pass::inout) {
-                        if (ast_.node(cs[i + 1]).kind != NodeKind::name) {
-                            error_at(ErrCode::sema_inout_const, cs[i + 1],
-                                     "inout 实参必须是变量，不能是字面量或临时值");
-                        }
-                    }
-                }
+                check_call_args(e, decl, cs, false);
                 const auto ret = ast_.node(decl).b;
                 n.type = ret;
                 if (ast_.type(ret).prim == Prim::void_) return kInvalidTypeId;
@@ -828,11 +1144,47 @@ private:
                 n.type = t_ptr(t);
                 return n.type;
             }
-            case NodeKind::member:
-            case NodeKind::index:
-                // v0.1 不支持聚合与索引；给出明确诊断而不是崩
-                error_at(ErrCode::low_unsupported, e, "聚合成员/下标访问在 v0.1 子集中尚未实现");
+            case NodeKind::member: {
+                const auto lhs = n.first_child;
+                // 静态形式（Type.member）只允许出现在调用位置
+                if (ast_.node(lhs).kind == NodeKind::name) {
+                    const auto lname = ast_.node(lhs).a;
+                    if (types_by_name_.contains(lname) || is_host_type_name(lname)) {
+                        error_at(ErrCode::sema_call_non_function, e,
+                                 "类型成员只能以调用形式使用（Type.method(...)）");
+                        return kInvalidTypeId;
+                    }
+                }
+                const auto lt = analyze_expr(lhs, kInvalidTypeId);
+                const auto tidx = type_index_of(lt);
+                if (tidx != kNoType) {
+                    if (const auto* m = find_member(tidx, n.a)) {
+                        result_.symbols[e] = Symbol{
+                            SymKind::member,
+                            static_cast<std::uint32_t>(
+                                m - result_.types[tidx].members.data())};
+                        n.type = m->type;
+                        return n.type;
+                    }
+                    error_at(ErrCode::sema_unknown_identifier, e,
+                             std::format("类型 '{}' 没有成员 '{}'",
+                                         tname(t_user(tidx)), ast_.name_text(n.a)));
+                    return kInvalidTypeId;
+                }
+                // 宿主句柄的内建方法：file.write / s.size —— 由调用点处理
+                if (host_method(ast_.type(lt), ast_.name_text(n.a))) {
+                    n.type = kInvalidTypeId;
+                    return kInvalidTypeId;
+                }
+                error_at(ErrCode::low_unsupported, e,
+                         "对非聚合类型的成员访问在 v0.1 子集中尚未实现");
                 return kInvalidTypeId;
+            }
+            case NodeKind::index: {
+                error_at(ErrCode::low_unsupported, e,
+                         "下标访问在 v0.1 子集中尚未实现（std::vector 随容器里程碑交付）");
+                return kInvalidTypeId;
+            }
             case NodeKind::block:
             case NodeKind::unsafe_block: {
                 const bool prev = in_unsafe_;
@@ -850,6 +1202,168 @@ private:
     auto analyze_branch_value(NodeId branch, TypeId expected) -> TypeId {
         if (ast_.node(branch).kind == NodeKind::block) return analyze_block(branch, true);
         return analyze_expr(branch, expected);
+    }
+
+    // —— 调用检查（自由函数 / 成员函数 / 构造函数共用）——
+    void check_call_args(NodeId call, NodeId fn, const std::vector<NodeId>& cs, bool skip_this) {
+        auto params = param_nodes(fn);
+        if (skip_this && !params.empty() &&
+            (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+            params.erase(params.begin());
+        }
+        const auto argc = cs.size() - 1;
+        if (argc != params.size()) {
+            error_at(ErrCode::sema_arity_mismatch, call,
+                     std::format("'{}' 需要 {} 个实参，实际 {}", ast_.name_text(ast_.node(fn).a),
+                                 params.size(), argc));
+        }
+        for (std::size_t i = 0; i < argc; ++i) {
+            const auto ptype = (i < params.size()) ? ast_.node(params[i]).b : kInvalidTypeId;
+            const auto at = analyze_expr(cs[i + 1], ptype);
+            if (i < params.size() && ptype != kInvalidTypeId && at != kInvalidTypeId &&
+                !assignable(ptype, at)) {
+                error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                         std::format("第 {} 个实参应为 {}，实际 {}", i + 1, tname(ptype), tname(at)));
+            }
+            if (i < params.size() && ast_.node(params[i]).pass == Pass::inout &&
+                ast_.node(cs[i + 1]).kind != NodeKind::name) {
+                error_at(ErrCode::sema_inout_const, cs[i + 1],
+                         "inout 实参必须是变量，不能是字面量或临时值");
+            }
+        }
+    }
+
+    [[nodiscard]] auto is_host_type_name(std::uint32_t name) const -> bool {
+        const auto text = ast_.name_text(name);
+        return text == "std::mutex" || text == "std::unique_lock";
+    }
+
+    [[nodiscard]] static auto host_method(const TypeRef& t, std::string_view name)
+        -> std::optional<Builtin> {
+        switch (t.prim) {
+            case Prim::file_:
+                if (name == "write") return Builtin::file_write;
+                if (name == "close") return Builtin::file_close;
+                if (name == "is_open") return Builtin::file_is_open;
+                return std::nullopt;
+            case Prim::string_:
+                if (name == "size" || name == "length") return Builtin::string_size;
+                return std::nullopt;
+            case Prim::mutex_:
+                if (name == "lock") return Builtin::mutex_lock;
+                if (name == "unlock") return Builtin::mutex_unlock;
+                return std::nullopt;
+            default: return std::nullopt;
+        }
+    }
+
+    [[nodiscard]] auto builtin_type(Builtin b) -> TypeId {
+        switch (b) {
+            case Builtin::file_is_open: return t_bool();
+            case Builtin::string_size: return t_i32();
+            case Builtin::file_open: return t_prim(Prim::file_);
+            case Builtin::mutex_new: return t_prim(Prim::mutex_);
+            case Builtin::lock_new: return t_prim(Prim::lock_);
+            default: return t_void();
+        }
+    }
+
+    /// `T(...)`：按实参个数选构造；没有匹配且实参为 0 时走默认初始化。
+    auto analyze_ctor_call(NodeId call, std::uint32_t tidx, const std::vector<NodeId>& cs)
+        -> TypeId {
+        const auto callee = cs[0];
+        const auto argc = cs.size() - 1;
+        const auto ctor = find_ctor(tidx, argc);
+        if (ctor == kNoNode && argc != 0) {
+            error_at(ErrCode::sema_arity_mismatch, call,
+                     std::format("类型 '{}' 没有接受 {} 个实参的构造函数",
+                                 ast_.name_text(result_.types[tidx].name), argc));
+            for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+        } else if (ctor != kNoNode) {
+            result_.symbols[callee] = Symbol{SymKind::ctor, ctor};
+            check_call_args(call, ctor, cs, true);
+        } else {
+            result_.symbols[callee] = Symbol{SymKind::ctor, kNoNode};
+        }
+        const auto t = t_user(tidx);
+        ast_.node(call).type = t;
+        return t;
+    }
+
+    /// 宿主句柄类型构造：std::mutex() / std::unique_lock(m)
+    auto analyze_host_ctor(NodeId call, NodeId callee, const std::vector<NodeId>& cs) -> TypeId {
+        const auto text = ast_.name_text(ast_.node(callee).a);
+        Builtin bi = Builtin::none;
+        if (text == "std::mutex") bi = Builtin::mutex_new;
+        else if (text == "std::unique_lock") bi = Builtin::lock_new;
+        result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(bi)};
+        const auto argc = cs.size() - 1;
+        const std::size_t want = (bi == Builtin::mutex_new) ? 0 : 1;
+        if (argc != want) {
+            error_at(ErrCode::sema_arity_mismatch, call,
+                     std::format("'{}' 需要 {} 个实参，实际 {}", text, want, argc));
+        }
+        for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+        const auto t = builtin_type(bi);
+        ast_.node(call).type = t;
+        return t;
+    }
+
+    /// `obj.m(...)` / `Type.m(...)`：用户类型方法、静态构造、宿主句柄方法。
+    auto analyze_member_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs) -> TypeId {
+        const auto mname = ast_.node(callee).a;
+        const auto lhs = ast_.node(callee).first_child;
+        const auto argc = cs.size() - 1;
+
+        // 静态形式：std::fs::File.open(path)
+        if (ast_.node(lhs).kind == NodeKind::name) {
+            const auto ltext = ast_.name_text(ast_.node(lhs).a);
+            if (ltext == "std::fs::File" && ast_.name_text(mname) == "open") {
+                result_.symbols[callee] =
+                    Symbol{SymKind::builtin, static_cast<std::uint32_t>(Builtin::file_open)};
+                if (argc != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "File.open 需要 1 个路径实参");
+                }
+                for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], t_prim(Prim::string_));
+                const auto t = t_prim(Prim::file_);
+                ast_.node(call).type = t;
+                return t;
+            }
+        }
+
+        const auto lt = analyze_expr(lhs, kInvalidTypeId);
+        if (const auto tidx = type_index_of(lt); tidx != kNoType) {
+            auto md = find_method(tidx, mname, argc, true);
+            if (md == kNoNode) {
+                error_at(ErrCode::sema_unknown_identifier, callee,
+                         std::format("类型 '{}' 没有成员函数 '{}'", tname(t_user(tidx)),
+                                     ast_.name_text(mname)));
+                return kInvalidTypeId;
+            }
+            result_.symbols[callee] = Symbol{SymKind::method, md};
+            check_call_args(call, md, cs, true);
+            const auto ret = ast_.node(md).b;
+            ast_.node(call).type = ret;
+            return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+        }
+
+        if (auto bi = host_method(ast_.type(lt), ast_.name_text(mname)); bi) {
+            result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(*bi)};
+            const std::size_t want = (*bi == Builtin::file_write) ? 1 : 0;
+            if (argc != want) {
+                error_at(ErrCode::sema_arity_mismatch, call,
+                         std::format("'{}.{}' 需要 {} 个实参，实际 {}", tname(lt),
+                                     ast_.name_text(mname), want, argc));
+            }
+            for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            const auto t = builtin_type(*bi);
+            ast_.node(call).type = t;
+            return ast_.type(t).prim == Prim::void_ ? kInvalidTypeId : t;
+        }
+
+        error_at(ErrCode::sema_unknown_identifier, callee,
+                 std::format("'{}' 没有成员函数 '{}'", tname(lt), ast_.name_text(mname)));
+        return kInvalidTypeId;
     }
 
     auto analyze_builtin_call(NodeId call, Builtin bi, const std::vector<NodeId>& cs) -> TypeId {
@@ -925,6 +1439,10 @@ private:
     const SourceFile* src_{};
     std::unordered_map<std::uint32_t, NodeId> functions_{};
     std::vector<NodeId> func_order_{};
+    std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标
+    std::unordered_map<NodeId, std::uint32_t> type_by_decl_{};          // 声明 → 类型下标
+    std::unordered_map<NodeId, std::uint32_t> func_owner_{};            // 成员函数 → 类型下标
+    std::uint32_t current_type_{kNoType};
     std::vector<Scope> scopes_{};
     FuncInfo* current_func_{};
     TypeId current_return_{};

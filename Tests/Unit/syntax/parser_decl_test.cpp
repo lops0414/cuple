@@ -100,8 +100,9 @@ CUPEL_TEST(parse_decl, missing_semicolon_reports_expected_token) {
     CUPEL_CHECK(p.diags().front().code == ErrCode::syn_expected_token);
 }
 
-CUPEL_TEST(parse_decl, unknown_type_name_is_rejected) {
+// 类型名解析：parser 不做"类型是否存在"的判定（用户类型可以在文件后面定义），
+// 该判定属于 sema（见 sema/type_test.cpp 的 unknown_user_type_is_rejected）。
+CUPEL_TEST(parse_decl, user_type_name_is_kept_for_sema) {
     cupel_test::Parsed p{"x: Widget = 1;"};
-    CUPEL_CHECK(!p.ok());
-    CUPEL_CHECK(p.diags().front().code == ErrCode::sema_type_mismatch);
+    CUPEL_CHECK(p.ok());
 }

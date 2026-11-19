@@ -277,3 +277,110 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"gt\neq\n"});
 }
+
+// §15.4 sret：wasm MVP 只有一个返回值，按值返回聚合要靠"调用者给目的地址"。
+// 调用点是 `x := f()` 时直接把 x 的存储交给 f（NRVO），没有临时对象、没有搬移。
+CUPEL_TEST(exc, sret_returns_aggregate_by_value) {
+    auto r = run_source(R"(
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+}
+make_vec: (x: f64, y: f64) -> Vec2 = {
+    return Vec2{ .x = x, .y = y };
+}
+
+main: () -> int = {
+    a := make_vec(3.0, 4.0);
+    std::println("(a.x)$,(a.y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3,4\n"});
+}
+
+// 表达式体（无 return）的 sret：最后一条表达式就是"写到目的地址"的值。
+CUPEL_TEST(exc, sret_expression_body_writes_through) {
+    auto r = run_source(R"(
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+}
+origin: () -> Vec2 = Vec2{ .x = 1.0, .y = 2.0 };
+
+main: () -> int = {
+    o := origin();
+    std::println("(o.x)$,(o.y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1,2\n"});
+}
+
+// §8 std::vector<T>：帧内只有 {ptr,len,cap}，元素本体在宿主堆上。
+CUPEL_TEST(exc, vector_push_back_and_size) {
+    auto r = run_source(R"(
+P: @value type = { id: i64 = 0; }
+
+main: () -> int = {
+    xs := std::vector<P>();
+    std::println("empty=(xs.size())$");
+    xs.push_back(P{ .id = 1 });
+    xs.push_back(P{ .id = 2 });
+    xs.push_back(P{ .id = 3 });
+    std::println("size=(xs.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"empty=0\nsize=3\n"});
+}
+
+// §8 + §22.7：容器析构时逐元素调用用户析构 ⇒ 构造数必然等于析构数（RAII 可观测定义）。
+CUPEL_TEST(exc, vector_destroys_elements_at_scope_exit) {
+    auto r = run_source(R"(
+ctors: i64 = 0;
+dtors: i64 = 0;
+T: type = {
+    id: i64 = 0;
+    operator=: (out this) = { id = 0; ctors += 1; }
+    operator=: (out this, that) = { id = that.id; ctors += 1; }
+    operator=: (move this) = { dtors += 1; }
+}
+
+main: () -> int = {
+    {
+        xs := std::vector<T>();
+        xs.push_back(T{});
+        xs.push_back(T{});
+    }
+    std::println("(ctors)$==(dtors)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4==4\n"});
+}
+
+// 实参位置的构造（`f(T())`）：需要一个帧内临时对象，不能只允许出现在声明里。
+CUPEL_TEST(exc, ctor_in_argument_position) {
+    auto r = run_source(R"(
+P: @value type = { id: i64 = 7; }
+
+main: () -> int = {
+    xs := std::vector<P>();
+    xs.push_back(P());
+    std::println("size=(xs.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"size=1\n"});
+}

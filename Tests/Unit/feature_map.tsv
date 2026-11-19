@@ -151,3 +151,7 @@ SYN-INIT-002	§2.1	`T{}` 值初始化走零初始化 + 成员默认值	done	Test
 SEM-GLOBAL-001	§6.3	模块级变量（可变 wasm global）跨函数累加	done	Tests/Unit/lang/exception_test.cpp	1
 SEM-INOUT-001	§2.1	用户类型 inout 按地址传参并写回	done	Tests/Unit/lang/exception_test.cpp	1
 SEM-VAL-001	§2.1	@value 的 <=> 成员字典序三态比较	done	Tests/Unit/lang/exception_test.cpp	1
+VAL-SRET-001	§15.4	按值返回聚合走 sret（调用者给目的地址）+ NRVO	done	Tests/Unit/lang/exception_test.cpp	2
+STD-VECTOR-001	§8	std::vector<T> 的 push_back 与 size（元素在宿主堆上）	done	Tests/Unit/lang/exception_test.cpp	1
+VAL-VECTOR-002	§22.7	容器析构逐元素调用用户析构（ctor==dtor）	done	Tests/Unit/lang/exception_test.cpp	1
+STD-CTOR-001	§2.1	实参位置的构造（帧内临时对象）	done	Tests/Unit/lang/exception_test.cpp	1

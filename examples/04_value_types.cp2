@@ -3,6 +3,13 @@
 // 特性：FEAT-VAL-001（@value 生成 4 个特殊函数 + <=>）/ FEAT-VAL-002（手写 operator=）
 //       FEAT-VAL-003（拷贝/移动计数）/ FEAT-VAL-004（按值返回无堆分配）
 // 运行：cupel examples/04_value_types.cp2
+// 期望输出（逐字节比对，tools/docexec 门禁）：
+//   len_sq(a) = 25
+//   a >= b
+//   after scale: a.x = 6, a.y = 8
+//   ctors so far = 4
+//   dtors after scope = 4
+//   RAII invariant holds: 4 == 4
 // ===========================================================================
 import std;
 

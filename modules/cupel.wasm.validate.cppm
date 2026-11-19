@@ -405,7 +405,11 @@ auto validate(const WasmModule& module) -> Status {
                 case Op::local_set:
                 case Op::local_tee: {
                     if (ins.a >= f.local_types_flat.size()) return fail_at(pc, "局部索引越界");
-                    if (!pop_expect(f.local_types_flat[ins.a])) return fail_at(pc, "局部赋值类型不符");
+                    if (!pop_expect(f.local_types_flat[ins.a])) {
+                        return fail_at(pc, std::format("局部赋值类型不符（局部 #{} 需要 {}，栈上不是）",
+                                                       ins.a,
+                                                       valtype_name(f.local_types_flat[ins.a])));
+                    }
                     if (op == Op::local_tee) stack.push_back(f.local_types_flat[ins.a]);
                     break;
                 }

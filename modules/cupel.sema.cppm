@@ -48,6 +48,9 @@ enum class Builtin : std::uint8_t {
     expected_error,      // e.error() -> E
     make_unexpected,     // std::unexpected(x) -> std::unexpected（只在 expected 上下文里被吸收）
     rethrow_ref,         // rethrow()：重抛当前 catch 的异常（§23.1：cpp2 不允许裸 throw;）
+    // std::vector<T>（§8 标准库映射、§15.4）：帧内 {ptr,len,cap}，元素在宿主堆上
+    vector_push,         // v.push_back(x) -> void（容量增长 + 元素拷贝构造）
+    vector_size,         // v.size() -> int
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -60,6 +63,12 @@ struct FuncInfo {
     std::vector<cupel::wasm::ValType> slot_types{};  // 槽号 → wasm 类型
     std::vector<cupel::syntax::TypeId> slot_ast_types{};
     std::uint32_t owner_type{0xFFFFFFFFu};  // 成员函数：所属类型下标（npos = 自由函数）
+    /// 按值返回用户类型（聚合）时走 sret：wasm MVP 只有一个返回值，聚合按值返回要靠
+    /// "调用者提供目的地址"。此时参数列表末尾多一个隐藏的 i32 形参（返回地址），
+    /// 函数本身的 wasm 返回值是 void（§15.4 施工差异）。
+    bool has_sret{false};
+    std::uint32_t sret_slot{0};            // 隐藏形参的槽号（= param_count - 1）
+    cupel::syntax::TypeId sret_type{};     // 目的对象的类型（= return_type）
 };
 
 /// 一个成员变量的布局（§4 对象模型：字段按声明顺序、自然对齐）。
@@ -273,6 +282,11 @@ private:
                 return std::format("std::expected<{}, {}>", tname(args[0]), tname(args[1]));
             }
             case Prim::unexpected_: return "std::unexpected";
+            case Prim::vector_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::vector<?>";
+                return std::format("std::vector<{}>", tname(args[0]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -738,6 +752,20 @@ private:
             declare(ast_.node(c).a, ptype, true, c);
         }
 
+        // 按值返回用户类型 → sret。隐藏形参追加在参数列表**末尾**：
+        //  · 不影响"this 必须是第一个参数"的判定；
+        //  · 不打乱既有形参的槽号（槽号 = 形参下标，调用点与 callee 天然一致）。
+        if (ast_.type(current_return_).prim == Prim::user) {
+            current_func_->has_sret = true;
+            current_func_->sret_type = current_return_;
+            current_func_->sret_slot = current_func_->param_count;
+            ++current_func_->param_count;
+            current_func_->slot_types.push_back(cupel::wasm::ValType::i32);
+            current_func_->slot_ast_types.push_back(t_ptr(current_return_));
+            current_func_->local_count = static_cast<std::uint32_t>(
+                current_func_->slot_types.size());
+        }
+
         // 函数体：最后一个子节点（前面都是参数）。允许 `= unsafe { ... }` 形态。
         auto children = ast_.children(fn);
         NodeId body = kNoNode;
@@ -781,6 +809,10 @@ private:
     /// **浮点 → 整数禁止**（会静默丢小数，必须显式转换）。
     [[nodiscard]] auto assignable(TypeId to, TypeId from) -> bool {
         if (to == from) return true;
+        // 句柄类（容器/expected/宿主资源）：只有完全同一实例才能互相赋值
+        if (ast_.type(to).prim == Prim::vector_ || ast_.type(from).prim == Prim::vector_) {
+            return false;
+        }
         const auto t = ast_.type(to);
         const auto f = ast_.type(from);
         // `expected<T, E>` 吸收三样东西：同型句柄、T（成功值）、std::unexpected(E)（失败值）
@@ -1055,7 +1087,10 @@ private:
                 return to;
             }
             case NodeKind::default_init: {
-                // `()` 的类型就是上下文要求的类型（声明的 b / 形参类型）。
+                // `std::vector<T>()` 自带类型（泛型默认构造）；裸 `()` 取上下文要求的类型。
+                if (n.type != kInvalidTypeId && ast_.type(n.type).prim != Prim::invalid) {
+                    return n.type;
+                }
                 if (expected == kInvalidTypeId) {
                     error_at(ErrCode::sema_type_mismatch, e,
                              "`()` 默认构造缺少目标类型（写 `x: T = ()` 或标注返回类型）");
@@ -1524,6 +1559,10 @@ private:
                 if (name == "lock") return Builtin::mutex_lock;
                 if (name == "unlock") return Builtin::mutex_unlock;
                 return std::nullopt;
+            case Prim::vector_:
+                if (name == "push_back") return Builtin::vector_push;
+                if (name == "size" || name == "length") return Builtin::vector_size;
+                return std::nullopt;
             case Prim::expected_:
                 if (name == "has_value") return Builtin::expected_has_value;
                 if (name == "value") return Builtin::expected_value;
@@ -1538,6 +1577,7 @@ private:
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
             case Builtin::string_size: return t_i32();
+            case Builtin::vector_size: return t_i32();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
             case Builtin::lock_new: return t_prim(Prim::lock_);
@@ -1626,13 +1666,34 @@ private:
 
         if (auto bi = host_method(ast_.type(lt), ast_.name_text(mname)); bi) {
             result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(*bi)};
-            const std::size_t want = (*bi == Builtin::file_write) ? 1 : 0;
+            const std::size_t want =
+                (*bi == Builtin::file_write || *bi == Builtin::vector_push) ? 1 : 0;
             if (argc != want) {
                 error_at(ErrCode::sema_arity_mismatch, call,
                          std::format("'{}.{}' 需要 {} 个实参，实际 {}", tname(lt),
                                      ast_.name_text(mname), want, argc));
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            if (*bi == Builtin::vector_push && cs.size() > 1) {
+                const auto vargs = ast_.type_args_at(ast_.type(lt).args);
+                if (vargs.size() != 1) {
+                    error_at(ErrCode::sema_type_mismatch, call,
+                             std::format("'{}' 的元素类型不完整", tname(lt)));
+                    return kInvalidTypeId;
+                }
+                if (ast_.type(vargs[0]).prim != Prim::user) {
+                    error_at(ErrCode::low_unsupported, call,
+                             "v0.1 的 std::vector<T> 只支持用户类型元素"
+                             "（标量元素随 §17.2 的 cupel.stdlib 交付）");
+                    return kInvalidTypeId;
+                }
+                const auto at = ast_.node(cs[1]).type;
+                if (at != kInvalidTypeId && !assignable(vargs[0], at)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("push_back 需要 {}，实际 {}",
+                                         tname(vargs[0]), tname(at)));
+                }
+            }
             // expected 的 value()/error() 返回类型来自泛型实参，不能只查 Builtin
             TypeId t = kInvalidTypeId;
             if (*bi == Builtin::expected_value || *bi == Builtin::expected_error) {

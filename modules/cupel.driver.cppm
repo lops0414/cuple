@@ -106,6 +106,11 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             return r;
         }
         if (auto st = wasm::validate(*decoded)) {
+            // 调试用：CUPEL_DUMP_ON_ERROR=1 时把（非法）产物打出来，否则校验错误
+            // 只剩一句"pc=N 栈不符"，定位得靠猜。
+            if (std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr) {
+                std::println("{}", wasm::disassemble(*decoded));
+            }
             r.diagnostics.push_back(Diagnostic{
                 ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
                 std::format("内部错误：lowering 产物未通过类型栈校验：{}", st->message)});

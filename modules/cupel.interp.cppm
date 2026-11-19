@@ -492,7 +492,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
-                          abi::Rt::str_to_i64}) {
+                          abi::Rt::str_to_i64, abi::Rt::mem_copy}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -550,6 +550,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::alloc: {
                 push(host_alloc(as_u32(pop())));
+                return std::nullopt;
+            }
+            case abi::Rt::mem_copy: {
+                // 语义等同 memmove：sret 拷回目的对象、容器扩容搬旧元素都走这里。
+                const auto n = as_u32(pop());
+                const auto src = as_u32(pop());
+                const auto dst = as_u32(pop());
+                if (!memory_.in_bounds(dst, n) || !memory_.in_bounds(src, n)) {
+                    return failure(ErrCode::rt_oob, SourcePos{},
+                                   std::format("mem_copy 越界：dst={} src={} n={}", dst, src, n));
+                }
+                if (n == 0) return std::nullopt;
+                auto buf = memory_.bytes();
+                std::memmove(buf.data() + dst, buf.data() + src, n);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {

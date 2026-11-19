@@ -60,6 +60,10 @@ public:
     auto run() -> LowerResult {
         prescan_imports();
 
+        for (const auto& info : sema_.funcs) {
+            if (info.has_sret) sret_funcs_.emplace(info.decl, info.sret_type);
+        }
+
         // 0) 抛出性分析：决定哪些函数需要展开保护帧（§23.4）
         compute_can_throw();
 
@@ -69,12 +73,13 @@ public:
             for (std::uint32_t i = 0; i < info.param_count; ++i) {
                 ft.params.push_back(info.slot_types[i]);
             }
-            if (!is_void(ast_, info.return_type)) {
+            if (!is_void(ast_, info.return_type) && !info.has_sret) {
                 ft.results.push_back(sema::to_valtype(ast_.type(info.return_type)));
             }
             func_types_[info.decl] = ft;
             func_index_[info.decl] = mb_.declare_func(ft);
         }
+        funcs_declared_ = true;
 
         // 1.5) 模块级变量（§6.3）：0 号索引留给帧指针，用户全局从 1 开始。
         // 帧指针的基址要等数据段与帧大小定下来才知道，所以这里只占位、稍后回填。
@@ -134,7 +139,12 @@ public:
     }
 
 private:
-    static constexpr std::uint32_t kDataBase = 1024;  // 低 1 KiB 保留给 null 与将来元数据
+    static constexpr std::uint32_t kDataBase = 1024;
+    /// std::vector<T> 的帧内布局：{ptr:i32@0, len:i32@4, cap:i32@8}
+    static constexpr std::uint32_t kVectorBytes = 12;
+    static constexpr std::uint32_t kVecPtrOff = 0;
+    static constexpr std::uint32_t kVecLenOff = 4;
+    static constexpr std::uint32_t kVecCapOff = 8;  // 低 1 KiB 保留给 null 与将来元数据
 
     // —— 诊断 ——
     void error(ErrCode code, NodeId id, std::string msg) {
@@ -146,6 +156,19 @@ private:
     }
 
     // —— 导入预扫描：先确定需要哪些运行时导入，再声明用户函数（索引空间稳定）——
+    /// 整棵子树里是否出现过 `std::vector<...>`（见 prescan_imports 的用处）。
+    [[nodiscard]] auto uses_vector(NodeId id) const -> bool {
+        const auto& n = ast_.node(id);
+        if ((n.type != kInvalidType && ast_.type(n.type).prim == Prim::vector_) ||
+            (n.b != kInvalidType && ast_.type(n.b).prim == Prim::vector_)) {
+            return true;
+        }
+        for (auto c : ast_.children(id)) {
+            if (uses_vector(c)) return true;
+        }
+        return false;
+    }
+
     void prescan_imports() {
         needed_.fill(false);
         walk_calls(ast_.root());
@@ -156,12 +179,27 @@ private:
                 break;
             }
         }
+        // std::vector<T>：扩容走 alloc + mem_copy，元素构造/析构是生成的代码。
+        // 同样必须在声明内部函数之前定下来（funcidx 空间不可变）。
+        if (uses_vector(ast_.root())) {
+            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
+        }
+        // sret 的出口要整块搬对象（§15.4）：一样必须在"声明内部函数"之前定下来，
+        // 否则 import_func 会让已分配的 funcidx 整体错位。
+        for (const auto& info : sema_.funcs) {
+            if (info.has_sret) {
+                needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
+                break;
+            }
+        }
         for (auto r : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                        abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                        abi::Rt::file_open, abi::Rt::file_write, abi::Rt::file_close,
                        abi::Rt::file_is_open, abi::Rt::str_size, abi::Rt::mutex_new,
                        abi::Rt::mutex_lock, abi::Rt::mutex_unlock, abi::Rt::alloc,
-                       abi::Rt::str_concat, abi::Rt::str_eq, abi::Rt::str_to_i64}) {
+                       abi::Rt::str_concat, abi::Rt::str_eq, abi::Rt::str_to_i64,
+                       abi::Rt::mem_copy}) {
             if (!needed_[static_cast<std::size_t>(r)]) continue;
             rt_index_[static_cast<std::size_t>(r)] =
                 mb_.import_func(std::string{abi::kRuntimeModule}, std::string{abi::rt_name(r)},
@@ -291,6 +329,13 @@ private:
     [[nodiscard]] auto rt_index(abi::Rt r) -> std::uint32_t {
         auto i = rt_index_[static_cast<std::size_t>(r)];
         if (i == kNoImport) {
+            if (funcs_declared_) {
+                // 导入必须全部在内部函数声明之前登记：wasm 的 funcidx 空间里导入在前，
+                // 晚加的导入会把已发出的 funcidx 整体挤后一位（静默错位，极难查）。
+                error(ErrCode::low_unsupported, kNoNode,
+                      std::format("内部错误：导入 '{}' 在函数声明之后才登记", abi::rt_name(r)));
+                return 0;
+            }
             i = mb_.import_func(std::string{abi::kRuntimeModule}, std::string{abi::rt_name(r)},
                                 abi::rt_type(r));
             rt_index_[static_cast<std::size_t>(r)] = i;
@@ -356,8 +401,10 @@ private:
         std::uint32_t ptr_slot{kNoSlot};   // 局部槽：用户类型存地址，宿主句柄存句柄
         std::uint32_t live_local{kNoSlot};  // 生命周期标志（1 = 需要析构）
         std::uint32_t offset{};
+        std::uint32_t iter_slot{kNoSlot};   // vector 的遍历下标（析构/扩容用）
         bool live_init{false};              // 进入函数时已构造（move 参数）
         bool is_host{false};
+        bool is_vector{false};              // std::vector<T>：帧内 {ptr,len,cap} 三格
         bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
     };
 
@@ -368,6 +415,8 @@ private:
     std::uint32_t fp_local_{kNoSlot};
     std::uint32_t extra_locals_{0};
     std::uint32_t cur_this_slot_{kNoSlot};
+    /// 本函数若是 sret（按值返回用户类型），这里是隐藏形参（目的地址）的槽号。
+    std::uint32_t sret_slot_{kNoSlot};
     std::vector<std::uint32_t> scratch_locals_{};
     std::vector<ValType> scratch_types_{};
     std::vector<bool> scratch_used_{};
@@ -393,6 +442,13 @@ private:
                 if (e != kNoNode && ast_.type(ast_.node(e).type).prim == Prim::user) {
                     out.push_back(ValType::i32);  // 对象地址
                     out.push_back(ValType::i32);  // 箱地址
+                }
+            } else if (cn.kind == NodeKind::call) {
+                auto ccs = ast_.children(c);
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin &&
+                    static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index) ==
+                        sema::Builtin::vector_push) {
+                    for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                 }
             } else if (cn.kind == NodeKind::try_stmt) {
                 const auto cls = ast_.children(c);
@@ -514,6 +570,190 @@ private:
     }
 
     /// 销毁一个作用域槽（带生命周期标志，天然幂等）。
+    // —— std::vector<T>（§8 标准库映射、§15.4 施工差异）——
+    // 帧内只有 {ptr,len,cap} 三格；元素本体在宿主堆上连续存放（alloc 得来），
+    // 逐元素的拷贝构造与析构由这里**生成的代码**完成——宿主不认识用户类型。
+
+    /// 元素类型的"拷贝构造"：`operator=(out this, that)`（唯一形参是同类对象）。
+    [[nodiscard]] auto copy_ctor_of(const sema::TypeInfo& ti) const -> NodeId {
+        for (auto c : ti.ctors) {
+            if (ctor_params(c).size() == 1) return c;
+        }
+        return kNoNode;
+    }
+
+    [[nodiscard]] auto vector_elem(TypeId vec_type) const -> TypeId {
+        const auto args = ast_.type_args_at(ast_.type(vec_type).args);
+        return args.empty() ? kInvalidType : args[0];
+    }
+
+    /// 析构容器：len 个元素逆序调用用户析构，然后把 len 清零（幂等）。
+    void emit_vector_destroy(TypeId vec_type, std::uint32_t vec_slot,
+                             std::uint32_t iter_slot) {
+        const auto elem = vector_elem(vec_type);
+        const auto* eti = type_info(elem);
+        if (eti == nullptr || eti->dtor == kNoNode) return;
+        auto fit = func_index_.find(eti->dtor);
+        if (fit == func_index_.end()) return;
+        if (iter_slot == kNoSlot) return;
+        const auto esize = static_cast<std::int32_t>(eti->size);
+
+        cb_->local_get(vec_slot);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        cb_->i32_const(0);
+        cb_->local_set(iter_slot);
+        const int exit_level = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        const int loop_level = level();
+        cb_->loop(ValType::empty);
+        push_ctrl();
+        cb_->local_get(iter_slot);
+        cb_->local_get(vec_slot);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->op(WOp::i32_ge_s);
+        cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
+        // dtor(ptr + i * esize)
+        cb_->local_get(vec_slot);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_get(iter_slot);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->op(WOp::i32_add);
+        cb_->call(fit->second);
+        cb_->local_get(iter_slot);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
+        cb_->local_set(iter_slot);
+        cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_level));
+        cb_->end();  // loop
+        pop_ctrl();
+        cb_->end();  // block
+        pop_ctrl();
+        // len = 0：再析构一次也不会重复跑（live 标志之外的第二道保险）
+        cb_->local_get(vec_slot);
+        cb_->i32_const(0);
+        cb_->load(WOp::i32_store, 2, kVecLenOff);
+        cb_->end();  // if
+        pop_ctrl();
+    }
+
+    /// push_back：容量不足时翻倍扩容（alloc + mem_copy 旧元素），再把新元素拷贝构造进去。
+    void emit_vector_push(NodeId call, NodeId callee, NodeId elem_expr, TypeId vec_type,
+                          std::uint32_t iter_slot) {
+        const auto elem = vector_elem(vec_type);
+        const auto* eti = type_info(elem);
+        const auto esize = static_cast<std::int32_t>(eti ? eti->size : 4u);
+
+        const auto va = scratch_local(ValType::i32);
+        const auto ea = scratch_local(ValType::i32);
+        const auto ns = scratch_local(ValType::i32);
+        const auto np = scratch_local(ValType::i32);
+        if (va == kNoSlot || ea == kNoSlot || ns == kNoSlot || np == kNoSlot) {
+            error(ErrCode::low_unsupported, call,
+                  "内部错误：push_back 需要 4 个临时局部，预扫描没算够");
+            return;
+        }
+
+        // 接收者地址（`xs.push_back(...)` 的 xs）
+        const auto& cal = ast_.node(callee);
+        if (cal.kind == NodeKind::member) {
+            const auto got = lower_expr(cal.first_child, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        } else {
+            cb_->i32_const(0);
+        }
+        cb_->local_set(va);
+        // 实参：v0.1 只接受用户类型元素，表达式的值就是一个对象地址
+        const auto got = lower_expr(elem_expr, ValType::i32);
+        coerce(*cb_, got, ValType::i32);
+        cb_->local_set(ea);
+
+        // if (len == cap) { new_cap = cap ? cap*2 : 4; np = alloc(new_cap*esize);
+        //                   if (len) mem_copy(np, ptr, len*esize); ptr = np; cap = new_cap; }
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecCapOff);
+        cb_->op(WOp::i32_eq);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecCapOff);
+        cb_->op(WOp::i32_eqz);
+        cb_->if_(ValType::i32);
+        cb_->i32_const(4);
+        cb_->else_();
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecCapOff);
+        cb_->i32_const(2);
+        cb_->op(WOp::i32_mul);
+        cb_->end();
+        cb_->local_set(ns);
+        cb_->local_get(ns);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->local_set(np);
+        // 旧元素整体搬到新块（元素是 POD 位模式；用户类型的"移动"在这里就是 memmove，
+        // 因为旧存储随后被丢弃、不会再有任何析构责任）
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        cb_->local_get(np);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->call(rt_index(abi::Rt::mem_copy));
+        cb_->end();
+        pop_ctrl();
+        cb_->local_get(va);
+        cb_->local_get(np);
+        cb_->load(WOp::i32_store, 2, kVecPtrOff);
+        cb_->local_get(va);
+        cb_->local_get(ns);
+        cb_->load(WOp::i32_store, 2, kVecCapOff);
+        cb_->end();
+        pop_ctrl();
+
+        // 在 ptr + len*esize 处拷贝构造新元素
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->op(WOp::i32_add);
+        cb_->local_get(ea);
+        const auto cc = eti != nullptr ? copy_ctor_of(*eti) : kNoNode;
+        if (cc != kNoNode) {
+            if (auto f = func_index_.find(cc); f != func_index_.end()) {
+                cb_->call(f->second);
+            } else {
+                cb_->i32_const(esize);
+                cb_->call(rt_index(abi::Rt::mem_copy));
+            }
+        } else {
+            // 没有用户拷贝构造：@value 的逐位语义
+            cb_->i32_const(esize);
+            cb_->call(rt_index(abi::Rt::mem_copy));
+        }
+        // len += 1
+        cb_->local_get(va);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
+        cb_->load(WOp::i32_store, 2, kVecLenOff);
+        (void)iter_slot;
+    }
+
     void emit_destroy_slot(const ObjSlot& o) {
         if (o.live_local == kNoSlot) return;
         cb_->local_get(o.live_local);
@@ -521,7 +761,9 @@ private:
         push_ctrl();
         cb_->i32_const(0);
         cb_->local_set(o.live_local);  // 先清标志：dtor 内再抛也不会重复析构
-        if (o.is_host) {
+        if (o.is_vector) {
+            emit_vector_destroy(o.type, o.ptr_slot, o.iter_slot);
+        } else if (o.is_host) {
             cb_->local_get(o.ptr_slot);
             cb_->call(rt_index(abi::Rt::mutex_unlock));
         } else {
@@ -572,10 +814,19 @@ private:
                 }
             } else if (n.kind == NodeKind::brace_init) {
                 add_temp_slot(c, n.type);
+            } else if (n.kind == NodeKind::call) {
+                // `f(Tracked())`：实参位置的构造需要一个帧内临时对象
+                auto ccs = ast_.children(c);
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor) {
+                    add_temp_slot(c, n.type);
+                }
             } else if (n.kind == NodeKind::decl) {
                 const auto t = ast_.type(n.b);
-                if (t.prim == Prim::user) add_frame_slot(c, n.b, sema_.symbols[c].index, false);
-                else if (t.prim == Prim::lock_) add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                if (t.prim == Prim::user || t.prim == Prim::vector_) {
+                    add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                } else if (t.prim == Prim::lock_) {
+                    add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                }
             } else if (n.kind == NodeKind::catch_clause) {
                 // `catch(e: T)`：用户类型载荷要拷回本帧，需要一个对象槽
                 if ((n.flags & kFlagCatchAll) == 0 && ast_.type(n.b).prim == Prim::user) {
@@ -596,10 +847,13 @@ private:
         o.ptr_slot = ptr_slot;
         o.live_init = live_init;
         o.from_param = from_param;
-        o.is_host = ast_.type(type).prim != Prim::user;
+        o.is_host = ast_.type(type).prim != Prim::user && ast_.type(type).prim != Prim::vector_;
+        o.is_vector = ast_.type(type).prim == Prim::vector_;
         std::uint32_t size = 4;
         std::uint32_t align = 4;
-        if (!o.is_host) {
+        if (o.is_vector) {
+            size = kVectorBytes;  // {ptr:i32, len:i32, cap:i32}
+        } else if (!o.is_host) {
             if (const auto* ti = type_info(type)) {
                 size = ti->size;
                 align = ti->align;
@@ -613,6 +867,7 @@ private:
             frame_size_ += size;
         }
         o.live_local = next_local(base);
+        if (o.is_vector) o.iter_slot = next_local(base);
         obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
         obj_slots_.push_back(o);
     }
@@ -726,9 +981,11 @@ private:
         for (std::uint32_t i = 0; i < obj_slots_.size(); ++i) {
             if (obj_slots_[i].from_param) scopes_[0].push_back(i);
         }
-        const bool want_value = !is_void(ast_, info.return_type);
+        // sret 函数的 wasm 返回值是 void：对象是通过隐藏形参（目的地址）交回去的
+        const bool want_value = !is_void(ast_, info.return_type) && !info.has_sret;
         const auto ret_vt = want_value ? sema::to_valtype(ast_.type(info.return_type))
                                        : ValType::empty;
+        sret_slot_ = info.has_sret ? info.sret_slot : kNoSlot;
 
         // 函数级展开保护（§23.4）：本帧有对象槽、且异常可能穿过本函数时，
         // 整体套一层 try_table(catch_all_ref)。不抛时零指令开销（只有块结构）。
@@ -751,6 +1008,8 @@ private:
         if (body != kNoNode) {
             if (want_value) {
                 lower_block_value(body, ret_vt);
+            } else if (sret_slot_ != kNoSlot) {
+                lower_block_sret(body);
             } else {
                 lower_block_stmts(body);
             }
@@ -778,6 +1037,7 @@ private:
         cb_ = nullptr;
         current_func_ = nullptr;
         cur_this_slot_ = kNoSlot;
+        sret_slot_ = kNoSlot;
         mb_.define_func(index, std::move(locals), std::move(cb).take());
     }
 
@@ -923,7 +1183,7 @@ private:
         }
 
         const auto* ti = type_info(o.type);
-        const auto size = ti ? ti->size : 4u;
+        const auto size = o.is_vector ? kVectorBytes : (ti ? ti->size : 4u);
 
         emit_zero_init(o, size);
         emit_member_defaults(o, ti);
@@ -959,6 +1219,11 @@ private:
                         cb_->call(f->second);
                     }
                 }
+            } else if (sym.kind == sema::SymKind::func && sret_funcs_.contains(sym.index)) {
+                // 按值返回用户类型的普通函数：把 x 的存储直接当返回地址交给它，
+                // 结果就地构造 —— 没有临时对象、没有搬移（NRVO，§22.4）。
+                (void)lower_call(init, ValType::i32, o.ptr_slot);
+                cb_->op(WOp::drop);
             } else {
                 error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
             }
@@ -1029,6 +1294,50 @@ private:
     }
 
     /// 以值方式降级一个块：最后一条表达式语句的值即为块值。
+    [[nodiscard]] auto sret_type_of(NodeId decl) const -> TypeId {
+        auto it = sret_funcs_.find(decl);
+        return it == sret_funcs_.end() ? kInvalidType : it->second;
+    }
+
+    /// 把 `e` 求值出的对象整体搬到调用者给的返回地址（sret，§15.4）。
+    /// 用 mem_copy 而不是逐成员 load/store：成员可能含宿主句柄，按位搬与逐成员一样，
+    /// 但一条调用比 N 条访存更短，且天然覆盖对齐填充。
+    void emit_sret_store(NodeId e) {
+        const auto* ti = type_info(current_return_);
+        const auto size = ti ? ti->size : 4u;
+        cb_->local_get(sret_slot_);
+        const auto got = lower_expr(e, ValType::i32);
+        coerce(*cb_, got, ValType::i32);
+        cb_->i32_const(static_cast<std::int32_t>(size));
+        cb_->call(rt_index(abi::Rt::mem_copy));
+    }
+
+    /// sret 函数的表达式体：最后一条表达式语句不是"留下一个值"，而是"写到目的地址"。
+    void lower_block_sret(NodeId block) {
+        auto stmts = ast_.children(block);
+        if (stmts.empty()) return;
+        scopes_.emplace_back();
+        const auto scope = scopes_.size() - 1;
+        struct ScopeExit {
+            Lowerer* self;
+            std::size_t scope;
+            ~ScopeExit() {
+                self->emit_destroy_scopes_from(scope);
+                self->scopes_.pop_back();
+            }
+        } exit_guard{this, scope};
+        for (std::size_t i = 0; i < stmts.size(); ++i) {
+            const bool is_last = (i + 1 == stmts.size());
+            const auto s = stmts[i];
+            if (is_last && ast_.node(s).kind == NodeKind::expr_stmt) {
+                auto e = ast_.node(s).first_child;
+                if (e != kNoNode) emit_sret_store(e);
+                break;
+            }
+            if (lower_stmt(s)) break;
+        }
+    }
+
     void lower_block_value(NodeId block, ValType want) {
         auto stmts = ast_.children(block);
         if (stmts.empty()) {
@@ -1135,7 +1444,8 @@ private:
                 return false;
             case NodeKind::decl: {
                 const auto dt = ast_.type(n.b);
-                if (dt.prim == Prim::user || dt.prim == Prim::lock_) {
+                if (dt.prim == Prim::user || dt.prim == Prim::lock_ ||
+                    dt.prim == Prim::vector_) {
                     lower_object_decl(s, n);
                     return false;
                 }
@@ -1165,6 +1475,9 @@ private:
                         } else {
                             emit_expected_box(true, ast_.node(e).type, e);
                         }
+                    } else if (sret_slot_ != kNoSlot) {
+                        // 按值返回用户类型：把对象整体拷到调用者给的地址（§15.4）
+                        emit_sret_store(e);
                     } else {
                         const auto want = sema::to_valtype(rt);
                         const auto got = lower_expr(e, want);
@@ -2069,7 +2382,7 @@ private:
         return lower_stmt(s);
     }
 
-    auto lower_call(NodeId e, ValType want) -> ValType {
+    auto lower_call(NodeId e, ValType want, std::uint32_t sret_hint = kNoSlot) -> ValType {
         auto cs = ast_.children(e);
         const auto callee = cs[0];
         const auto sym = sema_.symbols[callee];
@@ -2082,11 +2395,41 @@ private:
             return lower_method_call(e, callee, cs, sym.index);
         }
         if (sym.kind == sema::SymKind::ctor) {
-            // 构造只能在声明位置发生（需要确定的存储，§22.4 零开销）
-            error(ErrCode::low_unsupported, e,
-                  "对象构造必须直接用于变量声明（`x := T(...)`）");
-            emit_default(want);
-            return want;
+            // 表达式位置的构造（实参、容器元素……）：分配一个帧内临时对象，
+            // 生命周期跟随所在作用域（§15.4 施工差异：v0.1 不做语句级临时析构）。
+            const auto oi = add_temp_slot(e, ast_.node(e).type);
+            const ObjSlot o = obj_slots_[oi];
+            const auto* ti = type_info(o.type);
+            emit_temp_address(o);
+            cb_->i32_const(0);
+            cb_->local_set(o.live_local);
+            emit_zero_init(o, ti ? ti->size : 4u);
+            emit_member_defaults(o, ti);
+            // @value 且没有显式零参构造时，sema 仍把它认作"构造调用"，
+            // 但并没有对应的函数可调 —— 零初始化 + 成员默认值就是默认构造的结果。
+            auto f = func_index_.find(sym.index);
+            if (f == func_index_.end()) {
+                cb_->i32_const(1);
+                cb_->local_set(o.live_local);
+                scopes_.back().push_back(oi);
+                cb_->local_get(o.ptr_slot);
+                return ValType::i32;
+            }
+            cb_->local_get(o.ptr_slot);
+            auto params = ctor_params(sym.index);
+            for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
+                const auto want_vt = i < params.size()
+                                         ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
+                                         : ValType::i32;
+                const auto got = lower_expr(cs[i + 1], want_vt);
+                coerce(*cb_, got, want_vt);
+            }
+            cb_->call(f->second);
+            cb_->i32_const(1);
+            cb_->local_set(o.live_local);
+            scopes_.back().push_back(oi);
+            cb_->local_get(o.ptr_slot);
+            return ValType::i32;
         }
         if (sym.kind != sema::SymKind::func) {
             error(ErrCode::sema_call_non_function, callee, "调用目标不是函数");
@@ -2102,8 +2445,11 @@ private:
         }
         const auto& ft = func_types_[decl];
         const auto formal = ctor_params(decl);
+        // sret 目标的最后一个形参是隐藏的返回地址，不对应源语言的实参
+        const bool callee_sret = sret_funcs_.contains(decl);
+        const auto n_args = callee_sret ? ft.params.size() - 1 : ft.params.size();
         std::vector<std::uint32_t> moved_live;
-        for (std::size_t i = 0; i < ft.params.size(); ++i) {
+        for (std::size_t i = 0; i < n_args; ++i) {
             const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
             auto got = lower_expr(arg, ft.params[i]);
             coerce(*cb_, got, ft.params[i]);
@@ -2117,10 +2463,30 @@ private:
                 }
             }
         }
+        std::uint32_t dst = kNoSlot;
+        if (callee_sret) {
+            // 目的地址：优先由调用者指定（`x := f()` 直接把 x 的存储给 f，
+            // 这就是 NRVO —— 没有临时对象、没有搬移，§22.4 零开销）；
+            // 其它位置（实参、嵌套表达式）退回一个帧内临时槽。
+            if (sret_hint != kNoSlot) {
+                dst = sret_hint;
+            } else {
+                const auto oi = add_temp_slot(e, sret_type_of(decl));
+                dst = obj_slots_[oi].ptr_slot;
+            }
+            cb_->local_get(dst);
+        }
         cb_->call(it->second);
         for (auto l : moved_live) {
             cb_->i32_const(0);
             cb_->local_set(l);
+        }
+        if (callee_sret) {
+            // 目标函数本身返回 void（对象是通过隐藏形参搬出去的），
+            // 但对源语言来说这个表达式"是一个对象地址"：把地址留到栈上，
+            // 后续 coerce/drop/成员访问都能照常处理。
+            cb_->local_get(dst);
+            return ValType::i32;
         }
         return ft.results.empty() ? ValType::empty : ft.results[0];
     }
@@ -2326,6 +2692,33 @@ private:
                 cb_->load(load_op(size, res.prim), log2_align(size), off);
                 return vt;
             }
+            case sema::Builtin::vector_size: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                return ValType::i32;
+            }
+            case sema::Builtin::vector_push: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto vec_expr = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto vec_type = vec_expr != kNoNode ? ast_.node(vec_expr).type
+                                                         : ast_.node(cs[0]).type;
+                // 找到接收者对应的对象槽，拿到它的遍历局部（析构/扩容复用同一个）
+                std::uint32_t iter = kNoSlot;
+                if (vec_expr != kNoNode && ast_.node(vec_expr).kind == NodeKind::name) {
+                    const auto slot = sema_.symbols[vec_expr].index;
+                    for (const auto& os : obj_slots_) {
+                        if (os.ptr_slot == slot && os.is_vector) iter = os.iter_slot;
+                    }
+                }
+                emit_vector_push(e, cs[0], cs.size() > 1 ? cs[1] : kNoNode, vec_type, iter);
+                return ValType::empty;
+            }
             case sema::Builtin::none: break;
         }
         return ValType::empty;
@@ -2399,6 +2792,9 @@ private:
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};
     std::unordered_map<NodeId, cupel::wasm::FuncType> func_types_{};
+    /// 走 sret 的函数：decl → 返回的对象类型（调用点据此分配目的槽）
+    std::unordered_map<NodeId, TypeId> sret_funcs_{};
+    bool funcs_declared_{false};
     std::unordered_map<TypeId, std::uint32_t> tag_index_{};
     std::unordered_map<NodeId, std::uint32_t> temp_of_expr_{};
     std::unordered_set<NodeId> can_throw_{};

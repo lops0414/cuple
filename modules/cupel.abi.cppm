@@ -37,10 +37,12 @@ enum class Rt : std::uint8_t {
     str_concat = 16,   // (i32 a, i32 b) -> i32 新串头部
     str_eq = 17,       // (i32 a, i32 b) -> i32 (1/0)
     str_to_i64 = 18,   // (i32 s) -> i64（`as i64` 的失败即运行时错误）
+    // —— 内存块搬运（§15.4 sret 与容器扩容）：语义等同 memmove ——
+    mem_copy = 19,     // (i32 dst, i32 src, i32 bytes) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_to_i64) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mem_copy) + 1;
 
 /// 导入函数名（wasm import 的 field 名）。
 [[nodiscard]] constexpr auto rt_name(Rt r) noexcept -> std::string_view {
@@ -64,6 +66,7 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_to_i64)
         case Rt::str_concat: return "str_concat";
         case Rt::str_eq: return "str_eq";
         case Rt::str_to_i64: return "str_to_i64";
+        case Rt::mem_copy: return "mem_copy";
     }
     return "?";
 }
@@ -94,6 +97,7 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_to_i64)
         case Rt::str_concat:
         case Rt::str_eq: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::str_to_i64: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
+        case Rt::mem_copy: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {}};
     }
     return cupel::wasm::FuncType{};
 }

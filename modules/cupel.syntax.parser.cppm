@@ -159,6 +159,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::fs::File") return Prim::file_;
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
+    if (name == "std::vector") return Prim::vector_;
     if (name == "std::expected") return Prim::expected_;
     return Prim::invalid;
 }
@@ -422,8 +423,10 @@ auto Parser::parse_type() -> TypeId {
         if (auto p = std_type_of(text); p != Prim::invalid) {
             TypeRef r{};
             r.prim = p;
-            if (p == Prim::expected_) {
-                // `std::expected<T, E>`（§23.5）：v0.1 只接受恰好两个实参
+            if (p == Prim::expected_ || p == Prim::vector_) {
+                // `std::expected<T, E>`（§23.5）两个实参、`std::vector<T>`（§8）一个实参
+                const bool is_vec = (p == Prim::vector_);
+                const std::size_t want_n = is_vec ? 1u : 2u;
                 std::vector<TypeId> args;
                 if (check(Tok::lt)) {
                     take();
@@ -435,9 +438,11 @@ auto Parser::parse_type() -> TypeId {
                     }
                     if (!expect(Tok::gt)) return kInvalidType;
                 }
-                if (args.size() != 2) {
+                if (args.size() != want_n) {
                     report(ErrCode::syn_unexpected_token, peek(),
-                           std::format("std::expected 需要两个类型实参，实际 {}", args.size()));
+                           std::format("{} 需要 {} 个类型实参，实际 {}",
+                                       is_vec ? "std::vector" : "std::expected", want_n,
+                                       args.size()));
                     return kInvalidType;
                 }
                 r.args = ast_->add_type_args(std::move(args));
@@ -991,6 +996,43 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                 }
                 name += "::";
                 name += std::string{ts_.text_of(take())};
+            }
+            // `std::vector<T>()` / `std::expected<A,B>()`：泛型类型的默认构造。
+            // 只在**默认构造**这一种位置允许泛型实参出现在表达式里（v0.1 子集）；
+            // 其它位置（值、比较）没有意义，直接报错比静默解析成 `<` 比较要好。
+            if ((name == "std::vector" || name == "std::expected") && check(Tok::lt)) {
+                const bool is_vec = (name == "std::vector");
+                const std::size_t want_n = is_vec ? 1u : 2u;
+                take();  // '<'
+                std::vector<TypeId> args;
+                for (;;) {
+                    auto a = parse_type();
+                    if (a == kInvalidType) co_return kNoNode;
+                    args.push_back(a);
+                    if (!match(Tok::comma)) break;
+                }
+                if (!expect(Tok::gt)) co_return kNoNode;
+                if (args.size() != want_n) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           std::format("{} 需要 {} 个类型实参，实际 {}",
+                                       is_vec ? "std::vector" : "std::expected", want_n,
+                                       args.size()));
+                    co_return kNoNode;
+                }
+                TypeRef r{};
+                r.prim = is_vec ? Prim::vector_ : Prim::expected_;
+                r.args = ast_->add_type_args(std::move(args));
+                const auto tid = ast_->add_type(r);
+                if (!check(Tok::l_paren)) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           "泛型类型在表达式里只允许默认构造形式 `T<...>()`");
+                    co_return kNoNode;
+                }
+                take();  // '('
+                if (!expect(Tok::r_paren)) co_return kNoNode;
+                auto node = ast_->make(NodeKind::default_init, span_of(t));
+                ast_->node(node).type = tid;
+                co_return node;
             }
             auto node = ast_->make(NodeKind::name, span_of(t));
             ast_->node(node).a = ast_->intern(name);

@@ -41,3 +41,8 @@ ref/wasm-spec/
 *_log.txt
 b_utf8.txt
 fatal_trap.txt
+
+# 本地构建脚本与工作记录（含本机路径，不入库）
+build.sh
+build_log.txt
+.workbuddy/

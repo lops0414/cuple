@@ -84,6 +84,9 @@ enum class Prim : std::uint8_t {
     expected_,
     /// `std::unexpected(x)` 的中间类型：只在 `return`/赋值处被 expected 吸收，不可落变量。
     unexpected_,
+    /// `std::vector<T>`（§8 标准库映射、§15.4 施工差异）：帧内 `{ptr,len,cap}` 三格
+    /// （12 字节），元素本体连续存放在宿主堆上，逐元素构造/析构由降级出的代码完成。
+    vector_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。

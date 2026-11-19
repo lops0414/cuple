@@ -94,6 +94,14 @@ struct TypeInfo {
     std::vector<cupel::syntax::NodeId> methods{};  // 全部成员函数（不含 ctor/dtor）
     std::vector<cupel::syntax::NodeId> ctors{};    // `operator=(out this, ...)`
     cupel::syntax::NodeId dtor{};                  // `operator=(move this)`
+    // —— 动态派发（§2.1 @interface / §8）——
+    /// 基类（`this: Base = ();` 的成员），0xFFFFFFFF 表示没有基类（= kNoType）。
+    cupel::syntax::TypeId base{0xFFFF'FFFFu};
+    /// 接口的虚函数，按声明顺序；槽位即下标（末尾固定跟一个虚析构槽）。
+    std::vector<cupel::syntax::NodeId> virtuals{};
+    /// 具体类型的方法表实现（与 base 的 virtuals 一一对应，末尾是析构）。
+    /// 元素是函数声明结点；kNoNode 表示"用编译器合成的成员析构"。
+    std::vector<cupel::syntax::NodeId> vtable{};
 };
 
 inline constexpr std::uint32_t kNoType = 0xFFFFFFFFu;
@@ -204,7 +212,11 @@ public:
         collect_globals();
         check_main();
         // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
-        for (auto fn : func_order_) analyze_function(fn, owner_type_of(fn));
+        for (auto fn : func_order_) {
+            // 纯虚成员（@interface 的成员）没有函数体，不产生 wasm 函数
+            if ((ast_.node(fn).flags & kFlagNoBody) != 0) continue;
+            analyze_function(fn, owner_type_of(fn));
+        }
         return std::move(result_);
     }
 
@@ -287,6 +299,11 @@ private:
                 if (args.size() != 1) return "std::vector<?>";
                 return std::format("std::vector<{}>", tname(args[0]));
             }
+            case Prim::unique_ptr_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::unique_ptr<?>";
+                return std::format("std::unique_ptr<{}>", tname(args[0]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -349,6 +366,42 @@ private:
     void collect_types() {
         collect_types_in(ast_.root());
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
+        for (std::uint32_t i = 0; i < result_.types.size(); ++i) build_vtable(i);
+    }
+
+    /// 具体类型的方法表：对基类（接口）的每个虚函数找 `override` 实现。
+    /// 虚析构固定占最后一个槽：unique_ptr 通过基类指针销毁派生对象就靠它（§22.7）。
+    void build_vtable(std::uint32_t idx) {
+        if (idx >= result_.types.size()) return;
+        auto& ti = result_.types[idx];
+        if (ti.base == kNoType) return;
+        const auto bi = type_index_of(ti.base);
+        if (bi == kNoType) return;
+        auto& base = result_.types[bi];
+        if (!base.is_interface) {
+            error_at(ErrCode::sema_type_mismatch, ti.decl,
+                     std::format("基类 '{}' 不是 @interface（v0.1 只支持接口作为基类）",
+                                 ast_.name_text(base.name)));
+            return;
+        }
+        ti.vtable.clear();
+        for (auto v : base.virtuals) {
+            const auto vn = ast_.name_text(ast_.node(v).a);
+            NodeId impl = kNoNode;
+            for (auto m : ti.methods) {
+                if (ast_.name_text(ast_.node(m).a) != vn) continue;
+                if ((ast_.node(m).flags & kFlagOverride) == 0) continue;
+                impl = m;
+                break;
+            }
+            if (impl == kNoNode) {
+                error_at(ErrCode::sema_type_mismatch, ti.decl,
+                         std::format("类型 '{}' 没有实现接口 '{}' 的虚函数 '{}'（要标 override）",
+                                     ast_.name_text(ti.name), ast_.name_text(base.name), vn));
+            }
+            ti.vtable.push_back(impl);
+        }
+        ti.vtable.push_back(ti.dtor);  // 虚析构槽（kNoNode = 用合成的成员析构）
     }
 
     void collect_types_in(NodeId parent) {
@@ -428,6 +481,25 @@ private:
         auto& ti = result_.types[idx];
         if (ti.laid_out || ti.laying_out) return;
         ti.laying_out = true;
+        // @interface：没有数据成员，唯一的隐式字段是方法表指针（vptr，4 字节）。
+        // 所有函数都是纯虚，槽位 = 声明顺序。
+        if (ti.is_interface) {
+            for (auto m : ast_.children(ti.decl)) {
+                if (ast_.node(m).kind != NodeKind::func_decl) continue;
+                if ((ast_.node(m).flags & kFlagNoBody) == 0) {
+                    error_at(ErrCode::sema_type_mismatch, m,
+                             std::format("@interface '{}' 的成员函数必须是纯虚（只有声明）",
+                                         ast_.name_text(ti.name)));
+                }
+                ti.virtuals.push_back(m);
+                ti.methods.push_back(m);  // 让成员调用解析能在接口上找到它们
+            }
+            ti.size = 4;
+            ti.align = 4;
+            ti.laying_out = false;
+            ti.laid_out = true;
+            return;
+        }
         std::uint32_t off = 0;
         std::uint32_t align = 1;
         for (auto m : ast_.children(ti.decl)) {
@@ -450,6 +522,26 @@ private:
             }
             align = std::max(align, al);
             off = (off + al - 1) / al * al;
+            // `this: Base = ();`：基类子对象必须是第一个字段（vptr 必须在 offset 0，
+            // 否则通过基类指针派发就读不到正确的方法表）。
+            if (ast_.name_text(mn.a) == "this") {
+                if (ast_.type(mn.b).prim != Prim::user) {
+                    error_at(ErrCode::sema_type_mismatch, m, "基类必须是用户类型");
+                    continue;
+                }
+                if (off != 0) {
+                    error_at(ErrCode::sema_type_mismatch, m,
+                             "基类子对象 `this: Base` 必须是第一个成员");
+                }
+                const auto base_idx = type_index_of(mn.b);
+                if (base_idx != kNoType) ti.base = mn.b;
+                // 对象头：方法表指针（vptr，4 字节，offset 0）。基类子对象本身只有
+                // 这一个数据（@interface 不许有数据成员），所以"继承基类"在本模型里
+                // 就是"共享同一份 vptr"；派生类的成员从 offset 4 之后开始排。
+                off = 4;
+                align = std::max<std::uint32_t>(align, 4);
+                continue;
+            }
             MemberLayout ml{};
             ml.name = mn.a;
             ml.type = mn.b;
@@ -556,6 +648,10 @@ private:
             if (r.pointee != kInvalidType) check_declared_type(r.pointee, at);
             return;
         }
+        if (r.prim == Prim::vector_ || r.prim == Prim::unique_ptr_ || r.prim == Prim::expected_) {
+            for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
+            return;
+        }
         if (r.prim != Prim::user) return;
         if (types_by_name_.contains(r.pointee)) return;
         error_at(ErrCode::sema_type_mismatch, at,
@@ -567,6 +663,28 @@ private:
         r.prim = Prim::user;
         r.pointee = result_.types[tidx].name;
         return ast_.add_type(r);
+    }
+
+    [[nodiscard]] auto t_unique_ptr(TypeId elem) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::unique_ptr_;
+        r.args = ast_.add_type_args(std::vector<TypeId>{elem});
+        return ast_.add_type(r);
+    }
+
+    /// `derived` 是否（直接或间接）以 `base` 为基类。`unique_ptr<D>` → `unique_ptr<B>`
+    /// 的上转型靠它判定（§2.1 @interface 的动态多态）。
+    [[nodiscard]] auto derives_from(TypeId derived, TypeId base) const -> bool {
+        auto cur = derived;
+        for (int guard = 0; guard < 64; ++guard) {
+            const auto ci = type_index_of(cur);
+            if (ci == kNoType) return false;
+            const auto& ti = result_.types[ci];
+            if (ti.base == kNoType) return false;
+            if (ti.base == base) return true;
+            cur = ti.base;
+        }
+        return false;
     }
 
     // —— 预扫描：所有函数声明（支持前向引用与递归）——
@@ -808,6 +926,17 @@ private:
     /// 是否允许隐式转换。规则（§2.2）：同类型恒可；数值之间允许宽度变化；
     /// **浮点 → 整数禁止**（会静默丢小数，必须显式转换）。
     [[nodiscard]] auto assignable(TypeId to, TypeId from) -> bool {
+        // 独占句柄（§22 FEAT-VAL-005）：拷贝是**错误**，只有"派生 → 基类"的上转允许
+        // （它同时就是所有权转交；调用点会把源置空）。放在 `to == from` 之前，
+        // 否则同型 unique_ptr 的拷贝会被静默放行 —— 那就是双重所有权。
+        if (ast_.type(to).prim == Prim::unique_ptr_ || ast_.type(from).prim == Prim::unique_ptr_) {
+            if (ast_.type(to).prim != ast_.type(from).prim) return false;
+            const auto ta = ast_.type_args_at(ast_.type(to).args);
+            const auto fa = ast_.type_args_at(ast_.type(from).args);
+            if (ta.size() != 1 || fa.size() != 1) return false;
+            if (ta[0] == fa[0]) return false;              // 同型 → 拷贝，禁止
+            return derives_from(fa[0], ta[0]);             // 派生 → 基类，允许
+        }
         if (to == from) return true;
         // 句柄类（容器/expected/宿主资源）：只有完全同一实例才能互相赋值
         if (ast_.type(to).prim == Prim::vector_ || ast_.type(from).prim == Prim::vector_) {
@@ -825,6 +954,14 @@ private:
                 !(is_float(f) && is_integer(ast_.type(args[0])))) {
                 return true;
             }
+            return false;
+        }
+        // 子类型：派生对象可以交给**接口**视图（`in s: Shape` 收一个 Circle）。
+        // 接口只有 vptr、没有数据成员，所以"切成基类"在这里不丢任何东西；
+        // 具体类作基类时不放行 —— 那会真的切片，必须显式转换。
+        if (t.prim == Prim::user && f.prim == Prim::user) {
+            const auto tidx = type_index_of(to);
+            if (tidx != kNoType && result_.types[tidx].is_interface) return derives_from(from, to);
             return false;
         }
         if (!is_numeric(t) || !is_numeric(f)) return false;
@@ -888,7 +1025,9 @@ private:
                 TypeId declared = n.b;
                 NodeId init = ast_.node(s).first_child;
                 TypeId init_type = kInvalidTypeId;
-                if (init != kNoNode) init_type = analyze_expr(init, kInvalidTypeId);
+                // 把声明类型作为"期望类型"传下去：`x: T = ()` 这类没有自身类型的
+                // 初始化器（默认构造）只有靠它才定得下来。
+                if (init != kNoNode) init_type = analyze_expr(init, declared);
                 if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) {
                     if (init_type == kInvalidTypeId) {
                         error_at(ErrCode::sema_type_mismatch, s,
@@ -898,10 +1037,19 @@ private:
                         declared = init_type;
                         n.b = declared;
                     }
-                } else if (init_type != kInvalidTypeId && !assignable(declared, init_type)) {
-                    error_at(ErrCode::sema_type_mismatch, s,
-                             std::format("'{}' 声明为 {}，初始化器是 {}", ast_.name_text(name),
-                                         tname(declared), tname(init_type)));
+                } else if (init_type != kInvalidTypeId && !assignable(declared, init_type) &&
+                           ast_.node(init).kind != NodeKind::default_init) {
+                    if (ast_.type(declared).prim == Prim::unique_ptr_ &&
+                        declared == init_type) {
+                        error_at(ErrCode::sema_type_mismatch, s,
+                                 std::format("'{}' 是 {}（独占所有权，move-only）：不能拷贝，"
+                                             "让它成为最后一次使用，或用 move()",
+                                             ast_.name_text(name), tname(declared)));
+                    } else {
+                        error_at(ErrCode::sema_type_mismatch, s,
+                                 std::format("'{}' 声明为 {}，初始化器是 {}", ast_.name_text(name),
+                                             tname(declared), tname(init_type)));
+                    }
                 }
                 check_declared_type(declared, s);
                 n.type = declared;
@@ -940,6 +1088,32 @@ private:
                     }
                 }
                 if (cs.size() > 1) analyze_block(cs[1], false);
+                return kInvalidTypeId;
+            }
+            case NodeKind::for_range: {
+                // `for xs do (i) { ... }`：v0.1 只接受 `std::vector<T>` 作范围。
+                auto cs = ast_.children(s);
+                if (cs.size() < 3) return kInvalidTypeId;
+                const auto rt = analyze_expr(cs[0], kInvalidTypeId);
+                TypeId elem = kInvalidTypeId;
+                if (rt != kInvalidTypeId) {
+                    const auto r = ast_.type(rt);
+                    if (r.prim == Prim::vector_) {
+                        const auto args = ast_.type_args_at(r.args);
+                        if (!args.empty()) elem = args[0];
+                    } else {
+                        error_at(ErrCode::low_unsupported, cs[0],
+                                 std::format("for 的范围表达式必须是 std::vector<T>，实际 {}",
+                                             tname(rt)));
+                    }
+                }
+                // 循环变量只在体内可见，而且**不是独立对象**：它是元素的引用，
+                // 所以不参与析构（lowering 不会给它建对象槽）。
+                ast_.node(cs[1]).type = elem;
+                scopes_.push_back(Scope{});
+                if (elem != kInvalidTypeId) declare(ast_.node(cs[1]).a, elem, false, cs[1]);
+                analyze_block(cs[2], false);
+                scopes_.pop_back();
                 return kInvalidTypeId;
             }
             case NodeKind::block: {
@@ -1097,6 +1271,21 @@ private:
                 }
                 n.type = expected;
                 return expected;
+            }
+            case NodeKind::format_spec: {
+                // 插值里的格式说明符 `(x:.2f)$`：值本身照常分析，说明符只做语法校验。
+                // v0.1 只认 `:.<N>f`（定点浮点）—— 别的写法明确拒绝，不静默忽略。
+                auto cs = ast_.children(e);
+                const auto t = cs.empty() ? kInvalidTypeId : analyze_expr(cs[0], expected);
+                const auto spec = ast_.string_at(n.a);
+                const bool ok = spec.size() >= 4 && spec[0] == ':' && spec[1] == '.' &&
+                                spec.back() == 'f';
+                if (!ok) {
+                    error_at(ErrCode::low_unsupported, e,
+                             std::format("不支持的格式说明符 '{}'（v0.1 只有 :.Nf）", spec));
+                }
+                n.type = t;
+                return t;
             }
             case NodeKind::int_lit: {
                 const auto v = ast_.int_at(n.a);
@@ -1461,7 +1650,7 @@ private:
                         return kInvalidTypeId;
                     }
                 }
-                const auto lt = analyze_expr(lhs, kInvalidTypeId);
+                const auto lt = receiver_type(e, analyze_expr(lhs, kInvalidTypeId));
                 const auto tidx = type_index_of(lt);
                 if (tidx != kNoType) {
                     if (const auto* m = find_member(tidx, n.a)) {
@@ -1485,6 +1674,51 @@ private:
                 error_at(ErrCode::low_unsupported, e,
                          "对非聚合类型的成员访问在 v0.1 子集中尚未实现");
                 return kInvalidTypeId;
+            }
+            case NodeKind::make_unique: {
+                // `std::make_unique<T>(args...)`（§22 FEAT-VAL-005）：结果类型是
+                // `std::unique_ptr<T>`，实参喂给 T 的构造函数。
+                const auto elem = n.b;
+                auto cs = ast_.children(e);
+                if (ast_.type(elem).prim != Prim::user) {
+                    error_at(ErrCode::low_unsupported, e,
+                             "v0.1 的 std::make_unique<T> 只支持用户类型"
+                             "（标量随 §17.2 的 cupel.stdlib 交付）");
+                    for (auto a : cs) (void)analyze_expr(a, kInvalidTypeId);
+                    return kInvalidTypeId;
+                }
+                const auto tidx = type_index_of(elem);
+                if (tidx != kNoType) {
+                    const auto ctor = find_ctor(tidx, cs.size());
+                    if (ctor == kNoNode && !cs.empty()) {
+                        error_at(ErrCode::sema_arity_mismatch, e,
+                                 std::format("类型 '{}' 没有接受 {} 个实参的构造函数",
+                                             tname(elem), cs.size()));
+                        for (auto a : cs) (void)analyze_expr(a, kInvalidTypeId);
+                    } else if (ctor != kNoNode) {
+                        auto params = param_nodes(ctor);
+                        if (!params.empty() &&
+                            (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                            params.erase(params.begin());  // this 不是源语言实参
+                        }
+                        for (std::size_t i = 0; i < cs.size(); ++i) {
+                            const auto want =
+                                i < params.size() ? ast_.node(params[i]).b : kInvalidTypeId;
+                            const auto got = analyze_expr(cs[i], want);
+                            if (want != kInvalidTypeId && got != kInvalidTypeId &&
+                                !assignable(want, got)) {
+                                error_at(ErrCode::sema_type_mismatch, cs[i],
+                                         std::format("构造函数第 {} 个实参应为 {}，实际 {}", i + 1,
+                                                     tname(want), tname(got)));
+                            }
+                        }
+                    } else {
+                        for (auto a : cs) (void)analyze_expr(a, kInvalidTypeId);
+                    }
+                }
+                const auto t = t_unique_ptr(elem);
+                n.type = t;
+                return t;
             }
             case NodeKind::index: {
                 error_at(ErrCode::low_unsupported, e,
@@ -1626,6 +1860,17 @@ private:
         return t;
     }
 
+    /// `p->m` 的接收者**静态类型**：`std::unique_ptr<T>` 取 `T`。
+    /// `x.m` 原样返回；`->` 在语义上就是"先解引用再取成员"，但它不要求 unsafe
+    /// （指针来自 unique_ptr，所有权已经由类型系统担保，§2.1/§22）。
+    [[nodiscard]] auto receiver_type(NodeId member_node, TypeId lhs_type) const -> TypeId {
+        if ((ast_.node(member_node).flags & kFlagArrowAccess) == 0) return lhs_type;
+        const auto r = ast_.type(lhs_type);
+        if (r.prim != Prim::unique_ptr_) return lhs_type;
+        const auto args = ast_.type_args_at(r.args);
+        return args.empty() ? lhs_type : args[0];
+    }
+
     /// `obj.m(...)` / `Type.m(...)`：用户类型方法、静态构造、宿主句柄方法。
     auto analyze_member_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs) -> TypeId {
         const auto mname = ast_.node(callee).a;
@@ -1648,7 +1893,7 @@ private:
             }
         }
 
-        const auto lt = analyze_expr(lhs, kInvalidTypeId);
+        const auto lt = receiver_type(callee, analyze_expr(lhs, kInvalidTypeId));
         if (const auto tidx = type_index_of(lt); tidx != kNoType) {
             auto md = find_method(tidx, mname, argc, true);
             if (md == kNoNode) {
@@ -1681,10 +1926,20 @@ private:
                              std::format("'{}' 的元素类型不完整", tname(lt)));
                     return kInvalidTypeId;
                 }
-                if (ast_.type(vargs[0]).prim != Prim::user) {
+                // 用户类型（逐元素构造/析构）与 std::unique_ptr<T>（逐元素虚析构）
+                // 是 v0.1 支持的两种元素；标量元素随 §17.2 的 cupel.stdlib 交付。
+                if (const auto ep = ast_.type(vargs[0]).prim;
+                    ep != Prim::user && ep != Prim::unique_ptr_) {
                     error_at(ErrCode::low_unsupported, call,
                              "v0.1 的 std::vector<T> 只支持用户类型元素"
                              "（标量元素随 §17.2 的 cupel.stdlib 交付）");
+                    return kInvalidTypeId;
+                }
+                if (ast_.type(vargs[0]).prim == Prim::unique_ptr_ &&
+                    ast_.type(ast_.node(cs[1]).type).prim != Prim::unique_ptr_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("push_back 需要 {}，实际 {}", tname(vargs[0]),
+                                         tname(ast_.node(cs[1]).type)));
                     return kInvalidTypeId;
                 }
                 const auto at = ast_.node(cs[1]).type;

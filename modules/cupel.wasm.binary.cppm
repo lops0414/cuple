@@ -1117,9 +1117,18 @@ struct OpenStruct {
             default: {
                 Instr ins{};
                 ins.op = op;
-                if (imm_of(op) == Imm::memarg) {
-                    ins.a = raw.u2;  // offset
-                    ins.b = raw.u1;  // align
+                // 双立即数指令必须显式搬进 ins：漏一条就会静默变成 0/0
+                //（call_indirect 的 typeidx 曾经因此恒为 0 → 虚派发全部走错签名）。
+                switch (imm_of(op)) {
+                    case Imm::memarg:
+                        ins.a = raw.u2;  // offset
+                        ins.b = raw.u1;  // align
+                        break;
+                    case Imm::typeidx_table:
+                        ins.a = raw.u1;  // typeidx
+                        ins.b = raw.u2;  // tableidx
+                        break;
+                    default: break;
                 }
                 emit(ins);
                 break;
@@ -1422,6 +1431,16 @@ auto disassemble(const WasmModule& module) -> std::string {
                            valtype_name(g.type),
                            static_cast<std::int32_t>(static_cast<std::uint32_t>(g.init)));
     }
+    // 表/元素段：方法表的"槽 → 函数"映射，虚派发出问题时第一个要看的东西。
+    for (std::uint32_t i = 0; i < module.tables.size(); ++i) {
+        const auto& t = module.tables[i];
+        out += std::format("  (table ${} {} {} funcref)\n", i, t.min, t.max);
+    }
+    for (const auto& e : module.elems) {
+        out += std::format("  (elem (i32.const {})", e.offset);
+        for (auto f : e.funcs) out += std::format(" ${}", f);
+        out += ")\n";
+    }
     for (std::uint32_t i = 0; i < module.funcs.size(); ++i) {
         const auto& f = module.funcs[i];
         out += std::format("  (func ${} (type $t{})", i + module.imports.size(), f.type_index);
@@ -1466,6 +1485,36 @@ auto disassemble(const WasmModule& module) -> std::string {
                 case Op::throw_:
                     out += std::format(" $e{}", ins.a);
                     break;
+                case Op::call_indirect:
+                    out += std::format(" (type $t{}) (table {})", ins.a, ins.b);
+                    break;
+                // 访存指令必须打印静态偏移：降级期的"字段错位"类 bug 全靠它定位
+                //（对象头 vptr 与首个成员抢 offset 0 就是典型）。
+                case Op::i32_load:
+                case Op::i64_load:
+                case Op::f32_load:
+                case Op::f64_load:
+                case Op::i32_load8_s:
+                case Op::i32_load8_u:
+                case Op::i32_load16_s:
+                case Op::i32_load16_u:
+                case Op::i64_load8_s:
+                case Op::i64_load8_u:
+                case Op::i64_load16_s:
+                case Op::i64_load16_u:
+                case Op::i64_load32_s:
+                case Op::i64_load32_u:
+                case Op::i32_store:
+                case Op::i64_store:
+                case Op::f32_store:
+                case Op::f64_store:
+                case Op::i32_store8:
+                case Op::i32_store16:
+                case Op::i64_store8:
+                case Op::i64_store16:
+                case Op::i64_store32:
+                    if (ins.a != 0) out += std::format(" offset={}", ins.a);
+                    break;
                 case Op::try_table: {
                     out += ins.b != 0 ? " (result value)" : "";
                     const auto& table = f.catches[ins.a];
@@ -1502,7 +1551,22 @@ auto disassemble(const WasmModule& module) -> std::string {
                            e.kind == ExternKind::func ? "func" : "?", e.index);
     }
     for (const auto& d : module.data) {
-        out += std::format("  (data (i32.const {}) \"{} bytes\")\n", d.offset, d.bytes.size());
+        // 前 32 字节按小端 u32 打印：方法表就在数据段头部，虚派发错位时靠它对数。
+        out += std::format("  (data (i32.const {}) \"{} bytes\"", d.offset, d.bytes.size());
+        // 只有存在方法表（= 动态派发）时才把数据段头部按 u32 打出来：
+        // 普通模块的头部就是字符串池，打了只是噪声，还会把 golden 快照全部搅动。
+        const auto words = module.tables.empty() ? std::size_t{0}
+                                                 : std::min<std::size_t>(8, d.bytes.size() / 4);
+        for (std::size_t w = 0; w < words; ++w) {
+            std::uint32_t v = 0;
+            for (std::size_t b = 0; b < 4; ++b) {
+                v |= static_cast<std::uint32_t>(
+                         static_cast<std::uint8_t>(d.bytes[w * 4 + b]))
+                     << (8 * b);
+            }
+            out += std::format(" {}", v);
+        }
+        out += ")\n";
     }
     out += ")\n";
     return out;

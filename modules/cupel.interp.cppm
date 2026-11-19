@@ -509,7 +509,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
-                          abi::Rt::str_to_i64, abi::Rt::mem_copy}) {
+                          abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -526,6 +526,13 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::print_f64: {
                 output_ += std::format("{}", f64_of_bits(pop()));
+                return std::nullopt;
+            }
+            case abi::Rt::print_f64_fixed: {
+                // 插值里的 `(x:.2f)$`：定点位数由脚本侧给（§2.1）
+                const auto digits = static_cast<int>(as_u32(pop()));
+                const auto v = f64_of_bits(pop());
+                output_ += std::format("{:.{}f}", v, digits);
                 return std::nullopt;
             }
             case abi::Rt::print_bool: {
@@ -970,8 +977,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 if (ins.a >= module_.types.size() ||
                     !(module_.func_type(target) == module_.types[ins.a])) {
                     trap_now(ErrCode::rt_trap,
-                             std::format("call_indirect 类型不匹配（表槽 {} → 函数 {}）", slot,
-                                         target));
+                             std::format("call_indirect 类型不匹配（表槽 {} → 函数 {}；"
+                                         "指令类型 ${} = {}，实际 {}）",
+                                         slot, target, ins.a,
+                                         ins.a < module_.types.size()
+                                             ? module_.types[ins.a].to_string()
+                                             : std::string{"<越界>"},
+                                         module_.func_type(target).to_string()));
                     break;
                 }
                 ++fr.pc;

@@ -76,7 +76,8 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
         case Tok::percent: return {100, 101};
         case Tok::l_paren:
         case Tok::l_square:
-        case Tok::dot: return {kPostfixBp, kPostfixBp};
+        case Tok::dot:
+        case Tok::arrow: return {kPostfixBp, kPostfixBp};
         default: return kNoBinding;
     }
 }
@@ -160,8 +161,19 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
     if (name == "std::vector") return Prim::vector_;
+    if (name == "std::unique_ptr") return Prim::unique_ptr_;
     if (name == "std::expected") return Prim::expected_;
     return Prim::invalid;
+}
+
+/// 泛型实例需要的类型实参个数（0 = 不是泛型构造子）。
+[[nodiscard]] constexpr auto generic_arity(Prim p) noexcept -> std::size_t {
+    switch (p) {
+        case Prim::vector_:
+        case Prim::unique_ptr_: return 1;
+        case Prim::expected_: return 2;
+        default: return 0;
+    }
 }
 
 /// 语法分析器：持有 token 游标与 AST。单个实例只服务一次解析（无全局状态）。
@@ -241,6 +253,36 @@ private:
         return false;
     }
 
+    /// 泛型实参收尾：`std::vector<std::unique_ptr<Shape>>` 的 `>>` 在词法上是**一个**
+    /// `shr`（词法层不感知模板上下文，这与 cppfront 的 scanner 一致）。语法层在
+    /// "期望 `>`" 的位置把它就地拆成两个 `>` 记号：当前记号缩成 1 字节的 `gt`，
+    /// 紧跟插入另一半。只在泛型收尾处调用，所以 `a >> b` 的右移语义不受影响。
+    auto split_shr_into_gt() noexcept -> bool {
+        if (ts_.tokens.empty() || cursor_ >= ts_.tokens.size()) return false;
+        auto head = ts_.tokens[cursor_];
+        if (head.kind != Tok::shr) return false;
+        Token tail = head;
+        tail.off += 1;
+        tail.len = 1;
+        tail.kind = Tok::gt;
+        head.len = 1;
+        head.kind = Tok::gt;
+        ts_.tokens[cursor_] = head;
+        ts_.tokens.insert(ts_.tokens.begin() + static_cast<std::ptrdiff_t>(cursor_) + 1, tail);
+        return true;
+    }
+
+    /// `expect(Tok::gt)` 的泛型实参版本：额外接受 `>>` 的拆分。
+    auto expect_generic_close() noexcept -> bool {
+        if (match(Tok::gt)) return true;
+        if (split_shr_into_gt()) {
+            take();
+            return true;
+        }
+        error_expected(Tok::gt);
+        return false;
+    }
+
     /// 深度预算（§2.4.6-E）；超限后不再深入，直接返回空节点。
     struct DepthGuard {
         Parser* p;
@@ -305,6 +347,7 @@ private:
     auto parse_block() -> coro::Task<NodeId>;
     auto parse_unsafe_block() -> coro::Task<NodeId>;
     auto parse_while() -> coro::Task<NodeId>;
+    auto parse_for() -> coro::Task<NodeId>;
     auto parse_if() -> coro::Task<NodeId>;
     auto parse_expression(int min_bp) -> coro::Task<NodeId>;
     auto parse_prefix() -> coro::Task<NodeId>;
@@ -375,6 +418,13 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
                     ++i;
                     break;
                 }
+            } else if (k2 == Tok::shr) {
+                // `vector<vector<T>>`：`>>` 一次关掉两层（拆分留给 parse_type 做）
+                depth -= 2;
+                if (depth <= 0) {
+                    ++i;
+                    break;
+                }
             } else if (k2 == Tok::eof) {
                 return false;
             }
@@ -423,10 +473,9 @@ auto Parser::parse_type() -> TypeId {
         if (auto p = std_type_of(text); p != Prim::invalid) {
             TypeRef r{};
             r.prim = p;
-            if (p == Prim::expected_ || p == Prim::vector_) {
-                // `std::expected<T, E>`（§23.5）两个实参、`std::vector<T>`（§8）一个实参
-                const bool is_vec = (p == Prim::vector_);
-                const std::size_t want_n = is_vec ? 1u : 2u;
+            if (const auto want_n = generic_arity(p); want_n != 0) {
+                // `std::expected<T, E>`（§23.5）两个实参；`std::vector<T>`（§8）与
+                // `std::unique_ptr<T>`（§22）各一个实参。
                 std::vector<TypeId> args;
                 if (check(Tok::lt)) {
                     take();
@@ -436,13 +485,11 @@ auto Parser::parse_type() -> TypeId {
                         args.push_back(a);
                         if (!match(Tok::comma)) break;
                     }
-                    if (!expect(Tok::gt)) return kInvalidType;
+                    if (!expect_generic_close()) return kInvalidType;
                 }
                 if (args.size() != want_n) {
                     report(ErrCode::syn_unexpected_token, peek(),
-                           std::format("{} 需要 {} 个类型实参，实际 {}",
-                                       is_vec ? "std::vector" : "std::expected", want_n,
-                                       args.size()));
+                           std::format("{} 需要 {} 个类型实参，实际 {}", text, want_n, args.size()));
                     return kInvalidType;
                 }
                 r.args = ast_->add_type_args(std::move(args));
@@ -479,9 +526,11 @@ auto Parser::parse_param_list(NodeId func) -> bool {
             case Tok::kw_override:
                 // `override this`：声明"这是对基类虚函数的实现"（§2.1）。
                 // 它是**静态**标注：sema 用它校验签名与基类一致，运行时零成本。
+                // 注意这里用 break 而不是 continue：override_this 是**本轮循环**的局部变量，
+                // continue 会直接进下一轮、把刚设的标记丢掉。
                 take();
                 override_this = true;
-                continue;
+                break;
             default: break;
         }
         if (check(Tok::kw_this)) {
@@ -789,6 +838,8 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
 
     if (check(Tok::kw_while)) co_return co_await parse_while();
 
+    if (check(Tok::kw_for)) co_return co_await parse_for();
+
     if (check(Tok::kw_if)) {
         auto e = co_await parse_if_expression();
         match(Tok::semicolon);
@@ -896,6 +947,39 @@ auto Parser::parse_while() -> coro::Task<NodeId> {
         error_expected(Tok::l_brace);
         co_return kNoNode;
     }
+    auto body = co_await parse_block();
+    if (body == kNoNode) co_return kNoNode;
+    ast_->add_child(node, body);
+    co_return node;
+}
+
+/// `for range do (i) { ... }` —— cppfront 的循环形态：范围在前、参数在 `do` 之后。
+/// `do` 是**上下文关键字**（只在 `for ...` 之后按名字识别），不进词法关键字表，
+/// 因此不触碰 §2.5「新增关键字必须登记」的门禁。
+auto Parser::parse_for() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // for
+    auto range = co_await parse_expression(0);
+    if (range == kNoNode) co_return kNoNode;
+    auto node = ast_->make(NodeKind::for_range, span_of(t));
+    ast_->add_child(node, range);
+
+    if (!(check(Tok::identifier) && ts_.text_of(peek()) == "do")) {
+        report(ErrCode::syn_expected_token, peek(), "for 的范围表达式之后必须是 'do (i)'");
+        co_return kNoNode;
+    }
+    take();  // do
+    if (!expect(Tok::l_paren)) co_return kNoNode;
+    if (!check(Tok::identifier)) {
+        error_expected(Tok::identifier);
+        co_return kNoNode;
+    }
+    const auto v = take();
+    auto vnode = ast_->make(NodeKind::name, span_of(v));
+    ast_->node(vnode).a = ast_->intern(ts_.text_of(v));
+    ast_->add_child(node, vnode);
+    if (!expect(Tok::r_paren)) co_return kNoNode;
+
     auto body = co_await parse_block();
     if (body == kNoNode) co_return kNoNode;
     ast_->add_child(node, body);
@@ -1010,12 +1094,36 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                 name += "::";
                 name += std::string{ts_.text_of(take())};
             }
-            // `std::vector<T>()` / `std::expected<A,B>()`：泛型类型的默认构造。
-            // 只在**默认构造**这一种位置允许泛型实参出现在表达式里（v0.1 子集）；
+            // 泛型构造子出现在表达式里只有两种合法形态（v0.1 子集）：
+            //   ① `T<...>(...)` 默认构造 —— 只有 `std::vector<T>()` / `std::expected<..>()`
+            //   ② `std::make_unique<T>(args...)` —— 独占所有权的工厂（§22，FEAT-VAL-005）
             // 其它位置（值、比较）没有意义，直接报错比静默解析成 `<` 比较要好。
-            if ((name == "std::vector" || name == "std::expected") && check(Tok::lt)) {
-                const bool is_vec = (name == "std::vector");
-                const std::size_t want_n = is_vec ? 1u : 2u;
+            if (name == "std::make_unique" && check(Tok::lt)) {
+                take();  // '<'
+                auto elem = parse_type();
+                if (elem == kInvalidType) co_return kNoNode;
+                if (!expect_generic_close()) co_return kNoNode;
+                if (!check(Tok::l_paren)) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           "std::make_unique<T> 后面必须跟构造实参 `(...)`");
+                    co_return kNoNode;
+                }
+                take();  // '('
+                auto node = ast_->make(NodeKind::make_unique, span_of(t));
+                ast_->node(node).b = elem;
+                if (!check(Tok::r_paren)) {
+                    for (;;) {
+                        auto arg = co_await parse_expression(0);
+                        if (arg == kNoNode) co_return kNoNode;
+                        ast_->add_child(node, arg);
+                        if (!match(Tok::comma)) break;
+                    }
+                }
+                if (!expect(Tok::r_paren)) co_return kNoNode;
+                co_return node;
+            }
+            if (generic_arity(std_type_of(name)) != 0 && check(Tok::lt)) {
+                const std::size_t want_n = generic_arity(std_type_of(name));
                 take();  // '<'
                 std::vector<TypeId> args;
                 for (;;) {
@@ -1024,16 +1132,14 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                     args.push_back(a);
                     if (!match(Tok::comma)) break;
                 }
-                if (!expect(Tok::gt)) co_return kNoNode;
+                if (!expect_generic_close()) co_return kNoNode;
                 if (args.size() != want_n) {
                     report(ErrCode::syn_unexpected_token, peek(),
-                           std::format("{} 需要 {} 个类型实参，实际 {}",
-                                       is_vec ? "std::vector" : "std::expected", want_n,
-                                       args.size()));
+                           std::format("{} 需要 {} 个类型实参，实际 {}", name, want_n, args.size()));
                     co_return kNoNode;
                 }
                 TypeRef r{};
-                r.prim = is_vec ? Prim::vector_ : Prim::expected_;
+                r.prim = std_type_of(name);
                 r.args = ast_->add_type_args(std::move(args));
                 const auto tid = ast_->add_type(r);
                 if (!check(Tok::l_paren)) {
@@ -1135,7 +1241,42 @@ auto Parser::make_string_node(const Token& t) -> NodeId {
     return node;
 }
 
+/// 插值片段里的格式说明符：在**顶层**（不在括号/方括号/尖括号里、且不是 `::`）
+/// 的第一个 `:` 处切开。`(x:.2f)$` 切成表达式 `x` 与说明符 `:.2f`；
+/// `(std::string::size())$` 里的 `::` 不切。
+[[nodiscard]] auto split_format_spec(std::string_view text)
+    -> std::pair<std::string_view, std::string_view> {
+    int depth = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '-' && i + 1 < text.size() && text[i + 1] == '>') {
+            ++i;  // `->` 的 `>` 不是尖括号收尾，别拿它减深度
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '<') {
+            ++depth;
+        } else if (c == ')' || c == ']' || c == '>') {
+            --depth;
+        } else if (c == ':' && depth == 0) {
+            const bool prev_colon = i > 0 && text[i - 1] == ':';
+            const bool next_colon = i + 1 < text.size() && text[i + 1] == ':';
+            if (!prev_colon && !next_colon) return {text.substr(0, i), text.substr(i)};
+        }
+    }
+    return {text, {}};
+}
+
 auto Parser::parse_interp_fragment(std::string_view text, const Token& at) -> NodeId {
+    // 格式说明符（`:.2f` 这类）不属于表达式，先摘掉再交给子解析器。
+    auto [expr_text, spec] = split_format_spec(text);
+    if (!spec.empty()) {
+        auto inner = parse_interp_fragment(expr_text, at);
+        if (inner == kNoNode) return kNoNode;
+        auto node = ast_->make(NodeKind::format_spec, span_of(at));
+        ast_->node(node).a = ast_->add_string(std::string{spec});
+        ast_->add_child(node, inner);
+        return node;
+    }
     auto src = std::make_shared<SourceFile>(std::string{text}, "<interp>");
     Parser sub{tokenize(src), opt_};
     sub.ast_ = ast_;         // 共享 AST：子表达式直接挂在父节点旁边
@@ -1241,7 +1382,10 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             lhs = node;
             continue;
         }
-        if (op_tok.kind == Tok::dot) {
+        if (op_tok.kind == Tok::dot || op_tok.kind == Tok::arrow) {
+            // `x.f` 与 `p->f` 是同一个成员节点的两种形态（§2.1）：
+            // `->` 只多一个「先把指针里的地址取出来」的限定，语义在 sema/lower 里展开。
+            const bool via_arrow = (op_tok.kind == Tok::arrow);
             take();
             if (!check(Tok::identifier)) {
                 error_expected(Tok::identifier);
@@ -1250,6 +1394,7 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             auto member_tok = take();
             auto node = ast_->make(NodeKind::member, ast_->node(lhs).span);
             ast_->node(node).a = ast_->intern(ts_.text_of(member_tok));
+            if (via_arrow) ast_->node(node).flags |= kFlagArrowAccess;
             ast_->add_child(node, lhs);
             lhs = node;
             continue;

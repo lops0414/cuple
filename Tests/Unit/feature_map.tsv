@@ -157,3 +157,10 @@ VAL-VECTOR-002	§22.7	容器析构逐元素调用用户析构（ctor==dtor）	do
 STD-CTOR-001	§2.1	实参位置的构造（帧内临时对象）	done	Tests/Unit/lang/exception_test.cpp	1
 WASM-TABLE-001	§3.2	table/elem 段编解码（MVP 形态）+ call_indirect 派发	done	Tests/Unit/interp/table_test.cpp	2
 WASM-TABLE-002	§4.4.8	call_indirect 表槽越界与类型不符必须 trap	done	Tests/Unit/interp/table_test.cpp	1
+FEAT-IFACE-001	§2.1	`@interface`：成员全纯虚 + 隐式 vptr + 方法表（call_indirect）派发	done	Tests/Unit/lang/interface_test.cpp	1
+FEAT-IFACE-002	§2.1	`this: Base`：基类子对象必须是第一个成员，vptr 占 offset 0	done	Tests/Unit/lang/interface_test.cpp	1
+FEAT-IFACE-003	§2.1	`override this` 实现基类虚函数；漏实现即类型错误	done	Tests/Unit/lang/interface_test.cpp	1
+FEAT-VAL-005	§22	`std::unique_ptr<T>` + `std::make_unique<T>(...)`：独占句柄、虚析构、move-only、空句柄幂等	done	Tests/Unit/lang/interface_test.cpp	3
+FEAT-FOR-001	§2.1	`for range do (i)`：对 vector 的计数循环，循环变量是元素引用	done	Tests/Unit/lang/interface_test.cpp	1
+SYN-GENERIC-002	§2.1	嵌套泛型实参的 `>>` 收尾（词法右移在语法层拆成两个 `>`）	done	Tests/Unit/lang/interface_test.cpp	1
+FEAT-STR-FMT-001	§2.1	插值里的格式说明符 `(x:.2f)$`；不支持的说明符必须报错	done	Tests/Unit/lang/interface_test.cpp	2

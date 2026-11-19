@@ -44,6 +44,9 @@ enum class NodeKind : std::uint8_t {
     default_init,   // `()`：默认构造（cpp2 的 `x: T = ();`，§2.1）
     brace_init,     // 指定初始化：`T{ .f = v, .g = w }`（children 交替 [字段名, 值]）
     as_expr,        // `x as T`（§2.4 显式转换）：child0 = 表达式，b = 目标类型
+    for_range,      // `for xs do (i) { }`：children = [范围表达式, 名字, 块]
+    make_unique,    // `std::make_unique<T>(args...)`：b = T，children = 构造实参
+    format_spec,    // 插值里的格式说明符 `(x:.2f)$`：a = 格式串，child0 = 表达式
 };
 
 /// 运算符（含复合赋值）。
@@ -87,6 +90,10 @@ enum class Prim : std::uint8_t {
     /// `std::vector<T>`（§8 标准库映射、§15.4 施工差异）：帧内 `{ptr,len,cap}` 三格
     /// （12 字节），元素本体连续存放在宿主堆上，逐元素构造/析构由降级出的代码完成。
     vector_,
+    /// `std::unique_ptr<T>`（§22「无 GC 的多态」、FEAT-VAL-005）：4 字节独占句柄
+    /// （i32 = 对象地址；0 = 空）。move-only，析构走**虚析构**（对象头里的方法表），
+    /// 所以"通过基类指针销毁派生对象"是正确的那一半。
+    unique_ptr_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -115,6 +122,8 @@ inline constexpr std::uint16_t kFlagCatchAll = 1u << 6;
 inline constexpr std::uint16_t kFlagNoBody = 1u << 7;
 /// 成员函数声明了 `override this`：它实现的是基类虚函数（§2.1）。
 inline constexpr std::uint16_t kFlagOverride = 1u << 8;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
+/// 成员访问用的是 `->`（`p->f`）：先取出指针里的地址，再在其上做成员查找。
+inline constexpr std::uint16_t kFlagArrowAccess = 1u << 9;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {

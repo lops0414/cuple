@@ -39,10 +39,12 @@ enum class Rt : std::uint8_t {
     str_to_i64 = 18,   // (i32 s) -> i64（`as i64` 的失败即运行时错误）
     // —— 内存块搬运（§15.4 sret 与容器扩容）：语义等同 memmove ——
     mem_copy = 19,     // (i32 dst, i32 src, i32 bytes) -> ()
+    /// 定点浮点打印（§2.1 插值里的 `(x:.2f)$`）：位数由脚本侧给。
+    print_f64_fixed = 20,  // (f64 v, i32 decimals) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mem_copy) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::print_f64_fixed) + 1;
 
 /// 导入函数名（wasm import 的 field 名）。
 [[nodiscard]] constexpr auto rt_name(Rt r) noexcept -> std::string_view {
@@ -67,6 +69,7 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mem_copy) +
         case Rt::str_eq: return "str_eq";
         case Rt::str_to_i64: return "str_to_i64";
         case Rt::mem_copy: return "mem_copy";
+        case Rt::print_f64_fixed: return "print_f64_fixed";
     }
     return "?";
 }
@@ -81,6 +84,7 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mem_copy) +
         case Rt::trap: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::print_i64: return cupel::wasm::FuncType{{V::i64}, {}};
         case Rt::print_f64: return cupel::wasm::FuncType{{V::f64}, {}};
+        case Rt::print_f64_fixed: return cupel::wasm::FuncType{{V::f64, V::i32}, {}};
         case Rt::print_nl: return cupel::wasm::FuncType{{}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};

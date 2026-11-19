@@ -1,0 +1,264 @@
+// 动态多态（§2.1 @interface / §8 方法表 / §22 FEAT-VAL-005 unique_ptr）。
+// 这些用例同样跑"源码 → 编译 → VM 执行"的完整通路：方法表的槽号、虚析构的落点、
+// 容器逐元素析构的次序，全都只有真跑一遍才看得见。
+import std;
+import cupel.core;
+import cupel.driver;
+import cupel.interp;
+import cupel.test;
+#include "framework.hpp"
+
+using namespace cupel;
+
+namespace {
+
+struct Ran {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{};
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto has_code(ErrCode c) const -> bool {
+        for (const auto& d : diagnostics) {
+            if (d.code == c) return true;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] auto run_source(std::string_view src) -> Ran {
+    Ran out{};
+    auto c = driver::compile_text(std::string{src}, "<iface>");
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    auto rc = vm->run("_start");
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    out.output = std::string{vm->output()};
+    return out;
+}
+
+}  // namespace
+
+// FEAT-IFACE-001/002/003：接口 + `this: Base` + `override this`，
+// 通过基类引用派发到派生实现（槽号 = 接口里虚函数的声明顺序）。
+CUPEL_TEST(iface, virtual_dispatch_through_base) {
+    auto r = run_source(R"(
+Shape: @interface type = {
+    name: (this) -> std::string;
+    area: (this) -> f64;
+}
+Circle: type = {
+    this: Shape = ();
+    r: f64 = 0.0;
+    operator=: (out this, radius: f64) = { r = radius; }
+    name: (override this) -> std::string = { return "circle"; }
+    area: (override this) -> f64 = { return 3.0 * r * r; }
+}
+Rect: type = {
+    this: Shape = ();
+    w: f64 = 0.0;
+    h: f64 = 0.0;
+    operator=: (out this, w_: f64, h_: f64) = { w = w_; h = h_; }
+    name: (override this) -> std::string = { return "rect"; }
+    area: (override this) -> f64 = { return w * h; }
+}
+describe: (in s: Shape) -> std::string = { return s.name(); }
+
+main: () -> int = {
+    c := Circle(2.0);
+    std::println("(describe(c))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"circle\n"});
+}
+
+// 漏写 override 实现 = 类型错误（不是运行期才炸）。
+CUPEL_TEST(iface, missing_override_is_compile_error) {
+    auto r = run_source(R"(
+Shape: @interface type = {
+    area: (this) -> f64;
+}
+Circle: type = {
+    this: Shape = ();
+    r: f64 = 0.0;
+}
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// FEAT-VAL-005：unique_ptr 的析构走**虚析构** —— 派生类析构真的跑了一次。
+CUPEL_TEST(iface, virtual_dtor_through_unique_ptr) {
+    auto r = run_source(R"(
+Shape: @interface type = { area: (this) -> f64; }
+dtor_count: i64 = 0;
+Circle: type = {
+    this: Shape = ();
+    r: f64 = 0.0;
+    operator=: (out this, radius: f64) = { r = radius; }
+    operator=: (move this) = { dtor_count += 1; }
+    area: (override this) -> f64 = { return r; }
+}
+main: () -> int = {
+    {
+        p: std::unique_ptr<Shape> = std::make_unique<Circle>(2.0);
+        std::println("area=(p->area())$");
+    }
+    std::println("destroyed=(dtor_count)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"area=2\ndestroyed=1\n"});
+}
+
+// 空 unique_ptr：不调用析构、不 trap（0 是"空"，不是"地址 0"）。
+CUPEL_TEST(iface, empty_unique_ptr_skips_dtor) {
+    auto r = run_source(R"(
+Shape: @interface type = { area: (this) -> f64; }
+dtor_count: i64 = 0;
+Circle: type = {
+    this: Shape = ();
+    operator=: (out this) = { dtor_count += 10; }
+    operator=: (move this) = { dtor_count += 1; }
+    area: (override this) -> f64 = { return 1.0; }
+}
+main: () -> int = {
+    {
+        p: std::unique_ptr<Shape> = ();
+        std::println("empty");
+    }
+    std::println("destroyed=(dtor_count)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"empty\ndestroyed=0\n"});
+}
+
+// 容器逐元素虚析构：vector<unique_ptr<Base>> 的析构必须把每个派生对象都删掉。
+CUPEL_TEST(iface, vector_of_unique_ptr_destroys_each_element) {
+    auto r = run_source(R"(
+Shape: @interface type = { area: (this) -> f64; }
+dtor_count: i64 = 0;
+Circle: type = {
+    this: Shape = ();
+    r: f64 = 0.0;
+    operator=: (out this, radius: f64) = { r = radius; }
+    operator=: (move this) = { dtor_count += 1; }
+    area: (override this) -> f64 = { return r; }
+}
+main: () -> int = {
+    {
+        xs := std::vector<std::unique_ptr<Shape>>();
+        xs.push_back(std::make_unique<Circle>(1.0));
+        xs.push_back(std::make_unique<Circle>(2.0));
+        xs.push_back(std::make_unique<Circle>(3.0));
+        sum: f64 = 0.0;
+        for xs do (s) { sum += s->area(); }
+        std::println("sum=(sum)$ n=(xs.size())$");
+    }
+    std::println("destroyed=(dtor_count)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"sum=6 n=3\ndestroyed=3\n"});
+}
+
+// 范围 for 的循环变量是元素的**引用**：改它就是改容器里的元素，且不额外构造/析构。
+CUPEL_TEST(iface, range_for_binds_element_by_reference) {
+    auto r = run_source(R"(
+Point: @value type = { x: i64 = 0; }
+
+main: () -> int = {
+    ps := std::vector<Point>();
+    ps.push_back(Point{ .x = 1 });
+    ps.push_back(Point{ .x = 2 });
+    total: i64 = 0;
+    for ps do (p) { total += p.x; }
+    std::println("total=(total)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"total=3\n"});
+}
+
+// 嵌套泛型实参的收尾 `>>`：词法上是右移，语法层必须能拆成两个 `>`。
+CUPEL_TEST(iface, nested_generic_close_parses) {
+    auto r = run_source(R"(
+main: () -> int = {
+    xs := std::vector<std::vector<i32>>();
+    std::println("size=(xs.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+}
+
+// unique_ptr 是 move-only：同型拷贝必须编译期拒绝（否则就是双重所有权）。
+CUPEL_TEST(iface, unique_ptr_copy_is_rejected) {
+    auto r = run_source(R"(
+Shape: @interface type = { area: (this) -> f64; }
+Circle: type = {
+    this: Shape = ();
+    area: (override this) -> f64 = { return 1.0; }
+}
+main: () -> int = {
+    p: std::unique_ptr<Shape> = std::make_unique<Circle>();
+    q: std::unique_ptr<Shape> = p;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// 插值的格式说明符 `(x:.2f)$`：定点位数由说明符给（默认 `{}` 会丢小数）。
+CUPEL_TEST(iface, interp_fixed_precision) {
+    auto r = run_source(R"(
+main: () -> int = {
+    x: f64 = 3.14159;
+    std::println("pi=(x:.2f)$ raw=(x)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"pi=3.14 raw=3.14159\n"});
+}
+
+// 不支持的格式说明符必须报错，不能静默当普通值打印。
+CUPEL_TEST(iface, unsupported_format_spec_rejected) {
+    auto r = run_source(R"(
+main: () -> int = {
+    x: f64 = 1.0;
+    std::println("x=(x:d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}

@@ -468,6 +468,7 @@ auto Parser::parse_param_list(NodeId func) -> bool {
         if (check(Tok::r_paren)) break;
         const auto start_tok = peek();
         Pass pass = Pass::in;
+        bool override_this = false;
         switch (kind()) {
             case Tok::kw_in: pass = Pass::in; take(); break;
             case Tok::kw_inout: pass = Pass::inout; take(); break;
@@ -475,6 +476,12 @@ auto Parser::parse_param_list(NodeId func) -> bool {
             case Tok::kw_out: pass = Pass::out; take(); break;
             case Tok::kw_forward: pass = Pass::forward; take(); break;
             case Tok::kw_copy: pass = Pass::copy; take(); break;
+            case Tok::kw_override:
+                // `override this`：声明"这是对基类虚函数的实现"（§2.1）。
+                // 它是**静态**标注：sema 用它校验签名与基类一致，运行时零成本。
+                take();
+                override_this = true;
+                continue;
             default: break;
         }
         if (check(Tok::kw_this)) {
@@ -485,6 +492,7 @@ auto Parser::parse_param_list(NodeId func) -> bool {
             ast_->node(p).b = kInvalidType;
             ast_->node(p).pass = pass;
             ast_->node(p).flags |= kFlagThisParam;
+            if (override_this) ast_->node(func).flags |= kFlagOverride;
             ast_->add_child(func, p);
             if (!match(Tok::comma)) break;
             continue;
@@ -559,7 +567,7 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
 
 auto Parser::parse_declaration() -> coro::Task<NodeId> {
     DepthGuard g{this};
-    if (!check(Tok::identifier)) {
+    if (!check(Tok::identifier) && !(in_type_body_ && check(Tok::kw_this))) {
         report(ErrCode::syn_invalid_decl, peek(), "期望声明（identifier: type = ...）");
         co_return kNoNode;
     }
@@ -647,7 +655,12 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
                 if (!expect(Tok::semicolon)) co_return kNoNode;
             }
         } else if (match(Tok::semicolon)) {
-            // 仅声明，v0.1 不支持外部定义
+            // 类型体里的"只声明不定义" = 纯虚成员（@interface 要求全部如此，§2.1）。
+            // 文件作用域的裸声明在 v0.1 没有外部定义可链接，仍然拒绝。
+            if (in_type_body_) {
+                ast_->node(fn).flags |= kFlagNoBody;
+                co_return fn;
+            }
             report(ErrCode::low_unsupported, peek(), "v0.1 不支持只声明不定义的函数");
             co_return kNoNode;
         } else {

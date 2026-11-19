@@ -153,6 +153,8 @@ private:
     std::vector<CtrlFrame> ctrls_{};
     std::vector<Frame> frames_{};
     std::vector<Handler> handlers_{};
+    static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
+    std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
     std::vector<ExnObject> exns_{};
     std::optional<Diagnostic> trap_{};
     /// 堆游标（§23.5）；instantiate 时设到线性内存初始末尾。
@@ -288,6 +290,21 @@ auto Vm::instantiate() -> Status {
     globals_.clear();
     globals_.reserve(module_.globals.size());
     for (const auto& g : module_.globals) globals_.push_back(g.init);
+
+    // 3.5) 函数表：元素段把函数索引写进槽位，其余槽保持"未初始化"
+    table_funcs_.clear();
+    if (!module_.tables.empty()) {
+        table_funcs_.assign(module_.tables[0].min, kNoFunc);
+        for (const auto& seg : module_.elems) {
+            if (static_cast<std::uint64_t>(seg.offset) + seg.funcs.size() > table_funcs_.size()) {
+                return failure(ErrCode::wasm_bad_section, SourcePos{},
+                               "元素段越出函数表范围");
+            }
+            for (std::size_t i = 0; i < seg.funcs.size(); ++i) {
+                table_funcs_[seg.offset + i] = seg.funcs[i];
+            }
+        }
+    }
 
     // 4) 堆游标：数据段与帧区都在初始内存内，堆从初始末尾向上长
     heap_top_ = static_cast<std::uint32_t>(memory_.size_bytes());
@@ -928,6 +945,62 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 stats_.max_frames =
                     std::max(stats_.max_frames, static_cast<std::uint32_t>(frames_.size()));
                 // fr 已失效，此分支结束即重新取 frames_.back()
+                break;
+            }
+            case wasm::Op::call_indirect: {
+                // 栈顶是表槽下标；其下是实参（§8 动态派发）
+                const auto slot = as_u32(pop());
+                if (ins.b >= module_.tables.size()) {
+                    trap_now(ErrCode::rt_trap, std::format("表索引 {} 越界", ins.b));
+                    break;
+                }
+                if (slot >= table_funcs_.size()) {
+                    trap_now(ErrCode::rt_trap, std::format("call_indirect 表槽 {} 越界（表大小 {}）",
+                                                           slot, table_funcs_.size()));
+                    break;
+                }
+                const auto target = table_funcs_[slot];
+                const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+                if (target >= total) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("call_indirect 表槽 {} 未初始化", slot));
+                    break;
+                }
+                // 规范 §4.4.8：运行期类型必须与指令的类型索引一致
+                if (ins.a >= module_.types.size() ||
+                    !(module_.func_type(target) == module_.types[ins.a])) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("call_indirect 类型不匹配（表槽 {} → 函数 {}）", slot,
+                                         target));
+                    break;
+                }
+                ++fr.pc;
+                if (target < imported) {
+                    if (auto st = invoke_host(target)) trap_ = *st;
+                    break;
+                }
+                const auto& callee = module_.funcs[target - imported];
+                const auto nparams = callee.type.params.size();
+                if (stack_.size() < nparams) {
+                    trap_now(ErrCode::rt_trap, "call_indirect 实参不足");
+                    break;
+                }
+                if (frames_.size() >= opt.max_frames) {
+                    trap_now(ErrCode::rt_stack_overflow,
+                             std::format("调用栈深度超过上限 {}（疑似无限递归）", opt.max_frames));
+                    break;
+                }
+                const auto local_base = static_cast<std::uint32_t>(locals_.size());
+                const auto stack_base = static_cast<std::uint32_t>(stack_.size() - nparams);
+                const auto ctrl_base = static_cast<std::uint32_t>(ctrls_.size());
+                locals_.resize(local_base + callee.total_locals(), 0);
+                for (std::size_t k = 0; k < nparams; ++k) {
+                    locals_[local_base + k] = stack_[stack_base + k];
+                }
+                stack_.resize(stack_base);
+                frames_.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
+                stats_.max_frames =
+                    std::max(stats_.max_frames, static_cast<std::uint32_t>(frames_.size()));
                 break;
             }
 
@@ -1683,7 +1756,6 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 break;
 
             case wasm::Op::br_table:
-            case wasm::Op::call_indirect:
                 trap_now(ErrCode::rt_trap,
                          std::format("{} 在 v0.1 未实现（解码阶段本应拒绝）", wasm::op_name(ins.op)));
                 break;

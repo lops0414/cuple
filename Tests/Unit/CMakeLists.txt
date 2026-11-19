@@ -47,6 +47,7 @@ cupel_add_unit_test(cupel_unit_interp
     interp/control_test.cpp
     interp/call_test.cpp
     interp/e2e_test.cpp
+    interp/table_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_lang

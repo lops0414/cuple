@@ -21,7 +21,7 @@ enum class Tok : std::uint8_t {
     kw_true, kw_false,
     kw_class, kw_public, kw_protected, kw_private, kw_this,
     kw_unsafe, kw_is, kw_as, kw_new, kw_delete, kw_go, kw_defer,
-    kw_in, kw_inout, kw_move, kw_out, kw_forward, kw_copy, kw_const,
+    kw_in, kw_inout, kw_move, kw_out, kw_forward, kw_copy, kw_const, kw_override,
     kw_void, kw_bool,
     kw_int8, kw_int16, kw_int32, kw_int64,
     kw_uint8, kw_uint16, kw_uint32, kw_uint64,
@@ -180,6 +180,7 @@ auto tok_name(Tok k) noexcept -> std::string_view {
         case Tok::kw_protected: return "protected";
         case Tok::kw_private: return "private";
         case Tok::kw_this: return "this";
+        case Tok::kw_override: return "override";
         case Tok::kw_unsafe: return "unsafe";
         case Tok::kw_is: return "is";
         case Tok::kw_as: return "as";
@@ -289,6 +290,7 @@ inline constexpr KeywordEntry kKeywordList[] = {
     {"continue", Tok::kw_continue}, {"true", Tok::kw_true},         {"false", Tok::kw_false},
     {"class", Tok::kw_class},       {"public", Tok::kw_public},     {"protected", Tok::kw_protected},
     {"private", Tok::kw_private},   {"this", Tok::kw_this},         {"unsafe", Tok::kw_unsafe},
+    {"override", Tok::kw_override},
     {"is", Tok::kw_is},             {"as", Tok::kw_as},             {"new", Tok::kw_new},
     {"delete", Tok::kw_delete},     {"go", Tok::kw_go},             {"defer", Tok::kw_defer},
     {"in", Tok::kw_in},             {"inout", Tok::kw_inout},       {"move", Tok::kw_move},

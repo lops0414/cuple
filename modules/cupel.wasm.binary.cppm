@@ -15,6 +15,7 @@ inline constexpr std::uint8_t kSectionType = 1;
 inline constexpr std::uint8_t kSectionImport = 2;
 inline constexpr std::uint8_t kSectionFunction = 3;
 inline constexpr std::uint8_t kSectionTable = 4;
+inline constexpr std::uint8_t kSectionElem = 9;
 inline constexpr std::uint8_t kSectionMemory = 5;
 inline constexpr std::uint8_t kSectionGlobal = 6;
 inline constexpr std::uint8_t kSectionExport = 7;
@@ -38,9 +39,10 @@ inline constexpr std::uint8_t kSectionCustom = 0;
         case kSectionGlobal: return 7;
         case kSectionExport: return 8;
         case kSectionStart: return 9;
-        case 12: return 10;  // data count（未实现，占位以保持顺序判定正确）
-        case kSectionCode: return 11;
-        case kSectionData: return 12;
+        case kSectionElem: return 10;
+        case 12: return 11;  // data count（未实现，占位以保持顺序判定正确）
+        case kSectionCode: return 12;
+        case kSectionData: return 13;
         default: return 0;
     }
 }
@@ -113,6 +115,20 @@ public:
         return static_cast<std::uint32_t>(globals_.size() - 1);
     }
 
+    /// 声明函数表（v0.1 只用一张、funcref、定长）。返回表索引。
+    [[nodiscard]] auto add_table(Table t) -> std::uint32_t {
+        tables_.push_back(t);
+        return static_cast<std::uint32_t>(tables_.size() - 1);
+    }
+
+    /// 把函数索引写进表的 [offset, offset+funcs.size())（MVP 形态）。
+    void add_elem(ElemSegment e) { elems_.push_back(std::move(e)); }
+
+    /// 表槽总数（lower 分配槽位用）。
+    [[nodiscard]] auto table_size(std::uint32_t index = 0) const -> std::uint32_t {
+        return index < tables_.size() ? tables_[index].min : 0;
+    }
+
     /// 回填某个全局的初值。用于「先占位、后算值」的场景（帧指针的基址要等
     /// 字符串池与帧大小都定下来才知道，但它的索引必须固定为 0）。
     void set_global_init(std::uint32_t index, std::uint64_t init) {
@@ -155,6 +171,8 @@ private:
     [[nodiscard]] auto encode_memory() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_globals() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_tags() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_tables() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_elems() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_exports() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_code() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_data() const -> std::vector<std::byte>;
@@ -165,6 +183,8 @@ private:
     std::vector<Export> exports_{};
     std::vector<Global> globals_{};
     std::vector<TagType> tags_{};
+    std::vector<Table> tables_{};
+    std::vector<ElemSegment> elems_{};
     std::vector<DataSegment> data_{};
     std::vector<std::pair<std::string, std::vector<std::uint8_t>>> custom_{};
     std::uint32_t memory_min_{0};
@@ -280,6 +300,12 @@ public:
         op(Op::call);
         u32(func_index);
     }
+    /// `call_indirect typeidx tableidx`：栈顶是表槽下标（i32），其下是实参（§8 动态派发）。
+    void call_indirect(std::uint32_t type_index, std::uint32_t table_index = 0) {
+        op(Op::call_indirect);
+        u32(type_index);
+        u32(table_index);
+    }
     void local_get(std::uint32_t idx) {
         op(Op::local_get);
         u32(idx);
@@ -355,6 +381,18 @@ void push_u32(std::vector<std::byte>& out, std::uint32_t v) {
     } while (v != 0);
 }
 
+void push_s32(std::vector<std::byte>& out, std::int32_t v) {
+    bool more = true;
+    while (more) {
+        auto b = static_cast<std::byte>(v & 0x7F);
+        v >>= 7;
+        const bool sign = (b & std::byte{0x40}) != std::byte{0};
+        more = !((v == 0 && !sign) || (v == -1 && sign));
+        if (more) b |= std::byte{0x80};
+        out.push_back(b);
+    }
+}
+
 void push_name(std::vector<std::byte>& out, std::string_view s) {
     push_u32(out, static_cast<std::uint32_t>(s.size()));
     for (char c : s) out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(c)));
@@ -369,6 +407,32 @@ void push_section(std::vector<std::byte>& out, std::uint8_t id, const std::vecto
 }
 
 }  // namespace
+
+auto ModuleBuilder::encode_tables() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(tables_.size()));
+    for (const auto& t : tables_) {
+        body.push_back(static_cast<std::byte>(t.elem_type));
+        body.push_back(std::byte{0x01});  // limits: min + max
+        push_u32(body, t.min);
+        push_u32(body, t.max);
+    }
+    return body;
+}
+
+auto ModuleBuilder::encode_elems() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(elems_.size()));
+    for (const auto& e : elems_) {
+        push_u32(body, 0);  // tableidx（v0.1 只有 0 号表）
+        body.push_back(static_cast<std::byte>(Op::i32_const));
+        push_s32(body, static_cast<std::int32_t>(e.offset));
+        body.push_back(static_cast<std::byte>(Op::end));
+        push_u32(body, static_cast<std::uint32_t>(e.funcs.size()));
+        for (auto f : e.funcs) push_u32(body, f);
+    }
+    return body;
+}
 
 auto ModuleBuilder::encode_types() const -> std::vector<std::byte> {
     std::vector<std::byte> body;
@@ -532,6 +596,7 @@ auto ModuleBuilder::finish() const -> std::vector<std::byte> {
     if (!types_.empty()) push_section(out, kSectionType, encode_types());
     if (!imports_.empty()) push_section(out, kSectionImport, encode_imports());
     if (!funcs_.empty()) push_section(out, kSectionFunction, encode_functions());
+    if (!tables_.empty()) push_section(out, kSectionTable, encode_tables());
     if (has_memory_) push_section(out, kSectionMemory, encode_memory());
     if (!tags_.empty()) push_section(out, kSectionTag, encode_tags());
     if (!globals_.empty()) push_section(out, kSectionGlobal, encode_globals());
@@ -541,6 +606,7 @@ auto ModuleBuilder::finish() const -> std::vector<std::byte> {
         push_u32(body, start_);
         push_section(out, kSectionStart, body);
     }
+    if (!elems_.empty()) push_section(out, kSectionElem, encode_elems());
     if (!funcs_.empty()) push_section(out, kSectionCode, encode_code());
     if (!data_.empty()) push_section(out, kSectionData, encode_data());
     for (const auto& [name, payload] : custom_) {
@@ -1159,6 +1225,50 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             case kSectionFunction: {
                 const auto n = sub.u32();
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) pending_func_types.push_back(sub.u32());
+                break;
+            }
+            case kSectionTable: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    Table t{};
+                    t.elem_type = static_cast<ValType>(sub.u8());
+                    if (t.elem_type != ValType::funcref) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "v0.1 的表只支持 funcref");
+                    }
+                    const auto flags = sub.u8();
+                    t.min = sub.u32();
+                    t.max = (flags == 0x01) ? sub.u32() : t.min;
+                    mod.tables.push_back(t);
+                }
+                break;
+            }
+            case kSectionElem: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    // v0.1 只解 MVP 形态：tableidx=0 + i32.const 偏移 + 函数索引列表
+                    const auto table_idx = sub.u32();
+                    if (table_idx != 0) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "v0.1 的元素段只支持 0 号表");
+                    }
+                    ElemSegment e{};
+                    const auto opb = sub.u8();
+                    if (opb != static_cast<std::uint8_t>(Op::i32_const)) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "元素段的偏移必须是 i32.const");
+                    }
+                    e.offset = static_cast<std::uint32_t>(sub.s64());
+                    if (sub.u8() != static_cast<std::uint8_t>(Op::end)) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "元素段偏移表达式缺少 end");
+                    }
+                    const auto cnt = sub.u32();
+                    for (std::uint32_t k = 0; k < cnt && sub.ok(); ++k) {
+                        e.funcs.push_back(sub.u32());
+                    }
+                    mod.elems.push_back(std::move(e));
+                }
                 break;
             }
             case kSectionMemory: {

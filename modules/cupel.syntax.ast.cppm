@@ -104,20 +104,24 @@ using TypeId = std::uint32_t;
 inline constexpr TypeId kInvalidType = 0;
 
 /// 节点标志位（Node::flags）。
-inline constexpr std::uint8_t kFlagInferred = 1u << 0;   // 声明用 `:=` 推导类型
-inline constexpr std::uint8_t kFlagTailValue = 1u << 1;  // 表达式语句是所在块的值
+inline constexpr std::uint16_t kFlagInferred = 1u << 0;   // 声明用 `:=` 推导类型
+inline constexpr std::uint16_t kFlagTailValue = 1u << 1;  // 表达式语句是所在块的值
 inline constexpr std::uint8_t kFlagValueType = 1u << 2;  // 类型声明带 `@value`
 inline constexpr std::uint8_t kFlagThisParam = 1u << 3;  // 参数是 `this`
 inline constexpr std::uint8_t kFlagForward = 1u << 4;    // 类型声明是前置声明（`T: type;`）
 inline constexpr std::uint8_t kFlagInterface = 1u << 5;  // 类型声明带 `@interface`（§8 动态派发）
-inline constexpr std::uint8_t kFlagCatchAll = 1u << 6;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
+inline constexpr std::uint16_t kFlagCatchAll = 1u << 6;
+/// 函数只有声明没有定义（@interface 的纯虚成员，§2.1）。
+inline constexpr std::uint16_t kFlagNoBody = 1u << 7;
+/// 成员函数声明了 `override this`：它实现的是基类虚函数（§2.1）。
+inline constexpr std::uint16_t kFlagOverride = 1u << 8;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
     NodeKind kind{NodeKind::file};
     Op op{Op::none};
     Pass pass{Pass::in};
-    std::uint8_t flags{};          // 见 kFlag* 常量（类型推导 / 块尾值 / @value / this 参数）
+    std::uint16_t flags{};         // 见 kFlag* 常量（推导 / 块尾值 / @value / this / 纯虚 …）
     std::uint32_t first_child{};
     std::uint32_t last_child{};
     std::uint32_t next_sibling{};

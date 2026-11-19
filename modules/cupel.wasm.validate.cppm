@@ -327,7 +327,18 @@ auto validate(const WasmModule& module) -> Status {
                     for (auto r : ft.results) stack.push_back(r);
                     break;
                 }
-                case Op::call_indirect: return fail_at(pc, "v0.1 不支持 call_indirect");
+                case Op::call_indirect: {
+                    // 栈顶是表槽下标（i32），其下是实参（规范 §3.3.2.7：先弹下标再弹参数）
+                    if (ins.a >= module.types.size()) return fail_at(pc, "call_indirect 的类型索引越界");
+                    if (ins.b >= module.tables.size()) return fail_at(pc, "call_indirect 的表索引越界");
+                    if (!pop_expect(wasm::ValType::i32)) return fail_at(pc, "call_indirect 缺少表下标");
+                    const auto& ft = module.types[ins.a];
+                    for (auto it = ft.params.rbegin(); it != ft.params.rend(); ++it) {
+                        if (!pop_expect(*it)) return fail_at(pc, "call_indirect 的实参类型不符");
+                    }
+                    for (auto r : ft.results) stack.push_back(r);
+                    break;
+                }
                 case Op::try_table: {
                     if (ins.a >= f.catches.size()) return fail_at(pc, "catch 表索引越界");
                     const auto& table = f.catches[ins.a];

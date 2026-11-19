@@ -19,6 +19,9 @@ enum class ValType : std::uint8_t {
     // 异常处理提案的异常引用（§23.4）：只在 catch_all_ref / throw_ref 之间流转，
     // 不进用户可见类型系统（sema 永远不会产出它）。
     exnref = 0x69,
+    // 函数引用（§4 对象模型 / §8 动态派发）：只出现在 table 与 call_indirect 里，
+    // 不进用户可见类型系统。
+    funcref = 0x70,
 };
 
 /// exnref 只能作为"异常传播中的不透明句柄"出现在栈上，不能存进局部/全局/字段。
@@ -365,6 +368,20 @@ struct DataSegment {
     std::vector<std::uint8_t> bytes{};
 };
 
+/// 函数表（table section，id 4）：call_indirect 的间接调用目标。
+struct Table {
+    ValType elem_type{ValType::funcref};
+    std::uint32_t min{0};
+    std::uint32_t max{0};
+};
+
+/// 元素段（elem section，id 9）：把函数索引写进表的连续槽位。
+/// v0.1 只支持 MVP 形态（tableidx = 0、i32.const 偏移、显式函数索引列表）。
+struct ElemSegment {
+    std::uint32_t offset{};
+    std::vector<std::uint32_t> funcs{};
+};
+
 /// 解码后的完整模块（运行期与校验器共用同一表示）。
 struct WasmModule {
     std::vector<FuncType> types{};
@@ -373,6 +390,8 @@ struct WasmModule {
     std::vector<Export> exports{};
     std::vector<Global> globals{};
     std::vector<TagType> tags{};   // 异常标签（tag section，id 13）
+    std::vector<Table> tables{};   // 函数表（table section，id 4）
+    std::vector<ElemSegment> elems{};  // 元素段（elem section，id 9）
     std::vector<DataSegment> data{};
     std::uint32_t memory_min_pages{0};
     std::uint32_t memory_max_pages{0};

@@ -16,7 +16,15 @@ enum class ValType : std::uint8_t {
     f32 = 0x7D,
     f64 = 0x7C,
     empty = 0x40,  // 块类型 "无结果"
+    // 异常处理提案的异常引用（§23.4）：只在 catch_all_ref / throw_ref 之间流转，
+    // 不进用户可见类型系统（sema 永远不会产出它）。
+    exnref = 0x69,
 };
+
+/// exnref 只能作为"异常传播中的不透明句柄"出现在栈上，不能存进局部/全局/字段。
+[[nodiscard]] constexpr auto is_ref_type(ValType t) noexcept -> bool {
+    return t == ValType::exnref;
+}
 
 [[nodiscard]] auto valtype_name(ValType t) noexcept -> std::string_view;
 [[nodiscard]] auto valtype_byte(ValType t) noexcept -> std::uint8_t;
@@ -29,6 +37,8 @@ enum class Op : std::uint8_t {
     loop = 0x03,
     if_ = 0x04,
     else_ = 0x05,
+    throw_ = 0x08,
+    throw_ref = 0x0A,
     end = 0x0B,
     br = 0x0C,
     br_if = 0x0D,
@@ -38,6 +48,7 @@ enum class Op : std::uint8_t {
     call_indirect = 0x11,
     drop = 0x1A,
     select = 0x1B,
+    try_table = 0x1F,
     local_get = 0x20,
     local_set = 0x21,
     local_tee = 0x22,
@@ -286,6 +297,36 @@ struct Import {
     FuncType type{};
 };
 
+/// 异常标签（§23.4）：异常类型即 tag，tag 的类型必须是无结果的函数类型。
+struct TagType {
+    std::uint32_t type_index{};
+    FuncType type{};
+
+    [[nodiscard]] auto operator==(const TagType&) const noexcept -> bool = default;
+    [[nodiscard]] auto to_string() const -> std::string { return type.to_string(); }
+};
+
+/// try_table 的一条 catch 子句（1:1 对齐 instructions.rst 的四种形态）。
+struct CatchClause {
+    enum class Kind : std::uint8_t {
+        catch_ = 0x00,        // 捕获指定 tag，压入 tag 参数
+        catch_ref = 0x01,     // 捕获指定 tag，压入参数 + exnref
+        catch_all = 0x02,     // 捕获一切，不压值
+        catch_all_ref = 0x03, // 捕获一切，压入 exnref
+    };
+    Kind kind{Kind::catch_all};
+    std::uint32_t tag{};          // catch_/catch_ref 才有意义
+    std::uint32_t label_depth{};  // 相对 try_table 的标签深度（编码与执行用）
+    std::uint32_t target_pc{};    // 解码时回填：命中后跳到哪里
+    std::uint32_t target_ctrl{};  // 解码期中间态：目标 CtrlInfo 下标
+};
+
+/// 一个 try_table 的 catch 表（按 Instr.a 索引）。
+struct CatchTable {
+    std::uint32_t end_pc{};  // 该 try_table 的 end 指令下标
+    std::vector<CatchClause> clauses{};
+};
+
 /// 一个已解码函数的全部内容。
 struct Func {
     std::uint32_t type_index{};
@@ -293,6 +334,7 @@ struct Func {
     std::vector<ValType> locals{};      // 不含参数（参数在 locals 之前）
     std::vector<Instr> code{};
     std::vector<CtrlInfo> ctrl{};
+    std::vector<CatchTable> catches{};  // try_table 的 catch 表
     ConstPool consts{};
     std::vector<ValType> local_types_flat{};  // 参数 + 局部，便于运行期建帧
 
@@ -330,6 +372,7 @@ struct WasmModule {
     std::vector<Func> funcs{};
     std::vector<Export> exports{};
     std::vector<Global> globals{};
+    std::vector<TagType> tags{};   // 异常标签（tag section，id 13）
     std::vector<DataSegment> data{};
     std::uint32_t memory_min_pages{0};
     std::uint32_t memory_max_pages{0};
@@ -364,6 +407,7 @@ auto valtype_name(ValType t) noexcept -> std::string_view {
         case ValType::i64: return "i64";
         case ValType::f32: return "f32";
         case ValType::f64: return "f64";
+        case ValType::exnref: return "exnref";
         case ValType::empty: return "()";
     }
     return "?";
@@ -379,6 +423,8 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::loop: return "loop";
         case Op::if_: return "if";
         case Op::else_: return "else";
+        case Op::throw_: return "throw";
+        case Op::throw_ref: return "throw_ref";
         case Op::end: return "end";
         case Op::br: return "br";
         case Op::br_if: return "br_if";
@@ -388,6 +434,7 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::call_indirect: return "call_indirect";
         case Op::drop: return "drop";
         case Op::select: return "select";
+        case Op::try_table: return "try_table";
         case Op::local_get: return "local_get";
         case Op::local_set: return "local_set";
         case Op::local_tee: return "local_tee";
@@ -557,9 +604,9 @@ auto op_name(Op op) noexcept -> std::string_view {
 auto op_is_known(std::uint8_t byte) noexcept -> bool {
     static constexpr bool kKnown[256] = {
     true , true , true , true , true , true , false, false,
-    false, false, false, true , true , true , true , true ,
+    true , false, true , true , true , true , true , true ,
     true , true , false, false, false, false, false, false,
-    false, false, true , true , false, false, false, false,
+    false, false, true , true , false, false, false, true ,
     true , true , true , true , true , false, false, false,
     true , true , true , true , true , true , true , true ,
     true , true , true , true , true , true , true , true ,
@@ -587,8 +634,8 @@ auto op_is_known(std::uint8_t byte) noexcept -> bool {
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false
-    };
+    false, false, false, false, false, false, false, false,
+};
     return kKnown[byte];
 }
 

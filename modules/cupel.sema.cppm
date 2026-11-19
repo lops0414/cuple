@@ -813,6 +813,43 @@ private:
                 n.type = t;
                 return t;
             }
+            case NodeKind::throw_stmt: {
+                // §23.2：throw 必须带括号（parser 已保证），且必须抛一个值。
+                auto e = n.first_child;
+                if (e == kNoNode) {
+                    error_at(ErrCode::sema_type_mismatch, s, "throw 需要一个异常对象：throw(expr)");
+                    return kInvalidTypeId;
+                }
+                const auto t = analyze_expr(e, kInvalidTypeId);
+                if (t != kInvalidTypeId) {
+                    const auto& tr = ast_.type(t);
+                    if (tr.prim == cupel::syntax::Prim::void_) {
+                        error_at(ErrCode::sema_void_misuse, e, "不能抛出 void 表达式");
+                    } else if (tr.prim == cupel::syntax::Prim::user) {
+                        // 用户类型是引用语义（帧内对象），不能直接按值进 tag 参数。
+                        error_at(ErrCode::low_unsupported, e,
+                                 "v0.1 只支持抛出标量/字符串异常（用户类型异常待 §23 后续里程碑）");
+                    }
+                }
+                return kInvalidTypeId;
+            }
+            case NodeKind::try_stmt: {
+                auto cs = ast_.children(s);
+                if (cs.empty()) return kInvalidTypeId;
+                (void)analyze_stmt(cs[0], false);
+                for (std::size_t i = 1; i < cs.size(); ++i) {
+                    const auto& cl = ast_.node(cs[i]);
+                    scopes_.emplace_back();
+                    if ((cl.flags & cupel::syntax::kFlagCatchAll) == 0) {
+                        check_declared_type(cl.b, cs[i]);
+                        if (cl.a != 0) declare(cl.a, cl.b, false, cs[i]);
+                    }
+                    auto body = ast_.children(cs[i]);
+                    if (!body.empty()) (void)analyze_stmt(body[0], false);
+                    scopes_.pop_back();
+                }
+                return kInvalidTypeId;
+            }
             case NodeKind::break_stmt:
             case NodeKind::continue_stmt: return kInvalidTypeId;
             case NodeKind::func_decl: {

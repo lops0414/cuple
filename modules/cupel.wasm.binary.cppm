@@ -21,7 +21,29 @@ inline constexpr std::uint8_t kSectionExport = 7;
 inline constexpr std::uint8_t kSectionStart = 8;
 inline constexpr std::uint8_t kSectionCode = 10;
 inline constexpr std::uint8_t kSectionData = 11;
+// 异常处理提案：tag section 的 id 是 13，但位置在 memory(5) 之后、global(6) 之前。
+// 因此"section 顺序"不能按 id 数值比较，必须走 section_rank()。
+inline constexpr std::uint8_t kSectionTag = 13;
 inline constexpr std::uint8_t kSectionCustom = 0;
+
+/// 规范规定的节顺序秩（数字越小越靠前）。未列出的 id 返回 0 = 不参与顺序检查。
+[[nodiscard]] constexpr auto section_rank(std::uint8_t id) noexcept -> int {
+    switch (id) {
+        case kSectionType: return 1;
+        case kSectionImport: return 2;
+        case kSectionFunction: return 3;
+        case kSectionTable: return 4;
+        case kSectionMemory: return 5;
+        case kSectionTag: return 6;
+        case kSectionGlobal: return 7;
+        case kSectionExport: return 8;
+        case kSectionStart: return 9;
+        case 12: return 10;  // data count（未实现，占位以保持顺序判定正确）
+        case kSectionCode: return 11;
+        case kSectionData: return 12;
+        default: return 0;
+    }
+}
 
 inline constexpr std::uint8_t kFuncTypePrefix = 0x60;
 
@@ -87,6 +109,15 @@ public:
 
     void add_global(Global g) { globals_.push_back(std::move(g)); }
 
+    /// 注册异常标签（§23.4）：异常类型即 tag，类型必须无结果。
+    [[nodiscard]] auto add_tag(FuncType payload) -> std::uint32_t {
+        TagType t{};
+        t.type = std::move(payload);
+        t.type_index = add_type(t.type);
+        tags_.push_back(std::move(t));
+        return static_cast<std::uint32_t>(tags_.size() - 1);
+    }
+
     void add_data(std::uint32_t offset, std::vector<std::uint8_t> bytes) {
         data_.push_back(DataSegment{offset, std::move(bytes)});
     }
@@ -113,6 +144,7 @@ private:
     [[nodiscard]] auto encode_functions() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_memory() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_globals() const -> std::vector<std::byte>;
+    [[nodiscard]] auto encode_tags() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_exports() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_code() const -> std::vector<std::byte>;
     [[nodiscard]] auto encode_data() const -> std::vector<std::byte>;
@@ -122,6 +154,7 @@ private:
     std::vector<BuildFunc> funcs_{};
     std::vector<Export> exports_{};
     std::vector<Global> globals_{};
+    std::vector<TagType> tags_{};
     std::vector<DataSegment> data_{};
     std::vector<std::pair<std::string, std::vector<std::uint8_t>>> custom_{};
     std::uint32_t memory_min_{0};
@@ -191,6 +224,28 @@ public:
     void select() { op(Op::select); }
     void unreachable() { op(Op::unreachable); }
     void return_() { op(Op::return_); }
+
+    // —— 异常（§23.4）——
+    /// `throw tag`：弹出 tag 的参数（v0.1 恰好一个值）并开始展开。
+    void throw_(std::uint32_t tag_index) {
+        op(Op::throw_);
+        u32(tag_index);
+    }
+    /// `throw_ref`：栈顶是 exnref，重新抛出该异常对象本身（不拷贝）。
+    void throw_ref() { op(Op::throw_ref); }
+    /// `try_table bt vec(catch) ... end`：catch 子句的 label 由调用方给**相对深度**。
+    void try_table(ValType result, const std::vector<CatchClause>& clauses) {
+        op(Op::try_table);
+        raw_.push_back(static_cast<std::byte>(result));
+        u32(static_cast<std::uint32_t>(clauses.size()));
+        for (const auto& c : clauses) {
+            raw_.push_back(static_cast<std::byte>(c.kind));
+            if (c.kind == CatchClause::Kind::catch_ || c.kind == CatchClause::Kind::catch_ref) {
+                u32(c.tag);
+            }
+            u32(c.label_depth);
+        }
+    }
 
     /// memory.size / memory.grow 带一个"保留的 memidx 立即数"（规范强制为 0x00）。
     /// 用 op(Op::memory_grow) 单独发射会漏掉这个字节，解码器会把下一条指令吃掉，
@@ -394,6 +449,16 @@ auto ModuleBuilder::encode_globals() const -> std::vector<std::byte> {
     return body;
 }
 
+auto ModuleBuilder::encode_tags() const -> std::vector<std::byte> {
+    std::vector<std::byte> body;
+    push_u32(body, static_cast<std::uint32_t>(tags_.size()));
+    for (const auto& t : tags_) {
+        body.push_back(std::byte{0x00});  // attribute：0 = 异常（唯一合法取值）
+        push_u32(body, t.type_index);
+    }
+    return body;
+}
+
 auto ModuleBuilder::encode_exports() const -> std::vector<std::byte> {
     std::vector<std::byte> body;
     push_u32(body, static_cast<std::uint32_t>(exports_.size()));
@@ -458,6 +523,7 @@ auto ModuleBuilder::finish() const -> std::vector<std::byte> {
     if (!imports_.empty()) push_section(out, kSectionImport, encode_imports());
     if (!funcs_.empty()) push_section(out, kSectionFunction, encode_functions());
     if (has_memory_) push_section(out, kSectionMemory, encode_memory());
+    if (!tags_.empty()) push_section(out, kSectionTag, encode_tags());
     if (!globals_.empty()) push_section(out, kSectionGlobal, encode_globals());
     if (!exports_.empty()) push_section(out, kSectionExport, encode_exports());
     if (start_ != 0) {
@@ -603,6 +669,7 @@ enum class Imm : std::uint8_t {
     const_f32,
     const_f64,
     br_table,
+    tagidx,  // throw 的 tag 索引
 };
 
 [[nodiscard]] constexpr auto imm_of(Op op) noexcept -> Imm {
@@ -614,6 +681,8 @@ enum class Imm : std::uint8_t {
         case Op::br_if: return Imm::label;
         case Op::br_table: return Imm::br_table;
         case Op::call: return Imm::funcidx;
+        // try_table 的立即数（blocktype + catch 列表）在指令分派处单独解码
+        case Op::throw_: return Imm::tagidx;
         case Op::call_indirect: return Imm::typeidx_table;
         case Op::local_get:
         case Op::local_set:
@@ -662,16 +731,43 @@ struct RawInstr {
     ValType blocktype{ValType::empty};
 };
 
+/// 待回填的分支目标：br/br_if 的落点，或 try_table 里 catch 子句的落点。
+/// 两者都用"目标结构的 jump_pc"填，所以共用一张表。
 struct PendingBr {
-    std::uint32_t instr{};
-    std::uint32_t ctrl{};
+    std::uint32_t instr{};        // br 指令下标（is_catch 时无意义）
+    std::uint32_t ctrl{};         // 目标 CtrlInfo 下标
+    bool is_catch{false};
+    std::uint32_t catch_table{};
+    std::uint32_t catch_clause{};
 };
 
 struct OpenStruct {
     std::uint32_t ctrl{};
     std::uint32_t start_pc{};
     std::uint32_t else_instr{0xFFFF'FFFFu};
+    // try_table 不是标签（不能作 br 目标），但仍需配对 end 并回填 catch 落点。
+    bool is_try{false};
+    std::uint32_t catch_idx{0};
 };
+
+/// 在"未闭合结构栈"里按标签深度取目标：try_table 不产生标签，必须跳过。
+/// 返回 nullptr 表示深度越界。
+[[nodiscard]] auto nth_label(std::vector<OpenStruct>& open, std::uint32_t depth) -> OpenStruct* {
+    for (auto it = open.rbegin(); it != open.rend(); ++it) {
+        if (it->is_try) continue;
+        if (depth == 0) return &*it;
+        --depth;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] auto label_count(const std::vector<OpenStruct>& open) noexcept -> std::uint32_t {
+    std::uint32_t n = 0;
+    for (const auto& o : open) {
+        if (!o.is_try) ++n;
+    }
+    return n;
+}
 
 /// 解码一个函数体：局部变量声明 + 指令序列 → 平坦化 code + ctrl 表。
 /// `why` 用于回传失败原因（例如非法 memidx），空表示无附加信息。
@@ -728,6 +824,7 @@ struct OpenStruct {
                 raw.u2 = r.u32();  // offset
                 break;
             case Imm::memidx: raw.u1 = r.u32(); break;
+            case Imm::tagidx: raw.u1 = r.u32(); break;
             case Imm::const_i32: raw.imm = r.s64(); break;
             case Imm::const_i64: raw.imm = r.s64(); break;
             case Imm::const_f32: raw.fimm = r.f32(); break;
@@ -762,8 +859,72 @@ struct OpenStruct {
                 open.push_back(OpenStruct{ci_index, pc, 0xFFFF'FFFFu});
                 break;
             }
+            case Op::throw_ref: {
+                Instr ins{};
+                ins.op = Op::throw_ref;
+                emit(ins);
+                break;
+            }
+            case Op::throw_: {
+                Instr ins{};
+                ins.op = Op::throw_;
+                ins.a = raw.u1;
+                emit(ins);
+                break;
+            }
+            case Op::try_table: {
+                const auto bt = r.u8();
+                const auto bt_val = (bt == 0x40) ? ValType::empty : static_cast<ValType>(bt);
+                if (!r.ok()) return false;
+                const auto nclauses = r.u32();
+                if (!r.ok()) return false;
+                const auto idx = static_cast<std::uint32_t>(f.catches.size());
+                CatchTable table{};
+                table.clauses.reserve(nclauses);
+                for (std::uint32_t i = 0; i < nclauses; ++i) {
+                    CatchClause c{};
+                    c.kind = static_cast<CatchClause::Kind>(r.u8());
+                    switch (c.kind) {
+                        case CatchClause::Kind::catch_:
+                        case CatchClause::Kind::catch_ref: c.tag = r.u32(); break;
+                        case CatchClause::Kind::catch_all:
+                        case CatchClause::Kind::catch_all_ref: break;
+                        default:
+                            why = std::format("未知 catch 子句形态 {}",
+                                              static_cast<int>(c.kind));
+                            r.fail(ErrCode::wasm_bad_opcode);
+                            return false;
+                    }
+                    c.label_depth = r.u32();
+                    if (!r.ok()) return false;
+                    if (c.label_depth >= label_count(open)) {
+                        why = std::format("try_table 的 catch 标签深度 {} 超出外围标签数 {}",
+                                          c.label_depth, label_count(open));
+                        r.fail(ErrCode::wasm_bad_section);
+                        return false;
+                    }
+                    c.target_ctrl = nth_label(open, c.label_depth)->ctrl;
+                    // catch 的落点与 br 同源：目标结构闭合时才回填。
+                    pending.push_back(PendingBr{0, c.target_ctrl, true, idx,
+                                                static_cast<std::uint32_t>(i)});
+                    table.clauses.push_back(c);
+                }
+                f.catches.push_back(std::move(table));
+                Instr ins{};
+                ins.op = Op::try_table;
+                ins.a = idx;
+                ins.b = (bt_val == ValType::empty) ? 0u : 1u;  // arity，供反汇编与执行
+                const auto pc = emit(ins);
+                OpenStruct os{};
+                os.ctrl = 0xFFFF'FFFFu;
+                os.start_pc = pc;
+                os.is_try = true;
+                os.catch_idx = idx;
+                open.push_back(os);
+                break;
+            }
             case Op::else_: {
-                if (open.empty()) {
+                if (open.empty() || open.back().is_try) {
                     r.fail(ErrCode::wasm_bad_section);
                     return false;
                 }
@@ -786,6 +947,12 @@ struct OpenStruct {
                 }
                 auto top = open.back();
                 open.pop_back();
+                if (top.is_try) {
+                    // try_table 的 end：只记录 end_pc。catch 的落点由 pending 在
+                    // 目标结构闭合时回填（目标一定在 try_table 之外，此刻尚未闭合）。
+                    f.catches[top.catch_idx].end_pc = pc;
+                    break;
+                }
                 auto& ci = f.ctrl[top.ctrl];
                 ci.end_pc = pc;
                 if (ci.kind != CtrlInfo::Kind::loop) ci.jump_pc = pc + 1;
@@ -793,7 +960,12 @@ struct OpenStruct {
                     f.code[top.else_instr].a = ci.end_pc;  // else → 跳到 end
                 }
                 for (auto& p : pending) {
-                    if (p.ctrl == top.ctrl) f.code[p.instr].a = ci.jump_pc;
+                    if (p.ctrl != top.ctrl) continue;
+                    if (p.is_catch) {
+                        f.catches[p.catch_table].clauses[p.catch_clause].target_pc = ci.jump_pc;
+                    } else {
+                        f.code[p.instr].a = ci.jump_pc;
+                    }
                 }
                 break;
             }
@@ -801,15 +973,16 @@ struct OpenStruct {
             case Op::br_if: {
                 Instr ins{};
                 ins.op = op;
-                if (raw.u1 >= open.size()) {
+                const auto* target = nth_label(open, raw.u1);
+                if (target == nullptr) {
                     r.fail(ErrCode::wasm_bad_section);
                     return false;
                 }
-                const auto target_ctrl = open[open.size() - 1 - raw.u1].ctrl;
+                const auto target_ctrl = target->ctrl;
                 ins.a = 0;  // 待回填
                 ins.b = raw.u1;  // 需要弹出的帧数
                 const auto pc = emit(ins);
-                pending.push_back(PendingBr{pc, target_ctrl});
+                pending.push_back(PendingBr{pc, target_ctrl, false, 0, 0});
                 break;
             }
             case Op::call:
@@ -905,17 +1078,23 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
 
     std::vector<std::uint32_t> pending_func_types;
     std::uint8_t last_section = 0;
+    int last_rank = 0;
 
     while (!r.at_end()) {
         const auto id = r.u8();
         const auto size = r.u32();
         if (!r.ok()) break;
         if (id != kSectionCustom) {
-            if (id <= last_section) {
-                return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                        "section 顺序非法（必须严格递增）");
+            // 顺序按规范秩判定，而不是 id 数值：tag section（13）排在 global（6）之前。
+            const auto rank = section_rank(id);
+            if (rank != 0) {
+                if (rank <= last_rank) {
+                    return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                            std::format("section 顺序非法（id={}）", id));
+                }
+                last_rank = rank;
+                last_section = id;
             }
-            last_section = id;
         }
         if (r.pos + size > r.in.size()) {
             return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
@@ -984,6 +1163,30 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     if (flags == 0x01 || flags == 0x03) mod.memory_max_pages = sub.u32();
                     mod.shared_memory = (flags == 0x03);
                     mod.has_memory = true;
+                }
+                break;
+            }
+            case kSectionTag: {
+                const auto n = sub.u32();
+                for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    const auto attr = sub.u8();
+                    if (attr != 0x00) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "tag 的 attribute 必须为 0");
+                    }
+                    const auto type_idx = sub.u32();
+                    if (type_idx >= mod.types.size()) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "tag 的类型索引越界");
+                    }
+                    TagType t{};
+                    t.type_index = type_idx;
+                    t.type = mod.types[type_idx];
+                    if (!t.type.results.empty()) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "tag 的类型必须无结果");
+                    }
+                    mod.tags.push_back(std::move(t));
                 }
                 break;
             }
@@ -1091,6 +1294,9 @@ auto disassemble(const WasmModule& module) -> std::string {
     if (module.has_memory) {
         out += std::format("  (memory {} {})\n", module.memory_min_pages, module.memory_max_pages);
     }
+    for (std::uint32_t i = 0; i < module.tags.size(); ++i) {
+        out += std::format("  (tag $e{} {})\n", i, module.tags[i].type.to_string());
+    }
     for (const auto& g : module.globals) {
         out += std::format("  (global {} (mut {}) (i32.const {}))\n", g.mut ? "true" : "false",
                            valtype_name(g.type),
@@ -1137,10 +1343,35 @@ auto disassemble(const WasmModule& module) -> std::string {
                 case Op::if_:
                     out += std::format(" (result {})", f.ctrl[ins.a].arity ? "value" : "()");
                     break;
+                case Op::throw_:
+                    out += std::format(" $e{}", ins.a);
+                    break;
+                case Op::try_table: {
+                    out += ins.b != 0 ? " (result value)" : "";
+                    const auto& table = f.catches[ins.a];
+                    for (const auto& c : table.clauses) {
+                        switch (c.kind) {
+                            case wasm::CatchClause::Kind::catch_:
+                                out += std::format(" (catch $e{} @{})", c.tag, c.label_depth);
+                                break;
+                            case wasm::CatchClause::Kind::catch_ref:
+                                out += std::format(" (catch_ref $e{} @{})", c.tag, c.label_depth);
+                                break;
+                            case wasm::CatchClause::Kind::catch_all:
+                                out += std::format(" (catch_all @{})", c.label_depth);
+                                break;
+                            case wasm::CatchClause::Kind::catch_all_ref:
+                                out += std::format(" (catch_all_ref @{})", c.label_depth);
+                                break;
+                        }
+                    }
+                    break;
+                }
                 default: break;
             }
             out += '\n';
-            if (ins.op == Op::block || ins.op == Op::loop || ins.op == Op::if_ || ins.op == Op::else_) {
+            if (ins.op == Op::block || ins.op == Op::loop || ins.op == Op::if_ ||
+                ins.op == Op::else_ || ins.op == Op::try_table) {
                 ++indent;
             }
         }

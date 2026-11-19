@@ -99,6 +99,7 @@ inline constexpr std::uint8_t kFlagValueType = 1u << 2;  // 类型声明带 `@va
 inline constexpr std::uint8_t kFlagThisParam = 1u << 3;  // 参数是 `this`
 inline constexpr std::uint8_t kFlagForward = 1u << 4;    // 类型声明是前置声明（`T: type;`）
 inline constexpr std::uint8_t kFlagInterface = 1u << 5;  // 类型声明带 `@interface`（§8 动态派发）
+inline constexpr std::uint8_t kFlagCatchAll = 1u << 6;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
@@ -387,6 +388,17 @@ private:
                 if (n.b != kInvalidType) {
                     out += ':';
                     out += type_name(n.b);
+                }
+                if (n.kind == NodeKind::param) {
+                    // 传参修饰符是语义的一部分（§2.1），dump 必须显示，否则调试时看不见
+                    switch (n.pass) {
+                        case Pass::in: break;
+                        case Pass::inout: out += " inout"; break;
+                        case Pass::move_: out += " move"; break;
+                        case Pass::out: out += " out"; break;
+                        case Pass::forward: out += " forward"; break;
+                        case Pass::copy: out += " copy"; break;
+                    }
                 }
                 break;
             case NodeKind::import_decl:

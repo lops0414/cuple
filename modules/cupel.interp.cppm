@@ -75,6 +75,22 @@ private:
         std::uint32_t height{};
     };
 
+    /// 异常对象（§23.4）：tag + 参数（v0.1 恰好一个 64 位槽）。
+    struct ExnObject {
+        std::uint32_t tag{};
+        std::uint64_t payload{};
+    };
+
+    /// 展开处理器：进入 try_table 时压栈，异常按"最内层优先"匹配。
+    struct Handler {
+        const wasm::CatchTable* table{};
+        std::uint32_t frame_index{};  // 所属调用帧在 frames_ 中的下标
+        std::uint32_t ctrl_depth{};   // 进入时的 ctrls_ 大小
+        std::uint32_t local_size{};   // 进入时的 locals_ 大小
+        std::uint32_t stack_size{};   // 进入时的操作数栈高度
+        std::uint32_t end_pc{};       // try_table 的 end 指令下标
+    };
+
     /// 调用帧。
     struct Frame {
         const wasm::Func* fn{};
@@ -90,6 +106,12 @@ private:
     /// 弹出一个帧并把返回值交还给调用者；返回 true 表示整个执行结束。
     auto finish_frame(std::uint64_t& result) -> bool;
     auto invoke_host(std::uint32_t import_index) -> Status;
+    /// 抛出：按 handler 栈匹配，回退帧/标签/操作数栈，转到 catch 落点。
+    /// 返回 false 表示无人捕获（已写入 trap_）。
+    auto do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_ref = 0) -> bool;
+    /// 找匹配的 catch 子句；返回 nullptr 表示这个 handler 不接这个 tag。
+    [[nodiscard]] auto match_catch(const wasm::CatchTable& table, std::uint32_t tag) const
+        -> const wasm::CatchClause*;
     auto host_print_str(std::uint32_t hdr) -> Status;
     /// 宿主资源表（§8 标准库映射的 v0.1 子集）：句柄 = 表下标 + 1，0 表示无效。
     auto host_file_open(std::uint32_t path_hdr) -> std::uint32_t;
@@ -124,6 +146,8 @@ private:
     std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
     std::vector<CtrlFrame> ctrls_{};
     std::vector<Frame> frames_{};
+    std::vector<Handler> handlers_{};
+    std::vector<ExnObject> exns_{};
     std::optional<Diagnostic> trap_{};
 };
 
@@ -351,6 +375,10 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
         return true;
     }
     const auto rv = arity != 0 ? stack_.back() : std::uint64_t{0};
+    // 本帧的 try_table 保护随帧一起消失（正常 return 不触发 handler）
+    while (!handlers_.empty() && handlers_.back().frame_index + 1 == frames_.size()) {
+        handlers_.pop_back();
+    }
     stack_.resize(top.stack_base);
     locals_.resize(top.local_base);
     ctrls_.resize(top.ctrl_base);
@@ -500,6 +528,79 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
 }
 
 // ---------------------------------------------------------------------------
+// 异常（§23.4）
+// ---------------------------------------------------------------------------
+
+auto Vm::match_catch(const wasm::CatchTable& table, std::uint32_t tag) const
+    -> const wasm::CatchClause* {
+    for (const auto& c : table.clauses) {
+        switch (c.kind) {
+            case wasm::CatchClause::Kind::catch_:
+            case wasm::CatchClause::Kind::catch_ref:
+                if (c.tag == tag) return &c;
+                break;
+            case wasm::CatchClause::Kind::catch_all:
+            case wasm::CatchClause::Kind::catch_all_ref:
+                return &c;  // 兜底子句：任何 tag 都接
+        }
+    }
+    return nullptr;
+}
+
+auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_ref) -> bool {
+    // 异常对象进表，exnref = 下标 + 1（重抛复用原引用，保证身份不变）
+    std::uint64_t exn_ref = reuse_ref;
+    if (exn_ref == 0) {
+        exns_.push_back(ExnObject{tag, payload});
+        exn_ref = exns_.size();
+    }
+
+    for (auto hi = handlers_.size(); hi > 0; --hi) {
+        const auto& h = handlers_[hi - 1];
+        const auto* hit = match_catch(*h.table, tag);
+        if (hit == nullptr) continue;
+
+        // 这个 try_table 已经交棒给 catch 代码，本身不再保护；
+        // 它之上的 handler（更内层的）随展开一起消失。
+        handlers_.resize(hi - 1);
+
+        // 跨帧回退：异常穿过的帧的局部、标签、操作数栈全部丢弃。
+        frames_.resize(h.frame_index + 1);
+        locals_.resize(h.local_size);
+        ctrls_.resize(h.ctrl_depth);
+        stack_.resize(h.stack_size);
+
+        if (hit->label_depth >= ctrls_.size()) {
+            trap_ = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                               "catch 的标签深度越界"};
+            return false;
+        }
+        const auto idx = ctrls_.size() - 1 - hit->label_depth;
+        const auto height = ctrls_[idx].height;
+        const auto jump = ctrls_[idx].info->jump_pc;
+
+        stack_.resize(height);
+        switch (hit->kind) {
+            case wasm::CatchClause::Kind::catch_: stack_.push_back(payload); break;
+            case wasm::CatchClause::Kind::catch_ref:
+                stack_.push_back(payload);
+                stack_.push_back(exn_ref);
+                break;
+            case wasm::CatchClause::Kind::catch_all: break;
+            case wasm::CatchClause::Kind::catch_all_ref: stack_.push_back(exn_ref); break;
+        }
+        ctrls_.resize(idx);
+        frames_.back().pc = jump;
+        return true;
+    }
+
+    // 无人捕获：按 §23.3-5 报一条干净诊断（调用方据此以退出码 70 结束）
+    trap_ = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                       std::format("未捕获的异常（tag #{}），异常穿出了入口函数", tag)};
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // 解释循环
 // ---------------------------------------------------------------------------
 
@@ -511,6 +612,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     locals_.clear();
     ctrls_.clear();
     frames_.clear();
+    handlers_.clear();
+    exns_.clear();
     trap_.reset();
     stats_ = {};
 
@@ -536,6 +639,17 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         }
         if (++stats_.steps > opt.max_steps) {
             trap_now(ErrCode::rt_trap, std::format("指令预算耗尽（上限 {} 步）", opt.max_steps));
+            break;
+        }
+        // 正常走出 try_table：它的 end 属于它自己（try_table 不占标签栈），
+        // 必须在这里消费掉，否则 end 会误弹外层 block。
+        while (!handlers_.empty() && handlers_.back().frame_index + 1 == frames_.size() &&
+               handlers_.back().end_pc == fr.pc) {
+            handlers_.pop_back();
+            ++fr.pc;
+        }
+        if (fr.pc >= fr.fn->code.size()) {
+            trap_now(ErrCode::rt_trap, "pc 超出函数体范围（缺少 end）");
             break;
         }
 
@@ -633,6 +747,42 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             case wasm::Op::return_:
                 if (finish_frame(result)) done = true;
                 break;
+
+            // —— 异常（§23.4）——
+            case wasm::Op::try_table: {
+                if (ins.a >= fr.fn->catches.size()) {
+                    trap_now(ErrCode::rt_trap, "catch 表索引越界");
+                    break;
+                }
+                const auto& table = fr.fn->catches[ins.a];
+                handlers_.push_back(Handler{&table,
+                                            static_cast<std::uint32_t>(frames_.size() - 1),
+                                            static_cast<std::uint32_t>(ctrls_.size()),
+                                            static_cast<std::uint32_t>(locals_.size()),
+                                            static_cast<std::uint32_t>(stack_.size()),
+                                            table.end_pc});
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::throw_: {
+                if (ins.a >= module_.tags.size()) {
+                    trap_now(ErrCode::rt_trap, std::format("throw 的 tag {} 越界", ins.a));
+                    break;
+                }
+                const auto payload = pop();
+                if (!do_throw(ins.a, payload)) break;  // trap_ 已设
+                continue;                              // 帧/标签已回退，重取 fr
+            }
+            case wasm::Op::throw_ref: {
+                const auto ref = as_u32(pop());
+                if (ref == 0 || ref > exns_.size()) {
+                    trap_now(ErrCode::rt_trap, "throw_ref 的 exnref 无效");
+                    break;
+                }
+                const auto exn = exns_[ref - 1];
+                if (!do_throw(exn.tag, exn.payload, ref)) break;
+                continue;
+            }
 
             // —— 调用 ——
             case wasm::Op::call: {

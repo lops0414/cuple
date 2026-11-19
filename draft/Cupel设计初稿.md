@@ -1519,6 +1519,9 @@ main: () -> int = {
 | 2026-11-18 | — | §18.7 | 致命设施落在 `modules/cupel.core.fatal.cppm`，设计稿写在 `Tests/support/cupel.test.fatal.cppm` | 工具侧同样会触发 CRT 弹窗（实测 `std::array::operator[]` 越界把 `cupel.exe` 弹框挂死），设施必须产品侧可用；`cupel.test` 与全部 `tools/*.cpp` 都 import 同一模块，测试侧行为不变 |
 | 2026-11-18 | — | §18.7.8 | 新增 `Tests/support/cupel.test.child.cppm`（子进程夹具） | 平台头只许出现在全局模块片段（§17.5），把 `CreateProcess`/`fork` 关进支持模块，测试 TU 只见 std 类型 API |
 | 2026-11-18 | — | §18.4 | `cupel.test` 落在 `Tests/support/` 而非 `modules/` | 测试框架不是产品域：放 `modules/` 会被 `check_deps` 算进依赖图，也会诱使业务代码依赖它 |
+| 2026-11-19 | wasm-spec `valid/instructions.rst`（`try_table`） | §23.4 | 校验器对 `try_table` 采用「body 终点按 bt 检查 + catch 分支按目标标签 bt 补形」，不逐条重建 catch 分支的类型栈 | 单遍类型栈校验器无法表达「catch 是一个额外入口」；lowering 生成的形态是 body 以 `br` 跳出、catch 落点为目标 block 的 end，补形等价于规范的多入口规则。代价：body 内部若在 `br` 之前留下多余值不会被发现（lowering 已保证栈平衡） |
+| 2026-11-19 | — | §23.4 | v0.1 的展开保护是**函数级**（有清理责任且可能抛的函数整体套 `catch_all_ref`），不是设计稿示例的「按作用域嵌套」 | 按作用域嵌套需要 lowering 精确知道每个作用域的清理边界与 catch 目标深度，先把语义跑通（正确性优先）；优化到作用域粒度列入 §26 的 HIR→MIR 阶段，代码体积代价登记在 §23.7 的 +8–15% 预算内 |
+| 2026-11-19 | — | §23.2 | `throw` 的载荷 v0.1 只支持标量/字符串（sema 对用户类型载荷报 `E_LOW_0300`） | 用户类型是帧内引用语义，进 tag 参数需要「按值装箱」；标量/字符串已覆盖 `02_raii` 与大部分错误传递场景，用户类型载荷随 §23 的后续里程碑交付 |
 
 ---
 

@@ -130,6 +130,8 @@ struct ControlFrame {
     // 进入该结构时外层的"不可达"状态，end 时恢复（不可达不跨结构边界泄漏）
     bool poly_at_entry{};
     std::size_t poly_height_at_entry{};
+    // try_table 不是标签（不能作 br 目标），跳转深度必须跳过它（§23.4）。
+    bool is_try{false};
 };
 
 [[nodiscard]] auto describe_op(Op op) -> std::string { return std::string{op_name(op)}; }
@@ -246,6 +248,25 @@ auto validate(const WasmModule& module) -> Status {
                     }
                     const auto frame = ctrl.back();
                     ctrl.pop_back();
+                    if (frame.is_try) {
+                        // try_table 的 body 正常路径以 br/throw 结束（不可达）；之后的代码
+                        // 只可能从 catch 分支进入，进入时目标 label 的 bt 值已在栈上。
+                        // 校验器据此把 end 之后视为"不可达区"，由目标 block 的 end 补形。
+                        if (poly) {
+                            stack.resize(frame.height);
+                            poly = true;
+                            poly_height = frame.height;
+                        } else {
+                            if (stack.size() != frame.height + frame.arity) {
+                                return fail_at(pc, std::format(
+                                    "try_table 的 body 栈高 {} 与 blocktype {}+{} 不符",
+                                    stack.size(), frame.height, frame.arity));
+                            }
+                            poly = frame.poly_at_entry;
+                            poly_height = frame.poly_height_at_entry;
+                        }
+                        break;
+                    }
                     if (!frame_height_ok(frame)) {
                         return fail_at(pc, std::format("end 处的结果与 blocktype 不符（栈高 {}，期望 {}+{}）",
                                                        stack.size(), frame.height, frame.arity));
@@ -261,13 +282,23 @@ auto validate(const WasmModule& module) -> Status {
                     if (op == Op::br_if) {
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "br_if 条件不是 i32");
                     }
-                    if (ins.b >= ctrl.size()) return fail_at(pc, "跳转深度越界");
-                    const auto& target = ctrl[ctrl.size() - 1 - ins.b];
+                    // 标签索引空间不含 try_table：按"跳过的 try 帧"逐层向里数。
+                    const ControlFrame* target = nullptr;
+                    std::uint32_t depth = ins.b;
+                    for (auto it = ctrl.rbegin(); it != ctrl.rend(); ++it) {
+                        if (it->is_try) continue;
+                        if (depth == 0) {
+                            target = &*it;
+                            break;
+                        }
+                        --depth;
+                    }
+                    if (target == nullptr) return fail_at(pc, "跳转深度越界");
                     if (!poly) {
-                        if (stack.size() < target.height + target.arity) {
+                        if (stack.size() < target->height + target->arity) {
                             return fail_at(pc, "跳转目标缺少结果值");
                         }
-                        if (target.arity == 1 && stack.back() != target.result) {
+                        if (target->arity == 1 && stack.back() != target->result) {
                             return fail_at(pc, "跳转目标的结果类型不符");
                         }
                     }
@@ -297,6 +328,54 @@ auto validate(const WasmModule& module) -> Status {
                     break;
                 }
                 case Op::call_indirect: return fail_at(pc, "v0.1 不支持 call_indirect");
+                case Op::try_table: {
+                    if (ins.a >= f.catches.size()) return fail_at(pc, "catch 表索引越界");
+                    const auto& table = f.catches[ins.a];
+                    for (const auto& c : table.clauses) {
+                        const bool has_ref = c.kind == wasm::CatchClause::Kind::catch_ref ||
+                                             c.kind == wasm::CatchClause::Kind::catch_all_ref;
+                        if (c.kind == wasm::CatchClause::Kind::catch_ ||
+                            c.kind == wasm::CatchClause::Kind::catch_ref) {
+                            if (c.tag >= module.tags.size()) return fail_at(pc, "catch 的 tag 越界");
+                        }
+                        // catch 分支把 tag 参数（+ exnref）压到目标标签上，
+                        // 因此目标 blocktype 的 arity 必须与之相等。
+                        if (c.target_ctrl >= f.ctrl.size()) return fail_at(pc, "catch 目标越界");
+                        std::uint32_t payload = 0;
+                        if (c.kind == wasm::CatchClause::Kind::catch_) {
+                            payload = static_cast<std::uint32_t>(
+                                module.tags[c.tag].type.params.size());
+                        } else if (c.kind == wasm::CatchClause::Kind::catch_ref) {
+                            payload = static_cast<std::uint32_t>(
+                                          module.tags[c.tag].type.params.size()) +
+                                      1u;
+                        } else if (c.kind == wasm::CatchClause::Kind::catch_all_ref) {
+                            payload = 1;
+                        }
+                        if (f.ctrl[c.target_ctrl].arity != payload) {
+                            return fail_at(pc, std::format(
+                                "catch 目标标签的 arity {} 与压入值个数 {} 不符",
+                                f.ctrl[c.target_ctrl].arity, payload));
+                        }
+                    }
+                    ctrl.push_back(ControlFrame{CtrlInfo::Kind::block, stack.size(), ins.b,
+                                                ins.b != 0 ? ValType::exnref : ValType::empty,
+                                                poly, poly_height, true});
+                    break;
+                }
+                case Op::throw_: {
+                    if (ins.a >= module.tags.size()) return fail_at(pc, "throw 的 tag 越界");
+                    const auto& params = module.tags[ins.a].type.params;
+                    for (auto it = params.rbegin(); it != params.rend(); ++it) {
+                        if (!pop_expect(*it)) return fail_at(pc, "throw 的实参类型不符");
+                    }
+                    enter_unreachable();
+                    break;
+                }
+                case Op::throw_ref:
+                    if (!pop_expect(ValType::exnref)) return fail_at(pc, "throw_ref 需要 exnref");
+                    enter_unreachable();
+                    break;
                 case Op::drop:
                     if (!poly && stack.empty()) return fail_at(pc, "drop 时栈为空");
                     if (stack.size() > poly_height) stack.pop_back();

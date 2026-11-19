@@ -68,11 +68,13 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mutex_unloc
         case Rt::trap: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::print_i64: return cupel::wasm::FuncType{{V::i64}, {}};
         case Rt::print_f64: return cupel::wasm::FuncType{{V::f64}, {}};
-        case Rt::print_nl:
-        case Rt::mutex_new: return cupel::wasm::FuncType{{}, {}};
+        case Rt::print_nl: return cupel::wasm::FuncType{{}, {}};
+        // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
+        case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        // 返回值：is_open / size 给 i32，其余关闭/解锁是纯副作用
         case Rt::file_is_open:
-        case Rt::str_size:
+        case Rt::str_size: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::file_close:
         case Rt::mutex_lock:
         case Rt::mutex_unlock: return cupel::wasm::FuncType{{V::i32}, {}};

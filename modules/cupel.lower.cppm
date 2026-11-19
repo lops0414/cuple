@@ -60,6 +60,9 @@ public:
     auto run() -> LowerResult {
         prescan_imports();
 
+        // 0) 抛出性分析：决定哪些函数需要展开保护帧（§23.4）
+        compute_can_throw();
+
         // 1) 声明全部用户函数（先给索引，后填函数体，才能互相调用）
         for (const auto& info : sema_.funcs) {
             cupel::wasm::FuncType ft{};
@@ -311,6 +314,7 @@ private:
         std::uint32_t offset{};
         bool live_init{false};              // 进入函数时已构造（move 参数）
         bool is_host{false};
+        bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
     };
 
     std::vector<ObjSlot> obj_slots_{};
@@ -437,9 +441,12 @@ private:
             const auto& n = ast_.node(c);
             if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数的帧不属于本函数
             if (n.kind == NodeKind::param) {
+                // `move f: T` 把所有权接过来：返回时必须销毁。
+                // `this` 不是所有权转移（对象属于调用者），绝不能在这里销毁。
                 if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::move_ &&
                     ast_.type(n.b).prim == Prim::user) {
-                    add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true);
+                    add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
+                                   /*from_param=*/true);
                 }
             } else if (n.kind == NodeKind::decl) {
                 const auto t = ast_.type(n.b);
@@ -450,7 +457,8 @@ private:
         }
     }
 
-    void add_frame_slot(NodeId decl, TypeId type, std::uint32_t ptr_slot, bool live_init) {
+    void add_frame_slot(NodeId decl, TypeId type, std::uint32_t ptr_slot, bool live_init,
+                        bool from_param = false) {
         if (obj_of_decl_.contains(decl)) return;
         const auto base = static_cast<std::uint32_t>(current_func_->slot_types.size());
         ObjSlot o{};
@@ -458,6 +466,7 @@ private:
         o.type = type;
         o.ptr_slot = ptr_slot;
         o.live_init = live_init;
+        o.from_param = from_param;
         o.is_host = ast_.type(type).prim != Prim::user;
         std::uint32_t size = 4;
         std::uint32_t align = 4;
@@ -467,9 +476,13 @@ private:
                 align = ti->align;
             }
         }
-        frame_size_ = (frame_size_ + align - 1) / align * align;
-        o.offset = frame_size_;
-        frame_size_ += size;
+        if (from_param) {
+            o.offset = 0;  // 不占本帧存储：对象本体属于调用者
+        } else {
+            frame_size_ = (frame_size_ + align - 1) / align * align;
+            o.offset = frame_size_;
+            frame_size_ += size;
+        }
         o.live_local = next_local(base);
         obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
         obj_slots_.push_back(o);
@@ -514,6 +527,16 @@ private:
 
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
         if (body != kNoNode) collect_frame_slots(body);
+        // 形参不在函数体里，必须单独收集（move 参数的对象所有权落在这里）
+        for (auto c : ast_.children(info.decl)) {
+            const auto& n = ast_.node(c);
+            if (n.kind != NodeKind::param) continue;
+            if ((n.flags & kFlagThisParam) != 0) continue;
+            if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user) {
+                add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
+                               /*from_param=*/true);
+            }
+        }
         // 只有真的需要帧内对象槽时才占一个局部存旧帧指针：否则每个函数都多一条
         // 无效的 global_get/global_set，把 -O0 的 wat 变得不可读。
         fp_local_ = frame_size_ > 0 ? next_local(base) : kNoSlot;
@@ -533,7 +556,7 @@ private:
             cb.op(WOp::i32_add);
             cb.global_set(0);
             for (const auto& o : obj_slots_) {
-                if (o.ptr_slot == kNoSlot || o.is_host) continue;
+                if (o.ptr_slot == kNoSlot || o.is_host || o.from_param) continue;
                 cb.local_get(fp_local_);
                 cb.i32_const(static_cast<std::int32_t>(o.offset));
                 cb.op(WOp::i32_add);
@@ -549,10 +572,35 @@ private:
 
         scopes_.clear();
         scopes_.emplace_back();
+        // move 形参属于最外层作用域：函数返回（或提前 return / 展开）时都要析构。
+        for (std::uint32_t i = 0; i < obj_slots_.size(); ++i) {
+            if (obj_slots_[i].from_param) scopes_[0].push_back(i);
+        }
         const bool want_value = !is_void(ast_, info.return_type);
+        const auto ret_vt = want_value ? sema::to_valtype(ast_.type(info.return_type))
+                                       : ValType::empty;
+
+        // 函数级展开保护（§23.4）：本帧有对象槽、且异常可能穿过本函数时，
+        // 整体套一层 try_table(catch_all_ref)。不抛时零指令开销（只有块结构）。
+        const bool protect = !obj_slots_.empty() && can_throw_.contains(info.decl);
+        int done_level = -1;
+        if (protect) {
+            done_level = level();
+            cb.block(ret_vt);
+            push_ctrl();
+            cb.block(ValType::exnref);
+            push_ctrl();
+            std::vector<cupel::wasm::CatchClause> cls;
+            cupel::wasm::CatchClause c{};
+            c.kind = cupel::wasm::CatchClause::Kind::catch_all_ref;
+            c.label_depth = 0;
+            cls.push_back(c);
+            cb.try_table(ValType::empty, cls);
+        }
+
         if (body != kNoNode) {
             if (want_value) {
-                lower_block_value(body, sema::to_valtype(ast_.type(info.return_type)));
+                lower_block_value(body, ret_vt);
             } else {
                 lower_block_stmts(body);
             }
@@ -562,6 +610,19 @@ private:
         // 尾部清理：隐式返回路径也要析构（栈上的返回值不受影响，析构是栈平衡的）
         emit_destroy_scopes_from(0);
         emit_frame_restore();
+
+        if (protect) {
+            // 正常路径：带返回值跳出 $done（跳过 handler）
+            cb.br(static_cast<std::uint32_t>(level() - 1 - done_level));
+            cb.end();  // try_table end
+            cb.end();  // exnref block end → 栈上 exnref
+            pop_ctrl();
+            // 异常路径：本帧所有活跃对象逆序销毁，再把异常原样抛给调用者
+            emit_destroy_all_slots();
+            cb.throw_ref();
+            cb.end();  // $done end
+            pop_ctrl();
+        }
         cb.end();
 
         cb_ = nullptr;
@@ -685,6 +746,14 @@ private:
         scopes_.back().push_back(oi);
     }
 
+    /// 按槽号找回对象槽（move 传参时要把源对象标记为"已移出"）。
+    [[nodiscard]] auto find_obj_by_slot(std::uint32_t slot) -> ObjSlot* {
+        for (auto& o : obj_slots_) {
+            if (o.ptr_slot == slot) return &o;
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] auto ctor_params(NodeId fn) const -> std::vector<NodeId> {
         std::vector<NodeId> out;
         for (auto c : ast_.children(fn)) {
@@ -770,13 +839,22 @@ private:
     auto lower_stmt(NodeId s) -> bool {
         const auto& n = ast_.node(s);
         switch (n.kind) {
-            case NodeKind::throw_stmt:
-            case NodeKind::try_stmt: {
-                // §23 的异常要 wasm 异常处理提案（tag 节 + try_table + 展开）。
-                // 现在必须明说"未实现"，否则会掉进表达式默认分支冒出一句不相干的话。
-                error(ErrCode::low_unsupported, s, "异常（throw/try/catch，§23）尚未实现");
-                return false;
+            case NodeKind::throw_stmt: {
+                auto e = n.first_child;
+                if (e == kNoNode) {
+                    error(ErrCode::low_unsupported, s, "throw 缺少异常对象");
+                    return false;
+                }
+                const auto t = ast_.node(e).type;
+                const auto vt = sema::to_valtype(ast_.type(t));
+                const auto got = lower_expr(e, vt);
+                coerce(*cb_, got, vt);
+                cb_->throw_(tag_for(t));
+                return true;  // throw 是终结语句：后面的代码不可达
             }
+            case NodeKind::try_stmt:
+                lower_try(s);
+                return false;
             case NodeKind::decl: {
                 const auto dt = ast_.type(n.b);
                 if (dt.prim == Prim::user || dt.prim == Prim::lock_) {
@@ -861,6 +939,169 @@ private:
                     cb_->op(WOp::drop);
                 }
                 return false;
+            }
+        }
+    }
+
+    // —— 异常（§23.4）——
+
+    /// tag 按**源类型**分配（即使两种类型都映射到 i32，也必须是不同 tag，
+    /// 否则 catch 无法区分异常种类）。
+    auto tag_for(TypeId t) -> std::uint32_t {
+        if (auto it = tag_index_.find(t); it != tag_index_.end()) return it->second;
+        cupel::wasm::FuncType ft{};
+        ft.params.push_back(sema::to_valtype(ast_.type(t)));
+        const auto idx = mb_.add_tag(ft);
+        tag_index_.emplace(t, idx);
+        return idx;
+    }
+
+    /// 异常携带的值类型（tag 的单个参数）。
+    [[nodiscard]] auto payload_vt(TypeId t) -> ValType {
+        return sema::to_valtype(ast_.type(t));
+    }
+
+    /// 销毁**全部**对象槽（逆声明顺序）。用于函数级展开处理器：
+    /// 编译期的 scopes_ 此时已经回退，只有运行期的 live 标志知道谁真的活着。
+    void emit_destroy_all_slots() {
+        for (auto it = obj_slots_.rbegin(); it != obj_slots_.rend(); ++it) emit_destroy_slot(*it);
+    }
+
+    /// `try { } catch(e: T) { } [catch(_) { }]` 的降级。
+    /// 结构（每个 catch 一个 block 作为分支落点，最内层是 catch_all）：
+    ///   block $done
+    ///     block (result T_last) ... block (result T_0) [block]
+    ///       try_table (catch $e0 @d0) ... [catch_all @0]
+    ///         <try 体> ; br $done
+    ///       end
+    ///       <handler_0> ; br $done
+    ///     end
+    ///   end
+    void lower_try(NodeId s) {
+        auto cs = ast_.children(s);
+        if (cs.empty()) return;
+        const auto body = cs[0];
+
+        struct Typed {
+            NodeId clause;
+            TypeId type;
+        };
+        std::vector<Typed> typed;
+        NodeId catch_all = kNoNode;
+        for (std::size_t i = 1; i < cs.size(); ++i) {
+            const auto cl = cs[i];
+            const auto& cn = ast_.node(cl);
+            if ((cn.flags & kFlagCatchAll) != 0) {
+                if (catch_all == kNoNode) catch_all = cl;
+            } else {
+                typed.push_back(Typed{cl, cn.b});
+            }
+        }
+        const bool has_all = catch_all != kNoNode;
+        const auto done_level = level();
+
+        cb_->block(ValType::empty);
+        push_ctrl();
+        // 从外到内：typed 逆序，最内层是 catch_all
+        for (auto i = typed.size(); i > 0; --i) {
+            cb_->block(payload_vt(typed[i - 1].type));
+            push_ctrl();
+        }
+        if (has_all) {
+            cb_->block(ValType::empty);
+            push_ctrl();
+        }
+
+        std::vector<cupel::wasm::CatchClause> clauses;
+        clauses.reserve(typed.size() + (has_all ? 1 : 0));
+        for (std::size_t i = 0; i < typed.size(); ++i) {
+            cupel::wasm::CatchClause c{};
+            c.kind = cupel::wasm::CatchClause::Kind::catch_;
+            c.tag = tag_for(typed[i].type);
+            c.label_depth = static_cast<std::uint32_t>(i + (has_all ? 1u : 0u));
+            clauses.push_back(c);
+        }
+        if (has_all) {
+            cupel::wasm::CatchClause c{};
+            c.kind = cupel::wasm::CatchClause::Kind::catch_all;
+            c.label_depth = 0;
+            clauses.push_back(c);
+        }
+        cb_->try_table(ValType::empty, clauses);
+
+        lower_block_stmts(body);
+        cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
+        cb_->end();  // try_table 的 end（try_table 不占标签，ctrl_ 不变）
+
+        // 从内到外处理各 handler
+        if (has_all) {
+            cb_->end();
+            pop_ctrl();
+            auto inner = ast_.children(catch_all);
+            if (!inner.empty()) lower_block_stmts(inner[0]);
+            cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
+        }
+        for (std::size_t i = 0; i < typed.size(); ++i) {
+            cb_->end();
+            pop_ctrl();
+            cb_->local_set(sema_.symbols[typed[i].clause].index);
+            auto inner = ast_.children(typed[i].clause);
+            if (!inner.empty()) lower_block_stmts(inner[0]);
+            cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
+        }
+
+        cb_->end();
+        pop_ctrl();
+    }
+
+    // —— 抛出性分析（§23.4：只给"有清理责任且可能抛"的函数加展开帧）——
+
+    [[nodiscard]] auto has_throw(NodeId id) const -> bool {
+        for (auto c : ast_.children(id)) {
+            const auto& n = ast_.node(c);
+            if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数内部不影响本函数
+            if (n.kind == NodeKind::throw_stmt) return true;
+            if (has_throw(c)) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] auto calls_throwing(NodeId id) const -> bool {
+        for (auto c : ast_.children(id)) {
+            const auto& n = ast_.node(c);
+            if (n.kind == NodeKind::func_decl) continue;
+            if (n.kind == NodeKind::call) {
+                auto args = ast_.children(c);
+                if (!args.empty()) {
+                    const auto& callee = ast_.node(args[0]);
+                    if (callee.kind == NodeKind::name || callee.kind == NodeKind::member) {
+                        const auto sym = sema_.symbols[args[0]];
+                        const bool is_fn = sym.kind == sema::SymKind::func ||
+                                           sym.kind == sema::SymKind::ctor ||
+                                           sym.kind == sema::SymKind::method;
+                        if (is_fn && can_throw_.contains(sym.index)) return true;
+                    }
+                }
+            }
+            if (calls_throwing(c)) return true;
+        }
+        return false;
+    }
+
+    /// 固定点：自己 throw 或调用了会抛的函数 ⇒ 本函数可能让异常穿过。
+    void compute_can_throw() {
+        for (const auto& info : sema_.funcs) {
+            if (has_throw(info.decl)) can_throw_.insert(info.decl);
+        }
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& info : sema_.funcs) {
+                if (can_throw_.contains(info.decl)) continue;
+                if (calls_throwing(info.decl)) {
+                    can_throw_.insert(info.decl);
+                    changed = true;
+                }
             }
         }
     }
@@ -1414,12 +1655,27 @@ private:
             return want;
         }
         const auto& ft = func_types_[decl];
+        const auto formal = ctor_params(decl);
+        std::vector<std::uint32_t> moved_live;
         for (std::size_t i = 0; i < ft.params.size(); ++i) {
             const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
             auto got = lower_expr(arg, ft.params[i]);
             coerce(*cb_, got, ft.params[i]);
+            // `move` 形参：所有权转交，调用返回后源对象不再有析构责任
+            //（cpp2 的 definite last use：此后使用源对象本身即错误）。
+            if (i < formal.size() && ast_.node(formal[i]).pass == Pass::move_ &&
+                arg != kNoNode && ast_.node(arg).kind == NodeKind::name) {
+                if (auto* o = find_obj_by_slot(sema_.symbols[arg].index);
+                    o != nullptr && o->live_local != kNoSlot) {
+                    moved_live.push_back(o->live_local);
+                }
+            }
         }
         cb_->call(it->second);
+        for (auto l : moved_live) {
+            cb_->i32_const(0);
+            cb_->local_set(l);
+        }
         return ft.results.empty() ? ValType::empty : ft.results[0];
     }
 
@@ -1644,6 +1900,8 @@ private:
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};
     std::unordered_map<NodeId, cupel::wasm::FuncType> func_types_{};
+    std::unordered_map<TypeId, std::uint32_t> tag_index_{};
+    std::unordered_set<NodeId> can_throw_{};
 
     std::string string_blob_{};
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};

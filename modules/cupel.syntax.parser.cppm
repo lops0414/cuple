@@ -694,10 +694,16 @@ auto Parser::parse_try() -> coro::Task<NodeId> {
             co_return kNoNode;
         }
         auto var = take();
-        ast_->node(clause).a = ast_->intern(ts_.text_of(var));
-        if (!expect(Tok::colon)) co_return kNoNode;
-        ast_->node(clause).b = parse_type();
-        if (!expect(Tok::r_paren)) co_return kNoNode;
+        if (ts_.text_of(var) == "_") {
+            // catch(_)：cpp2 的通配捕获（§23.2）。不绑定名字、不声明类型。
+            ast_->node(clause).flags |= kFlagCatchAll;
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+        } else {
+            ast_->node(clause).a = ast_->intern(ts_.text_of(var));
+            if (!expect(Tok::colon)) co_return kNoNode;
+            ast_->node(clause).b = parse_type();
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+        }
         if (!check(Tok::l_brace)) {
             error_expected(Tok::l_brace);
             co_return kNoNode;

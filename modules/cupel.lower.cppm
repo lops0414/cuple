@@ -76,6 +76,19 @@ public:
             func_index_[info.decl] = mb_.declare_func(ft);
         }
 
+        // 1.5) 模块级变量（§6.3）：0 号索引留给帧指针，用户全局从 1 开始。
+        // 帧指针的基址要等数据段与帧大小定下来才知道，所以这里只占位、稍后回填。
+        const bool has_user_globals = !sema_.globals.empty();
+        if (has_user_globals) {
+            mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
+            for (const auto& g : sema_.globals) {
+                const auto vt = sema::to_valtype(ast_.type(g.type));
+                auto bits = g.init_bits;
+                if (vt == cupel::wasm::ValType::i32) bits &= 0xFFFF'FFFFull;
+                user_globals_.push_back(mb_.add_global(cupel::wasm::Global{vt, true, bits}));
+            }
+        }
+
         // 2) 逐个函数降级函数体
         for (const auto& info : sema_.funcs) lower_function(info);
 
@@ -97,7 +110,11 @@ public:
             pages = std::max(pages, static_cast<std::uint32_t>(
                                         (frame_base_ + frame_bytes + 0xFFFFull) / 0x10000ull));
             // 全局 0 号：帧指针（i32，可变）。函数序言/尾声维护它。
-            mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
+            if (has_user_globals) {
+                mb_.set_global_init(0, frame_base_);
+            } else {
+                mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
+            }
         }
         mb_.set_memory(pages, pages + 16);
 
@@ -648,6 +665,10 @@ private:
             if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user) {
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                /*from_param=*/true);
+            } else if (n.pass == Pass::inout && ast_.type(n.b).prim == Prim::user) {
+                // inout 只借用地址：不拥有对象，天然不析构（live_init=false）
+                add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
+                               /*from_param=*/true);
             }
         }
         // 只有真的需要帧内对象槽时才占一个局部存旧帧指针：否则每个函数都多一条
@@ -846,6 +867,18 @@ private:
         cb_->local_set(o.live_local);
         emit_zero_init(o, ti ? ti->size : 4u);
         emit_member_defaults(o, ti);
+        // `T{}` / `T{...}`：零参构造存在就要调（@value 的 ctor 可能有可观测副作用，
+        // 例如 §04 的构造计数）；没有零参构造时"零初始化 + 成员默认值"就是默认构造的结果。
+        if (ti != nullptr) {
+            for (auto c : ti->ctors) {
+                if (!ctor_params(c).empty()) continue;
+                if (auto f = func_index_.find(c); f != func_index_.end()) {
+                    cb_->local_get(o.ptr_slot);
+                    cb_->call(f->second);
+                }
+                break;
+            }
+        }
         auto cs = ast_.children(e);
         for (std::size_t i = 1; i + 1 < cs.size(); i += 2) {
             const auto* m = member_of(t, ast_.node(cs[i]).a);
@@ -1509,6 +1542,12 @@ private:
             }
             case NodeKind::name: {
                 const auto sym = sema_.symbols[e];
+                if (sym.kind == sema::SymKind::global) {
+                    const auto vt = sema::to_valtype(ast_.type(n.type));
+                    if (sym.index < user_globals_.size()) cb_->global_get(user_globals_[sym.index]);
+                    else emit_default(vt);
+                    return vt;
+                }
                 if (sym.kind == sema::SymKind::member) {
                     // 成员函数里的裸成员名：通过 this 读取
                     const auto owner = current_func_->owner_type;
@@ -1568,6 +1607,43 @@ private:
                 emit_default(want);
                 return want;
         }
+    }
+
+    /// 用户类型的字典序三态比较：把 -1 / 0 / 1 留在栈上（§2.1 @value 的 <=>）。
+    /// 逐个成员比较，第一个不等的成员决定结果；全部相等给 0。
+    /// 左/右操作数会被**重复求值**（每个成员一次）——与复合赋值同一前提：
+    /// v0.1 允许出现在比较里的左值表达式没有副作用（名字、成员链）。
+    void emit_member_cmp3(const sema::TypeInfo* ti, NodeId a, NodeId b, std::size_t idx) {
+        if (idx >= ti->members.size()) {
+            cb_->i32_const(0);
+            return;
+        }
+        const auto& m = ti->members[idx];
+        const auto prim = ast_.type(m.type).prim;
+        const auto vt = sema::to_valtype(ast_.type(m.type));
+        (void)lower_expr(a, ValType::i32);
+        cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
+        (void)lower_expr(b, ValType::i32);
+        cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
+        cb_->op(compare_op(Op::lt, vt));
+        cb_->if_(ValType::i32);
+        push_ctrl();
+        cb_->i32_const(-1);
+        cb_->else_();
+        (void)lower_expr(a, ValType::i32);
+        cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
+        (void)lower_expr(b, ValType::i32);
+        cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
+        cb_->op(compare_op(Op::gt, vt));
+        cb_->if_(ValType::i32);
+        push_ctrl();
+        cb_->i32_const(1);
+        cb_->else_();
+        emit_member_cmp3(ti, a, b, idx + 1);
+        cb_->end();
+        pop_ctrl();
+        cb_->end();
+        pop_ctrl();
     }
 
     auto lower_unary(NodeId e, ValType want) -> ValType {
@@ -1660,6 +1736,23 @@ private:
             cb_->call(rt_index(abi::Rt::str_eq));
             if (n.op == Op::ne) cb_->op(WOp::i32_eqz);
             return ValType::i32;
+        }
+
+        // 用户类型的比较（§2.1 @value 生成的 <=>）：成员逐个字典序比较，-1/0/1
+        if (lp == Prim::user && rp == Prim::user && ast_.node(lhs).type == ast_.node(rhs).type) {
+            const auto* ti = type_info(ast_.node(lhs).type);
+            if (ti != nullptr) {
+                emit_member_cmp3(ti, lhs, rhs, 0);
+                switch (n.op) {
+                    case Op::lt: cb_->i32_const(0); cb_->op(WOp::i32_lt_s); break;
+                    case Op::le: cb_->i32_const(0); cb_->op(WOp::i32_le_s); break;
+                    case Op::gt: cb_->i32_const(0); cb_->op(WOp::i32_gt_s); break;
+                    case Op::ge: cb_->i32_const(0); cb_->op(WOp::i32_ge_s); break;
+                    case Op::eq: cb_->i32_const(0); cb_->op(WOp::i32_eq); break;
+                    default: cb_->i32_const(0); cb_->op(WOp::i32_ne); break;
+                }
+                return ValType::i32;
+            }
         }
 
         // 比较运算：两侧先统一到操作数类型，结果一定是 i32
@@ -1801,6 +1894,26 @@ private:
         }
         const auto sym = sema_.symbols[lhs];
         const auto t = sema::to_valtype(ast_.type(ast_.node(lhs).type));
+        // 模块级变量：读写走 wasm global（§6.3），没有帧槽
+        if (sym.kind == sema::SymKind::global) {
+            if (sym.index >= user_globals_.size()) {
+                emit_default(t);
+                return t;
+            }
+            const auto gi = user_globals_[sym.index];
+            if (n.op == Op::assign) {
+                const auto got = lower_expr(rhs, t);
+                coerce(*cb_, got, t);
+            } else {
+                cb_->global_get(gi);
+                const auto got = lower_expr(rhs, t);
+                coerce(*cb_, got, t);
+                cb_->op(arith_op(compound_to_binary(n.op), t));
+            }
+            cb_->global_set(gi);
+            cb_->global_get(gi);
+            return t;
+        }
         if (n.op == Op::assign) {
             const auto got = lower_expr(rhs, t);
             coerce(*cb_, got, t);
@@ -2279,6 +2392,7 @@ private:
     ModuleBuilder mb_{};
 
     const SourceFile* src_{nullptr};
+    std::vector<std::uint32_t> user_globals_{};  // 用户全局的 wasm 全局索引（按声明序）
     std::array<bool, abi::kRtCount> needed_{};
     std::array<std::uint32_t, abi::kRtCount> rt_index_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;

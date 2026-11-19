@@ -90,10 +90,19 @@ struct TypeInfo {
 inline constexpr std::uint32_t kNoType = 0xFFFFFFFFu;
 
 /// 语义分析产物。
+/// 模块级变量（v0.1 用可变 wasm global 承载，§6.3 的"每线程一份"由未来线程域负责）。
+struct GlobalInfo {
+    std::uint32_t name{};
+    cupel::syntax::TypeId type{};
+    cupel::syntax::NodeId decl{};
+    std::uint64_t init_bits{0};  ///< 初值的位模式（v0.1 只接受字面量常量）
+};
+
 struct SemaResult {
     std::vector<Symbol> symbols{};        // 按 NodeId 索引
     std::vector<FuncInfo> funcs{};
     std::vector<TypeInfo> types{};        // 用户类型表
+    std::vector<GlobalInfo> globals{};    // 模块级变量（下标即 lowering 的声明顺序）
     std::vector<Diagnostic> diagnostics{};
     bool has_main{false};
 
@@ -183,6 +192,7 @@ public:
     [[nodiscard]] auto run() -> SemaResult {
         collect_types();
         collect_functions();
+        collect_globals();
         check_main();
         // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
         for (auto fn : func_order_) analyze_function(fn, owner_type_of(fn));
@@ -550,6 +560,70 @@ private:
         collect_functions_in(ast_.root());
     }
 
+    /// 模块级变量：只扫文件顶层的 `name: T = 字面量;`（函数体里的 decl 是局部变量）。
+    /// v0.1 的初值必须是字面量常量——wasm global 的初值只能是常量表达式，
+    /// 想在初值里调函数需要 start 函数，留给后续里程碑。
+    void collect_globals() {
+        for (auto c = ast_.node(ast_.root()).first_child; c != kNoNode;
+             c = ast_.node(c).next_sibling) {
+            auto& n = ast_.node(c);
+            if (n.kind != NodeKind::decl) continue;
+            const auto init = n.first_child;
+            TypeId declared = n.b;
+            std::uint64_t bits = 0;
+            bool ok = true;
+            if (init == kNoNode) {
+                error_at(ErrCode::sema_type_mismatch, c,
+                         std::format("模块级变量 '{}' 需要初始化器", ast_.name_text(n.a)));
+                ok = false;
+            } else {
+                const auto& in = ast_.node(init);
+                switch (in.kind) {
+                    case NodeKind::int_lit: {
+                        const auto v = ast_.int_at(in.a);
+                        bits = static_cast<std::uint64_t>(v);
+                        if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) {
+                            declared = (v > std::numeric_limits<std::int32_t>::max() ||
+                                        v < std::numeric_limits<std::int32_t>::min())
+                                           ? t_prim(Prim::int64)
+                                           : t_i32();
+                        }
+                        break;
+                    }
+                    case NodeKind::float_lit:
+                        bits = std::bit_cast<std::uint64_t>(ast_.float_at(in.a));
+                        if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) {
+                            declared = t_prim(Prim::float64);
+                        }
+                        break;
+                    case NodeKind::bool_lit:
+                        bits = in.a ? 1u : 0u;
+                        if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) declared = t_bool();
+                        break;
+                    default:
+                        error_at(ErrCode::sema_type_mismatch, init,
+                                 "v0.1 的模块级变量初值必须是整型/浮点/布尔字面量");
+                        ok = false;
+                        declared = t_i32();
+                        break;
+                }
+            }
+            if (declared == kInvalidTypeId) declared = t_i32();
+            check_declared_type(declared, c);
+            n.type = declared;
+            if (!ok) continue;
+            if (globals_by_name_.contains(n.a)) {
+                error_at(ErrCode::sema_duplicate_symbol, c,
+                         std::format("重复的模块级变量 '{}'", ast_.name_text(n.a)));
+                continue;
+            }
+            const auto gi = static_cast<std::uint32_t>(result_.globals.size());
+            globals_by_name_.emplace(n.a, gi);
+            result_.symbols[c] = Symbol{SymKind::global, gi};
+            result_.globals.push_back(GlobalInfo{n.a, declared, c, bits});
+        }
+    }
+
     /// 深度优先遍历整棵树：局部函数也必须在全局符号表里（cpp2 里函数声明是静态的）。
     void collect_functions_in(NodeId parent) {
         for (auto c = ast_.node(parent).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
@@ -618,10 +692,17 @@ private:
                 declare(ast_.node(c).a, pt, true, c);
                 continue;
             }
-            const auto ptype = ast_.node(c).b;
+            auto ptype = ast_.node(c).b;
             if (ptype == kInvalidTypeId) {
-                error_at(ErrCode::sema_type_mismatch, c, "参数缺少类型");
-                continue;
+                // cpp2 的特殊成员函数允许省略类型：`operator=: (out this, that)`
+                // 里的 `that` 就是同类对象（§2.1：@value 生成的四个特殊函数同形）。
+                if (current_type_ != kNoType) {
+                    ptype = t_user(current_type_);
+                    ast_.node(c).b = ptype;
+                } else {
+                    error_at(ErrCode::sema_type_mismatch, c, "参数缺少类型");
+                    continue;
+                }
             }
             check_declared_type(ptype, c);
             ++current_func_->param_count;
@@ -633,8 +714,12 @@ private:
                 case Pass::move_:
                     break;
                 case Pass::inout:
+                    // 用户类型按地址传：写回天然成立（§2.1 传参表）。
+                    // 标量 inout 需要把结果写回调用者的局部变量，v0.1 没有多值返回，
+                    // 因此仍然拒绝——静默接受只会让调用点拿到"调用成功、值没写回"的坏程序。
+                    if (ast_.type(ptype).prim == Prim::user) break;
                     error_at(ErrCode::low_unsupported, c,
-                             "inout 写回语义在 v0.1 子集中尚未实现（v0.2 随多值返回交付）；"
+                             "标量 inout 的写回语义在 v0.1 子集中尚未实现（v0.2 随多值返回交付）；"
                              "暂用返回值替代");
                     break;
                 case Pass::out:
@@ -1029,6 +1114,12 @@ private:
                     n.type = b->type;
                     return n.type;
                 }
+                if (globals_by_name_.contains(name)) {
+                    const auto gi = globals_by_name_.at(name);
+                    result_.symbols[e] = Symbol{SymKind::global, gi};
+                    n.type = result_.globals[gi].type;
+                    return n.type;
+                }
                 // 成员函数里的裸名字：先成员，再方法（cpp2 的隐式 this，§2.1）
                 if (current_type_ != kNoType) {
                     if (const auto* m = find_member(current_type_, name)) {
@@ -1146,6 +1237,11 @@ private:
                             n.type = t_bool();
                             break;
                         }
+                        // 同型用户类型：@value 生成的 <=>（成员字典序，§2.1）
+                        if (tl.prim == Prim::user && tr.prim == Prim::user && lt == rt) {
+                            n.type = t_bool();
+                            break;
+                        }
                         // bool 只支持相等性比较（`b == false` 这类写法必须能过）
                         if (tl.prim == Prim::bool_ && tr.prim == Prim::bool_) {
                             if (n.op != Op::eq && n.op != Op::ne) {
@@ -1180,7 +1276,8 @@ private:
                 NodeId l = n.first_child;
                 NodeId r = ast_.node(l).next_sibling;
                 auto& ln = ast_.node(l);
-                if (ln.kind != NodeKind::name && ln.kind != NodeKind::deref) {
+                if (ln.kind != NodeKind::name && ln.kind != NodeKind::deref &&
+                    ln.kind != NodeKind::member) {
                     error_at(ErrCode::syn_bad_assignment_target, l, "赋值左侧必须是变量");
                     return kInvalidTypeId;
                 }
@@ -1666,6 +1763,7 @@ private:
     SemaResult result_{};
     const SourceFile* src_{};
     std::unordered_map<std::uint32_t, NodeId> functions_{};
+    std::unordered_map<std::uint32_t, std::uint32_t> globals_by_name_{};
     std::vector<NodeId> func_order_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> type_by_decl_{};          // 声明 → 类型下标

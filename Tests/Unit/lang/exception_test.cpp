@@ -197,3 +197,83 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1,9\n"});
 }
+
+// §2.1 `T{}` 值初始化：零初始化 + 成员默认值（与 `T()` 同义，但写成花括号）。
+CUPEL_TEST(exc, value_init_with_empty_braces_uses_member_defaults) {
+    auto r = run_source(R"(
+P: @value type = {
+    x: i64 = 7;
+    y: i64 = 8;
+}
+
+main: () -> int = {
+    p := P{};
+    std::println("(p.x)$,(p.y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7,8\n"});
+}
+
+// §6.3 模块级变量：可变 wasm global，跨函数累加（v0.1 只有一份，线程私有留给 §6.4）。
+CUPEL_TEST(exc, global_variable_accumulates_across_calls) {
+    auto r = run_source(R"(
+counter: i64 = 0;
+bump: () = { counter += 2; }
+
+main: () -> int = {
+    bump();
+    bump();
+    std::println("counter=(counter)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"counter=4\n"});
+}
+
+// §2.1 用户类型 inout：按地址传，写回天然成立（标量 inout 才需要多值返回）。
+CUPEL_TEST(exc, inout_user_type_writes_back) {
+    auto r = run_source(R"(
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+}
+scale: (inout v: Vec2, k: f64) = { v.x *= k; v.y *= k; }
+
+main: () -> int = {
+    a := Vec2{ .x = 3.0, .y = 4.0 };
+    scale(a, 2.0);
+    std::println("(a.x)$,(a.y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"6,8\n"});
+}
+
+// §2.1 @value 生成的 <=>：成员逐个字典序比较，第一个不等的成员决定结果。
+CUPEL_TEST(exc, value_three_way_comparison_is_memberwise) {
+    auto r = run_source(R"(
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+}
+
+main: () -> int = {
+    a := Vec2{ .x = 3.0, .y = 4.0 };
+    b := Vec2{ .x = 1.0, .y = 2.0 };
+    if a < b { std::println("lt"); }
+    if a > b { std::println("gt"); }
+    if a == a { std::println("eq"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"gt\neq\n"});
+}

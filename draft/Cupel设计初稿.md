@@ -1525,6 +1525,7 @@ main: () -> int = {
 | 2026-11-20 | — | §23.5 | `std::expected<T,E>` 落地为**宿主堆上的 24 字节箱子**（`{flag, value, error}`），脚本侧只持有 i32 句柄，箱子不回收 | wasm MVP 只有单返回值，按值返回聚合要么 sret、要么装箱。装箱让 expected 退化成标量句柄，`return`/赋值/传参/`has_value()` 全部复用既有标量通路，不必引入 sret ABI。回收交给 §17.2 的 `cupel.gc` 域；在此之前 expected 箱子与异常箱子的生命周期等于进程 |
 | 2026-11-20 | — | §23.1 | `catch(e: T)` 按 **tag 精确匹配**，不做隐式转换（`throw(42)` 是 i32 tag，`catch(e: i64)` 接不到） | tag 是静态分配的类型标识，抛出方无法枚举接收方的可转换类型；cpp2 的「按第一个可转换类型匹配」在 1:1 wasm 字节码上无法表达。已在 `Tests/Unit/lang/exception_test.cpp` 注明：catch 的类型必须与抛出表达式同一静态类型 |
 | 2026-11-20 | — | §2.4 | `as` 转换失败（`"abc" as i64`）走**运行时错误**，不进可捕获异常通道 | v0.1 的 `as` 只允许「标量↔标量」与「string→整数」，失败即契约违反（与 `trap` 同级）；要可恢复请用 `std::expected`。这是 §23.5 四通道分工的直接结果：`as` 本身不是错误通道 |
+| 2026-11-20 | — | §25.3 | `CUPEL_EXAMPLES` 提到 `01,02,03`；**04_value_types 暂不纳入**：它的 `std::vector<Tracked>` 需要容器运行时（扩容 + 逐元素构造/析构），挡在 §17.2 的 `cupel.stdlib` 域前面 | 04 的其余特性（模块级变量、用户类型 `inout` 写回、`T{}` 值初始化、`@value` 的 `<=>`）已实现并有用例（`SEM-GLOBAL-001`/`SEM-INOUT-001`/`SEM-VAL-001`/`SYN-INIT-002`）。`make_vec` 那种「按值返回用户类型」还需要 sret ABI（wasm MVP 单返回值），与容器同批交付 |
 
 ---
 

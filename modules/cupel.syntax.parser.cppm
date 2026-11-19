@@ -193,7 +193,15 @@ private:
     [[nodiscard]] auto kind(std::uint32_t ahead = 0) const noexcept -> Tok { return peek(ahead).kind; }
     auto take() noexcept -> Token {
         if (cursor_ >= ts_.tokens.size()) return ts_.tokens.back();
-        return ts_.tokens[cursor_++];
+        const auto t = ts_.tokens[cursor_++];
+        last_end_ = t.off + t.len;
+        return t;
+    }
+
+    /// 当前记号是否与上一个记号**紧邻**（中间没有空白）。
+    /// 用途：区分 `T{}`（值初始化）与 `if x { }`（空格后的块）。
+    [[nodiscard]] auto tight() const noexcept -> bool {
+        return cursor_ > 0 && peek().off == last_end_;
     }
     [[nodiscard]] auto check(Tok k) const noexcept -> bool { return kind() == k; }
     [[nodiscard]] auto at_end() const noexcept -> bool { return kind() == Tok::eof; }
@@ -324,6 +332,7 @@ private:
     coro::Arena arena_{};
     std::vector<Diagnostic> diags_{};
     std::uint32_t cursor_{};
+    std::uint32_t last_end_{};
     std::uint32_t depth_{};
     bool in_type_body_{false};
     std::uint32_t max_depth_seen_{};
@@ -1097,6 +1106,17 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
 
         // 指定初始化 `T{ .f = v, .g = w }`（§2.1）。
         // 只在「名字 + `{` + `.`」这个组合下认，避免把 `if x { ... }` 的块当初始化。
+        const bool value_init = op_tok.kind == Tok::l_brace && kind(1) == Tok::r_brace &&
+                                ast_->node(lhs).kind == NodeKind::name && tight();
+        if (value_init) {
+            // `T{}`：值初始化（= 零初始化 + 成员默认值 + 零参构造），写成无字段的 brace_init
+            take();  // '{'
+            take();  // '}'
+            auto node = ast_->make(NodeKind::brace_init, ast_->node(lhs).span);
+            ast_->add_child(node, lhs);
+            lhs = node;
+            continue;
+        }
         if (op_tok.kind == Tok::l_brace && kind(1) == Tok::dot &&
             ast_->node(lhs).kind == NodeKind::name) {
             take();  // '{'

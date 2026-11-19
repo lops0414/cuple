@@ -107,7 +107,17 @@ public:
         shared_ = shared;
     }
 
-    void add_global(Global g) { globals_.push_back(std::move(g)); }
+    /// 返回该全局在模块中的索引（global.get/set 的立即数）。
+    [[nodiscard]] auto add_global(Global g) -> std::uint32_t {
+        globals_.push_back(std::move(g));
+        return static_cast<std::uint32_t>(globals_.size() - 1);
+    }
+
+    /// 回填某个全局的初值。用于「先占位、后算值」的场景（帧指针的基址要等
+    /// 字符串池与帧大小都定下来才知道，但它的索引必须固定为 0）。
+    void set_global_init(std::uint32_t index, std::uint64_t init) {
+        if (index < globals_.size()) globals_[index].init = init;
+    }
 
     /// 注册异常标签（§23.4）：异常类型即 tag，类型必须无结果。
     [[nodiscard]] auto add_tag(FuncType payload) -> std::uint32_t {

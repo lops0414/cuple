@@ -159,6 +159,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::fs::File") return Prim::file_;
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
+    if (name == "std::expected") return Prim::expected_;
     return Prim::invalid;
 }
 
@@ -352,6 +353,24 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
         i += 2;
     }
     if (i >= ts_.tokens.size()) return false;
+    // 泛型实例 `std::expected<i64, std::string>`：跳过配平的尖括号再看结尾
+    if (ts_.tokens[i].kind == Tok::lt) {
+        int depth = 0;
+        for (; i < ts_.tokens.size(); ++i) {
+            const auto k2 = ts_.tokens[i].kind;
+            if (k2 == Tok::lt) {
+                ++depth;
+            } else if (k2 == Tok::gt) {
+                if (--depth == 0) {
+                    ++i;
+                    break;
+                }
+            } else if (k2 == Tok::eof) {
+                return false;
+            }
+        }
+        if (i >= ts_.tokens.size()) return false;
+    }
     return ts_.tokens[i].kind == Tok::eq || ts_.tokens[i].kind == Tok::semicolon;
 }
 
@@ -394,6 +413,26 @@ auto Parser::parse_type() -> TypeId {
         if (auto p = std_type_of(text); p != Prim::invalid) {
             TypeRef r{};
             r.prim = p;
+            if (p == Prim::expected_) {
+                // `std::expected<T, E>`（§23.5）：v0.1 只接受恰好两个实参
+                std::vector<TypeId> args;
+                if (check(Tok::lt)) {
+                    take();
+                    for (;;) {
+                        auto a = parse_type();
+                        if (a == kInvalidType) return kInvalidType;
+                        args.push_back(a);
+                        if (!match(Tok::comma)) break;
+                    }
+                    if (!expect(Tok::gt)) return kInvalidType;
+                }
+                if (args.size() != 2) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           std::format("std::expected 需要两个类型实参，实际 {}", args.size()));
+                    return kInvalidType;
+                }
+                r.args = ast_->add_type_args(std::move(args));
+            }
             return ast_->add_type(r);
         }
         // 未识别的名字交给 sema：它才持有类型声明表（单遍解析无法前向判定）
@@ -1055,6 +1094,47 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
     if (lhs == kNoNode) co_return kNoNode;
     for (;;) {
         const auto op_tok = peek();
+
+        // 指定初始化 `T{ .f = v, .g = w }`（§2.1）。
+        // 只在「名字 + `{` + `.`」这个组合下认，避免把 `if x { ... }` 的块当初始化。
+        if (op_tok.kind == Tok::l_brace && kind(1) == Tok::dot &&
+            ast_->node(lhs).kind == NodeKind::name) {
+            take();  // '{'
+            auto node = ast_->make(NodeKind::brace_init, ast_->node(lhs).span);
+            ast_->add_child(node, lhs);  // 类型名
+            while (!check(Tok::r_brace)) {
+                if (!expect(Tok::dot)) co_return kNoNode;
+                if (!check(Tok::identifier)) {
+                    error_expected(Tok::identifier);
+                    co_return kNoNode;
+                }
+                const auto f = take();
+                auto fnode = ast_->make(NodeKind::name, span_of(f));
+                ast_->node(fnode).a = ast_->intern(ts_.text_of(f));
+                ast_->add_child(node, fnode);
+                if (!expect(Tok::eq)) co_return kNoNode;
+                auto v = co_await parse_expression(0);
+                if (v == kNoNode) co_return kNoNode;
+                ast_->add_child(node, v);
+                if (!match(Tok::comma)) break;
+            }
+            if (!expect(Tok::r_brace)) co_return kNoNode;
+            lhs = node;
+            continue;
+        }
+
+        // `x as T`（§2.4 显式转换）：尾缀档，绑定力最强，转换后还能继续接 `.成员` / `(...)`。
+        // 必须放在 binding_power 的提前 break 之前：`as` 不在二元运算符表里。
+        if (op_tok.kind == Tok::kw_as) {
+            take();
+            const auto t = parse_type();
+            auto node = ast_->make(NodeKind::as_expr, ast_->node(lhs).span);
+            ast_->node(node).b = t;
+            ast_->add_child(node, lhs);
+            lhs = node;
+            continue;
+        }
+
         const auto bp = binding_power(op_tok.kind);
         if (bp.left == 0 || bp.left <= min_bp) break;
 

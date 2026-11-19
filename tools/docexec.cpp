@@ -6,7 +6,7 @@
 //
 // 头注释约定：
 //   // 期望输出：                ← 标记行（也接受"输出："）
-//   //   hello, world            ← 三个空格缩进的行即期望输出的一行
+//   //   hello, world            ← 三个空格是分隔；再多的空格是内容的相对缩进（保留）
 //   //   exit code = 0
 //   // ====...                   ← 非缩进行结束期望输出块
 //   // 输出：不确定顺序，以断言为准  ← 并发生序不确定的示例：只校验"跑通 + 退出码 0"
@@ -78,9 +78,15 @@ struct Case {
             }
             continue;
         }
-        // 期望输出块内：每行以 "//   "（三个空格）开头
+        // 期望输出块内：每行以 "//   "（三个空格）开头。三个空格是**分隔**，
+        // 再多出来的空格属于内容的相对缩进，必须原样保留——本门禁是逐字节比对，
+        // 示例里"缩进表示嵌套层级"这件事也得被校验。
         if (body.starts_with("   ")) {
-            ex.lines.emplace_back(trim(body));
+            auto content = body.substr(3);
+            while (!content.empty() && (content.back() == ' ' || content.back() == '\t')) {
+                content.remove_suffix(1);
+            }
+            ex.lines.emplace_back(content);
             continue;
         }
         break;  // 空注释行或分隔线：块结束

@@ -42,6 +42,12 @@ enum class Builtin : std::uint8_t {
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
     lock_new,      // std::unique_lock(m) -> unique_lock（构造即加锁，析构即解锁）
+    // std::expected（§23.5）：宿主堆上的三格 { flag, value, error }
+    expected_has_value,  // e.has_value() -> bool
+    expected_value,      // e.value() -> T
+    expected_error,      // e.error() -> E
+    make_unexpected,     // std::unexpected(x) -> std::unexpected（只在 expected 上下文里被吸收）
+    rethrow_ref,         // rethrow()：重抛当前 catch 的异常（§23.1：cpp2 不允许裸 throw;）
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -222,6 +228,11 @@ private:
         return ast_.add_type(r);
     }
 
+    [[nodiscard]] auto is_scalar(TypeId id) -> bool {
+        const auto t = ast_.type(id);
+        return is_integer(t) || is_float(t) || t.prim == Prim::bool_ || t.prim == Prim::string_;
+    }
+
     [[nodiscard]] auto tname(TypeId id) -> std::string {
         auto t = ast_.type(id);
         switch (t.prim) {
@@ -246,6 +257,12 @@ private:
             case Prim::file_: return "std::fs::File";
             case Prim::mutex_: return "std::mutex";
             case Prim::lock_: return "std::unique_lock";
+            case Prim::expected_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 2) return "std::expected<?, ?>";
+                return std::format("std::expected<{}, {}>", tname(args[0]), tname(args[1]));
+            }
+            case Prim::unexpected_: return "std::unexpected";
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -681,6 +698,18 @@ private:
         if (to == from) return true;
         const auto t = ast_.type(to);
         const auto f = ast_.type(from);
+        // `expected<T, E>` 吸收三样东西：同型句柄、T（成功值）、std::unexpected(E)（失败值）
+        if (t.prim == Prim::expected_) {
+            if (f.prim == Prim::unexpected_) return true;
+            const auto args = ast_.type_args_at(t.args);
+            if (args.size() == 2 && args[0] == from) return true;
+            // 数值成功值允许隐式提升：`expected<i64, E>` 收 i32 字面量
+            if (args.size() == 2 && is_numeric(ast_.type(args[0])) && is_numeric(f) &&
+                !(is_float(f) && is_integer(ast_.type(args[0])))) {
+                return true;
+            }
+            return false;
+        }
         if (!is_numeric(t) || !is_numeric(f)) return false;
         if (is_float(f) && is_integer(t)) return false;
         return true;
@@ -826,9 +855,12 @@ private:
                     if (tr.prim == cupel::syntax::Prim::void_) {
                         error_at(ErrCode::sema_void_misuse, e, "不能抛出 void 表达式");
                     } else if (tr.prim == cupel::syntax::Prim::user) {
-                        // 用户类型是引用语义（帧内对象），不能直接按值进 tag 参数。
-                        error_at(ErrCode::low_unsupported, e,
-                                 "v0.1 只支持抛出标量/字符串异常（用户类型异常待 §23 后续里程碑）");
+                        // 用户类型按值装箱（§23.4 施工差异）：载荷进 tag 参数的是箱地址（i32），
+                        // 捕获方从箱里拷回自己的对象槽。箱子不回收（与 expected 同策略）。
+                        if (type_index_of(t) == kNoType) {
+                            error_at(ErrCode::low_unsupported, e,
+                                     "只有 @value 用户类型可以作为异常载荷");
+                        }
                     }
                 }
                 return kInvalidTypeId;
@@ -872,6 +904,71 @@ private:
         if (e == kNoNode) return kInvalidTypeId;
         auto& n = ast_.node(e);
         switch (n.kind) {
+            case NodeKind::brace_init: {
+                // `T{ .f = v, ... }`（§2.1 指定初始化）：类型必须是已定义的用户类型，
+                // 每个字段都必须存在，值必须可赋给字段类型。
+                auto cs = ast_.children(e);
+                if (cs.empty()) return kInvalidTypeId;
+                const auto name = ast_.node(cs[0]).a;
+                const auto it = types_by_name_.find(name);
+                if (it == types_by_name_.end()) {
+                    error_at(ErrCode::sema_unknown_identifier, cs[0],
+                             std::format("未知类型 '{}'", ast_.name_text(name)));
+                    return kInvalidTypeId;
+                }
+                const auto ti = it->second;
+                for (std::size_t i = 1; i + 1 < cs.size(); i += 2) {
+                    const auto fname = ast_.node(cs[i]).a;
+                    const MemberLayout* found = nullptr;
+                    for (const auto& m : result_.types[ti].members) {
+                        if (m.name == fname) {
+                            found = &m;
+                            break;
+                        }
+                    }
+                    if (found == nullptr) {
+                        error_at(ErrCode::sema_unknown_identifier, cs[i],
+                                 std::format("类型 '{}' 没有成员 '{}'", ast_.name_text(name),
+                                             ast_.name_text(fname)));
+                        continue;
+                    }
+                    const auto vt = analyze_expr(cs[i + 1], found->type);
+                    if (vt != kInvalidTypeId && !assignable(found->type, vt)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                                 std::format("成员 '{}' 声明为 {}，初始化器是 {}",
+                                             ast_.name_text(fname), tname(found->type), tname(vt)));
+                    }
+                }
+                const auto tid = t_user(ti);
+                n.type = tid;
+                return tid;
+            }
+            case NodeKind::as_expr: {
+                // `x as T`（§2.4）：v0.1 允许「标量↔标量」与「string → 整数」两种组合。
+                // 后者是唯一会失败的转换，失败即运行时错误（§23.5 的四通道之外，
+                // 因为 as 不产生 expected，也不进入异常表）。
+                auto cs = ast_.children(e);
+                if (cs.empty()) return kInvalidTypeId;
+                const auto from = analyze_expr(cs[0], kInvalidTypeId);
+                const auto to = n.b;
+                if (!is_scalar(to)) {
+                    error_at(ErrCode::sema_type_mismatch, e,
+                             std::format("as 的目标类型必须是标量，实际是 {}", tname(to)));
+                    return kInvalidTypeId;
+                }
+                if (from == kInvalidTypeId) return kInvalidTypeId;
+                const bool scalar_from = is_scalar(from);
+                const bool str_to_int =
+                    ast_.type(from).prim == Prim::string_ &&
+                    (ast_.type(to).prim == Prim::int64 || ast_.type(to).prim == Prim::int32);
+                if (!scalar_from && !str_to_int) {
+                    error_at(ErrCode::sema_type_mismatch, e,
+                             std::format("不支持从 {} 到 {} 的 as 转换", tname(from), tname(to)));
+                    return kInvalidTypeId;
+                }
+                n.type = to;
+                return to;
+            }
             case NodeKind::default_init: {
                 // `()` 的类型就是上下文要求的类型（声明的 b / 形参类型）。
                 if (expected == kInvalidTypeId) {
@@ -1003,6 +1100,12 @@ private:
                     case Op::mul:
                     case Op::div:
                     case Op::mod: {
+                        // 字符串拼接：`"a" + s`（host 侧 str_concat 分配新串）
+                        if (n.op == Op::add && tl.prim == Prim::string_ &&
+                            tr.prim == Prim::string_) {
+                            n.type = t_prim(Prim::string_);
+                            break;
+                        }
                         if (!is_numeric(tl) || !is_numeric(tr)) {
                             error_at(ErrCode::sema_type_mismatch, e,
                                      std::format("运算符 '{}' 需要数值操作数（实际 {} 与 {}）",
@@ -1033,6 +1136,25 @@ private:
                     case Op::le:
                     case Op::gt:
                     case Op::ge: {
+                        // 字符串只支持相等性比较（顺序比较需要 locale 语义，v0.1 不做）
+                        if (tl.prim == Prim::string_ && tr.prim == Prim::string_) {
+                            if (n.op != Op::eq && n.op != Op::ne) {
+                                error_at(ErrCode::sema_type_mismatch, e,
+                                         std::format("v0.1 只支持字符串的 ==/!=，不支持 '{}'",
+                                                     op_text(n.op)));
+                            }
+                            n.type = t_bool();
+                            break;
+                        }
+                        // bool 只支持相等性比较（`b == false` 这类写法必须能过）
+                        if (tl.prim == Prim::bool_ && tr.prim == Prim::bool_) {
+                            if (n.op != Op::eq && n.op != Op::ne) {
+                                error_at(ErrCode::sema_type_mismatch, e,
+                                         "bool 只支持 ==/!= 比较");
+                            }
+                            n.type = t_bool();
+                            break;
+                        }
                         if (!is_numeric(tl) || !is_numeric(tr)) {
                             error_at(ErrCode::sema_type_mismatch, e, "比较运算需要数值操作数");
                         }
@@ -1117,7 +1239,7 @@ private:
                 const auto f = functions_.find(name);
                 if (f == functions_.end()) {
                     if (auto bi = builtin_of(ast_.name_text(name))) {
-                        return analyze_builtin_call(e, *bi, cs);
+                        return analyze_builtin_call(e, *bi, cs, expected);
                     }
                     if (auto b = lookup(name)) {
                         error_at(ErrCode::sema_call_non_function, callee,
@@ -1305,6 +1427,11 @@ private:
                 if (name == "lock") return Builtin::mutex_lock;
                 if (name == "unlock") return Builtin::mutex_unlock;
                 return std::nullopt;
+            case Prim::expected_:
+                if (name == "has_value") return Builtin::expected_has_value;
+                if (name == "value") return Builtin::expected_value;
+                if (name == "error") return Builtin::expected_error;
+                return std::nullopt;
             default: return std::nullopt;
         }
     }
@@ -1312,6 +1439,7 @@ private:
     [[nodiscard]] auto builtin_type(Builtin b) -> TypeId {
         switch (b) {
             case Builtin::file_is_open: return t_bool();
+            case Builtin::expected_has_value: return t_bool();
             case Builtin::string_size: return t_i32();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
@@ -1408,7 +1536,21 @@ private:
                                      ast_.name_text(mname), want, argc));
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
-            const auto t = builtin_type(*bi);
+            // expected 的 value()/error() 返回类型来自泛型实参，不能只查 Builtin
+            TypeId t = kInvalidTypeId;
+            if (*bi == Builtin::expected_value || *bi == Builtin::expected_error) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 2) {
+                    t = (*bi == Builtin::expected_value) ? args[0] : args[1];
+                }
+            } else {
+                t = builtin_type(*bi);
+            }
+            if (t == kInvalidTypeId) {
+                error_at(ErrCode::sema_type_mismatch, call,
+                         std::format("'{}' 的泛型实参不完整", tname(lt)));
+                return kInvalidTypeId;
+            }
             ast_.node(call).type = t;
             return ast_.type(t).prim == Prim::void_ ? kInvalidTypeId : t;
         }
@@ -1418,7 +1560,8 @@ private:
         return kInvalidTypeId;
     }
 
-    auto analyze_builtin_call(NodeId call, Builtin bi, const std::vector<NodeId>& cs) -> TypeId {
+    auto analyze_builtin_call(NodeId call, Builtin bi, const std::vector<NodeId>& cs,
+                              TypeId expected = kInvalidTypeId) -> TypeId {
         auto& n = ast_.node(call);
         result_.symbols[n.first_child] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(bi)};
         switch (bi) {
@@ -1458,6 +1601,37 @@ private:
                 n.type = t_prim(Prim::float64);
                 return n.type;
             }
+            case Builtin::rethrow_ref: {
+                // `rethrow()`：保留原异常对象与身份，不产生拷贝（§23.1）
+                if (cs.size() != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "rethrow() 不接受实参");
+                }
+                n.type = t_prim(Prim::void_);
+                return kInvalidTypeId;
+            }
+            case Builtin::make_unexpected: {
+                // `std::unexpected(e)`（§23.5）：载荷类型由上下文（expected<T, E> 的 E）给出
+                TypeId payload = kInvalidTypeId;
+                if (expected != kInvalidTypeId && ast_.type(expected).prim == Prim::expected_) {
+                    const auto args = ast_.type_args_at(ast_.type(expected).args);
+                    if (args.size() == 2) payload = args[1];
+                }
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "std::unexpected 需要 1 个实参");
+                    return kInvalidTypeId;
+                }
+                const auto at = analyze_expr(cs[1], payload);
+                if (payload != kInvalidTypeId && at != kInvalidTypeId && !assignable(payload, at)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("unexpected 的载荷应为 {}，实际 {}", tname(payload),
+                                         tname(at)));
+                }
+                TypeRef r{};
+                r.prim = Prim::unexpected_;
+                r.pointee = payload != kInvalidTypeId ? payload : at;
+                n.type = ast_.add_type(r);
+                return n.type;
+            }
             case Builtin::none: break;
         }
         return kInvalidTypeId;
@@ -1467,6 +1641,8 @@ private:
         if (name == "std::println") return Builtin::println;
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
+        if (name == "std::unexpected") return Builtin::make_unexpected;
+        if (name == "rethrow") return Builtin::rethrow_ref;
         return std::nullopt;
     }
 

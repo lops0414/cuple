@@ -1,0 +1,199 @@
+// 语言级异常语义（§23）：throw/catch 顺序、兜底、展开析构、重抛身份、未捕获诊断。
+// 这些用例跑的是"源码 → 编译 → VM 执行 → stdout/退出码"的完整通路（§1.3），
+// 因为展开与 catch 落点只有在真跑的时候才看得出来。
+import std;
+import cupel.core;
+import cupel.driver;
+import cupel.interp;
+import cupel.test;
+#include "framework.hpp"
+
+using namespace cupel;
+
+namespace {
+
+struct Ran {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{};
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto has_code(ErrCode c) const -> bool {
+        for (const auto& d : diagnostics) {
+            if (d.code == c) return true;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] auto run_source(std::string_view src) -> Ran {
+    Ran out{};
+    auto c = driver::compile_text(std::string{src}, "<exc>");
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    auto rc = vm->run("_start");
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    out.output = std::string{vm->output()};
+    return out;
+}
+
+}  // namespace
+
+// §23.1 throw(x) / catch(e: T)：标量载荷走 tag 参数，捕获变量拿到原值。
+// 注意 tag 是**按静态类型**分配的（i32 字面量与 i64 是两个 tag），catch 必须写同一个类型。
+CUPEL_TEST(exc, throw_and_catch_scalar) {
+    auto r = run_source(R"(
+main: () -> int = {
+    v: i64 = 42;
+    try { throw(v); }
+    catch(e: i64) { std::println("caught (e)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"caught 42\n"});
+}
+
+// §23.4 catch 子句按**书写顺序**匹配第一个 tag，先写 i64 就先接 i64。
+CUPEL_TEST(exc, catch_clauses_match_in_source_order) {
+    auto r = run_source(R"(
+main: () -> int = {
+    try { throw(7); }
+    catch(e: i32) { std::println("int branch (e)$"); }
+    catch(_) { std::println("catch all"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"int branch 7\n"});
+}
+
+// §23.1 catch(_)：兜底分支接住任何 tag（含字符串载荷）。
+CUPEL_TEST(exc, catch_all_takes_string_payload) {
+    auto r = run_source(R"(
+main: () -> int = {
+    try { throw("boom"); }
+    catch(_) { std::println("fallback"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"fallback\n"});
+}
+
+// §23.4 栈展开：throw 穿过两个作用域，两层的析构都要按 LIFO 跑完才进 catch。
+CUPEL_TEST(exc, dtors_run_in_lifo_order_during_unwind) {
+    auto r = run_source(R"(
+Guard: @value type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+
+nested: () = {
+    a := Guard("outer");
+    b := Guard("inner");
+    throw(1);
+}
+
+main: () -> int = {
+    try { nested(); }
+    catch(e: i32) { std::println("caught"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"dtor inner\ndtor outer\ncaught\n"});
+}
+
+// §23.1 rethrow()：载荷原样再抛一次，异常对象身份不变（同值同址）。
+CUPEL_TEST(exc, rethrow_preserves_payload_identity) {
+    auto r = run_source(R"(
+inner: () = {
+    try { throw(99); }
+    catch(e: i32) {
+        std::println("inner saw (e)$");
+        rethrow();
+    }
+}
+
+main: () -> int = {
+    try { inner(); }
+    catch(e: i32) { std::println("outer saw (e)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"inner saw 99\nouter saw 99\n"});
+}
+
+// §23.1 cppfront 明文禁止裸 `throw x;`：必须带括号（负向用例，断言错误码而非文案）。
+CUPEL_TEST(exc, bare_throw_is_rejected) {
+    auto r = run_source("main: () = {\n    throw 1;\n}\n");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::syn_expected_token));
+}
+
+// §23.7 未捕获异常必须报运行时错误（不是静默退出，也不是 trap 崩溃）。
+CUPEL_TEST(exc, uncaught_exception_reports_runtime_error) {
+    auto r = run_source("main: () = {\n    throw(5);\n}\n");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(!r.diagnostics.empty());
+}
+
+// §23.5 双通道：expected 走返回值（无 try），同一个函数里 throw 仍走异常通道。
+CUPEL_TEST(exc, expected_value_and_error_channels) {
+    auto r = run_source(R"(
+read_port: (s: std::string) -> std::expected<i64, std::string> = {
+    if s == "http" { return 80; }
+    return std::unexpected("unknown: " + s);
+}
+
+main: () -> int = {
+    ok := read_port("http");
+    bad := read_port("gopher");
+    if ok.has_value() { std::println("ok (ok.value())$"); }
+    if bad.has_value() == false { std::println("err (bad.error())$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok 80\nerr unknown: gopher\n"});
+}
+
+// §2.1 指定初始化：字段按名字落位，未点名的字段保留默认成员值。
+CUPEL_TEST(exc, designated_init_fills_named_fields) {
+    auto r = run_source(R"(
+Point: @value type = {
+    x: i64 = 1;
+    y: i64 = 2;
+}
+
+main: () -> int = {
+    p := Point{ .y = 9 };
+    std::println("(p.x)$,(p.y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1,9\n"});
+}

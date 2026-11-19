@@ -4,6 +4,14 @@
 //       FEAT-EXC-003（catch(_) 兜底）/ FEAT-EXC-004（展开时析构）/ FEAT-EXC-005（rethrow()）
 //       FEAT-ERR-001（expected 用于"预期内的失败"，异常用于"意外"）
 // 运行：cupel examples/03_exceptions.cp2
+// 期望输出（逐字节比对，tools/docexec 门禁）：
+//   parse_int("42") = 42
+//   caught ParseError: empty input
+//     [dtor] inner in unwind
+//     [dtor] outer in unwind
+//     [log] parse failed: nested fail at 0:0
+//   outer caught after rethrow(): nested fail
+//   expected error: unknown scheme: gopher
 // ===========================================================================
 import std;
 

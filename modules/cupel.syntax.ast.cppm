@@ -42,6 +42,8 @@ enum class NodeKind : std::uint8_t {
     try_stmt,       // `try { } catch(e: T) { }`：children = [try-block, catch_clause*]
     catch_clause,   // `catch(e: T) { }`：a = 异常变量名，b = 类型，child0 = 块
     default_init,   // `()`：默认构造（cpp2 的 `x: T = ();`，§2.1）
+    brace_init,     // 指定初始化：`T{ .f = v, .g = w }`（children 交替 [字段名, 值]）
+    as_expr,        // `x as T`（§2.4 显式转换）：child0 = 表达式，b = 目标类型
 };
 
 /// 运算符（含复合赋值）。
@@ -78,12 +80,18 @@ enum class Prim : std::uint8_t {
     file_,
     mutex_,
     lock_,
+    /// `std::expected<T, E>`（§23.5）：宿主堆上 `{ flag, value, error }` 三格的句柄（i32）。
+    expected_,
+    /// `std::unexpected(x)` 的中间类型：只在 `return`/赋值处被 expected 吸收，不可落变量。
+    unexpected_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
 struct TypeRef {
     Prim prim{Prim::invalid};
     std::uint32_t pointee{0};
+    /// 泛型实参池下标 + 1（`std::expected<i64, std::string>` 的 A/E）；0 = 非泛型实例。
+    std::uint32_t args{0};
 
     [[nodiscard]] constexpr auto is_pointer() const noexcept -> bool { return prim == Prim::pointer; }
     [[nodiscard]] constexpr auto operator==(const TypeRef&) const noexcept -> bool = default;
@@ -223,6 +231,22 @@ public:
         return id < types_.size() ? types_[id] : TypeRef{};
     }
 
+    // —— 泛型实参池（去重）：`std::expected<i64, std::string>` 的 `<...>` 部分 ——
+    // TypeRef::args 存的是「下标 + 1」，0 表示"不是泛型实例"。
+    [[nodiscard]] auto add_type_args(std::vector<TypeId> args) -> std::uint32_t {
+        if (args.empty()) return 0;
+        for (std::size_t i = 0; i < type_args_.size(); ++i) {
+            if (type_args_[i] == args) return static_cast<std::uint32_t>(i + 1);
+        }
+        type_args_.push_back(std::move(args));
+        return static_cast<std::uint32_t>(type_args_.size());
+    }
+    [[nodiscard]] auto type_args_at(std::uint32_t slot) const -> const std::vector<TypeId>& {
+        static const std::vector<TypeId> kEmpty{};
+        if (slot == 0 || slot > type_args_.size()) return kEmpty;
+        return type_args_[slot - 1];
+    }
+
     /// 稳定的 s-expression dump，供 Golden 快照与调试使用（顺序固定、不含地址）。
     [[nodiscard]] auto dump() const -> std::string {
         std::string out;
@@ -271,6 +295,8 @@ private:
             case NodeKind::try_stmt: return "try";
             case NodeKind::catch_clause: return "catch";
             case NodeKind::default_init: return "defaultinit";
+            case NodeKind::brace_init: return "braceinit";
+            case NodeKind::as_expr: return "as";
         }
         return "?";
     }
@@ -431,6 +457,7 @@ private:
     std::vector<double> floats_{};
     std::vector<std::string> strings_{};
     std::vector<TypeRef> types_{};
+    std::vector<std::vector<TypeId>> type_args_{};
     NodeId root_{kNoNode};
 };
 

@@ -118,6 +118,12 @@ private:
     void host_file_write(std::uint32_t handle, std::uint32_t str_hdr);
     void host_file_close(std::uint32_t handle);
     [[nodiscard]] auto host_file_is_open(std::uint32_t handle) const -> bool;
+    /// 线性内存堆：起点固定在线性内存"初始大小"处（数据段与帧区都在它下面），
+    /// 只增不减、8 字节对齐；不够就 memory.grow。这是 §23.5「expected 装箱」与字符串
+    /// 拼接的唯一分配来源，脚本侧看不到分配器。
+    auto host_alloc(std::uint32_t size) -> std::uint32_t;
+    /// 取字符串头里的长度与正文起点；越界返回 false（调用方转 trap）。
+    [[nodiscard]] auto str_view(std::uint32_t hdr, std::string_view& out) -> bool;
 
     auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
     [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
@@ -149,6 +155,8 @@ private:
     std::vector<Handler> handlers_{};
     std::vector<ExnObject> exns_{};
     std::optional<Diagnostic> trap_{};
+    /// 堆游标（§23.5）；instantiate 时设到线性内存初始末尾。
+    std::uint32_t heap_top_{};
 };
 
 }  // namespace cupel::interp
@@ -280,6 +288,9 @@ auto Vm::instantiate() -> Status {
     globals_.clear();
     globals_.reserve(module_.globals.size());
     for (const auto& g : module_.globals) globals_.push_back(g.init);
+
+    // 4) 堆游标：数据段与帧区都在初始内存内，堆从初始末尾向上长
+    heap_top_ = static_cast<std::uint32_t>(memory_.size_bytes());
 
     return std::nullopt;
 }
@@ -439,6 +450,35 @@ auto Vm::host_file_is_open(std::uint32_t handle) const -> bool {
     return f && f->is_open();
 }
 
+auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
+    constexpr std::uint64_t kAlign = 8;
+    const std::uint64_t begin =
+        (static_cast<std::uint64_t>(heap_top_) + kAlign - 1) / kAlign * kAlign;
+    const std::uint64_t end = begin + size;
+    if (end > memory_.size_bytes()) {
+        const std::uint64_t shortfall = end - memory_.size_bytes();
+        const auto need = static_cast<std::uint32_t>((shortfall + rt::kPageSize - 1) / rt::kPageSize);
+        if (memory_.grow(need) < 0) {
+            trap_ = failure(ErrCode::rt_oob, SourcePos{},
+                            std::format("堆耗尽：申请 {} 字节，线性内存已到上限", size));
+            return 0;
+        }
+    }
+    heap_top_ = static_cast<std::uint32_t>(end);
+    // 堆只上长、从不复用：原区尾与新页都由 LinearMemory 建成时清零，
+    // 所以这里不需要再写一遍 0（省掉一次全区间 memset）。
+    return static_cast<std::uint32_t>(begin);
+}
+
+auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {
+    const auto len = static_cast<std::uint32_t>(load_mem(hdr, 0, abi::kStringLenBytes));
+    if (trap_) return false;
+    const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
+    if (!check_range(begin, len)) return false;
+    out = std::string_view{reinterpret_cast<const char*>(memory_.bytes().data() + begin), len};
+    return true;
+}
+
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     const auto& imp = module_.imports[import_index];
     if (imp.module != abi::kRuntimeModule) {
@@ -450,7 +490,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
-                          abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock}) {
+                          abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
+                          abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
+                          abi::Rt::str_to_i64}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -504,6 +546,54 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto hdr = as_u32(pop());
                 push(static_cast<std::uint64_t>(
                     load_mem(hdr, 0, abi::kStringLenBytes)));
+                return std::nullopt;
+            }
+            case abi::Rt::alloc: {
+                push(host_alloc(as_u32(pop())));
+                return std::nullopt;
+            }
+            case abi::Rt::str_concat: {
+                const auto hdr_b = as_u32(pop());
+                const auto hdr_a = as_u32(pop());
+                std::string_view va{};
+                std::string_view vb{};
+                if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return trap_;
+                const auto total = static_cast<std::uint32_t>(va.size() + vb.size());
+                // 先分配（可能 memory.grow 让旧视图失效），再重新取一次视图
+                const auto dst = host_alloc(total + abi::kStringLenBytes + 1);
+                if (trap_) return trap_;
+                if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return trap_;
+                store_mem(dst, 0, abi::kStringLenBytes, total);
+                if (trap_) return trap_;
+                auto buf = memory_.bytes();
+                std::memcpy(buf.data() + dst + abi::kStringLenBytes, va.data(), va.size());
+                std::memcpy(buf.data() + dst + abi::kStringLenBytes + va.size(), vb.data(),
+                            vb.size());
+                buf[dst + abi::kStringLenBytes + total] = 0;
+                push(dst);
+                return std::nullopt;
+            }
+            case abi::Rt::str_eq: {
+                const auto hdr_b = as_u32(pop());
+                const auto hdr_a = as_u32(pop());
+                std::string_view va{};
+                std::string_view vb{};
+                if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return trap_;
+                push(va == vb ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_to_i64: {
+                std::string_view v{};
+                if (!str_view(as_u32(pop()), v)) return trap_;
+                std::int64_t out{};
+                const auto* first = v.data();
+                const auto* last = v.data() + v.size();
+                const auto r = std::from_chars(first, last, out);
+                if (r.ec != std::errc{} || r.ptr != last) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("`as i64` 转换失败：'{}' 不是合法整数", v));
+                }
+                push(static_cast<std::uint64_t>(out));
                 return std::nullopt;
             }
             case abi::Rt::mutex_new: {

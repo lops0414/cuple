@@ -31,10 +31,16 @@ enum class Rt : std::uint8_t {
     mutex_new = 12,    // () -> i32
     mutex_lock = 13,   // (i32 m) -> ()
     mutex_unlock = 14, // (i32 m) -> ()
+    // —— 线性内存堆（§23.5 expected 装箱 / 字符串拼接）——
+    alloc = 15,        // (i32 size) -> i32 地址（8 字节对齐，不足时自动 memory.grow）
+    // —— 字符串操作：全部由宿主实现，脚本侧只传头部偏移 ——
+    str_concat = 16,   // (i32 a, i32 b) -> i32 新串头部
+    str_eq = 17,       // (i32 a, i32 b) -> i32 (1/0)
+    str_to_i64 = 18,   // (i32 s) -> i64（`as i64` 的失败即运行时错误）
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mutex_unlock) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_to_i64) + 1;
 
 /// 导入函数名（wasm import 的 field 名）。
 [[nodiscard]] constexpr auto rt_name(Rt r) noexcept -> std::string_view {
@@ -54,6 +60,10 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mutex_unloc
         case Rt::mutex_new: return "mutex_new";
         case Rt::mutex_lock: return "mutex_lock";
         case Rt::mutex_unlock: return "mutex_unlock";
+        case Rt::alloc: return "alloc";
+        case Rt::str_concat: return "str_concat";
+        case Rt::str_eq: return "str_eq";
+        case Rt::str_to_i64: return "str_to_i64";
     }
     return "?";
 }
@@ -79,11 +89,26 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::mutex_unloc
         case Rt::mutex_lock:
         case Rt::mutex_unlock: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::file_write: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
+        // 堆与字符串操作：实参都是线性内存偏移，返回偏移或标量结果
+        case Rt::alloc: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::str_concat:
+        case Rt::str_eq: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::str_to_i64: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
     }
     return cupel::wasm::FuncType{};
 }
 
 /// 线性内存中的字符串头布局：前 4 字节是小端长度。
 inline constexpr std::uint32_t kStringLenBytes = 4;
+
+/// `std::expected<T, E>` 的装箱布局（§23.5：一个 bool + 一个联合体）。
+/// 脚本侧只持有这 24 字节箱子的地址（i32 句柄），因此 expected 是值语义的标量。
+///   +0   u32  flag：1 = 有值，0 = 有错
+///   +8   载荷（T 或 E，8 字节对齐，容纳 i64/f64）
+///   +16  次要载荷（E 为字符串/标量时用这一格；T 与 E 同时存在时二者各占一格）
+inline constexpr std::uint32_t kExpectedFlagOffset = 0;
+inline constexpr std::uint32_t kExpectedValueOffset = 8;
+inline constexpr std::uint32_t kExpectedErrorOffset = 16;
+inline constexpr std::uint32_t kExpectedSize = 24;
 
 }  // namespace cupel::abi

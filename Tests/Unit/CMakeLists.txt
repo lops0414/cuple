@@ -49,6 +49,10 @@ cupel_add_unit_test(cupel_unit_interp
     interp/e2e_test.cpp
 )
 
+cupel_add_unit_test(cupel_unit_lang
+    lang/exception_test.cpp
+)
+
 # 测试设施自测（§18.7.8）：不是语言特性测试，测的是"断言失败会不会把 CI 挂死"。
 cupel_add_unit_test(cupel_unit_harness
     harness/fatal_trap_test.cpp

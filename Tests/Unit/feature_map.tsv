@@ -139,3 +139,11 @@ HARNESS-004	§18.7.4	死亡现场三段（kind/where/call stack）双写 stderr 
 HARNESS-005	§18.7.4	`--collect` 记录后继续 vs 默认 fail-fast	done	Tests/Unit/harness/exit_code_test.cpp	2
 HARNESS-006	§18.7.2	`--list`/`--filter` 不改变退出码语义（零用例=通过）	done	Tests/Unit/harness/exit_code_test.cpp	2
 SEM-SCOPE-002	§2.1	裸块语句必须逐条分析（块内声明的类型错误/槽位归属）	done	Tests/Unit/sema/scope_test.cpp	2
+EXC-THROW-001	§23.1	throw(x) 必须带括号；裸 `throw x;` 报语法错误	done	Tests/Unit/lang/exception_test.cpp	1
+EXC-CATCH-001	§23.1	catch(e: T) 按书写顺序匹配第一个可捕获 tag	done	Tests/Unit/lang/exception_test.cpp	2
+EXC-CATCH-002	§23.1	catch(_) 兜底捕获任意载荷（含字符串）	done	Tests/Unit/lang/exception_test.cpp	1
+EXC-UNWIND-001	§23.4	展开时按 LIFO 跑完各层析构才进 catch	done	Tests/Unit/lang/exception_test.cpp	1
+EXC-RETHROW-001	§23.1	rethrow() 保留异常对象身份与载荷	done	Tests/Unit/lang/exception_test.cpp	1
+EXC-UNCAUGHT-001	§23.7	未捕获异常报运行时错误而非静默退出	done	Tests/Unit/lang/exception_test.cpp	1
+ERR-EXPECTED-001	§23.5	std::expected<T,E> 的 has_value/value/error 双通道	done	Tests/Unit/lang/exception_test.cpp	1
+SYN-INIT-001	§2.1	指定初始化 T{ .f = v } 按名字落位、其余取默认值	done	Tests/Unit/lang/exception_test.cpp	1

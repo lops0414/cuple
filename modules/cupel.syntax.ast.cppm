@@ -46,6 +46,8 @@ enum class NodeKind : std::uint8_t {
     as_expr,        // `x as T`（§2.4 显式转换）：child0 = 表达式，b = 目标类型
     for_range,      // `for xs do (i) { }`：children = [范围表达式, 名字, 块]
     make_unique,    // `std::make_unique<T>(args...)`：b = T，children = 构造实参
+    vector_init,    // `std::vector<T>{ e1, e2, ... }`：b = 元素类型，children = 元素表达式
+    range_expr,     // `a ..< b`（§2.1 整数范围）：children = [起点, 终点]（终点不含）
     format_spec,    // 插值里的格式说明符 `(x:.2f)$`：a = 格式串，child0 = 表达式
 };
 

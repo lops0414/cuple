@@ -665,6 +665,24 @@ private:
         return ast_.add_type(r);
     }
 
+    /// 整数类型（范围 for 的下标检查用）。
+    [[nodiscard]] auto is_integer_type(TypeId t) -> bool {
+        switch (ast_.type(t).prim) {
+            case Prim::int32: case Prim::int64: case Prim::uint64:
+            case Prim::uint32: return true;
+            default: return false;
+        }
+    }
+
+    /// vector 元素的三类之一：标量数值（直接存取，无构造/析构）。
+    [[nodiscard]] static auto is_scalar_elem(Prim p) noexcept -> bool {
+        switch (p) {
+            case Prim::int32: case Prim::int64: case Prim::uint32: case Prim::uint64:
+            case Prim::float32: case Prim::float64: case Prim::bool_: return true;
+            default: return false;
+        }
+    }
+
     [[nodiscard]] auto t_unique_ptr(TypeId elem) -> TypeId {
         TypeRef r{};
         r.prim = Prim::unique_ptr_;
@@ -1091,9 +1109,31 @@ private:
                 return kInvalidTypeId;
             }
             case NodeKind::for_range: {
-                // `for xs do (i) { ... }`：v0.1 只接受 `std::vector<T>` 作范围。
+                // `for xs do (i) { ... }`（容器）或 `for a ..< b do (i) { ... }`（整数范围）。
                 auto cs = ast_.children(s);
                 if (cs.size() < 3) return kInvalidTypeId;
+                if (ast_.node(cs[0]).kind == NodeKind::range_expr) {
+                    auto rs = ast_.children(cs[0]);
+                    const auto st = analyze_expr(rs[0], kInvalidTypeId);
+                    const auto en = analyze_expr(rs[1], kInvalidTypeId);
+                    if (st != kInvalidTypeId && !is_integer_type(st)) {
+                        error_at(ErrCode::sema_type_mismatch, rs[0],
+                                 std::format("整数范围的起点必须是整数，实际 {}", tname(st)));
+                    }
+                    if (en != kInvalidTypeId && !is_integer_type(en)) {
+                        error_at(ErrCode::sema_type_mismatch, rs[1],
+                                 std::format("整数范围的终点必须是整数，实际 {}", tname(en)));
+                    }
+                    // 循环变量取终点类型：`for 0 ..< nums.size() do (i)` 里 i 与
+                    // size() 同型，nums[i] 的下标检查自然通过。
+                    const auto vt = en != kInvalidTypeId ? en : st;
+                    ast_.node(cs[1]).type = vt;
+                    scopes_.push_back(Scope{});
+                    if (vt != kInvalidTypeId) declare(ast_.node(cs[1]).a, vt, false, cs[1]);
+                    analyze_block(cs[2], false);
+                    scopes_.pop_back();
+                    return kInvalidTypeId;
+                }
                 const auto rt = analyze_expr(cs[0], kInvalidTypeId);
                 TypeId elem = kInvalidTypeId;
                 if (rt != kInvalidTypeId) {
@@ -1501,7 +1541,7 @@ private:
                 NodeId r = ast_.node(l).next_sibling;
                 auto& ln = ast_.node(l);
                 if (ln.kind != NodeKind::name && ln.kind != NodeKind::deref &&
-                    ln.kind != NodeKind::member) {
+                    ln.kind != NodeKind::member && ln.kind != NodeKind::index) {
                     error_at(ErrCode::syn_bad_assignment_target, l, "赋值左侧必须是变量");
                     return kInvalidTypeId;
                 }
@@ -1721,9 +1761,41 @@ private:
                 return t;
             }
             case NodeKind::index: {
-                error_at(ErrCode::low_unsupported, e,
-                         "下标访问在 v0.1 子集中尚未实现（std::vector 随容器里程碑交付）");
-                return kInvalidTypeId;
+                // `xs[i]`（§8 容器）：目标必须是 std::vector<T>，下标必须是整数。
+                // 越界是**陷阱**不是异常（§4.4.8）——在降级期发射边界检查。
+                auto cs = ast_.children(e);
+                const auto lt = analyze_expr(cs[0], kInvalidTypeId);
+                const auto it = analyze_expr(cs[1], kInvalidTypeId);
+                if (it != kInvalidTypeId && !is_integer_type(it)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("下标必须是整数，实际 {}", tname(it)));
+                }
+                if (lt == kInvalidTypeId) return kInvalidTypeId;
+                const auto r = ast_.type(lt);
+                if (r.prim != Prim::vector_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[0],
+                             std::format("下标访问的目标必须是 std::vector，实际 {}", tname(lt)));
+                    return kInvalidTypeId;
+                }
+                const auto args = ast_.type_args_at(r.args);
+                if (args.empty()) return kInvalidTypeId;
+                n.type = args[0];
+                return args[0];
+            }
+            case NodeKind::vector_init: {
+                // `std::vector<T>{ e1, e2, ... }`：逐元素检查可赋值性。
+                const auto elem = n.b;
+                if (elem == kInvalidTypeId) return kInvalidTypeId;
+                for (auto c : ast_.children(e)) {
+                    const auto t = analyze_expr(c, elem);
+                    if (t != kInvalidTypeId && !assignable(elem, t)) {
+                        error_at(ErrCode::sema_type_mismatch, c,
+                                 std::format("初始化列表的元素应为 {}，实际 {}",
+                                             tname(elem), tname(t)));
+                    }
+                }
+                n.type = n.type != kInvalidTypeId ? n.type : expected;
+                return n.type;
             }
             case NodeKind::block:
             case NodeKind::unsafe_block: {
@@ -1926,13 +1998,14 @@ private:
                              std::format("'{}' 的元素类型不完整", tname(lt)));
                     return kInvalidTypeId;
                 }
-                // 用户类型（逐元素构造/析构）与 std::unique_ptr<T>（逐元素虚析构）
-                // 是 v0.1 支持的两种元素；标量元素随 §17.2 的 cupel.stdlib 交付。
+                // 三种元素：用户类型（逐元素构造/析构）、std::unique_ptr<T>（虚析构）、
+                // 标量数值（直接存取，无构造/析构）。string 元素随 §17.2 的 stdlib 域交付。
                 if (const auto ep = ast_.type(vargs[0]).prim;
-                    ep != Prim::user && ep != Prim::unique_ptr_) {
+                    ep != Prim::user && ep != Prim::unique_ptr_ && !is_scalar_elem(ep)) {
                     error_at(ErrCode::low_unsupported, call,
-                             "v0.1 的 std::vector<T> 只支持用户类型元素"
-                             "（标量元素随 §17.2 的 cupel.stdlib 交付）");
+                             std::format("std::vector<T> 的元素类型 {} 暂不支持"
+                                         "（用户类型 / unique_ptr / 数值标量之外，随 §17.2 交付）",
+                                         tname(vargs[0])));
                     return kInvalidTypeId;
                 }
                 if (ast_.type(vargs[0]).prim == Prim::unique_ptr_ &&

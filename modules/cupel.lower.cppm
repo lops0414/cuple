@@ -498,8 +498,12 @@ private:
             } else if (cn.kind == NodeKind::make_unique) {
                 out.push_back(ValType::i32);  // 分配出来的对象地址
             } else if (cn.kind == NodeKind::for_range) {
-                out.push_back(ValType::i32);  // 容器地址
+                out.push_back(ValType::i32);  // 容器地址 / 范围终点
                 out.push_back(ValType::i32);  // 元素下标
+            } else if (cn.kind == NodeKind::index) {
+                out.push_back(ValType::i32);  // 容器头地址
+                out.push_back(ValType::i32);  // 下标
+                out.push_back(ValType::i32);  // 元素地址（赋值用）
             } else if (cn.kind == NodeKind::try_stmt) {
                 const auto cls = ast_.children(c);
                 for (std::size_t i = 1; i < cls.size(); ++i) {
@@ -637,6 +641,17 @@ private:
         return args.empty() ? kInvalidType : args[0];
     }
 
+    /// vector 元素的字节尺寸：用户类型取 sizeof，其余（unique_ptr / 标量）按
+    /// wasm 承载宽度 —— 64 位标量 8 字节，其余 4 字节（bool 也按 4 存，元素块内部
+    /// 自对齐，与成员布局的 1 字节 bool 互不相干）。
+    [[nodiscard]] auto vector_elem_size(TypeId elem) const -> std::uint32_t {
+        if (const auto* eti = type_info(elem); eti != nullptr) return eti->size;
+        switch (ast_.type(elem).prim) {
+            case Prim::int64: case Prim::uint64: case Prim::float64: return 8;
+            default: return 4;
+        }
+    }
+
     // —— std::unique_ptr<T>（§22 FEAT-VAL-005「无 GC 的多态」）——
     // 帧内只有一格 i32：对象地址，0 = 空。析构 = 非空则**虚析构**再置空，
     // 所以"通过基类指针销毁派生对象"是正确的 —— RAII 在动态多态里成立的前提。
@@ -712,7 +727,7 @@ private:
         const auto elem = vector_elem(vec_type);
         const bool elem_is_ptr = ast_.type(elem).prim == Prim::unique_ptr_;
         const auto* eti = type_info(elem);
-        const auto esize = static_cast<std::int32_t>(eti != nullptr ? eti->size : 4u);
+        const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         std::uint32_t elem_dtor = 0;
         if (!elem_is_ptr) {
             if (eti == nullptr || eti->dtor == kNoNode) return;
@@ -780,7 +795,11 @@ private:
                           std::uint32_t iter_slot) {
         const auto elem = vector_elem(vec_type);
         const auto* eti = type_info(elem);
-        const auto esize = static_cast<std::int32_t>(eti ? eti->size : 4u);
+        const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        const auto elem_prim = ast_.type(elem).prim;
+        const bool elem_is_scalar = (eti == nullptr) &&
+                                    elem_prim != Prim::unique_ptr_ && elem_prim != Prim::user;
+        const auto elem_vt = sema::to_valtype(ast_.type(elem));
 
         const auto va = scratch_local(ValType::i32);
         const auto ea = scratch_local(ValType::i32);
@@ -801,9 +820,14 @@ private:
             cb_->i32_const(0);
         }
         cb_->local_set(va);
-        // 实参：用户类型元素 = 对象地址；unique_ptr 元素 = 指针本身
-        const auto got = lower_expr(elem_expr, ValType::i32);
-        coerce(*cb_, got, ValType::i32);
+        // 实参：用户类型元素 = 对象地址；unique_ptr 元素 = 指针本身；标量 = 值
+        if (elem_is_scalar) {
+            const auto got = lower_expr(elem_expr, elem_vt);
+            coerce(*cb_, got, elem_vt);
+        } else {
+            const auto got = lower_expr(elem_expr, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        }
         cb_->local_set(ea);
 
         // if (len == cap) { new_cap = cap ? cap*2 : 4; np = alloc(new_cap*esize);
@@ -865,7 +889,12 @@ private:
         cb_->i32_const(esize);
         cb_->op(WOp::i32_mul);
         cb_->op(WOp::i32_add);
-        if (ast_.type(elem).prim == Prim::unique_ptr_) {
+        if (elem_is_scalar) {
+            // 标量元素：值已在 ea 槽里，按宽度存进元素块
+            cb_->local_get(ea);
+            cb_->load(store_op(vector_elem_size(elem), elem_prim),
+                      log2_align(vector_elem_size(elem)), 0);
+        } else if (ast_.type(elem).prim == Prim::unique_ptr_) {
             // 独占句柄：元素就是 4 字节指针，直接存值（不做拷贝构造）
             cb_->local_get(ea);
             cb_->load(WOp::i32_store, 2, 0);
@@ -1267,6 +1296,50 @@ private:
 
     /// 把成员访问的**接收者地址**压栈。`x.m` 就是对象地址；`p->m` 的槽里存的是
     /// unique_ptr 的指针格，先取出指针 —— 指针本身就是对象地址（§22 FEAT-VAL-005）。
+    /// 把 `xs[i]` 的元素地址压栈（含边界检查）：头地址与下标先落到 scratch，
+    /// 越界按 §4.4.8 走 unreachable 陷阱。返回元素类型。
+    /// addr_out != kNoSlot 时改为把元素地址存进该槽（栈上不留东西）——
+    /// 赋值场景要复用同一个地址，又不想把 emit_index_addr 调用三次浪费 scratch。
+    TypeId emit_index_addr(NodeId index_node, std::uint32_t addr_out = kNoSlot) {
+        auto cs = ast_.children(index_node);
+        const auto hd = scratch_local(ValType::i32);
+        const auto ix = scratch_local(ValType::i32);
+        if (hd == kNoSlot || ix == kNoSlot) {
+            error(ErrCode::low_unsupported, index_node,
+                  "内部错误：下标访问需要 2 个临时局部，预扫描没算够");
+            return kInvalidType;
+        }
+        const auto got0 = lower_expr(cs[0], ValType::i32);
+        coerce(*cb_, got0, ValType::i32);
+        cb_->local_set(hd);
+        const auto got1 = lower_expr(cs[1], ValType::i32);
+        coerce(*cb_, got1, ValType::i32);
+        cb_->local_set(ix);
+        // if (ix >= len) unreachable —— 越界是陷阱，不是异常（§4.4.8）
+        cb_->local_get(ix);
+        cb_->local_get(hd);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->op(WOp::i32_ge_u);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        cb_->unreachable();
+        cb_->end();
+        pop_ctrl();
+        // 元素地址 = ptr + ix * esize
+        const auto elem = vector_elem(ast_.node(cs[0]).type);
+        const auto esize = vector_elem_size(elem);
+        cb_->local_get(hd);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_get(ix);
+        cb_->i32_const(static_cast<std::int32_t>(esize));
+        cb_->op(WOp::i32_mul);
+        cb_->op(WOp::i32_add);
+        if (addr_out != kNoSlot) {
+            cb_->local_set(addr_out);
+        }
+        return elem;
+    }
+
     void emit_receiver_addr(NodeId member_node) {
         // `x.m` 与 `p->m` 求值出的都是**对象地址**：unique_ptr 的 name 表达式
         // 已经把指针（= 对象地址）load 出来了，这里不需要再解引用第二次。
@@ -1453,6 +1526,37 @@ private:
                 cb_->op(WOp::drop);
             } else {
                 error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
+            }
+        } else if (init != kNoNode && ast_.node(init).kind == NodeKind::vector_init) {
+            // `x := std::vector<T>{ e1, e2, ... }`：一次 alloc 定容（不扩容），
+            // 元素按序写入。对标量元素这就是"值初始化列表"的本义。
+            auto elems = ast_.children(init);
+            const auto elem = vector_elem(o.type);
+            const auto esize = vector_elem_size(elem);
+            const auto eprim = ast_.type(elem).prim;
+            const auto n = static_cast<std::uint32_t>(elems.size());
+            // header.ptr = alloc(n * esize)
+            cb_->local_get(o.ptr_slot);
+            cb_->i32_const(static_cast<std::int32_t>(n * esize));
+            cb_->call(rt_index(abi::Rt::alloc));
+            cb_->load(WOp::i32_store, 2, kVecPtrOff);
+            // header.len = header.cap = n
+            cb_->local_get(o.ptr_slot);
+            cb_->i32_const(static_cast<std::int32_t>(n));
+            cb_->load(WOp::i32_store, 2, kVecLenOff);
+            cb_->local_get(o.ptr_slot);
+            cb_->i32_const(static_cast<std::int32_t>(n));
+            cb_->load(WOp::i32_store, 2, kVecCapOff);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                // 元素地址 = ptr + i * esize（先压地址再求元素值：store 吃 [addr, value]）
+                cb_->local_get(o.ptr_slot);
+                cb_->load(WOp::i32_load, 2, kVecPtrOff);
+                cb_->i32_const(static_cast<std::int32_t>(i * esize));
+                cb_->op(WOp::i32_add);
+                const auto want = sema::to_valtype(ast_.type(elem));
+                const auto got = lower_expr(elems[i], want);
+                coerce(*cb_, got, want);
+                cb_->load(store_op(esize, eprim), log2_align(esize), 0);
             }
         } else if (init != kNoNode && ast_.node(init).kind == NodeKind::brace_init) {
             // `x := T{ .f = v }`：先构造临时对象，再逐成员复制到 x 的存储
@@ -2139,11 +2243,18 @@ private:
     auto lower_for_range(NodeId s) -> bool {
         auto cs = ast_.children(s);
         if (cs.size() < 3) return false;
-        const auto vec_type = ast_.node(cs[0]).type;
-        const auto elem = vector_elem(vec_type);
-        const auto* eti = type_info(elem);
-        const auto esize = static_cast<std::int32_t>(eti != nullptr ? eti->size : 4u);
-        const auto va = scratch_local(ValType::i32);
+        const bool int_range = ast_.node(cs[0]).kind == NodeKind::range_expr;
+        std::int32_t esize = 4;
+        TypeId elem = kInvalidType;
+        TypeId vec_type = kInvalidType;
+        auto rs = ast_.children(cs[0]);
+        const NodeId end_expr = int_range ? rs[1] : kNoNode;
+        if (!int_range) {
+            vec_type = ast_.node(cs[0]).type;
+            elem = vector_elem(vec_type);
+            esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        }
+        const auto va = scratch_local(ValType::i32);  // 容器地址 / 整数范围的终点
         const auto iv = scratch_local(ValType::i32);
         if (va == kNoSlot || iv == kNoSlot) {
             error(ErrCode::low_unsupported, s,
@@ -2155,12 +2266,21 @@ private:
             error(ErrCode::low_unsupported, cs[1], "for 的循环变量不是局部变量");
             return false;
         }
-        // 容器 {ptr,len,cap} 的地址
-        const auto got = lower_expr(cs[0], ValType::i32);
-        coerce(*cb_, got, ValType::i32);
-        cb_->local_set(va);
-        cb_->i32_const(0);
-        cb_->local_set(iv);
+        if (int_range) {
+            // 终点只求值一次（可能带副作用，如 `0 ..< f()`）
+            const auto got = lower_expr(end_expr, sema::to_valtype(ast_.type(ast_.node(cs[1]).type)));
+            coerce(*cb_, got, ValType::i32);
+            cb_->local_set(va);
+            cb_->i32_const(0);
+            cb_->local_set(iv);
+        } else {
+            // 容器 {ptr,len,cap} 的地址
+            const auto got = lower_expr(cs[0], ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->local_set(va);
+            cb_->i32_const(0);
+            cb_->local_set(iv);
+        }
 
         const auto exit_level = level();
         cb_->block(ValType::empty);
@@ -2170,20 +2290,47 @@ private:
         push_ctrl();
         loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size()});
 
+        // 出口条件 i >= 上限：整数范围是 va 里存的终点值本身，
+        // 容器是 va 指向的头里的 len
         cb_->local_get(iv);
-        cb_->local_get(va);
-        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        if (int_range) {
+            cb_->local_get(va);
+        } else {
+            cb_->local_get(va);
+            cb_->load(WOp::i32_load, 2, kVecLenOff);
+        }
         cb_->op(WOp::i32_ge_s);
         cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
 
-        // i = 元素地址：ptr + idx * esize
-        cb_->local_get(va);
-        cb_->load(WOp::i32_load, 2, kVecPtrOff);
-        cb_->local_get(iv);
-        cb_->i32_const(esize);
-        cb_->op(WOp::i32_mul);
-        cb_->op(WOp::i32_add);
-        cb_->local_set(sym.index);
+        if (int_range) {
+            // 循环变量是**下标的拷贝**（标量值语义，不是引用）
+            cb_->local_get(iv);
+            cb_->local_set(sym.index);
+        } else if (type_info(elem) != nullptr ||
+                   ast_.type(elem).prim == Prim::unique_ptr_) {
+            // 用户类型与 unique_ptr 元素：循环变量持有**元素的地址**
+            // （unique_ptr 的名字表达式约定"槽 = 格地址，load 一次得指针"，两者必须一致；
+            //  标量元素没有这个约定，直接拷值）
+            cb_->local_get(va);
+            cb_->load(WOp::i32_load, 2, kVecPtrOff);
+            cb_->local_get(iv);
+            cb_->i32_const(esize);
+            cb_->op(WOp::i32_mul);
+            cb_->op(WOp::i32_add);
+            cb_->local_set(sym.index);
+        } else {
+            // 标量 / unique_ptr 元素：循环变量是**元素的值拷贝**
+            // （槽类型就是元素类型，塞地址会直接违反栈类型校验）
+            const auto es = static_cast<std::uint32_t>(esize);
+            cb_->local_get(va);
+            cb_->load(WOp::i32_load, 2, kVecPtrOff);
+            cb_->local_get(iv);
+            cb_->i32_const(esize);
+            cb_->op(WOp::i32_mul);
+            cb_->op(WOp::i32_add);
+            cb_->load(load_op(es, ast_.type(elem).prim), log2_align(es), 0);
+            cb_->local_set(sym.index);
+        }
 
         lower_block_stmts(cs[2]);
 
@@ -2320,6 +2467,17 @@ private:
                 }
                 cb_->local_get(sym.index);
                 return sema::to_valtype(ast_.type(n.type));
+            }
+            case NodeKind::index: {
+                // `xs[i]`：边界检查后按元素宽度读出
+                const auto elem = emit_index_addr(e);
+                if (elem == kInvalidType) {
+                    emit_default(want);
+                    return want;
+                }
+                const auto esize = vector_elem_size(elem);
+                cb_->load(load_op(esize, ast_.type(elem).prim), log2_align(esize), 0);
+                return sema::to_valtype(ast_.type(elem));
             }
             case NodeKind::member: {
                 const auto lhs = n.first_child;
@@ -2642,6 +2800,52 @@ private:
                                     sema_.symbols[lhs].kind == sema::SymKind::member);
         if (lhs_is_member) {
             return lower_member_assign(e, lhs, rhs, want);
+        }
+
+        // 下标左值：`xs[i] = v` / `xs[i] += v`（§8 容器）。
+        // 元素地址（含边界检查）只算一次，落到 ad 槽里复用。
+        if (ast_.node(lhs).kind == NodeKind::index) {
+            auto ics = ast_.children(lhs);
+            const auto elem = vector_elem(ast_.node(ics[0]).type);
+            if (elem == kInvalidType) {
+                emit_default(want);
+                return want;
+            }
+            const auto esize = vector_elem_size(elem);
+            const auto eprim = ast_.type(elem).prim;
+            const auto t = sema::to_valtype(ast_.type(elem));
+            const auto ad = scratch_local(ValType::i32);
+            if (ad == kNoSlot) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：下标赋值需要 1 个临时局部，预扫描没算够");
+                emit_default(want);
+                return want;
+            }
+            (void)emit_index_addr(lhs, ad);
+            if (n.op == Op::assign) {
+                // [addr, value] → store
+                cb_->local_get(ad);
+                const auto got = lower_expr(rhs, t);
+                coerce(*cb_, got, t);
+                cb_->load(store_op(esize, eprim), log2_align(esize), 0);
+            } else {
+                // [addr, addr] → load 吃掉一个 addr 留旧值 → rhs → 运算
+                // → [addr, 新值] → store。地址必须压两次：load 会消耗栈顶的那个。
+                cb_->local_get(ad);
+                cb_->local_get(ad);
+                cb_->load(load_op(esize, eprim), log2_align(esize), 0);
+                const auto got = lower_expr(rhs, t);
+                coerce(*cb_, got, t);
+                cb_->op(arith_op(compound_to_binary(n.op), t));
+                cb_->load(store_op(esize, eprim), log2_align(esize), 0);
+            }
+            if (want != ValType::empty) {
+                // 赋值表达式的值：回读（比 tee 少一条局部，地址反正已经算好）
+                cb_->local_get(ad);
+                cb_->load(load_op(esize, eprim), log2_align(esize), 0);
+                return t;
+            }
+            return ValType::empty;
         }
 
         if (ast_.node(lhs).kind != NodeKind::name) {

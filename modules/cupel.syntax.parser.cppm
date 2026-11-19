@@ -959,8 +959,35 @@ auto Parser::parse_while() -> coro::Task<NodeId> {
 auto Parser::parse_for() -> coro::Task<NodeId> {
     DepthGuard g{this};
     const auto t = take();  // for
-    auto range = co_await parse_expression(0);
-    if (range == kNoNode) co_return kNoNode;
+
+    // 整数范围形态 `for <起点> ..< <终点> do (i)`。只认「起点是单个记号」的最小形态：
+    // 起点再写成复合表达式会与后缀 `.` 成员访问产生歧义（`0..<n` 里 `.` 会被
+    // Pratt 当成员访问吃掉），那部分随 §26.3 的 ranges 里程碑再放开。
+    // 词法层照常切出 dot/dot/lt 三个记号，这里按位置识别，不动词法。
+    NodeId range = kNoNode;
+    // 词法把 `..` 切成单个 dot_dot 记号，所以 `0 ..< n` 是 [起点, dot_dot, lt]。
+    if (kind(1) == Tok::dot_dot && kind(2) == Tok::lt &&
+        (check(Tok::int_lit) || check(Tok::identifier))) {
+        const auto st = take();  // 起点（单记号）
+        NodeId start = kNoNode;
+        if (st.kind == Tok::int_lit) {
+            start = ast_->make(NodeKind::int_lit, span_of(st));
+            ast_->node(start).a = ast_->add_int(int_value(st));
+        } else {
+            start = ast_->make(NodeKind::name, span_of(st));
+            ast_->node(start).a = ast_->intern(ts_.text_of(st));
+        }
+        take();  // '..'
+        take();  // '<'
+        auto end = co_await parse_expression(0);
+        if (end == kNoNode) co_return kNoNode;
+        range = ast_->make(NodeKind::range_expr, span_of(st));
+        ast_->add_child(range, start);
+        ast_->add_child(range, end);
+    } else {
+        range = co_await parse_expression(0);
+        if (range == kNoNode) co_return kNoNode;
+    }
     auto node = ast_->make(NodeKind::for_range, span_of(t));
     ast_->add_child(node, range);
 
@@ -1142,9 +1169,31 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                 r.prim = std_type_of(name);
                 r.args = ast_->add_type_args(std::move(args));
                 const auto tid = ast_->add_type(r);
+                if (check(Tok::l_brace)) {
+                    // `std::vector<T>{ e1, e2, ... }`：初始化列表（§2.1）。
+                    // 只有 vector 有这种形态；别的泛型类型仍然只收 `()`。
+                    if (r.prim != Prim::vector_) {
+                        report(ErrCode::syn_unexpected_token, peek(),
+                               "只有 std::vector<T> 支持初始化列表");
+                        co_return kNoNode;
+                    }
+                    take();  // '{'
+                    auto node = ast_->make(NodeKind::vector_init, span_of(t));
+                    ast_->node(node).b = r.args != 0 ? ast_->type_args_at(r.args)[0]
+                                                     : kInvalidType;
+                    ast_->node(node).type = tid;
+                    while (!check(Tok::r_brace)) {
+                        auto el = co_await parse_expression(0);
+                        if (el == kNoNode) co_return kNoNode;
+                        ast_->add_child(node, el);
+                        if (!match(Tok::comma)) break;
+                    }
+                    if (!expect(Tok::r_brace)) co_return kNoNode;
+                    co_return node;
+                }
                 if (!check(Tok::l_paren)) {
                     report(ErrCode::syn_unexpected_token, peek(),
-                           "泛型类型在表达式里只允许默认构造形式 `T<...>()`");
+                           "泛型类型在表达式里只允许默认构造 `T<...>()` 或列表 `T<...>{...}`");
                     co_return kNoNode;
                 }
                 take();  // '('

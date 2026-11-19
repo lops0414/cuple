@@ -51,6 +51,7 @@ enum class Builtin : std::uint8_t {
     // std::vector<T>（§8 标准库映射、§15.4）：帧内 {ptr,len,cap}，元素在宿主堆上
     vector_push,         // v.push_back(x) -> void（容量增长 + 元素拷贝构造）
     vector_size,         // v.size() -> int
+    vector_sort,         // v.sort(cmp) -> void（冒泡排序，cmp 是无捕获 lambda / 函数名）
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -775,9 +776,12 @@ private:
     }
 
     /// 深度优先遍历整棵树：局部函数也必须在全局符号表里（cpp2 里函数声明是静态的）。
+    /// **后序**登记：内层函数（lambda 提升）先于外层函数拿到 FuncInfo ——
+    /// 外层体里 `sort(lambda)` 的比较器校验要求 lambda 已经分析过。
     void collect_functions_in(NodeId parent) {
         for (auto c = ast_.node(parent).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::type_decl) continue;  // 成员函数不是自由函数
+            collect_functions_in(c);  // 先递归：内层先登记
             if (ast_.node(c).kind == NodeKind::func_decl) {
                 const auto name = ast_.node(c).a;
                 if (functions_.contains(name)) {
@@ -788,7 +792,6 @@ private:
                     func_order_.push_back(c);
                 }
             }
-            collect_functions_in(c);
         }
     }
 
@@ -900,6 +903,33 @@ private:
             current_func_->slot_ast_types.push_back(t_ptr(current_return_));
             current_func_->local_count = static_cast<std::uint32_t>(
                 current_func_->slot_types.size());
+        }
+
+        // 契约条件（§2.1）：pre/post 在独立作用域里分析（条件可以引用形参；
+        // post(r: ...) 的 r 只在条件里可见，函数体看不到它）。
+        // 必须是 bool。sret 函数的 r 直接别名隐藏形参（目的地址 = 返回对象），
+        // 不另占槽；标量返回的 r 是一个普通局部，return 时用 tee 写入。
+        for (auto c : ast_.children(fn)) {
+            if (ast_.node(c).kind != NodeKind::contract) continue;
+            auto cs = ast_.children(c);
+            const bool binding = (ast_.node(c).flags & 4u) != 0;
+            scopes_.push_back(Scope{});
+            if (binding) {
+                if (current_func_->has_sret) {
+                    scopes_.back().names.emplace(
+                        ast_.node(c).a,
+                        SlotBinding{current_func_->sret_slot, current_return_, false});
+                    result_.symbols[c] = Symbol{SymKind::local, current_func_->sret_slot};
+                } else {
+                    declare(ast_.node(c).a, current_return_, false, c);
+                }
+            }
+            const auto t = analyze_expr(cs[0], t_bool());
+            if (t != kInvalidTypeId && ast_.type(t).prim != Prim::bool_) {
+                error_at(ErrCode::sema_type_mismatch, cs[0],
+                         std::format("契约条件必须是 bool，实际 {}", tname(t)));
+            }
+            scopes_.pop_back();
         }
 
         // 函数体：最后一个子节点（前面都是参数）。允许 `= unsafe { ... }` 形态。
@@ -1400,8 +1430,9 @@ private:
                     }
                 }
                 if (auto f = functions_.find(name); f != functions_.end()) {
-                    // 函数名作为值：v0.1 只允许直接调用（call 里特判）
-                    result_.symbols[e] = Symbol{SymKind::func, 0};
+                    // 函数名作为值：v0.1 允许直接调用与作为比较器传给 sort；
+                    // symbol.index 带上 decl，调用点/比较器各自解读
+                    result_.symbols[e] = Symbol{SymKind::func, f->second};
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }
@@ -1868,6 +1899,7 @@ private:
             case Prim::vector_:
                 if (name == "push_back") return Builtin::vector_push;
                 if (name == "size" || name == "length") return Builtin::vector_size;
+                if (name == "sort") return Builtin::vector_sort;
                 return std::nullopt;
             case Prim::expected_:
                 if (name == "has_value") return Builtin::expected_has_value;
@@ -1884,6 +1916,7 @@ private:
             case Builtin::expected_has_value: return t_bool();
             case Builtin::string_size: return t_i32();
             case Builtin::vector_size: return t_i32();
+            case Builtin::vector_sort: return t_void();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
             case Builtin::lock_new: return t_prim(Prim::lock_);
@@ -1984,13 +2017,42 @@ private:
         if (auto bi = host_method(ast_.type(lt), ast_.name_text(mname)); bi) {
             result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(*bi)};
             const std::size_t want =
-                (*bi == Builtin::file_write || *bi == Builtin::vector_push) ? 1 : 0;
+                (*bi == Builtin::file_write || *bi == Builtin::vector_push ||
+                 *bi == Builtin::vector_sort) ? 1 : 0;
             if (argc != want) {
                 error_at(ErrCode::sema_arity_mismatch, call,
                          std::format("'{}.{}' 需要 {} 个实参，实际 {}", tname(lt),
                                      ast_.name_text(mname), want, argc));
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            if (*bi == Builtin::vector_sort && cs.size() > 1) {
+                const auto& asym = ast_.node(cs[1]);
+                const auto& asy = result_.symbols[cs[1]];
+                if (asy.kind != SymKind::func) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             "sort 的比较器必须是无捕获 lambda（[](a, b) -> bool = { ... }）"
+                             "或函数名");
+                } else {
+                    // 找比较器的 FuncInfo：返回类型必须是 bool，参数必须 2 个
+                    bool ok = false;
+                    for (const auto& fi : result_.funcs) {
+                        if (fi.decl != asy.index) continue;
+                        ok = ast_.type(fi.return_type).prim == Prim::bool_ &&
+                             fi.param_count == 2;
+                        break;
+                    }
+                    if (!ok) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 "比较器必须是 (T, T) -> bool（两个参数、返回 bool）");
+                    }
+                }
+                const auto vargs = ast_.type_args_at(ast_.type(lt).args);
+                if (vargs.size() == 1 &&
+                    !is_scalar_elem(ast_.type(vargs[0]).prim)) {
+                    error_at(ErrCode::low_unsupported, call,
+                             "v0.1 的 sort 只支持标量元素（用户类型元素随 §17.2 交付）");
+                }
+            }
             if (*bi == Builtin::vector_push && cs.size() > 1) {
                 const auto vargs = ast_.type_args_at(ast_.type(lt).args);
                 if (vargs.size() != 1) {

@@ -202,6 +202,11 @@ private:
         if (uses_kind(ast_.root(), NodeKind::make_unique)) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
+        // 契约违反走 print_str + unreachable（§2.1：默认"可恢复"的完整形态随
+        // §17.2 运行时域交付；v0.1 的可观测行为 = 消息 + 陷阱）
+        if (uses_kind(ast_.root(), NodeKind::contract)) {
+            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+        }
         // sret 的出口要整块搬对象（§15.4）：一样必须在"声明内部函数"之前定下来，
         // 否则 import_func 会让已分配的 funcidx 整体错位。
         for (const auto& info : sema_.funcs) {
@@ -455,6 +460,7 @@ private:
     std::uint32_t frame_size_{0};
     std::uint32_t fp_local_{kNoSlot};
     std::uint32_t extra_locals_{0};
+    std::vector<ValType> extra_local_types_{};  // 与 next_local 的分配一一对应
     std::uint32_t cur_this_slot_{kNoSlot};
     /// 本函数若是 sret（按值返回用户类型），这里是隐藏形参（目的地址）的槽号。
     std::uint32_t sret_slot_{kNoSlot};
@@ -490,10 +496,15 @@ private:
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::method) {
                     out.push_back(ValType::i32);
                 }
-                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin &&
-                    static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index) ==
-                        sema::Builtin::vector_push) {
-                    for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
+                    const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
+                    if (cb2 == sema::Builtin::vector_push) {
+                        for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
+                    } else if (cb2 == sema::Builtin::vector_sort) {
+                        // 冒泡排序：va / i / j / 换位地址 4 个 i32 + 换位暂存 1 个 i64
+                        for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
+                        out.push_back(ValType::i64);
+                    }
                 }
             } else if (cn.kind == NodeKind::make_unique) {
                 out.push_back(ValType::i32);  // 分配出来的对象地址
@@ -528,7 +539,9 @@ private:
         return kNoSlot;
     }
 
-    [[nodiscard]] auto next_local(std::uint32_t base) -> std::uint32_t {
+    [[nodiscard]] auto next_local(std::uint32_t base, ValType vt = ValType::i32) -> std::uint32_t {
+        extra_local_types_.push_back(vt);  // 函数头按真实类型声明（§15.4：曾有 i64
+                                           // scratch 被声明成 i32，校验器当场抓住）
         return base + extra_locals_++;
     }
 
@@ -820,15 +833,14 @@ private:
             cb_->i32_const(0);
         }
         cb_->local_set(va);
-        // 实参：用户类型元素 = 对象地址；unique_ptr 元素 = 指针本身；标量 = 值
-        if (elem_is_scalar) {
-            const auto got = lower_expr(elem_expr, elem_vt);
-            coerce(*cb_, got, elem_vt);
-        } else {
+        // 实参：用户类型元素 = 对象地址；unique_ptr 元素 = 指针本身。
+        // 标量元素**推迟到写入处求值**（64 位标量的值进不了 i32 暂存槽，
+        // 而且求值顺序相对扩容无副作用差异）。
+        if (!elem_is_scalar) {
             const auto got = lower_expr(elem_expr, ValType::i32);
             coerce(*cb_, got, ValType::i32);
+            cb_->local_set(ea);
         }
-        cb_->local_set(ea);
 
         // if (len == cap) { new_cap = cap ? cap*2 : 4; np = alloc(new_cap*esize);
         //                   if (len) mem_copy(np, ptr, len*esize); ptr = np; cap = new_cap; }
@@ -890,8 +902,9 @@ private:
         cb_->op(WOp::i32_mul);
         cb_->op(WOp::i32_add);
         if (elem_is_scalar) {
-            // 标量元素：值已在 ea 槽里，按宽度存进元素块
-            cb_->local_get(ea);
+            // 标量元素：就地求值（want = 元素类型），按宽度存进元素块
+            const auto got = lower_expr(elem_expr, elem_vt);
+            coerce(*cb_, got, elem_vt);
             cb_->load(store_op(vector_elem_size(elem), elem_prim),
                       log2_align(vector_elem_size(elem)), 0);
         } else if (ast_.type(elem).prim == Prim::unique_ptr_) {
@@ -929,6 +942,142 @@ private:
         cb_->op(WOp::i32_add);
         cb_->load(WOp::i32_store, 2, kVecLenOff);
         (void)iter_slot;
+    }
+
+    /// sort(cmp)：标量元素的冒泡排序（§15.4：O(n²) 是 v0.1 的诚实边界）。
+    /// 比较器 `cmp(x, y) -> bool` 返回「x 应排在 y 之前」；交换条件取反
+    /// （cmp(elem[j], elem[j+1]) 为假 = 逆序 = 交换），升序降序由比较器自行决定。
+    void emit_vector_sort(NodeId call, NodeId callee, NodeId cmp_expr, TypeId vec_type) {
+        if (std::getenv("CUPEL_NO_SORT") != nullptr) return;  // 临时诊断开关
+        const auto elem = vector_elem(vec_type);
+        const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        const auto eprim = ast_.type(elem).prim;
+        if (cmp_expr == kNoNode || sema_.symbols[cmp_expr].kind != sema::SymKind::func) {
+            error(ErrCode::low_unsupported, call, "内部错误：sort 缺少比较器");
+            return;
+        }
+        auto fit = func_index_.find(sema_.symbols[cmp_expr].index);
+        if (fit == func_index_.end()) {
+            error(ErrCode::low_unsupported, call, "内部错误：比较器函数索引缺失");
+            return;
+        }
+        const auto cmp_fn = fit->second;
+        const auto va = scratch_local(ValType::i32);
+        const auto iv = scratch_local(ValType::i32);
+        const auto jv = scratch_local(ValType::i32);
+        const auto av = scratch_local(ValType::i32);  // elem[j] 地址
+        const auto tv = scratch_local(ValType::i64);  // 换位暂存
+        if (va == kNoSlot || iv == kNoSlot || jv == kNoSlot || av == kNoSlot ||
+            tv == kNoSlot) {
+            error(ErrCode::low_unsupported, call,
+                  "内部错误：sort 需要 5 个临时局部，预扫描没算够");
+            return;
+        }
+        // 接收者地址（头 {ptr,len,cap}）
+        const auto& cal = ast_.node(callee);
+        if (cal.kind == NodeKind::member) {
+            const auto got = lower_expr(cal.first_child, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        } else {
+            cb_->i32_const(0);
+        }
+        cb_->local_set(va);
+
+        const auto push_elem_addr = [&](std::int32_t idx_slot, std::int32_t extra) {
+            // addr = ptr + idx * esize (+ extra)。**加法必须无条件发**：
+            // 漏了会把 [ptr, 乘积] 两个栈值当地址用，错误在几条指令之后才爆出来。
+            cb_->local_get(va);
+            cb_->load(WOp::i32_load, 2, kVecPtrOff);
+            cb_->local_get(idx_slot);
+            cb_->i32_const(esize);
+            cb_->op(WOp::i32_mul);
+            cb_->op(WOp::i32_add);
+            if (extra != 0) {
+                cb_->i32_const(extra);
+                cb_->op(WOp::i32_add);
+            }
+        };
+
+        // 外层：for i in 0..len-1
+        cb_->i32_const(0);
+        cb_->local_set(iv);
+        const int exit1 = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        const int loop1 = level();
+        cb_->loop(ValType::empty);
+        push_ctrl();
+        cb_->local_get(iv);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_sub);
+        cb_->op(WOp::i32_ge_u);
+        cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit1));
+
+        // 内层：for j in 0..len-1-i
+        cb_->i32_const(0);
+        cb_->local_set(jv);
+        const int exit2 = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        const int loop2 = level();
+        cb_->loop(ValType::empty);
+        push_ctrl();
+        cb_->local_get(jv);
+        cb_->local_get(va);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_sub);
+        cb_->local_get(iv);
+        cb_->op(WOp::i32_sub);
+        cb_->op(WOp::i32_ge_u);
+        cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit2));
+
+        // cmp(elem[j], elem[j+1]) 为假 → 交换
+        push_elem_addr(jv, 0);
+        cb_->local_set(av);
+        cb_->local_get(av);
+        cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        push_elem_addr(jv, esize);
+        cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        cb_->call(cmp_fn);
+        cb_->op(WOp::i32_eqz);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        // tv = elem[j+1]；elem[j+1] = elem[j]；elem[j] = tv
+        push_elem_addr(jv, esize);
+        cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        cb_->local_set(tv);
+        push_elem_addr(jv, esize);
+        cb_->local_get(av);
+        cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        cb_->load(store_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        cb_->local_get(av);
+        cb_->local_get(tv);
+        cb_->load(store_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        cb_->end();
+        pop_ctrl();
+
+        cb_->local_get(jv);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
+        cb_->local_set(jv);
+        cb_->br(static_cast<std::uint32_t>(level() - 1 - loop2));
+        cb_->end();  // loop2
+        pop_ctrl();
+        cb_->end();  // block（内层出口）
+        pop_ctrl();
+
+        cb_->local_get(iv);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
+        cb_->local_set(iv);
+        cb_->br(static_cast<std::uint32_t>(level() - 1 - loop1));
+        cb_->end();  // loop1
+        pop_ctrl();
+        cb_->end();  // block（外层出口）
+        pop_ctrl();
     }
 
     void emit_destroy_slot(const ObjSlot& o) {
@@ -1072,6 +1221,7 @@ private:
         current_func_ = &info;
         frame_size_ = 0;
         extra_locals_ = 0;
+        extra_local_types_.clear();
         cur_this_slot_ = kNoSlot;
 
         // this 槽（隐式接收者，永远是第一个参数）
@@ -1124,9 +1274,13 @@ private:
         rethrow_stack_.clear();
         {
             std::vector<ValType> need;
+            for (auto c : ast_.children(info.decl)) {
+                if (ast_.node(c).kind != NodeKind::contract) continue;
+                collect_scratch(ast_.children(c)[0], need);
+            }
             collect_scratch(body, need);
             for (const auto vt : need) {
-                scratch_locals_.push_back(next_local(base));
+                scratch_locals_.push_back(next_local(base, vt));
                 scratch_types_.push_back(vt);
                 scratch_used_.push_back(false);
             }
@@ -1136,7 +1290,7 @@ private:
         for (std::uint32_t i = info.param_count; i < info.slot_types.size(); ++i) {
             locals.push_back(info.slot_types[i]);
         }
-        for (std::uint32_t i = 0; i < extra_locals_; ++i) locals.push_back(ValType::i32);
+        for (const auto vt : extra_local_types_) locals.push_back(vt);
 
         // 序言：保存帧指针、抬升到本帧、算出每个对象槽的地址
         if (frame_size_ > 0) {
@@ -1191,6 +1345,9 @@ private:
             cb.try_table(ValType::empty, cls);
         }
 
+        // pre 契约：参数可见、对象未构造（§2.1 pre 在函数体之前求值）
+        for (auto c : contracts_of(info.decl, /*pre=*/true)) emit_contract_check(c);
+
         if (body != kNoNode) {
             if (want_value) {
                 lower_block_value(body, ret_vt);
@@ -1201,6 +1358,10 @@ private:
             }
         } else if (want_value) {
             cb.i32_const(0);  // 空体 + 非 void：给一个确定值（sema 已报警）
+        }
+        // 隐式落到函数末尾的返回路径：post 在析构之前检查
+        for (auto c : contracts_of(info.decl, /*pre=*/false)) {
+            emit_contract_check(c);
         }
         // 尾部清理：隐式返回路径也要析构（栈上的返回值不受影响，析构是栈平衡的）
         emit_destroy_scopes_from(0);
@@ -1296,6 +1457,40 @@ private:
 
     /// 把成员访问的**接收者地址**压栈。`x.m` 就是对象地址；`p->m` 的槽里存的是
     /// unique_ptr 的指针格，先取出指针 —— 指针本身就是对象地址（§22 FEAT-VAL-005）。
+    /// 发射一条契约检查：`if (!cond) { print msg; unreachable }`（§2.1）。
+    /// 消息带 pre/post 与函数名，让陷阱输出可以定位到是哪条契约。
+    void emit_contract_check(NodeId contract_node) {
+        const auto& cn = ast_.node(contract_node);
+        const bool is_pre = (cn.flags & 1u) != 0;
+        auto cs = ast_.children(contract_node);
+        const auto got = lower_expr(cs[0], ValType::i32);
+        coerce(*cb_, got, ValType::i32);
+        cb_->op(WOp::i32_eqz);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        const auto fname = ast_.name_text(ast_.node(current_func_->decl).a);
+        const auto msg = intern_string(is_pre ? std::string{"contract pre violated: "} +
+                                                    std::string{fname}
+                                              : std::string{"contract post violated: "} +
+                                                    std::string{fname});
+        cb_->i32_const(static_cast<std::int32_t>(msg));
+        cb_->call(rt_index(abi::Rt::print_str));
+        cb_->unreachable();
+        cb_->end();
+        pop_ctrl();
+    }
+
+    /// 当前函数的全部契约节点（pre/post 在 func_decl 的 children 里，顺序无关）。
+    [[nodiscard]] auto contracts_of(NodeId fn, bool pre) const -> std::vector<NodeId> {
+        std::vector<NodeId> out;
+        for (auto c : ast_.children(fn)) {
+            const auto& cn = ast_.node(c);
+            if (cn.kind != NodeKind::contract) continue;
+            if (((cn.flags & 1u) != 0) == pre) out.push_back(c);
+        }
+        return out;
+    }
+
     /// 把 `xs[i]` 的元素地址压栈（含边界检查）：头地址与下标先落到 scratch，
     /// 越界按 §4.4.8 走 unreachable 陷阱。返回元素类型。
     /// addr_out != kNoSlot 时改为把元素地址存进该槽（栈上不留东西）——
@@ -1945,6 +2140,16 @@ private:
                         const auto got = lower_expr(e, want);
                         coerce(*cb_, got, want);
                     }
+                }
+                // post 契约在 return 路径上检查（§2.1：异常退出不查 post ——
+                // 异常走 throw_ref 直接穿越，根本到不了这里）。
+                // r 绑定：标量返回值 tee 进 r 的槽（值同时留在栈上给 return）；
+                // sret 的 r 就是目的地址槽，对象已在 dst 构造完毕，无需写。
+                for (auto c : contracts_of(current_func_->decl, /*pre=*/false)) {
+                    if ((ast_.node(c).flags & 4u) != 0 && sret_slot_ == kNoSlot) {
+                        cb_->local_tee(sema_.symbols[c].index);
+                    }
+                    emit_contract_check(c);
                 }
                 // 提前返回：作用域内的对象先析构，再恢复帧指针（§22.7 逆序销毁）
                 emit_destroy_scopes_from(0);
@@ -3396,6 +3601,14 @@ private:
                     }
                 }
                 emit_vector_push(e, cs[0], cs.size() > 1 ? cs[1] : kNoNode, vec_type, iter);
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_sort: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto vec_expr = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto vec_type = vec_expr != kNoNode ? ast_.node(vec_expr).type
+                                                         : ast_.node(cs[0]).type;
+                emit_vector_sort(e, cs[0], cs.size() > 1 ? cs[1] : kNoNode, vec_type);
                 return ValType::empty;
             }
             case sema::Builtin::none: break;

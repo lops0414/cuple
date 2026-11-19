@@ -379,6 +379,8 @@ private:
     std::uint32_t last_end_{};
     std::uint32_t depth_{};
     bool in_type_body_{false};
+    NodeId current_fn_ = kNoNode;      // 当前正在解析的函数（lambda 提升的挂靠点）
+    std::uint32_t lambda_count_ = 0;   // 合成函数名编号
     std::uint32_t max_depth_seen_{};
     bool depth_reported_{};
     bool budget_reported_{};
@@ -653,6 +655,41 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         auto fn = ast_->make(NodeKind::func_decl, span_of(name_tok));
         ast_->node(fn).a = name;
         if (!parse_param_list(fn)) co_return kNoNode;
+        const auto outer_fn = current_fn_;
+        current_fn_ = fn;  // 函数体内的 lambda 提升为它的子声明（λ-lifting）
+
+        // 契约子句（§2.1）：`pre(条件)` / `post(条件)`，紧跟在参数表之后。
+        // `pre`/`post` 是**上下文关键字**（按名字识别，不进关键字表，§2.5 门禁不动）：
+        // 这个位置本来只允许 `->` / `=`，标识符跟 `(` 组合没有歧义。
+        while (check(Tok::identifier) && kind(1) == Tok::l_paren &&
+               (ts_.text_of(peek()) == "pre" || ts_.text_of(peek()) == "post")) {
+            const bool is_pre = (ts_.text_of(peek()) == "pre");
+            const auto ct = take();  // pre / post
+            take();                  // '('
+            // 返回值绑定 `post(r: 条件)`：r 在条件里代表返回值（§2.1）。
+            // pre 没有返回值可绑，只认条件形态。
+            bool has_binding = false;
+            std::uint32_t rname = 0;
+            if (check(Tok::identifier) && kind(1) == Tok::colon) {
+                if (is_pre) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           "pre 没有返回值可绑定（只有 post(r: 条件)）");
+                    co_return kNoNode;
+                }
+                has_binding = true;
+                rname = ast_->intern(ts_.text_of(peek()));
+                take();  // r
+                take();  // ':'
+            }
+            auto cond = co_await parse_expression(0);
+            if (cond == kNoNode) co_return kNoNode;
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+            auto cn = ast_->make(NodeKind::contract, span_of(ct));
+            ast_->node(cn).flags = (is_pre ? 1u : 2u) | (has_binding ? 4u : 0u);
+            ast_->node(cn).a = rname;  // 绑定名（has_binding 时有效）
+            ast_->add_child(cn, cond);
+            ast_->add_child(fn, cn);
+        }
 
         // '->' 之后二选一：返回类型（后跟 '='）或表达式体简写（cpp2 的 g: (x:int) -> x*x 形态）
         if (kind() == Tok::arrow && !type_starts_at(cursor_ + 1)) {
@@ -714,8 +751,10 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             co_return kNoNode;
         } else {
             error_expected(Tok::eq);
+            current_fn_ = outer_fn;
             co_return kNoNode;
         }
+        current_fn_ = outer_fn;
         co_return fn;
     }
 
@@ -1205,6 +1244,46 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             auto node = ast_->make(NodeKind::name, span_of(t));
             ast_->node(node).a = ast_->intern(name);
             co_return node;
+        }
+        case Tok::l_square: {
+            // 无捕获 lambda（§2.1 FEAT-LAMBDA-001）：λ-lifting —— 语法层直接把它
+            // 造成一个合成函数声明，挂在**外层函数**的子声明里（collect_functions_in
+            // 的 DFS 会把它登记进全局函数表），表达式位置留下一个指向它的名字。
+            // 无捕获 = 函数指针语义，没有闭包环境要搬运；捕获列表随 §17.2 交付。
+            const auto t = take();  // '['
+            if (!expect(Tok::r_square)) co_return kNoNode;
+            if (current_fn_ == kNoNode) {
+                report(ErrCode::syn_unexpected_token, t, "lambda 只能出现在函数体内");
+                co_return kNoNode;
+            }
+            // '(' 不在这里吃：parse_param_list 自己消费它（双吃会报"期望 '('"）
+            auto lfn = ast_->make(NodeKind::func_decl, span_of(t));
+            ast_->node(lfn).a = ast_->intern(std::format("_lambda_{}", lambda_count_++));
+            if (!parse_param_list(lfn)) co_return kNoNode;
+            TypeId ret = kInvalidType;
+            if (match(Tok::arrow)) ret = parse_type();
+            if (ret == kInvalidType) {
+                TypeRef v{};
+                v.prim = Prim::void_;
+                ret = ast_->add_type(v);
+            }
+            ast_->node(lfn).b = ret;
+            match(Tok::eq);  // `= { ... }` 与 `{ ... }` 两种体形态都收
+            if (!check(Tok::l_brace)) {
+                report(ErrCode::syn_expected_token, peek(),
+                       "lambda 体必须是块 `= { ... }` 或 `{ ... }`");
+                co_return kNoNode;
+            }
+            const auto outer_fn = current_fn_;
+            current_fn_ = lfn;
+            auto body = co_await parse_block();
+            current_fn_ = outer_fn;
+            if (body == kNoNode) co_return kNoNode;
+            ast_->add_child(lfn, body);
+            ast_->add_child(current_fn_, lfn);  // 挂靠外层函数（在 body 之前加，无妨）
+            auto ref = ast_->make(NodeKind::name, span_of(t));
+            ast_->node(ref).a = ast_->node(lfn).a;  // 指向合成函数名
+            co_return ref;
         }
         case Tok::kw_unsafe: {
             // unsafe { } 作为表达式：v0.1 只支持语句位置。

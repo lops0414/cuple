@@ -871,8 +871,13 @@ struct OpenStruct {
 
     for (;;) {
         const auto byte = r.u8();
-        if (!r.ok()) return false;
+        if (!r.ok()) {
+            why = std::format("指令流在 pc {} 处截断（{} 个控制结构未闭合）",
+                              f.code.size(), open.size());
+            return false;
+        }
         if (!op_is_known(byte)) {
+            why = std::format("未知操作码 0x{:02X}（位于 pc {}）", byte, f.code.size());
             r.fail(ErrCode::wasm_bad_opcode);
             return false;
         }
@@ -1051,6 +1056,8 @@ struct OpenStruct {
                 ins.op = op;
                 const auto* target = nth_label(open, raw.u1);
                 if (target == nullptr) {
+                    why = std::format("br/br_if 的标签深度 {} 越界（当前嵌套 {} 层，位于 pc {}）",
+                                      raw.u1, open.size(), f.code.size());
                     r.fail(ErrCode::wasm_bad_section);
                     return false;
                 }

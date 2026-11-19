@@ -1,64 +1,75 @@
 // ===========================================================================
-// 06_containers.cp2 —— 标准库主力容器 + ranges + 契约
-// 特性：FEAT-STD-001（vector/map/string）/ FEAT-STD-002（ranges/for-do）
-//       FEAT-CONTRACT-001（pre/post）/ FEAT-LAMBDA-001
-// 运行：cupel examples/06_containers.cp2 examples/data/words.txt
+// 06_containers.cp2 —— 标准库主力容器 + ranges + 契约 + lambda
+// 特性：FEAT-STD-001（vector 子集）/ FEAT-STD-002（ranges/for-do）
+//       FEAT-CONTRACT-001（pre/post）/ FEAT-LAMBDA-001（无捕获 lambda）
+// ---------------------------------------------------------------------------
+//   期望输出：
+//   契约：clip(5)=5 clip(-3)=0
+//   clip(99)=10
+//   计数 = 3
+//   升序： 1 2 3 5 7 9
+//   降序： 9 7 5 3 2 1
+//   第 2 个 = 7
+//   平方和 = 169
 // ===========================================================================
 import std;
 
 // ---------------------------------------------------------------------------
-// 契约：pre/post 在函数体前后求值；pre 失败 = 可恢复的运行时错误（默认抛出，
-// 可配置为 trap 或 log-and-continue），post 在 return 路径上检查，
-// 且**异常退出时不检查 post**（与 cppfront 语义一致，见 docs/cpp2/contracts.md）。
+// 契约（§2.1）：pre 在函数体之前求值（可见形参）；post 在每条 return 路径上
+// 求值，`post(r: 条件)` 里的 r 代表返回值。违反 = 打印 `contract pre/post
+// violated: <函数名>` 并陷阱（可恢复策略随 §17.2 运行时域交付）。
+// **异常退出不检查 post**（异常直接穿越函数，到不了检查点）。
 // ---------------------------------------------------------------------------
-top_n: (counts: std::map<std::string, i64>, n: i64)
-    pre(n > 0)
-    post(r: r.size() <= n)
-    -> std::vector<std::pair<std::string, i64>> =
+clip: (v: i64, lo: i64, hi: i64)
+    pre(lo <= hi)
+    post(r: lo <= r && r <= hi)
+    -> i64 =
 {
-    words := std::vector<std::pair<std::string, i64>>();
-    for counts do (kv) { words.push_back(kv); }
-
-    // 按频次降序，频次相同按字典序升序（比较器是普通 lambda）
-    words.sort([](a, b) -> bool {
-        if a.second != b.second { return a.second > b.second; }
-        return a.first < b.first;
-    });
-
-    if words.size() > n { words.resize(n); }
-    return words;
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
 }
 
-count_words: (text: std::string) -> std::map<std::string, i64> = {
-    counts := std::map<std::string, i64>();
-    for text.split_whitespace() do (w) {
-        // map::operator[] 对缺失键做值初始化，值类型是 int 故从 0 起 —— 无堆分配语义差异
-        counts[w] += 1;
-    }
-    return counts;
+// pre 引用多个形参的关系：n 是排序后保留的个数，必须是正数。
+top_n_limit: (n: i64, total: i64)
+    pre(n > 0)
+    post(r: r <= total)
+    -> i64 =
+{
+    if n > total { return total; }
+    return n;
 }
 
-main: (args: std::vector<std::string>) -> int = {
-    path := if args.size() > 1 { args[1]; } else { "examples/data/words.txt"; };
+main: () -> int = {
+    // 契约生效：三个调用全部满足 post(r: lo <= r && r <= hi)
+    std::println("契约：clip(5)=(clip(5, 0, 10))$ clip(-3)=(clip(-3, 0, 10))$");
+    std::println("clip(99)=(clip(99, 0, 10))$");
+    std::println("计数 = (top_n_limit(3, 4))$");
 
-    // RAII：File 在作用域结束时必定关闭，无论是正常返回还是中途 throw
-    f := std::fs::File.open(path);
-    text := f.read_all();
+    // vector<i64>：初始化列表一次定容（不扩容）；元素是标量，直接存取
+    nums := std::vector<i64>{ 5, 3, 9, 1, 7 };
+    nums.push_back(2);   // 尾插，容量翻倍
 
-    counts := count_words(text);
-    std::println("distinct words = (counts.size())$");
+    // sort(cmp)：比较器是无捕获 lambda（λ-lifting 成普通函数，零开销）。
+    // `cmp(x, y) -> bool` 返回「x 应排在 y 之前」——升序写 `x < y`，降序写 `x > y`。
+    nums.sort([](a: i64, b: i64) -> bool = { return a < b; });
+    std::print("升序：");
+    for nums do (v) { std::print(" (v)$"); }
+    std::println("");
 
-    top := top_n(counts, 5);
-    rank: i64 = 0;
-    for top do (kv) {
-        rank += 1;
-        std::println(" (rank)$. (kv.first)$ -> (kv.second)$");
-    }
+    nums.sort([](a: i64, b: i64) -> bool = { return a > b; });
+    std::print("降序：");
+    for nums do (v) { std::print(" (v)$"); }
+    std::println("");
 
-    // 数值容器 + ranges 风格的循环
-    nums := std::vector<i64>{ 5, 3, 9, 1 };
+    // 下标访问：越界 = 陷阱（§4.4.8），不是异常；循环变量是元素的值拷贝
+    std::println("第 2 个 = (nums[1])$");
+
+    // ranges 风格的整数范围循环：`for 0 ..< n do (i)`，终点只求值一次
+    sum: i64 = 0;
     for 0 ..< nums.size() do (i) {
-        std::println("nums[(i)$] = (nums[i])$");
+        sum += nums[i] * nums[i];
     }
+    std::println("平方和 = (sum)$");
     return 0;
 }

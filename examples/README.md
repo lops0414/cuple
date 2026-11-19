@@ -24,7 +24,7 @@
 | `03_exceptions.cp2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | FEAT-EXC-001..005, FEAT-ERR-001 | 否 |
 | `04_value_types.cp2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | FEAT-VAL-001..005 | 否 |
 | `05_interfaces.cp2` | `@interface` 虚析构 + `unique_ptr`（无 GC 的多态） | FEAT-IFACE-001..003 | 否 |
-| `06_containers.cp2` | vector/map/string、ranges 循环、`pre/post` 契约 | FEAT-STD-001..002, FEAT-CONTRACT-001 | 否 |
+| `06_containers.cp2` | vector（标量元素）、ranges 循环、`pre/post` 契约、无捕获 lambda + `sort` | FEAT-STD-001..002, FEAT-CONTRACT-001, FEAT-LAMBDA-001 | 否 |
 | `07_managed_graph.cp2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
 | `08_threads.cp2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
 | `09_channels.cp2` | `go` + `chan` + `select` 管道 | FEAT-GO-001, FEAT-CHAN-001..003 | 否 |

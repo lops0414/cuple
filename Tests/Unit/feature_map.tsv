@@ -164,3 +164,8 @@ FEAT-VAL-005	§22	`std::unique_ptr<T>` + `std::make_unique<T>(...)`：独占句�
 FEAT-FOR-001	§2.1	`for range do (i)`：对 vector 的计数循环，循环变量是元素引用	done	Tests/Unit/lang/interface_test.cpp	1
 SYN-GENERIC-002	§2.1	嵌套泛型实参的 `>>` 收尾（词法右移在语法层拆成两个 `>`）	done	Tests/Unit/lang/interface_test.cpp	1
 FEAT-STR-FMT-001	§2.1	插值里的格式说明符 `(x:.2f)$`；不支持的说明符必须报错	done	Tests/Unit/lang/interface_test.cpp	2
+FEAT-STD-001	§8	std::vector<T> 子集：标量元素（i64/f64 等，8 字节宽度）初始化列表 / push_back / size / 下标读写；map/string/pair 元素随 §17.2 交付	done	Tests/Unit/lang/container_test.cpp	2
+FEAT-STD-002	§2.1	容器 for（元素语义按类别：用户类型引用、unique_ptr 格地址、标量值拷贝）+ 整数范围 for a ..< b（终点只求值一次）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CONTRACT-001	§2.1	pre/post 契约：pre 体前求值；post 在 return 路径检查（post(r: 条件) 绑定返回值，sret 时别名目的地址）；违反打印消息后陷阱	done	Tests/Unit/lang/container_test.cpp	5
+FEAT-LAMBDA-001	§2.1	无捕获 lambda：语法层 λ-lifting 成合成函数（_lambda_N），表达式处留函数名；作为 sort 比较器使用；捕获列表随 §17.2 交付	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-SORT	§8	vector.sort(cmp)：标量元素冒泡排序（O(n²) 为 v0.1 诚实边界），比较器必须 (T,T)->bool	done	Tests/Unit/lang/container_test.cpp	1

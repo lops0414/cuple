@@ -1196,6 +1196,17 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
         r.pos += size;
 
         switch (id) {
+            case kSectionCustom: {
+                // 只认 cupel 自己的节；其余（name/producers…）按规范跳过。
+                const auto cname = sub.name();
+                if (cname == "cupel.threads" && sub.ok()) {
+                    const auto n = sub.u32();
+                    for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                        mod.shared_globals.push_back(sub.u32());
+                    }
+                }
+                break;
+            }
             case kSectionType: {
                 const auto n = sub.u32();
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {

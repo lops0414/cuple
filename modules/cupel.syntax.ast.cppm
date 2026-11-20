@@ -97,6 +97,13 @@ enum class Prim : std::uint8_t {
     /// （i32 = 对象地址；0 = 空）。move-only，析构走**虚析构**（对象头里的方法表），
     /// 所以"通过基类指针销毁派生对象"是正确的那一半。
     unique_ptr_,
+    /// `std::atomic<T>`（§6）：可变标量格。v0.3 只支持 `std::atomic<i64>`，
+    /// 全局位置用一格 wasm global 承载（fetch_add/load/store 由 lowering 直接展开）。
+    atomic_,
+    /// `std::condition_variable`（§6.2）：宿主资源句柄（i32），与 mutex 同形。
+    condvar_,
+    /// `thread::spawn` 返回的线程句柄（i32）：join 消费它（v0.3 为确定性执行体）。
+    thread_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -130,6 +137,8 @@ inline constexpr std::uint16_t kFlagArrowAccess = 1u << 9;
 /// 类型声明带 `@managed`（§5/§22.5：引用语义 + 由 GC 回收）。
 /// 变量/成员里存的是 4 字节句柄，析构不调用、由 finalizer 取代（§22.6）。
 inline constexpr std::uint16_t kFlagManaged = 1u << 10;
+/// 模块级变量带 `shared`（§6.3）：跨线程共享；不写则每线程一份（thread-local）。
+inline constexpr std::uint16_t kFlagShared = 1u << 11;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {

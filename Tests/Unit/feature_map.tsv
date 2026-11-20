@@ -173,3 +173,9 @@ FEAT-GC-001	§5	`@managed`：引用语义、4 字节句柄、句柄拷贝不复�
 FEAT-GC-002	§5	环可回收：标记-清除能回收互相引用的对象团，保守根扫描（局部清零防假根）	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-003	§22.6	托管对象的析构降级为 finalizer：时机在回收时、只对不可达对象、安全点执行	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-004	§5	gc::collect / live_bytes / total_bytes / num_collections 统计；分配压力自动触发	done	Tests/Unit/lang/gc_test.cpp	2
+FEAT-THR-001	§6	`thread::spawn(f, args...)` + `t.join()`：确定性顺序执行体（v0.3 边界，§15.4）	done	Tests/Unit/lang/thread_test.cpp	2
+FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-004	§6	`std::condition_variable`：wait(guard, pred) 谓词求值；无等待者时是死锁陷阱而不是静默挂起	done	Tests/Unit/lang/thread_test.cpp	2
+FEAT-THR-005	§6.3	`shared` 全局：跨执行体可见（cupel.threads 自定义节 + 标记句柄）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-006	§6.3	未标 shared 的全局默认每线程一份：spawn 重置、退出恢复（支持嵌套）	done	Tests/Unit/lang/thread_test.cpp	2

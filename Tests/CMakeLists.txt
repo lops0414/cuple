@@ -58,7 +58,7 @@ set_tests_properties(cupel_docs PROPERTIES LABELS "docs")
 # 示例语料（§25.3 门禁 1+2）：examples/*.cp2 必须能跑，且输出与文件头注释逐行一致。
 # CUPEL_EXAMPLES 是"本里程碑承诺全绿的示例编号前缀"清单——设计稿的分批交付意味着
 # 不能一次性把 01–10 全开（02 起需要 RAII/异常/GC），但新增一批必须在这里登记。
-set(CUPEL_EXAMPLES "01,02,03,04,05,06,07" CACHE STRING "本里程碑应全绿的最简示例编号（逗号分隔前缀，如 01,02）")
+set(CUPEL_EXAMPLES "01,02,03,04,05,06,07,08" CACHE STRING "本里程碑应全绿的最简示例编号（逗号分隔前缀，如 01,02）")
 add_test(NAME cupel_examples
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=${CUPEL_EXAMPLES}
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

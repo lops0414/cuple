@@ -136,6 +136,29 @@ public:
         // 5) 自定义节：gcmap（合法 custom section，不破坏 wasm 兼容性）
         if (opt_.emit_gcmap) mb_.add_custom_section("cupel.gcmap", {});
 
+        // 5.5) `cupel.threads`：哪些全局是 shared。VM 在 thread_begin 时只重置
+        // 其余全局；这是线程隔离语义（§6.3）唯一的元数据来源。
+        {
+            std::vector<std::uint8_t> payload;
+            std::vector<std::uint32_t> shared;
+            for (std::size_t i = 0; i < sema_.globals.size() && i < user_globals_.size(); ++i) {
+                if (sema_.globals[i].is_shared) shared.push_back(user_globals_[i]);
+            }
+            // 自定义节的载荷和 wasm 其余部分一样用 **LEB128**（解码器按 u32 LEB 读，
+            // 写成定长 4 字节会被读成完全不同的值——踩过一次）。
+            const auto put32 = [&payload](std::uint32_t v) {
+                do {
+                    auto b = static_cast<std::uint8_t>(v & 0x7F);
+                    v >>= 7;
+                    if (v != 0) b |= 0x80;
+                    payload.push_back(b);
+                } while (v != 0);
+            };
+            put32(static_cast<std::uint32_t>(shared.size()));
+            for (auto g : shared) put32(g);
+            mb_.add_custom_section("cupel.threads", std::move(payload));
+        }
+
         result_.wasm = mb_.finish();
         result_.diagnostics = std::move(diags_);
         return result_;
@@ -364,7 +387,10 @@ private:
                             break;
                         case sema::Builtin::mutex_lock:
                         case sema::Builtin::lock_new:
+                            // 守卫的析构要解锁：两个导入必须同批登记，否则 unlock 会退化成
+                            // funcidx 0（曾经表现为"解锁读到了字符串头"）。
                             needed_[static_cast<std::size_t>(abi::Rt::mutex_lock)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
                             break;
                         case sema::Builtin::mutex_unlock:
                             needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
@@ -380,6 +406,20 @@ private:
                             break;
                         case sema::Builtin::gc_num:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_count)] = true;
+                            break;
+                        case sema::Builtin::thread_spawn:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
+                            break;
+                        case sema::Builtin::cv_wait:
+                            needed_[static_cast<std::size_t>(abi::Rt::cv_wait)] = true;
+                            break;
+                        case sema::Builtin::cv_notify_one:
+                            needed_[static_cast<std::size_t>(abi::Rt::cv_notify)] = true;
+                            break;
+                        case sema::Builtin::check_assert:
+                            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
                             break;
                         default: break;
                     }
@@ -525,6 +565,9 @@ private:
                 }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
+                    if (cb2 == sema::Builtin::thread_spawn) {
+                        out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
+                    }
                     if (cb2 == sema::Builtin::vector_push) {
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                     } else if (cb2 == sema::Builtin::vector_sort) {
@@ -1158,6 +1201,20 @@ private:
     [[nodiscard]] auto type_info(TypeId t) const -> const sema::TypeInfo* {
         const auto idx = type_idx(t);
         return idx == sema::kNoType ? nullptr : &sema_.types[idx];
+    }
+
+    /// 宿主资源全局句柄的标记位（§6.2）：0x40000000 | 全局下标。
+    /// 低位段是局部资源的句柄（1 起），两者不冲突。
+    static constexpr std::uint32_t kGlobalHandleBit = 0x4000'0000u;
+
+    /// 名字结点若指向模块级变量，返回它的绝对 wasm 全局索引；否则 kNoSlot。
+    [[nodiscard]] auto global_index_of(NodeId name_node) const -> std::uint32_t {
+        if (name_node == kNoNode) return kNoSlot;
+        if (ast_.node(name_node).kind != NodeKind::name) return kNoSlot;
+        const auto sym = sema_.symbols[name_node];
+        if (sym.kind != sema::SymKind::global) return kNoSlot;
+        if (sym.index >= user_globals_.size()) return kNoSlot;
+        return user_globals_[sym.index];
     }
 
     /// `@managed` 类型的引用：4 字节 GC 句柄，分配走 gc_alloc（§5）。
@@ -2572,8 +2629,13 @@ private:
         cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
 
         if (int_range) {
-            // 循环变量是**下标的拷贝**（标量值语义，不是引用）
+            // 循环变量是**下标的拷贝**（标量值语义，不是引用）。
+            // 下标本身永远是 i32；变量槽可能是 i64（`for 0 ..< n` 里 n 是 i64），
+            // 此时要显式扩展，否则槽类型校验当场抓住。
             cb_->local_get(iv);
+            if (sema::to_valtype(ast_.type(ast_.node(cs[1]).type)) == ValType::i64) {
+                cb_->op(WOp::i64_extend_i32_s);
+            }
             cb_->local_set(sym.index);
         } else if (type_info(elem) != nullptr ||
                    ast_.type(elem).prim == Prim::unique_ptr_) {
@@ -2702,9 +2764,23 @@ private:
                 return want;
             }
             case NodeKind::name: {
+                if (ast_.name_text(n.a).starts_with("std::memory_order::")) {
+                    cb_->i32_const(0);  // 顺序执行体：所有内存序等价于 relaxed（§15.4）
+                    return ValType::i32;
+                }
                 const auto sym = sema_.symbols[e];
                 if (sym.kind == sema::SymKind::global) {
                     const auto vt = sema::to_valtype(ast_.type(n.type));
+                    // 宿主资源全局（mutex / condition_variable）：值为 0 的句柄没有意义，
+                    // 一律用"带全局标记的句柄"（0x40000000 | 全局下标），VM 据此懒创建对象。
+                    const auto gp = ast_.type(n.type).prim;
+                    if (gp == Prim::mutex_ || gp == Prim::condvar_) {
+                        const auto gidx = sym.index < user_globals_.size()
+                                              ? user_globals_[sym.index]
+                                              : sym.index;
+                        cb_->i32_const(static_cast<std::int32_t>(kGlobalHandleBit | gidx));
+                        return ValType::i32;
+                    }
                     if (sym.index < user_globals_.size()) cb_->global_get(user_globals_[sym.index]);
                     else emit_default(vt);
                     return vt;
@@ -3518,6 +3594,145 @@ private:
     auto lower_builtin_call(NodeId e, sema::Builtin bi, const std::vector<NodeId>& cs)
         -> ValType {
         switch (bi) {
+            case sema::Builtin::thread_spawn: {
+                // `thread::spawn(f, args...)`：v0.3 的执行体是确定性顺序调度（§15.4），
+                // 所以这里是"进入新执行体 → 立即调用 f → 恢复旧执行体"。
+                // 非 shared 全局在 begin/end 之间被保存并重置（FEAT-THR-006 的可观测语义）。
+                const auto tok = scratch_local(ValType::i32);
+                if (tok == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：thread::spawn 需要 1 个临时局部，预扫描没算够");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                cb_->call(rt_index(abi::Rt::thread_begin));
+                cb_->local_set(tok);
+                if (cs.size() >= 2) {
+                    const auto fsym = sema_.symbols[cs[1]];
+                    auto fit = fsym.kind == sema::SymKind::func ? func_index_.find(fsym.index)
+                                                                : func_index_.end();
+                    if (fit == func_index_.end()) {
+                        error(ErrCode::low_unsupported, cs[1],
+                              "thread::spawn 的目标函数没有函数体（索引缺失）");
+                    } else {
+                        const auto& ft = func_types_[fsym.index];
+                        for (std::size_t i = 0; i < ft.params.size(); ++i) {
+                            const auto arg = (i + 2 < cs.size()) ? cs[i + 2] : kNoNode;
+                            const auto got = lower_expr(arg, ft.params[i]);
+                            coerce(*cb_, got, ft.params[i]);
+                        }
+                        cb_->call(fit->second);
+                    }
+                }
+                cb_->local_get(tok);
+                cb_->call(rt_index(abi::Rt::thread_end));
+                cb_->i32_const(1);  // 线程句柄：join 消费它（顺序执行体下 join 是 no-op）
+                return ValType::i32;
+            }
+            case sema::Builtin::thread_join: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                    cb_->op(WOp::drop);
+                }
+                return ValType::empty;  // 顺序执行体：任务已经在 spawn 点跑完
+            }
+            case sema::Builtin::atomic_fetch_add:
+            case sema::Builtin::atomic_load:
+            case sema::Builtin::atomic_store: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto gi = global_index_of(recv);
+                if (gi == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "std::atomic 的成员调用只支持模块级变量（v0.3 边界）");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                if (bi == sema::Builtin::atomic_load) {
+                    cb_->global_get(gi);
+                    return ValType::i64;
+                }
+                const auto arg = cs.size() > 1 ? cs[1] : kNoNode;
+                if (bi == sema::Builtin::atomic_store) {
+                    const auto got = lower_expr(arg, ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                    cb_->global_set(gi);
+                    return ValType::empty;
+                }
+                // fetch_add：返回**旧值**（与 std::atomic 一致），
+                // 两个 global.get 就是"读一次旧值 + 读一次参与加法"。
+                cb_->global_get(gi);
+                cb_->global_get(gi);
+                const auto got = lower_expr(arg, ValType::i64);
+                coerce(*cb_, got, ValType::i64);
+                cb_->op(WOp::i64_add);
+                cb_->global_set(gi);
+                return ValType::i64;
+            }
+            case sema::Builtin::cv_wait: {
+                // `cv.wait(guard, pred)`：谓词由 lowering 直接调用（不是宿主回调），
+                // 结果交给 VM：ready=0 表示"需要挂起"，顺序执行体下即死锁 → 陷阱。
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                // 实参顺序 = 导入签名 (cv, ready)：cv 先压栈，谓词结果后压栈。
+                (void)lower_expr(recv, ValType::i32);
+                std::uint32_t pf = 0;
+                bool has_pred = false;
+                if (cs.size() > 2) {
+                    const auto psym = sema_.symbols[cs[2]];
+                    if (psym.kind == sema::SymKind::func) {
+                        if (auto it = func_index_.find(psym.index); it != func_index_.end()) {
+                            pf = it->second;
+                            has_pred = true;
+                        }
+                    }
+                }
+                if (!has_pred) {
+                    error(ErrCode::low_unsupported, cs.size() > 2 ? cs[2] : e,
+                          "cv.wait 的谓词必须是函数名或无捕获 lambda（v0.3 边界）");
+                    cb_->i32_const(1);
+                } else {
+                    cb_->call(pf);
+                }
+                cb_->call(rt_index(abi::Rt::cv_wait));
+                return ValType::empty;
+            }
+            case sema::Builtin::cv_notify_one: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::cv_notify));
+                return ValType::empty;
+            }
+            case sema::Builtin::check_assert: {
+                // `check(cond, msg)`：不参与逐字节比对，失败 = 打印消息 + 陷阱（退出码 1）。
+                const auto cond = cs.size() > 1 ? cs[1] : kNoNode;
+                const auto got = lower_expr(cond, ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->op(WOp::i32_eqz);
+                cb_->if_(ValType::empty);
+                push_ctrl();
+                if (cs.size() > 2) {
+                    const auto& mn = ast_.node(cs[2]);
+                    if (mn.kind == NodeKind::string_lit) {
+                        emit_print_str(ast_.string_at(mn.a));
+                    } else {
+                        const auto m = lower_expr(cs[2], ValType::i32);
+                        coerce(*cb_, m, ValType::i32);
+                        cb_->call(rt_index(abi::Rt::print_str));
+                    }
+                }
+                cb_->i32_const(1);
+                cb_->call(rt_index(abi::Rt::trap));
+                cb_->end();
+                pop_ctrl();
+                return ValType::empty;
+            }
             case sema::Builtin::println:
             case sema::Builtin::print: {
                 if (cs.size() < 2) return ValType::empty;

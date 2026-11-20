@@ -150,6 +150,15 @@ private:
     void gc_release_block(std::uint32_t offset);
     /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
     void gc_safe_point();
+    /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
+    [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
+    [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
+        return (h & 0x4000'0000u) != 0;
+    }
+    [[nodiscard]] static constexpr auto handle_index(std::uint32_t h) noexcept -> std::uint32_t {
+        return h & 0x3FFF'FFFFu;
+    }
+
     /// 取字符串头里的长度与正文起点；越界返回 false（调用方转 trap）。
     [[nodiscard]] auto str_view(std::uint32_t hdr, std::string_view& out) -> bool;
 
@@ -177,6 +186,12 @@ private:
     // —— 执行期状态（run 开始时清空）——
     std::vector<std::unique_ptr<std::ofstream>> files_{};
     std::vector<std::unique_ptr<std::mutex>> mutexes_{};
+    /// 全局资源（§6.2）：带 0x40000000 标记的句柄按全局下标懒创建。
+    std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes_{};
+    std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs_{};
+    /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
+    std::vector<std::vector<std::uint64_t>> thread_globals_{};
+    std::vector<bool> shared_global_{};
     std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
     std::vector<CtrlFrame> ctrls_{};
     std::vector<Frame> frames_{};
@@ -353,6 +368,12 @@ auto Vm::instantiate() -> Status {
     // 4) 堆游标：数据段与帧区都在初始内存内，堆从初始末尾向上长
     heap_top_ = static_cast<std::uint32_t>(memory_.size_bytes());
 
+    // 4.5) 线程隔离的元数据：cupel.threads 节列出的全局是 shared，其余每线程一份。
+    shared_global_.assign(globals_.size(), false);
+    for (auto g : module_.shared_globals) {
+        if (g < shared_global_.size()) shared_global_[g] = true;
+    }
+
     return std::nullopt;
 }
 
@@ -509,6 +530,17 @@ auto Vm::host_file_is_open(std::uint32_t handle) const -> bool {
     if (handle == 0 || handle > files_.size()) return false;
     const auto& f = files_[handle - 1];
     return f && f->is_open();
+}
+
+auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
+    if (handle == 0) return nullptr;
+    if (is_global_handle(handle)) {
+        auto& slot = global_mutexes_[handle_index(handle)];
+        if (!slot) slot = std::make_unique<std::mutex>();
+        return slot.get();
+    }
+    if (handle > mutexes_.size()) return nullptr;
+    return mutexes_[handle - 1].get();
 }
 
 auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
@@ -705,7 +737,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
-                          abi::Rt::gc_total_bytes, abi::Rt::gc_count}) {
+                          abi::Rt::gc_total_bytes, abi::Rt::gc_count, abi::Rt::thread_begin,
+                          abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -858,14 +891,49 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::mutex_lock: {
-                const auto h = as_u32(pop());
-                if (h != 0 && h <= mutexes_.size()) mutexes_[h - 1]->lock();
+                if (auto* m = mutex_for(as_u32(pop())); m != nullptr) m->lock();
                 return std::nullopt;
             }
             case abi::Rt::mutex_unlock: {
-                const auto h = as_u32(pop());
-                if (h != 0 && h <= mutexes_.size()) mutexes_[h - 1]->unlock();
+                if (auto* m = mutex_for(as_u32(pop())); m != nullptr) m->unlock();
                 return std::nullopt;
+            }
+            case abi::Rt::thread_begin: {
+                // §6.3：未标 shared 的全局在进入新执行体时重置为初值，退出时恢复。
+                std::vector<std::uint64_t> saved = globals_;
+                for (std::size_t i = 0; i < globals_.size(); ++i) {
+                    if (i < shared_global_.size() && shared_global_[i]) continue;
+                    if (i < module_.globals.size()) globals_[i] = module_.globals[i].init;
+                }
+                thread_globals_.push_back(std::move(saved));
+                push(thread_globals_.size());
+                return std::nullopt;
+            }
+            case abi::Rt::thread_end: {
+                const auto token = as_u32(pop());
+                if (token == 0 || token != thread_globals_.size()) return std::nullopt;
+                const auto& saved = thread_globals_.back();
+                for (std::size_t i = 0; i < globals_.size() && i < saved.size(); ++i) {
+                    if (i < shared_global_.size() && shared_global_[i]) continue;
+                    globals_[i] = saved[i];
+                }
+                thread_globals_.pop_back();
+                return std::nullopt;
+            }
+            case abi::Rt::cv_wait: {
+                const auto ready = as_u32(pop());
+                const auto cv = as_u32(pop());
+                (void)cv;
+                if (ready == 0) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "condition_variable::wait 的谓词为假，但当前执行体没有"
+                                   "其它可运行线程（v0.3 是确定性顺序调度，无法挂起）");
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::cv_notify: {
+                (void)pop();
+                return std::nullopt;  // 顺序执行体：没有等待者
             }
         }
     }
@@ -966,6 +1034,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     gc_jobs_.clear();
     finalizer_active_ = false;
     gc_mark_stack_.clear();
+    thread_globals_.clear();
 
     const auto& entry_fn = module_.funcs[entry - imported];
     locals_.assign(entry_fn.total_locals(), 0);

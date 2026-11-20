@@ -58,6 +58,15 @@ enum class Builtin : std::uint8_t {
     gc_live,        // gc::live_bytes() -> int
     gc_total,       // gc::total_bytes() -> int
     gc_num,         // gc::num_collections() -> int
+    // —— 并发（§6.2）——
+    atomic_fetch_add,  // a.fetch_add(v[, mo]) -> i64（返回旧值，与 std::atomic 一致）
+    atomic_load,       // a.load([mo]) -> i64
+    atomic_store,      // a.store(v[, mo]) -> void
+    cv_wait,           // cv.wait(guard, pred) -> void
+    cv_notify_one,     // cv.notify_one() -> void
+    thread_spawn,      // thread::spawn(f, args...) -> thread
+    thread_join,       // t.join() -> void
+    check_assert,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -124,6 +133,9 @@ struct GlobalInfo {
     cupel::syntax::TypeId type{};
     cupel::syntax::NodeId decl{};
     std::uint64_t init_bits{0};  ///< 初值的位模式（v0.1 只接受字面量常量）
+    /// `shared`（§6.3）：跨线程共享。未标 shared 的全局默认**每线程一份**，
+    /// 由 `thread::spawn` 在进入新执行体时重置、返回时恢复（FEAT-THR-006）。
+    bool is_shared{false};
 };
 
 struct SemaResult {
@@ -195,7 +207,8 @@ auto to_valtype(const TypeRef& t) noexcept -> cupel::wasm::ValType {
         case Prim::float32: return V::f32;
         case Prim::float64: return V::f64;
         case Prim::int64:
-        case Prim::uint64: return V::i64;
+        case Prim::uint64:
+        case Prim::atomic_: return V::i64;   // v0.3 只支持 atomic<i64>
         default: return V::i32;  // 其余整数/bool/char/指针/string/void 都用 i32 承载
     }
 }
@@ -315,6 +328,13 @@ private:
                 if (args.size() != 1) return "std::unique_ptr<?>";
                 return std::format("std::unique_ptr<{}>", tname(args[0]));
             }
+            case Prim::atomic_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::atomic<?>";
+                return std::format("std::atomic<{}>", tname(args[0]));
+            }
+            case Prim::condvar_: return "std::condition_variable";
+            case Prim::thread_: return "thread";
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -502,6 +522,7 @@ private:
             if (result_.types[it->second].is_managed) return {4, 4};
             return {result_.types[it->second].size, result_.types[it->second].align};
         }
+        if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
         const auto sz = prim_size(r.prim);
         const auto al = std::max<std::uint32_t>(sz, 1);
         return {sz, al};
@@ -679,7 +700,8 @@ private:
             if (r.pointee != kInvalidType) check_declared_type(r.pointee, at);
             return;
         }
-        if (r.prim == Prim::vector_ || r.prim == Prim::unique_ptr_ || r.prim == Prim::expected_) {
+        if (r.prim == Prim::vector_ || r.prim == Prim::unique_ptr_ || r.prim == Prim::expected_ ||
+            r.prim == Prim::atomic_) {
             for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
             return;
         }
@@ -781,6 +803,19 @@ private:
                         bits = in.a ? 1u : 0u;
                         if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) declared = t_bool();
                         break;
+                    case NodeKind::default_init: {
+                        // `shared m: std::mutex = ();` / `shared cv: std::condition_variable = ();`
+                        // 宿主资源句柄的初值只有"空"一种；`std::atomic<i64> = ();` 是 0。
+                        const auto pc = declared == kInvalidTypeId ? Prim::invalid
+                                                                   : ast_.type(declared).prim;
+                        if (pc != Prim::mutex_ && pc != Prim::condvar_ && pc != Prim::lock_ &&
+                            pc != Prim::atomic_) {
+                            error_at(ErrCode::sema_type_mismatch, init,
+                                     "模块级变量的 `()` 初值只用于资源句柄与 atomic");
+                            ok = false;
+                        }
+                        break;
+                    }
                     default:
                         error_at(ErrCode::sema_type_mismatch, init,
                                  "v0.1 的模块级变量初值必须是整型/浮点/布尔字面量");
@@ -801,7 +836,8 @@ private:
             const auto gi = static_cast<std::uint32_t>(result_.globals.size());
             globals_by_name_.emplace(n.a, gi);
             result_.symbols[c] = Symbol{SymKind::global, gi};
-            result_.globals.push_back(GlobalInfo{n.a, declared, c, bits});
+            result_.globals.push_back(
+                GlobalInfo{n.a, declared, c, bits, (n.flags & kFlagShared) != 0});
         }
     }
 
@@ -1432,6 +1468,12 @@ private:
             }
             case NodeKind::name: {
                 const auto name = n.a;
+                // `std::memory_order::relaxed` 等（§6.2）：v0.3 的执行体是单线程确定性调度，
+                // 内存序参数被接受并原样忽略（语义登记在 §15.4）。值是 i32 常量。
+                if (ast_.name_text(name).starts_with("std::memory_order::")) {
+                    n.type = t_i32();
+                    return n.type;
+                }
                 if (auto b = lookup(name)) {
                     result_.symbols[e] = Symbol{SymKind::local, b->slot};
                     n.type = b->type;
@@ -1907,7 +1949,7 @@ private:
 
     [[nodiscard]] auto is_host_type_name(std::uint32_t name) const -> bool {
         const auto text = ast_.name_text(name);
-        return text == "std::mutex" || text == "std::unique_lock";
+        return text == "std::mutex" || text == "std::unique_lock" || text == "std::scoped_lock";
     }
 
     [[nodiscard]] static auto host_method(const TypeRef& t, std::string_view name)
@@ -1935,7 +1977,34 @@ private:
                 if (name == "value") return Builtin::expected_value;
                 if (name == "error") return Builtin::expected_error;
                 return std::nullopt;
+            case Prim::atomic_:
+                if (name == "fetch_add") return Builtin::atomic_fetch_add;
+                if (name == "load") return Builtin::atomic_load;
+                if (name == "store") return Builtin::atomic_store;
+                return std::nullopt;
+            case Prim::condvar_:
+                if (name == "wait") return Builtin::cv_wait;
+                if (name == "notify_one") return Builtin::cv_notify_one;
+                return std::nullopt;
+            case Prim::thread_:
+                if (name == "join") return Builtin::thread_join;
+                return std::nullopt;
             default: return std::nullopt;
+        }
+    }
+
+    /// 宿主方法实参个数区间（lo, hi）——集中一处，避免"加了方法忘了改 arity"。
+    [[nodiscard]] static auto host_method_arity(Builtin b) noexcept
+        -> std::pair<std::size_t, std::size_t> {
+        switch (b) {
+            case Builtin::file_write:
+            case Builtin::vector_push:
+            case Builtin::vector_sort:
+            case Builtin::atomic_store: return {1, 1};
+            case Builtin::atomic_fetch_add: return {1, 2};
+            case Builtin::atomic_load: return {0, 1};
+            case Builtin::cv_wait: return {2, 2};
+            default: return {0, 0};
         }
     }
 
@@ -1950,6 +2019,14 @@ private:
             case Builtin::gc_live:
             case Builtin::gc_total:
             case Builtin::gc_num: return t_i32();
+            case Builtin::atomic_fetch_add:
+            case Builtin::atomic_load: return t_prim(Prim::int64);
+            case Builtin::thread_spawn: return t_prim(Prim::thread_);
+            case Builtin::cv_wait:
+            case Builtin::cv_notify_one:
+            case Builtin::thread_join:
+            case Builtin::atomic_store:
+            case Builtin::check_assert: return t_void();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
             case Builtin::lock_new: return t_prim(Prim::lock_);
@@ -1984,7 +2061,7 @@ private:
         const auto text = ast_.name_text(ast_.node(callee).a);
         Builtin bi = Builtin::none;
         if (text == "std::mutex") bi = Builtin::mutex_new;
-        else if (text == "std::unique_lock") bi = Builtin::lock_new;
+        else if (text == "std::unique_lock" || text == "std::scoped_lock") bi = Builtin::lock_new;
         result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(bi)};
         const auto argc = cs.size() - 1;
         const std::size_t want = (bi == Builtin::mutex_new) ? 0 : 1;
@@ -2049,13 +2126,17 @@ private:
 
         if (auto bi = host_method(ast_.type(lt), ast_.name_text(mname)); bi) {
             result_.symbols[callee] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(*bi)};
-            const std::size_t want =
-                (*bi == Builtin::file_write || *bi == Builtin::vector_push ||
-                 *bi == Builtin::vector_sort) ? 1 : 0;
-            if (argc != want) {
-                error_at(ErrCode::sema_arity_mismatch, call,
-                         std::format("'{}.{}' 需要 {} 个实参，实际 {}", tname(lt),
-                                     ast_.name_text(mname), want, argc));
+            const auto [lo, hi] = host_method_arity(*bi);
+            if (argc < lo || argc > hi) {
+                if (lo == hi) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("'{}.{}' 需要 {} 个实参，实际 {}", tname(lt),
+                                         ast_.name_text(mname), lo, argc));
+                } else {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("'{}.{}' 需要 {}..{} 个实参，实际 {}", tname(lt),
+                                         ast_.name_text(mname), lo, hi, argc));
+                }
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
             if (*bi == Builtin::vector_sort && cs.size() > 1) {
@@ -2213,6 +2294,54 @@ private:
                 n.type = ast_.add_type(r);
                 return n.type;
             }
+            case Builtin::thread_spawn: {
+                // `thread::spawn(f, args...)`：第一个实参是**函数名**（不是函数值），
+                // 其余实参在进入新执行体后交给 f。
+                if (cs.size() < 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "thread::spawn 至少需要 1 个实参（要运行的函数）");
+                } else {
+                    const auto fref = cs[1];
+                    if (ast_.node(fref).kind != NodeKind::name) {
+                        error_at(ErrCode::sema_type_mismatch, fref,
+                                 "thread::spawn 的第一个实参必须是函数名（v0.3 不支持函数值）");
+                    } else {
+                        (void)analyze_expr(fref, kInvalidTypeId);
+                        if (result_.symbols[fref].kind != SymKind::func) {
+                            error_at(ErrCode::sema_type_mismatch, fref,
+                                     "thread::spawn 的第一个实参必须是已声明的函数");
+                        }
+                    }
+                    for (std::size_t i = 2; i < cs.size(); ++i) {
+                        (void)analyze_expr(cs[i], kInvalidTypeId);
+                    }
+                }
+                n.type = t_prim(Prim::thread_);
+                return n.type;
+            }
+            case Builtin::check_assert: {
+                // `check(cond, msg)`：断言不参与逐字节输出比对，失败即"消息 + 陷阱"。
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "check 需要 2 个实参");
+                } else {
+                    const auto c = analyze_expr(cs[1], t_bool());
+                    if (c != kInvalidTypeId && ast_.type(c).prim != Prim::bool_) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1], "check 的条件必须是 bool");
+                    }
+                    (void)analyze_expr(cs[2], t_prim(Prim::string_));
+                }
+                return kInvalidTypeId;
+            }
+            case Builtin::atomic_fetch_add:
+            case Builtin::atomic_load:
+            case Builtin::atomic_store:
+            case Builtin::cv_wait:
+            case Builtin::cv_notify_one:
+            case Builtin::thread_join:
+                // 这些只以成员调用形式出现，走到这里说明被当成了自由函数
+                error_at(ErrCode::sema_call_non_function, call,
+                         "该内建只能以成员调用形式使用（obj.method(...)）");
+                return kInvalidTypeId;
             case Builtin::none: break;
             case Builtin::gc_collect:
             case Builtin::gc_live:
@@ -2239,6 +2368,8 @@ private:
         if (name == "gc::live_bytes") return Builtin::gc_live;
         if (name == "gc::total_bytes") return Builtin::gc_total;
         if (name == "gc::num_collections") return Builtin::gc_num;
+        if (name == "thread::spawn") return Builtin::thread_spawn;
+        if (name == "check") return Builtin::check_assert;
         return std::nullopt;
     }
 

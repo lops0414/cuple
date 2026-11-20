@@ -49,10 +49,18 @@ enum class Rt : std::uint8_t {
     gc_live_bytes = 23,   // () -> i32           当前存活载荷字节
     gc_total_bytes = 24,  // () -> i32           累计分配载荷字节
     gc_count = 25,        // () -> i32           已完成的回收次数
+    // —— 并发（§6.2）：v0.3 的执行体是确定性顺序调度，见 §15.4 登记 ——
+    /// 进入一个新执行体：保存非 shared 全局的值、重置为初值；返回恢复令牌。
+    thread_begin = 26,   // () -> i32
+    /// 离开执行体：按令牌恢复非 shared 全局。
+    thread_end = 27,     // (i32 token) -> ()
+    /// 条件变量等待：ready = 谓词求值结果；0 表示"需要挂起"（顺序执行体下即死锁）。
+    cv_wait = 28,        // (i32 cv, i32 ready) -> ()
+    cv_notify = 29,      // (i32 cv) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::gc_count) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::cv_notify) + 1;
 
 /// 托管对象头（位于载荷之前，句柄 = 载荷地址）：
 ///   +0  u32 size      载荷字节
@@ -90,6 +98,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_live_bytes: return "gc_live_bytes";
         case Rt::gc_total_bytes: return "gc_total_bytes";
         case Rt::gc_count: return "gc_count";
+        case Rt::thread_begin: return "thread_begin";
+        case Rt::thread_end: return "thread_end";
+        case Rt::cv_wait: return "cv_wait";
+        case Rt::cv_notify: return "cv_notify";
     }
     return "?";
 }
@@ -112,6 +124,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_live_bytes:
         case Rt::gc_total_bytes:
         case Rt::gc_count: return cupel::wasm::FuncType{{}, {V::i32}};
+        case Rt::thread_begin: return cupel::wasm::FuncType{{}, {V::i32}};
+        case Rt::thread_end: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::cv_wait: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
+        case Rt::cv_notify: return cupel::wasm::FuncType{{V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

@@ -163,6 +163,9 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::vector") return Prim::vector_;
     if (name == "std::unique_ptr") return Prim::unique_ptr_;
     if (name == "std::expected") return Prim::expected_;
+    if (name == "std::atomic") return Prim::atomic_;
+    if (name == "std::condition_variable") return Prim::condvar_;
+    if (name == "std::scoped_lock") return Prim::lock_;   // 与 unique_lock 同形（RAII 加锁）
     return Prim::invalid;
 }
 
@@ -170,7 +173,8 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
 [[nodiscard]] constexpr auto generic_arity(Prim p) noexcept -> std::size_t {
     switch (p) {
         case Prim::vector_:
-        case Prim::unique_ptr_: return 1;
+        case Prim::unique_ptr_:
+        case Prim::atomic_: return 1;
         case Prim::expected_: return 2;
         default: return 0;
     }
@@ -618,6 +622,16 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
 
 auto Parser::parse_declaration() -> coro::Task<NodeId> {
     DepthGuard g{this};
+    // `shared name: T = ...`（§6.3）：跨线程共享的模块级变量。
+    // `shared` 是**上下文关键字**：只有「shared + 标识符 + ':'」这种形状才当修饰符，
+    // 因此 `shared: i64 = 0;`（名字就叫 shared 的变量）仍然可用。
+    bool is_shared = false;
+    if (check(Tok::identifier) && ts_.text_of(peek()) == "shared" &&
+        (kind(1) == Tok::identifier || (in_type_body_ && kind(1) == Tok::kw_this)) &&
+        kind(2) == Tok::colon) {
+        take();
+        is_shared = true;
+    }
     if (!check(Tok::identifier) && !(in_type_body_ && check(Tok::kw_this))) {
         report(ErrCode::syn_invalid_decl, peek(), "期望声明（identifier: type = ...）");
         co_return kNoNode;
@@ -763,6 +777,7 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     auto node = ast_->make(NodeKind::decl, span_of(name_tok));
     ast_->node(node).a = name;
     ast_->node(node).b = type;
+    if (is_shared) ast_->node(node).flags |= kFlagShared;
     if (match(Tok::eq)) {
         auto init = co_await parse_expression(0);
         if (init != kNoNode) ast_->add_child(node, init);

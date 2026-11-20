@@ -1,0 +1,255 @@
+// 线程表面 + 同步原语（§6 / FEAT-THR-001..006）。
+// v0.3 的执行体是确定性顺序调度（§15.4）：spawn 在调用点跑完、join 是 no-op。
+// 因此这里的断言能覆盖"语义"（共享 vs 线程局部、锁守卫、条件变量谓词），
+// 覆盖不到"交错"——交错属于 §6.6 的抢占式调度器（测试届时补 TSAN/竞争用例）。
+import std;
+import cupel.core;
+import cupel.driver;
+import cupel.interp;
+import cupel.test;
+#include "framework.hpp"
+
+using namespace cupel;
+
+namespace {
+
+struct Ran {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{};
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto has_code(ErrCode c) const -> bool {
+        for (const auto& d : diagnostics) {
+            if (d.code == c) return true;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] auto run_source(std::string_view src) -> Ran {
+    Ran out{};
+    auto c = driver::compile_text(std::string{src}, "<thread>");
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    auto rc = vm->run("_start");
+    out.output = std::string{vm->output()};
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    return out;
+}
+
+}  // namespace
+
+// FEAT-THR-001：spawn 把函数跑起来，join 消费线程句柄（顺序执行体下即"已经跑完"）。
+CUPEL_TEST(thread, spawn_runs_function_and_join) {
+    auto r = run_source(R"(
+import std;
+worker: (n: i64) = { std::println("worker (n)$"); }
+main: () -> int = {
+    t := thread::spawn(worker, 7);
+    std::println("after spawn");
+    t.join();
+    std::println("after join");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"worker 7\nafter spawn\nafter join\n"});
+}
+
+// FEAT-THR-002：atomic<i64> 的 fetch_add 返回旧值，load 读到累计值。
+CUPEL_TEST(thread, atomic_fetch_add_and_load) {
+    auto r = run_source(R"(
+import std;
+shared total: std::atomic<i64> = 0;
+main: () -> int = {
+    old := total.fetch_add(5, std::memory_order::relaxed);
+    total.fetch_add(7, std::memory_order::relaxed);
+    std::println("old=(old)$ now=(total.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"old=0 now=12\n"});
+}
+
+// FEAT-THR-005 / FEAT-THR-006：shared 全局跨执行体可见；普通全局每执行体一份，
+// 主线程看到的仍是自己的值（这正是"默认隔离"的可观测断言）。
+CUPEL_TEST(thread, shared_vs_thread_local_globals) {
+    auto r = run_source(R"(
+import std;
+hits: i64 = 0;
+shared total: std::atomic<i64> = 0;
+bump: (n: i64) = {
+    for 0 ..< n do (_) {
+        total.fetch_add(1, std::memory_order::relaxed);
+        hits += 1;
+    }
+}
+main: () -> int = {
+    thread::spawn(bump, 10).join();
+    std::println("total=(total.load())$ main_hits=(hits)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"total=10 main_hits=0\n"});
+}
+
+// 嵌套 spawn：快照按栈恢复，内层执行体不会破坏外层的线程局部值。
+CUPEL_TEST(thread, nested_spawn_restores_globals) {
+    auto r = run_source(R"(
+import std;
+level: i64 = 0;
+shared seen: std::atomic<i64> = 0;
+inner: () = {
+    level += 100;
+    seen.fetch_add(1, std::memory_order::relaxed);
+}
+outer: () = {
+    level += 1;
+    thread::spawn(inner).join();
+    std::println("outer level=(level)$");
+}
+main: () -> int = {
+    thread::spawn(outer).join();
+    std::println("main level=(level)$ seen=(seen.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"outer level=1\nmain level=0 seen=1\n"});
+}
+
+// FEAT-THR-003：锁守卫是 RAII —— 作用域出口解锁，计数在并发累加里不丢。
+CUPEL_TEST(thread, mutex_guard_raii) {
+    auto r = run_source(R"(
+import std;
+shared m: std::mutex = ();
+shared produced: i64 = 0;
+bump: (n: i64) = {
+    for 0 ..< n do (_) {
+        guard := std::scoped_lock(m);
+        produced += 1;
+    }
+}
+main: () -> int = {
+    thread::spawn(bump, 100).join();
+    thread::spawn(bump, 100).join();
+    std::println("produced=(produced)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"produced=200\n"});
+}
+
+// FEAT-THR-004：条件变量持锁等待；谓词成立即继续（顺序执行体下生产者已跑完）。
+CUPEL_TEST(thread, condition_variable_predicate) {
+    auto r = run_source(R"(
+import std;
+shared m: std::mutex = ();
+shared cv: std::condition_variable = ();
+shared produced: i64 = 0;
+shared consumed: i64 = 0;
+producer: (n: i64) = {
+    for 0 ..< n do (_) {
+        guard := std::scoped_lock(m);
+        produced += 1;
+    }
+    cv.notify_one();
+}
+consumer: (n: i64) = {
+    for 0 ..< n do (_) {
+        guard := std::scoped_lock(m);
+        cv.wait(guard, []() -> bool { return produced > consumed; });
+        consumed += 1;
+    }
+}
+main: () -> int = {
+    thread::spawn(producer, 5).join();
+    thread::spawn(consumer, 5).join();
+    std::println("consumed=(consumed)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"consumed=5\n"});
+}
+
+// 谓词为假 + 没有别的执行体可跑 = 死锁：必须是可诊断的陷阱，而不是静默挂起。
+CUPEL_TEST(thread, condvar_would_block_traps) {
+    auto r = run_source(R"(
+import std;
+shared m: std::mutex = ();
+shared cv: std::condition_variable = ();
+shared flag: i64 = 0;
+main: () -> int = {
+    guard := std::scoped_lock(m);
+    cv.wait(guard, []() -> bool { return flag > 0; });
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.has_code(ErrCode::rt_trap));
+}
+
+// check()：条件失败要打印消息并以陷阱结束（示例门禁的判定基础）。
+CUPEL_TEST(thread, check_assertion_fails_loudly) {
+    auto ok = run_source(R"(
+import std;
+main: () -> int = {
+    check(1 + 1 == 2, "数学坏了");
+    std::println("passed");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"passed\n"});
+
+    auto bad = run_source(R"(
+import std;
+main: () -> int = {
+    check(1 + 1 == 3, "断言失败的消息");
+    return 0;
+}
+)");
+    CUPEL_CHECK(bad.compiled);
+    CUPEL_CHECK(!bad.ran);
+    CUPEL_CHECK(bad.has_code(ErrCode::rt_trap));
+    CUPEL_CHECK_EQ(bad.output, std::string{"断言失败的消息"});
+}
+
+// atomic 只支持模块级变量：局部 atomic 必须显式报错，而不是悄悄不生效。
+CUPEL_TEST(thread, atomic_requires_global) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    local: std::atomic<i64> = ();
+    local.fetch_add(1, std::memory_order::relaxed);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}

@@ -98,7 +98,8 @@ named_type = dotted_name [ '<' type { ',' type } '>' ] ;
 - `const` 只是标记（`parse_type` 里直接放过），不改变类型标识。
 - 泛型实参个数在语法层就校验：`std::vector<T>`（1 个）、`std::unique_ptr<T>`（1 个）、
   `std::expected<T, E>`（2 个）、`chan<T>`（1 个）。
-- `std::vector<std::vector<i64>>` 可用：`>>` 在 `parse_type` 里按需拆成两个 `>`。
+- `std::vector<std::vector<i64>>` 的 `>>` 会被拆成两个 `>`（`parse_type` 支持），
+  但**容器套容器**目前会被降级层拒掉（`E_LOW_0300`，元素类型只支持数值标量 / 用户类型 / `unique_ptr`）。
 
 ## 5. 语句
 
@@ -194,10 +195,10 @@ postfix   = primary { '(' [ arg { ',' arg } ] ')'
 | `x is T` | 未交付（`SYN-CTRL-004`）| `E_SYN_0101 期望 '{'`（级联）|
 | `new T` / `delete p` | 未交付；v0.4 用 `std::unique_ptr` + `std::make_unique` | `E_SYN_0100 意外的记号 'new'` |
 | `defer { … }` | 未交付 | `E_LOW_0300 defer 尚未实现` |
-| `for (0 + 1) ..< n do (i)` | 起点只允许单记号 | `E_SYN_*`（`..` 被吃成成员访问）|
-| `break 'label;` | 无标签跳转 | `E_SYN_0100` |
+| `for (0 + 1) ..< n do (i)` | 起点只允许单记号 | 语法错误（`..` 被吃成成员访问，随后级联）|
 | 一等函数值 / 闭包 | 未交付；只有局部函数与内联 lambda（λ-lifting）| `E_SEMA_0201 缺少类型且无法推导` |
-| `x: i32;` 之外的"只声明不定义" | 仅 `@interface` 与本文件内的类型体允许 | `E_LOW_0300` |
+| `std::vector<std::vector<i64>>` 之类容器套容器 | 语法能解析，降级层拒绝 | `E_LOW_0300 元素类型 … 暂不支持` |
+| 文件作用域的"只声明不定义"函数（`f: () -> i32;`）| 只有 `@interface` 与类型体内允许 | `E_LOW_0300 v0.1 不支持只声明不定义的函数` |
 
 ## 9. 一段覆盖性示例
 

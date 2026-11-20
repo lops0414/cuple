@@ -276,6 +276,20 @@ private:
         return false;
     }
 
+    /// 是否存在"抛用户类型载荷"的 throw（§23.4：载荷按值装进宿主堆上的箱子）。
+    [[nodiscard]] auto uses_throw_object(NodeId id) const -> bool {
+        if (id == kNoNode) return false;
+        const auto& n = ast_.node(id);
+        if (n.kind == NodeKind::throw_stmt) {
+            const auto e = n.first_child;
+            if (e != kNoNode && ast_.type(ast_.node(e).type).prim == Prim::user) return true;
+        }
+        for (auto c : ast_.children(id)) {
+            if (uses_throw_object(c)) return true;
+        }
+        return false;
+    }
+
     void prescan_imports() {
         needed_.fill(false);
         walk_calls(ast_.root());
@@ -294,6 +308,11 @@ private:
         }
         // std::make_unique<T> 只要 alloc（对象在堆上就地构造，没有搬移）
         if (uses_kind(ast_.root(), NodeKind::make_unique)) {
+            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+        }
+        // throw 用户类型载荷：箱子在宿主堆上（§23.4），要 alloc。
+        // 标量载荷直接进 tag 参数，不需要堆。
+        if (uses_throw_object(ast_.root())) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
         // 只要程序里定义了 @managed 类型，构造点就需要 gc_alloc 这个导入。
@@ -1394,9 +1413,19 @@ private:
                 // `f(Tracked())`：实参位置的构造需要一个帧内临时对象。
                 // `@managed` 例外：它分配在 GC 堆上，句柄本来就是一个值（§5）。
                 auto ccs = ast_.children(c);
-                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor &&
-                    !is_managed(n.type)) {
-                    add_temp_slot(c, n.type);
+                if (!ccs.empty()) {
+                    const auto sym = sema_.symbols[ccs[0]];
+                    if (sym.kind == sema::SymKind::ctor && !is_managed(n.type)) {
+                        add_temp_slot(c, n.type);
+                    } else if (sym.kind == sema::SymKind::func &&
+                               sret_funcs_.contains(sym.index)) {
+                        // 按值返回用户类型的调用出现在**表达式位置**（实参、throw 载荷、
+                        // 嵌套表达式）时，调用者得给一块帧内存储接住返回值。
+                        // 局部声明必须在函数头一次给全，所以这里预扫描时就得算。
+                        // `x := f()` 走 NRVO 用不到它（hint 直接给 x 的槽），
+                        // 为它多算一个局部不值得——判位置比浪费一个 i32 更贵。
+                        add_temp_slot(c, sret_type_of(sym.index));
+                    }
                 }
             } else if (n.kind == NodeKind::decl) {
                 if (needs_object_slot(n.b) || is_managed(n.b)) {
@@ -4411,7 +4440,15 @@ private:
     std::unordered_map<std::uint32_t, std::uint32_t> synth_dtor_{};   // 类型下标 → 合成析构函数
     std::vector<std::uint32_t> user_globals_{};  // 用户全局的 wasm 全局索引（按声明序）
     std::array<bool, abi::kRtCount> needed_{};
-    std::array<std::uint32_t, abi::kRtCount> rt_index_{};
+    /// 初值**必须**是 kNoImport。默认的零初始化会让"没预扫描到的导入"读到 0，
+    /// 而 0 是合法 funcidx（`print_str`）——于是漏登记会退化成"调到别人的函数"，
+    /// 产物校验在几十行之外报一句"栈类型不符"。填满 kNoImport 后，同一种漏登记
+    /// 会当场变成一条可读的内部错误。
+    std::array<std::uint32_t, abi::kRtCount> rt_index_{[] {
+        std::array<std::uint32_t, abi::kRtCount> a{};
+        a.fill(0xFFFF'FFFFu);
+        return a;
+    }()};
     /// 宿主符号 → funcidx（下标与 `sema_.host_refs` 对齐；常量项为 kNoImport）。
     std::vector<std::uint32_t> host_func_of_ref_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;

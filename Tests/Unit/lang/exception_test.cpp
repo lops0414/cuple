@@ -384,3 +384,102 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"size=1\n"});
 }
+
+// ---------------------------------------------------------------------------
+// 用户类型载荷的三条抛法（回归：这三条曾经都编出非法产物）
+//
+// 病根不在 throw 本身，而在**导入预扫描漏了 alloc**：`rt_index_` 的默认值是 0，
+// 而 0 是合法 funcidx（print_str）。于是"throw 用户类型 → 装箱 → alloc"这一路
+// 悄悄调到了 print_str，产物在几十行之外报"栈类型不符"。
+// 两条修正：rt_index_ 初值填 kNoImport（漏登记当场变成可读诊断）+ 预扫描登记 alloc。
+// ---------------------------------------------------------------------------
+CUPEL_TEST(exc, throw_user_payload_from_brace_init) {
+    auto r = run_source(R"(
+import std;
+
+Err: @value type = { code: i32 = 0; }
+
+main: () -> int = {
+    try {
+        throw(Err{ .code = 9 });
+    }
+    catch(e: Err) {
+        std::println("caught: (e.code)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"caught: 9\n"});
+}
+
+CUPEL_TEST(exc, throw_user_payload_in_void_function) {
+    auto r = run_source(R"(
+import std;
+
+Err: @value type = { what: std::string = ""; }
+
+nested: () = {
+    throw(Err{ .what = "nested fail" });
+}
+
+main: () -> int = {
+    try {
+        nested();
+    }
+    catch(e: Err) {
+        std::println("caught: (e.what)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"caught: nested fail\n"});
+}
+
+// 表达式位置的 sret 调用（`throw(f())` / `g(f())`）需要调用者提供帧内存储。
+// 这条曾经报"local_get 局部索引越界"：局部声明必须在函数头一次给全，
+// 而降级期才现加的槽没有出现在函数头里。
+CUPEL_TEST(exc, throw_call_returning_user_type) {
+    auto r = run_source(R"(
+import std;
+
+Err: @value type = { code: i32 = 0; }
+
+make_err: () -> Err = { return Err{ .code = 9 }; }
+
+main: () -> int = {
+    try {
+        throw(make_err());
+    }
+    catch(e: Err) {
+        std::println("caught: (e.code)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"caught: 9\n"});
+}
+
+CUPEL_TEST(exc, sret_call_in_argument_position) {
+    auto r = run_source(R"(
+import std;
+
+Err: @value type = { code: i32 = 0; }
+
+make_err: () -> Err = { return Err{ .code = 7 }; }
+take: (e: Err) -> i32 = { return e.code; }
+
+main: () -> int = {
+    std::println("code = (take(make_err()))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"code = 7\n"});
+}

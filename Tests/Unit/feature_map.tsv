@@ -155,6 +155,8 @@ VAL-SRET-001	§15.4	按值返回聚合走 sret（调用者给目的地址）+ NR
 STD-VECTOR-001	§8	std::vector<T> 的 push_back 与 size（元素在宿主堆上）	done	Tests/Unit/lang/exception_test.cpp	1
 VAL-VECTOR-002	§22.7	容器析构逐元素调用用户析构（ctor==dtor）	done	Tests/Unit/lang/exception_test.cpp	1
 STD-CTOR-001	§2.1	实参位置的构造（帧内临时对象）	done	Tests/Unit/lang/exception_test.cpp	1
+EXC-PAYLOAD-001	§23.4	用户类型载荷装箱（花括号构造 / 具名变量 / 函数返回三种抛法）	done	Tests/Unit/lang/exception_test.cpp	3
+VAL-SRET-002	§15.4	表达式位置的 sret 调用（实参、throw 载荷）由调用者提供帧内存储	done	Tests/Unit/lang/exception_test.cpp	1
 WASM-TABLE-001	§3.2	table/elem 段编解码（MVP 形态）+ call_indirect 派发	done	Tests/Unit/interp/table_test.cpp	2
 WASM-TABLE-002	§4.4.8	call_indirect 表槽越界与类型不符必须 trap	done	Tests/Unit/interp/table_test.cpp	1
 FEAT-IFACE-001	§2.1	`@interface`：成员全纯虚 + 隐式 vptr + 方法表（call_indirect）派发	done	Tests/Unit/lang/interface_test.cpp	1

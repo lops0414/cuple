@@ -2836,7 +2836,9 @@ private:
             const auto got = lower_expr(end_expr, sema::to_valtype(ast_.type(ast_.node(cs[1]).type)));
             coerce(*cb_, got, ValType::i32);
             cb_->local_set(va);
-            cb_->i32_const(0);
+            // 起点也要求值：`for 1 ..< 6` 从 1 开始，不能把下标写死成 0
+            const auto sgot = lower_expr(rs[0], ValType::i32);
+            coerce(*cb_, sgot, ValType::i32);
             cb_->local_set(iv);
         } else if (chan_range) {
             // 通道句柄只求值一次（`for f() do` 不该每轮取一条新通道）
@@ -2860,7 +2862,13 @@ private:
         const auto loop_level = level();
         cb_->loop(ValType::empty);
         push_ctrl();
-        loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size()});
+        // `continue` 不能直接跳到 loop 头：自增在体之后，跳过头等于跳过自增
+        // （`for 0 ..< 6` 里一句 continue 就会原地死循环）。所以在体外再套一层
+        // block，continue 落到它的出口——出口之后紧挨着的就是自增。
+        const auto cont_level = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        loop_stack_.push_back(LoopCtx{exit_level, cont_level, scopes_.size()});
 
         // 出口条件：整数范围是 va 里存的终点值本身，
         // 容器是 va 指向的头里的 len，通道是"已关闭且缓冲已空"
@@ -2923,6 +2931,9 @@ private:
         }
 
         lower_block_stmts(cs[2]);
+        loop_stack_.pop_back();
+        cb_->end();  // continue 的落点（cont block 出口）
+        pop_ctrl();
 
         if (!chan_range) {
             cb_->local_get(iv);
@@ -2936,7 +2947,6 @@ private:
         pop_ctrl();
         cb_->end();  // block
         pop_ctrl();
-        loop_stack_.pop_back();
         return false;
     }
 

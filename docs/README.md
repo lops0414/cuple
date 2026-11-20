@@ -5,7 +5,7 @@
 >
 > 本目录是**唯一正式文档入口**：一章一个 Markdown 文件，示例代码可执行、与发布版本同步。
 
-当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：11、09、10）
+当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：01–06、09–11）
 
 > 三章基调（务必先读）：**11 所有权与 RAII**、**12 异常**、**13 REPL 与 CLI**。
 > 它们决定了这门语言的性格——销毁是确定的、失败是可选的通道、交互与批处理走同一条执行路径。
@@ -28,12 +28,12 @@
 
 | 章 | 文件 | 内容 | 对应设计章节 | 状态 |
 |---|---|---|---|---|
-| 01 | [01-install-and-run.md](guide/01-install-and-run.md) | 安装、构建、`cupel x.cp2`、REPL 十分钟、第一个程序 | §17 §24 | 待写（v0.1）|
-| 02 | [02-basic-syntax.md](guide/02-basic-syntax.md) | cpp2 语法基础：`:=`、类型右置、表达式导向、模块 import | §2.1 §2.2 | 待写（v0.1）|
-| 03 | [03-types-and-values.md](guide/03-types-and-values.md) | 内建类型、字面量、string、内存布局与 C++ 的对齐关系 | §2.3 §4 | 待写（v0.1）|
-| 04 | [04-functions-and-parameters.md](guide/04-functions-and-parameters.md) | `in/inout/move/out/forward`、函数值、lambda、重载 | §2.1 §2.2 | 待写（v0.1）|
-| 05 | [05-classes-and-objects.md](guide/05-classes-and-objects.md) | class、`this`、`operator=` 三形态、继承、`@value`/`@interface` 元函数 | §2.1 §4 | 待写（v0.2）|
-| 06 | [06-control-flow.md](guide/06-control-flow.md) | if/while/for、`is`/`as`、表达式化控制流、契约 `pre/post` | §2.1 §12 | 待写（v0.2）|
+| 01 | [01-install-and-run.md](guide/01-install-and-run.md) | 安装、构建、`cupel x.cp2`、REPL 十分钟、第一个程序 | §17 §24 | ✅ 已交付（v0.1）|
+| 02 | [02-basic-syntax.md](guide/02-basic-syntax.md) | cpp2 语法基础：`:=`、类型右置、表达式导向、模块 import | §2.1 §2.2 | ✅ 已交付（v0.1）|
+| 03 | [03-types-and-values.md](guide/03-types-and-values.md) | 内建类型、字面量、string、内存布局与 C++ 的对齐关系 | §2.3 §4 | ✅ 已交付（v0.1）|
+| 04 | [04-functions-and-parameters.md](guide/04-functions-and-parameters.md) | `in/inout/move/out/forward`、函数值、lambda、重载 | §2.1 §2.2 | ✅ 已交付（v0.1）|
+| 05 | [05-classes-and-objects.md](guide/05-classes-and-objects.md) | class、`this`、`operator=` 三形态、继承、`@value`/`@interface` 元函数 | §2.1 §4 | ✅ 已交付（v0.2）|
+| 06 | [06-control-flow.md](guide/06-control-flow.md) | if/while/for、`is`/`as`、表达式化控制流、契约 `pre/post` | §2.1 §12 | ✅ 已交付（v0.2；`is` 未交付，见 4.6）|
 | 07 | [07-errors-and-safety.md](guide/07-errors-and-safety.md) | 四通道错误模型、`expected`、trap 不可捕获、`unsafe` 块边界 | §10 §23.5 | 待写（v0.2）|
 | 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/map/set/string/slice、std 模块、字符串插值 | §8 | 待写（v0.4）|
 | **09** | [09-concurrency.md](guide/09-concurrency.md) | `go` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|

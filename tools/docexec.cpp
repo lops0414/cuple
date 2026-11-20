@@ -11,13 +11,17 @@
 //   // ====...                   ← 非缩进行结束期望输出块
 //   // 输出：不确定顺序，以断言为准  ← 并发生序不确定的示例：只校验"跑通 + 退出码 0"
 //
-// 用法：cupel-docexec [--dir=examples] [--only=01,02] [-v]
+// 用法：cupel-docexec [--dir=examples] [--only=01,02] [--host=host_demo] [-v]
+//   --host=<名字>  在本进程内绑一个示例宿主注册表（脚本侧 `import cpp.<mod>;`
+//                 要求编译期与执行期都有注册表，进程内解释器默认没有）。
+//                 目前认识的名字见 demo_hosts()；10_interop 用它。
 // 退出码：0 = 全部通过；1 = 有失败；2 = 参数错误。
 import std;
 import cupel.core;
 import cupel.core.fatal;
 import cupel.driver;
 import cupel.interp;
+import cupel.interop;
 
 namespace {
 
@@ -117,18 +121,61 @@ struct Case {
     return out;
 }
 
+// ————————————————————————————————————————————————————————————————————————
+// 示例宿主注册表（--host=<名字>）
+//
+// 脚本侧 `import cpp.host_demo;` 要求**编译期**（sema/lower 要知道符号形状）与
+// **执行期**（那一棒得有人接）都有注册表。进程内解释器默认两者都没有。
+//
+// 这里内置的是 examples/host/host_demo.cpp 的同一组符号形状。为什么不直接起
+// 那个 exe？因为要抓它的 stdout + 退出码就得走 popen/spawn，而 CRT 的这几个
+// 入口只能在全局模块片段里的系统头里拿——tools/*.cpp 不是模块单元，开不了
+// 全局片段（§17.5 的 include 禁令）。真正的宿主程序另有一条门禁：
+// Tests/CMakeLists.txt 的 cupel_host_demo 直接跑 host_demo.exe，校验它能跑完。
+//
+// ★ 两处形状必须一致。改了 host_demo.cpp 的注册项，就要同步这里；
+//   漏改的表现是 cupel_host_demo 那条门禁仍然绿、cupel_example_10_interop 红
+//   （或者反过来），不会静默。
+// ————————————————————————————————————————————————————————————————————————
+namespace demo {
+
+double host_sqrt(double x) { return std::sqrt(x); }
+long long host_add(long long a, long long b) { return a + b; }
+bool host_is_even(long long n) { return n % 2 == 0; }
+long long host_answer() { return 42; }
+int host_negate(int v) { return -v; }
+
+struct host_demo {
+    static void register_into(cupel::interop::HostRegistry& reg) {
+        cupel::interop::ModuleBuilder m{reg, "host_demo"};
+        m.function<&host_sqrt>("sqrt");
+        m.function<&host_add>("add");
+        m.function<&host_is_even>("is_even");
+        m.function<&host_answer>("answer");
+        m.function<&host_negate>("negate");
+        m.constant("MAX_BUFFER", 4096);
+        m.constant("EPSILON", 1e-9);
+    }
+};
+
+/// 认识的示例宿主：名字 → 注册动作。
+[[nodiscard]] auto known_host(std::string_view name) -> bool { return name == "host_demo"; }
+
+}  // namespace demo
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
     cupel::fatal::install();  // §18.7：工具崩了也只写现场退出，绝不弹框
     std::filesystem::path dir{"examples"};
     std::vector<std::string> only{};
+    std::string host_name{};
     bool verbose = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string_view a{argv[i]};
         if (a == "-h" || a == "--help") {
-            std::println("cupel-docexec [--dir=<目录>] [--only=01,02] [-v]");
+            std::println("cupel-docexec [--dir=<目录>] [--only=01,02] [--host=host_demo] [-v]");
             return 0;
         }
         if (a == "-v" || a == "--verbose") {
@@ -137,6 +184,10 @@ auto main(int argc, char** argv) -> int {
         }
         if (a.starts_with("--dir=")) {
             dir = std::string{a.substr(6)};
+            continue;
+        }
+        if (a.starts_with("--host=")) {
+            host_name = std::string{a.substr(7)};
             continue;
         }
         if (a.starts_with("--only=")) {
@@ -151,6 +202,11 @@ auto main(int argc, char** argv) -> int {
             continue;
         }
         std::println("cupel-docexec: 未知选项 '{}'", a);
+        return 2;
+    }
+
+    if (!host_name.empty() && !demo::known_host(host_name)) {
+        std::println("cupel-docexec: 不认识的宿主 '{}'（目前只有 host_demo）", host_name);
         return 2;
     }
 
@@ -189,7 +245,14 @@ auto main(int argc, char** argv) -> int {
             continue;
         }
 
+        // —— 执行：编译 → 装载 →（可选）绑示例宿主 → 跑 ——
+        // 绑了注册表时，sema/lower 才能把 `cpp.host_demo::sqrt` 认成一条 import；
+        // 执行期再把同一份 schema + invoker 交给 VM，那一棒才有人接。
+        cupel::interop::HostRegistry reg{};
+        if (host_name == "host_demo") demo::host_demo::register_into(reg);
+
         cupel::driver::CompileOptions opt{};
+        if (!host_name.empty()) opt.host = &reg.schema();
         auto result = cupel::driver::compile_text(*text, path.string(), opt);
         if (!result.ok()) {
             std::println("  ✗ {} 编译失败", path.string());
@@ -203,6 +266,7 @@ auto main(int argc, char** argv) -> int {
             ++failed;
             continue;
         }
+        if (!host_name.empty()) vm->bind_host(&reg.schema(), reg.invoker());
         auto rc = vm->run("_start");
         if (!rc) {
             std::println("  ✗ {} 运行失败：{} {}", path.string(),
@@ -210,7 +274,7 @@ auto main(int argc, char** argv) -> int {
             ++failed;
             continue;
         }
-
+        const std::string raw_output{vm->output()};
         const auto exit_code = static_cast<long long>(*rc & 0x7F);
         std::vector<std::string> want = ex.lines;
         if (!want.empty() && !want.back().starts_with("exit code =")) {
@@ -230,7 +294,7 @@ auto main(int argc, char** argv) -> int {
         }
 
         // 实际输出 + 退出码，与期望逐行比对
-        std::string observed = normalize(vm->output());
+        std::string observed = normalize(raw_output);
         observed += std::format("\nexit code = {}", exit_code);
         const auto want_text = join(want);
         if (normalize(observed) == normalize(want_text)) {

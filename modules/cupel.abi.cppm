@@ -191,6 +191,91 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
 /// 线性内存中的字符串头布局：前 4 字节是小端长度。
 inline constexpr std::uint32_t kStringLenBytes = 4;
 
+// ————————————————————————————————————————————————————————————————————————
+// 宿主互操作（§9）：注册表的**描述部分**
+//
+// 只描述"形状"，不含实现：sema 用它在编译期做类型检查，lower 用它发 import，
+// interp 用它判断"这个导入该不该存在"。可调用部分在 cupel.interop（宿主侧）。
+// 分成两半是依赖图的要求：interop 在 interp 之上，前端**不能**反向依赖它。
+// ————————————————————————————————————————————————————————————————————————
+
+/// 宿主与脚本之间唯一的标量公约（§9.3 的 inline 路径只走这几类）。
+enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean };
+
+[[nodiscard]] constexpr auto scalar_name(Scalar s) noexcept -> std::string_view {
+    switch (s) {
+        case Scalar::i32: return "i32";
+        case Scalar::i64: return "i64";
+        case Scalar::f64: return "f64";
+        case Scalar::boolean: return "bool";
+    }
+    return "?";
+}
+
+[[nodiscard]] constexpr auto scalar_bytes(Scalar s) noexcept -> std::uint32_t {
+    switch (s) {
+        case Scalar::i32:
+        case Scalar::boolean: return 4;
+        case Scalar::i64:
+        case Scalar::f64: return 8;
+    }
+    return 4;
+}
+
+/// 一个被注册的宿主符号：自由函数或常量。
+struct HostSymbol {
+    std::string name{};
+    bool is_constant{false};
+    bool has_result{false};
+    std::vector<Scalar> params{};
+    Scalar result{Scalar::i32};
+    /// 常量的位模式（按 `result` 解释；i64/f64 用满 64 位）。
+    std::uint64_t const_bits{0};
+};
+
+struct HostModuleDesc {
+    std::string name{};  ///< 脚本侧前缀：`import cpp.<name>;` 之后写 `<name>::f(...)`
+    std::vector<HostSymbol> symbols{};
+};
+
+/// 一个 VM 实例可见的全部宿主符号（由 HostRegistry 生成的只读视图）。
+struct HostSchema {
+    std::vector<HostModuleDesc> modules{};
+
+    [[nodiscard]] auto find_module(std::string_view name) const -> const HostModuleDesc* {
+        for (const auto& m : modules) {
+            if (m.name == name) return &m;
+        }
+        return nullptr;
+    }
+
+    /// `"mod::name"` → 符号（没有 `::` 或找不到都返回 nullptr）。
+    [[nodiscard]] auto find(std::string_view qualified) const -> const HostSymbol* {
+        const auto pos = qualified.find("::");
+        if (pos == std::string_view::npos) return nullptr;
+        const auto* m = find_module(qualified.substr(0, pos));
+        if (m == nullptr) return nullptr;
+        const auto sym = qualified.substr(pos + 2);
+        for (const auto& s : m->symbols) {
+            if (s.name == sym) return &s;
+        }
+        return nullptr;
+    }
+
+    /// wasm import 的模块名：`cpp.<mod>`（脚本侧写 `import cpp.<mod>;`）
+    [[nodiscard]] static auto import_module(std::string_view mod) -> std::string {
+        std::string out{"cpp."};
+        out += mod;
+        return out;
+    }
+};
+
+/// 宿主分发：把实参位模式交给宿主实现，返回结果位模式。
+/// 参数顺序与 `HostSymbol::params` 一致；无返回值时返回值被忽略。
+using HostInvoker =
+    std::function<std::uint64_t(std::string_view mod, std::string_view sym,
+                                std::span<const std::uint64_t> args)>;
+
 /// `std::expected<T, E>` 的装箱布局（§23.5：一个 bool + 一个联合体）。
 /// 脚本侧只持有这 24 字节箱子的地址（i32 句柄），因此 expected 是值语义的标量。
 ///   +0   u32  flag：1 = 有值，0 = 有错

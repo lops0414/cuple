@@ -1,0 +1,301 @@
+// 宿主互操作（§9 / FEAT-INT-001..005）。
+//
+// 这里测的是三段接缝，而不是"某个函数算得对不对"：
+//   1) 注册表 → 前端：`import cpp.<mod>;` 之后的 `mod::名字` 能不能解析、类型对不对；
+//   2) 注册表 → 降级：宿主符号变成一条 import + 一次 call，实参按标量车道转换；
+//   3) 注册表 → 执行器：调用落到正确的那一条 thunk，位模式双向可逆。
+// 以及最容易在真实工程里咬人的失败方式：**编译时注册了、运行时没绑** → E_LINK_0500。
+import std;
+import cupel.core;
+import cupel.sema;
+import cupel.driver;
+import cupel.interp;
+import cupel.interop;
+import cupel.test;
+#include "framework.hpp"
+
+using namespace cupel;
+
+namespace {
+
+// —— 被注册的宿主侧实现（§9.3 的标量集合）——
+double host_sqrt(double x) { return std::sqrt(x); }
+long long host_add(long long a, long long b) { return a + b; }
+bool host_is_even(long long n) { return n % 2 == 0; }
+long long host_answer() { return 42; }
+// i32 车道：验证窄整数不被符号扩展污染
+int host_negate(int v) { return -v; }
+
+/// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
+struct test_host {
+    static void register_into(interop::HostRegistry& reg) {
+        interop::ModuleBuilder m{reg, "host_demo"};
+        m.function<&host_sqrt>("sqrt");
+        m.function<&host_add>("add");
+        m.function<&host_is_even>("is_even");
+        m.function<&host_answer>("answer");
+        m.function<&host_negate>("negate");
+        m.constant("MAX_BUFFER", 4096);
+        m.constant("EPSILON", 1e-9);
+    }
+};
+
+struct Ran {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{};
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto has_code(ErrCode c) const -> bool {
+        return std::ranges::any_of(diagnostics, [c](const Diagnostic& d) { return d.code == c; });
+    }
+    [[nodiscard]] auto message_contains(std::string_view needle) const -> bool {
+        return std::ranges::any_of(diagnostics, [needle](const Diagnostic& d) {
+            return d.message.find(needle) != std::string::npos;
+        });
+    }
+};
+
+/// 完整走一遍"编译 → 装载 → 绑定注册表 → 执行"。
+/// `bind_at_runtime = false` 复现"宿主编译时带着注册表、运行期却忘了绑"这一半：
+/// 产物里那条 import 还在，执行期没人接 → E_LINK_0500。
+[[nodiscard]] auto run_source(std::string_view src, bool bind_at_runtime = true) -> Ran {
+    Ran out{};
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+
+    driver::CompileOptions opt{};
+    // ★ 编译期一律带 schema：要复现的是"编译时有、运行期没有"的错位，
+    //   而不是"编译就过不去"（那是另一条诊断路径，下面单独测）。
+    opt.host = &reg.schema();
+    auto c = driver::compile_text(std::string{src}, "<interop>", opt);
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    if (bind_at_runtime) vm->bind_host(&reg.schema(), reg.invoker());
+    auto rc = vm->run("_start");
+    out.output = std::string{vm->output()};
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    return out;
+}
+
+/// 只跑到语义层：注册表里的形状已经在 sema 就决定"能不能写"，这里专测那一层。
+[[nodiscard]] auto analyze_with_host(std::string_view src) -> Ran {
+    Ran out{};
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+    driver::CompileOptions opt{};
+    opt.host = &reg.schema();
+    auto c = driver::compile_text(std::string{src}, "<interop>", opt);
+    out.diagnostics = c.diagnostics;
+    out.compiled = c.ok();
+    return out;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-001：import cpp.<mod> 之后的自由函数调用
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, host_function_call) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    r := host_demo::sqrt(16.0);
+    std::println("sqrt=(r)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output.find("sqrt=4"), std::size_t{0});
+}
+
+CUPEL_TEST(interop, host_function_no_params) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    ans := host_demo::answer();
+    std::println("answer=(ans)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("answer=42") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-002：宿主常量是编译期立即数，不产生调用
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, host_constant_is_immediate) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    std::println("max=(host_demo::MAX_BUFFER)$");
+    check(host_demo::MAX_BUFFER == 4096, "常量值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("max=4096") != std::string::npos);
+}
+
+CUPEL_TEST(interop, host_constant_double_bits_roundtrip) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    // 1e-9 走 f64 位模式；若按整数搬运，这里会变成 0 或巨数
+    check(host_demo::EPSILON > 0.0, "常量丢失符号");
+    check(host_demo::EPSILON < 1e-8, "常量位模式损坏");
+    std::println("epsilon ok");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("epsilon ok") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-003：标量封送——i64 往返、i32 符号位、bool 0/1、double 位模式
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, scalar_marshal_all_kinds) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    a := host_demo::add(40, 2);          // i64 -> i64
+    b := host_demo::is_even(42);         // i64 -> bool
+    c := host_demo::is_even(7);
+    d := host_demo::negate(-5);          // i32 -> i32（负值不许被零扩展）
+    std::println("(a)$ (b)$ (c)$ (d)$");
+    check(a == 42 && b && !c && d == 5, "标量封送错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("42 true false 5") != std::string::npos);
+}
+
+CUPEL_TEST(interop, scalar_arg_coerced_to_param_type) {
+    // 整数字面量喂给 double 形参：降级侧必须插 f64_convert_i32_s，
+    // 否则栈上是 i32 而 import 签名要 f64，校验阶段就会被打回。
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    r := host_demo::sqrt(4);
+    std::println("(r)$");
+    check(r == 2.0, "实参未转换到形参类型");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("2") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-004：编译时有、运行期没绑 → E_LINK_0500（不是"静默返回 0"）
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, missing_binding_is_link_error) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    std::println("(host_demo::answer())$");
+    return 0;
+}
+)", /*bind_at_runtime=*/false);
+    CUPEL_CHECK(r.compiled);      // 前端拿到过 schema，所以编译通过
+    CUPEL_CHECK(!r.ran);          // 执行期发现没人接这一棒
+    CUPEL_CHECK(r.has_code(ErrCode::link_missing_host));
+    CUPEL_CHECK(r.message_contains("host_demo::answer"));
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-005：形状不对在语义层就挡掉（实参个数、类型、把常量当函数）
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, arity_mismatch_rejected) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::add(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_arity_mismatch));
+}
+
+CUPEL_TEST(interop, arg_type_mismatch_rejected) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::add("no", 1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+CUPEL_TEST(interop, constant_is_not_callable) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::MAX_BUFFER();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_call_non_function));
+    CUPEL_CHECK(r.message_contains("宿主常量"));
+}
+
+CUPEL_TEST(interop, unregistered_symbol_rejected) {
+    // 注册表里没有的名字，语义层就当它不存在（与写错语言内建名同一条路径）
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::no_such_function(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
+}

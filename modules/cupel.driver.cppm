@@ -9,6 +9,7 @@ import cupel.syntax;
 import cupel.sema;
 import cupel.lower;
 import cupel.wasm;
+import cupel.abi;
 import cupel.interp;
 
 export namespace cupel::driver {
@@ -18,6 +19,8 @@ struct CompileOptions {
     std::uint32_t max_depth{65536};        // 语法嵌套上限（§2.4 协程帧预算）
     lower::LowerOptions lower{};           // 内存页数、是否写 gcmap 自定义节
     bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
+    /// 宿主注册表（§9）：`import cpp.mod;` 之后的符号靠它解析与发 import。
+    const cupel::abi::HostSchema* host{nullptr};
 };
 
 /// 编译结果。诊断非空即失败；wasm 为空。
@@ -86,7 +89,9 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
         return r;
     }
 
-    auto sema = sema::analyze(*r.ast, r.source.get());
+    auto sema = sema::analyze(*r.ast, r.source.get(), opt.host);
+    // 宿主导入要在降级期发 import，同样得让 lower 看见注册表
+    opt.lower.host = opt.host;
     r.has_main = sema.has_main;
     for (const auto& d : sema.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;

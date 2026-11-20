@@ -6,6 +6,7 @@ import std;
 import cupel.core;
 import cupel.syntax;
 import cupel.wasm;
+import cupel.abi;
 
 export namespace cupel::sema {
 
@@ -16,6 +17,7 @@ enum class SymKind : std::uint8_t {
     func,     // 用户函数 → index 是函数声明的 NodeId（wasm 索引在 lowering 分配）
     builtin,  // 内建（std::println 等）→ index 是 Builtin 枚举值
     global,   // 模块级变量（v0.1 用 wasm global 承载）
+    host,     // 宿主注册的符号（§9）：index 是 SemaResult.host_refs 的下标
     member,   // 成员变量 → index 是类型内的字段序号
     method,   // 成员函数（隐式 this）→ index 是函数声明的 NodeId
     ctor,     // 构造调用 → index 是选中的 `operator=(out this, ...)` 声明（0 = 全部默认）
@@ -142,8 +144,17 @@ struct GlobalInfo {
     bool is_shared{false};
 };
 
+/// 宿主符号引用（§9）：只记"哪个模块的哪个符号"，签名回注册表查。
+/// 不在这里复制签名，是为了让 `abi::HostSchema` 保持唯一事实来源。
+struct HostRef {
+    std::string module{};
+    std::string name{};
+    bool is_constant{false};
+};
+
 struct SemaResult {
     std::vector<Symbol> symbols{};        // 按 NodeId 索引
+    std::vector<HostRef> host_refs{};     // 宿主符号引用（去重，下标即 Symbol.index）
     std::vector<FuncInfo> funcs{};
     std::vector<TypeInfo> types{};        // 用户类型表
     std::vector<GlobalInfo> globals{};    // 模块级变量（下标即 lowering 的声明顺序）
@@ -162,8 +173,9 @@ struct SemaResult {
 };
 
 /// 分析整棵 AST（就地写入 node.type，并返回符号表）。
-[[nodiscard]] auto analyze(cupel::syntax::Ast& ast, const cupel::SourceFile* src = nullptr)
-    -> SemaResult;
+/// `host` 为宿主注册表（§9）：`import cpp.mod;` 之后的 `mod::符号` 靠它解析。
+[[nodiscard]] auto analyze(cupel::syntax::Ast& ast, const cupel::SourceFile* src = nullptr,
+                           const cupel::abi::HostSchema* host = nullptr) -> SemaResult;
 
 /// 类型工具：是否数值、是否整数、wasm 映射、名字。
 [[nodiscard]] auto is_numeric(const cupel::syntax::TypeRef& t) noexcept -> bool;
@@ -285,6 +297,64 @@ private:
         r.prim = Prim::pointer;
         r.pointee = pointee;
         return ast_.add_type(r);
+    }
+
+    // —— 宿主互操作（§9）——
+
+    static constexpr std::uint32_t kNoHost = 0xFFFF'FFFFu;
+
+    /// `abi::Scalar` → 脚本侧类型（宿主与脚本之间唯一的类型公约）。
+    [[nodiscard]] auto scalar_type(abi::Scalar sc) -> TypeId {
+        switch (sc) {
+            case abi::Scalar::i32: return t_i32();
+            case abi::Scalar::i64: return t_prim(Prim::int64);
+            case abi::Scalar::f64: return t_prim(Prim::float64);
+            case abi::Scalar::boolean: return t_bool();
+        }
+        return kInvalidTypeId;
+    }
+
+    /// 宿主符号 → host_refs 下标（同一符号只记一条：lower 按它发 import）。
+    [[nodiscard]] auto host_index(const abi::HostSymbol& sym, std::string_view qualified)
+        -> std::uint32_t {
+        const auto pos = qualified.find("::");
+        std::string mod{qualified.substr(0, pos)};
+        for (std::uint32_t i = 0; i < result_.host_refs.size(); ++i) {
+            if (result_.host_refs[i].module == mod && result_.host_refs[i].name == sym.name) {
+                return i;
+            }
+        }
+        result_.host_refs.push_back(HostRef{mod, sym.name, sym.is_constant});
+        return static_cast<std::uint32_t>(result_.host_refs.size() - 1);
+    }
+
+    /// 宿主注册的调用：实参逐个按注册签名检查，返回值类型取自 `result`。
+    auto analyze_host_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
+                           const abi::HostSymbol& hs, std::string_view qualified) -> TypeId {
+        const auto argc = cs.size() - 1;
+        if (argc != hs.params.size()) {
+            error_at(ErrCode::sema_arity_mismatch, call,
+                     std::format("宿主函数 '{}' 需要 {} 个实参，实际 {}", qualified,
+                                 hs.params.size(), argc));
+        }
+        for (std::size_t i = 1; i < cs.size(); ++i) {
+            const auto want = (i - 1 < hs.params.size()) ? scalar_type(hs.params[i - 1])
+                                                         : kInvalidTypeId;
+            const auto got = analyze_expr(cs[i], want);
+            if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
+                error_at(ErrCode::sema_type_mismatch, cs[i],
+                         std::format("宿主函数 '{}' 的第 {} 个实参应为 {}，实际 {}", qualified, i,
+                                     tname(want), tname(got)));
+            }
+        }
+        result_.symbols[callee] = Symbol{SymKind::host, host_index(hs, qualified)};
+        if (!hs.has_result) {
+            ast_.node(call).type = t_void();
+            return kInvalidTypeId;
+        }
+        const auto t = scalar_type(hs.result);
+        ast_.node(call).type = t;
+        return t;
     }
 
     [[nodiscard]] auto is_scalar(TypeId id) -> bool {
@@ -1728,6 +1798,20 @@ private:
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }
+                // 宿主注册的常量 / 函数（§9）：`import cpp.mod;` 之后的 `mod::NAME`
+                if (host_ != nullptr) {
+                    const auto text = ast_.name_text(name);
+                    if (const auto* hs = host_->find(text); hs != nullptr) {
+                        if (!hs->is_constant) {
+                            error_at(ErrCode::sema_call_non_function, e,
+                                     std::format("'{}' 是宿主函数，只能调用", text));
+                            return kInvalidTypeId;
+                        }
+                        result_.symbols[e] = Symbol{SymKind::host, host_index(*hs, text)};
+                        n.type = scalar_type(hs->result);
+                        return n.type;
+                    }
+                }
                 error_at(ErrCode::sema_unknown_identifier, e,
                          std::format("未声明的标识符 '{}'", ast_.name_text(name)));
                 return kInvalidTypeId;
@@ -1911,6 +1995,19 @@ private:
                         const auto ret = ast_.node(md).b;
                         n.type = ret;
                         return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+                    }
+                }
+
+                // 宿主注册的自由函数（§9）
+                if (host_ != nullptr) {
+                    const auto text = ast_.name_text(name);
+                    if (const auto* hs = host_->find(text); hs != nullptr) {
+                        if (hs->is_constant) {
+                            error_at(ErrCode::sema_call_non_function, callee,
+                                     std::format("'{}' 是宿主常量，不能调用", text));
+                            return kInvalidTypeId;
+                        }
+                        return analyze_host_call(e, callee, cs, *hs, text);
                     }
                 }
 
@@ -2613,11 +2710,14 @@ private:
 public:
     /// 源文件用于把 offset 换成行列（可为空，此时位置字段为默认值）。
     void attach_source(const SourceFile* src) { src_ = src; }
+    /// 宿主注册表（§9，可为空 = 没有注册任何宿主符号）。
+    void attach_host(const abi::HostSchema* host) { host_ = host; }
 
 private:
     Ast& ast_;
     SemaResult result_{};
     const SourceFile* src_{};
+    const abi::HostSchema* host_{nullptr};
     std::unordered_map<std::uint32_t, NodeId> functions_{};
     std::unordered_map<std::uint32_t, std::uint32_t> globals_by_name_{};
     std::vector<NodeId> func_order_{};
@@ -2633,9 +2733,10 @@ private:
 
 }  // namespace
 
-auto analyze(Ast& ast, const SourceFile* src) -> SemaResult {
+auto analyze(Ast& ast, const SourceFile* src, const abi::HostSchema* host) -> SemaResult {
     Analyzer a{ast};
     a.attach_source(src);
+    a.attach_host(host);
     return a.run();
 }
 

@@ -9,7 +9,7 @@
 
 ```
 E_<域>_<四位数字>
-域 ∈ LEX | SYN | SEMA | LOW | WASM | RT
+域 ∈ LEX | SYN | SEMA | LOW | WASM | RT | LINK
 ```
 
 | 段 | 号段 | 产生阶段 | 谁报出 |
@@ -20,6 +20,7 @@ E_<域>_<四位数字>
 | `E_LOW_03xx` | 300–349 | 降级 / 编码 | `cupel.lower` |
 | `E_WASM_03xx` | 350–399 | 二进制解码 / 校验 | `cupel.wasm:binary`、`cupel.wasm:validate` |
 | `E_RT_04xx` | 400–499 | 运行时 | `cupel.interp` |
+| `E_LINK_05xx` | 500–549 | 链接（导入解析） | `cupel.interp` 的导入分派 |
 
 诊断的统一格式（`Diagnostic::format`）：
 
@@ -106,6 +107,24 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 
 运行时错误统一以 `cupel: 运行时错误 E_RT_04xx：<说明>` 打到 stderr，退出码 1；
 `main` 正常返回时退出码就是返回值。
+
+## 7.1 链接 `E_LINK_05xx`
+
+| 码 | 枚举 | 含义 | 典型触发 |
+|---|---|---|---|
+| `E_LINK_0500` | `link_missing_host` | 脚本要求宿主提供该导入，但注册表里没有 | 编译期带了注册表（`import cpp.host_demo;` 能过），执行期没 `bind_host` |
+
+**为什么单独一段**：这不是"脚本写错了"，也不是"运行时环境坏了"，而是**宿主没接这一棒**。
+把它混进 `E_RT_04xx` 会让人去改脚本，而正确的修法在宿主的 `register_into` 里：
+补一行 `m.function<&impl>("名字")`，或者给 VM 补上 `register_module<T>()`。
+
+区分方式看模块名前缀：
+
+| 导入模块 | 缺失时 |
+|---|---|
+| `cupel` | `E_RT_0404`（运行时自身实现缺失 = 解释器版本不匹配）|
+| `cpp.<mod>` | `E_LINK_0500`（宿主的注册表里没有这个符号）|
+| 其他 | `E_RT_0404`（模块名前缀不合规，v1 只认这两种）|
 
 ## 8. 错误处理策略（为什么没有异常）
 

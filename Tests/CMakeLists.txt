@@ -28,6 +28,8 @@ target_link_libraries(cupel_unit_libs INTERFACE
     cupel_rt
     cupel_interp
     cupel_driver
+    cupel_interop
+    cupel_host
 )
 
 function(cupel_add_unit_test target)
@@ -58,6 +60,7 @@ set_tests_properties(cupel_docs PROPERTIES LABELS "docs")
 # 示例语料（§25.3 门禁 1+2）：examples/*.cp2 必须能跑，且输出与文件头注释逐行一致。
 # CUPEL_EXAMPLES 是"本里程碑承诺全绿的示例编号前缀"清单——设计稿的分批交付意味着
 # 不能一次性把 01–10 全开（02 起需要 RAII/异常/GC），但新增一批必须在这里登记。
+# 10_interop 不在这个清单里：它要用宿主注册表，判据见下面的 cupel_example_10_interop。
 # 注意：这里刻意**不用 CACHE 变量**。用 CACHE 的话，第一次 configure 的值会被永久
 # 记住，之后把默认值改大（新增一批示例）也不会生效——表现为"示例明明加了却没跑"，
 # 而 ctest 还是全绿。默认值只有这一处事实来源，改这里就够。
@@ -66,6 +69,22 @@ add_test(NAME cupel_examples
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=${CUPEL_EXAMPLES}
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(cupel_examples PROPERTIES LABELS "examples")
+
+# 10_interop 需要宿主注册表：进程内解释器没有，由 docexec 的 --host= 在本进程内
+# 绑一份示例宿主（形状见 examples/host/host_demo.cpp，值见 tools/docexec.cpp）。
+# 判据仍是同一套「期望输出」逐字节比对——不另开一条"宽松"的校验路径。
+add_test(NAME cupel_example_10_interop
+         COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=10 --host=host_demo
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_example_10_interop PROPERTIES LABELS "examples")
+
+# 真正的宿主程序（§9.2 / §9.5）：编得出来 + 跑得完 + 退出码 0。
+# 与上面那条互补：上面验"脚本 + 注册表形状"，这条验"宿主侧的写法真的能编译并跑通"。
+# 只判退出码（§18.7.10）：host_demo 在任一环节失败都会返回非 0，不再用文本匹配。
+add_test(NAME cupel_host_demo
+         COMMAND host_demo ${PROJECT_SOURCE_DIR}/examples/10_interop.cp2
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_host_demo PROPERTIES LABELS "examples")
 
 # ——— CI 静态门禁（§18.5）———
 # 这些检查原来只挂在 git hook 上，意味着"绕过 hook 提交"就没人管；进 CTest 才是同一套判据。

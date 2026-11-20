@@ -17,6 +17,9 @@ struct LowerOptions {
     std::uint32_t memory_pages = 1;
     /// 是否写入合法的自定义节 cupel.gcmap（v0.1 为空节，证明机制通）。
     bool emit_gcmap{true};
+    /// 宿主注册表（§9）：有它才能为 `mod::f(...)` 发 import。
+    /// 为空而脚本里用了宿主符号 → sema 已经报过错，这里只会遇到内部不一致。
+    const cupel::abi::HostSchema* host{nullptr};
 };
 
 struct LowerResult {
@@ -323,6 +326,56 @@ private:
             rt_index_[k] = mb_.import_func(std::string{abi::kRuntimeModule},
                                            std::string{abi::rt_name(r)}, abi::rt_type(r));
         }
+        // 宿主导入排在运行时导入之后：顺序固定即可，但**必须**在函数声明之前
+        prescan_host_imports();
+    }
+
+    /// 宿主符号的 import（§9）：模块名 `cpp.<mod>`，签名取自注册表。
+    /// 必须在内部函数声明之前调用（funcidx 空间不可变，与 rt_index 同理）。
+    void prescan_host_imports() {
+        if (opt_.host == nullptr) return;
+        host_func_of_ref_.assign(sema_.host_refs.size(), kNoImport);
+        for (std::size_t i = 0; i < sema_.host_refs.size(); ++i) {
+            const auto& ref = sema_.host_refs[i];
+            if (ref.is_constant) continue;
+            const auto* sym = find_host_symbol(ref);
+            if (sym == nullptr) {
+                error(ErrCode::low_unsupported, kNoNode,
+                      std::format("内部错误：宿主符号 '{}::{}' 在注册表里找不到", ref.module,
+                                  ref.name));
+                continue;
+            }
+            host_func_of_ref_[i] = mb_.import_func(abi::HostSchema::import_module(ref.module),
+                                                   ref.name, host_func_type(*sym));
+        }
+    }
+
+    [[nodiscard]] auto find_host_symbol(const sema::HostRef& ref) const -> const abi::HostSymbol* {
+        if (opt_.host == nullptr) return nullptr;
+        const auto* m = opt_.host->find_module(ref.module);
+        if (m == nullptr) return nullptr;
+        for (const auto& s : m->symbols) {
+            if (s.name == ref.name) return &s;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] static auto scalar_valtype(abi::Scalar sc) noexcept -> cupel::wasm::ValType {
+        using V = cupel::wasm::ValType;
+        switch (sc) {
+            case abi::Scalar::i32:
+            case abi::Scalar::boolean: return V::i32;
+            case abi::Scalar::i64: return V::i64;
+            case abi::Scalar::f64: return V::f64;
+        }
+        return V::i32;
+    }
+
+    [[nodiscard]] static auto host_func_type(const abi::HostSymbol& sym) -> cupel::wasm::FuncType {
+        cupel::wasm::FuncType ft{};
+        for (const auto sc : sym.params) ft.params.push_back(scalar_valtype(sc));
+        if (sym.has_result) ft.results.push_back(scalar_valtype(sym.result));
+        return ft;
     }
 
     /// 按 "格式串 + 实参类型" 精确登记 print 系列导入，
@@ -3043,6 +3096,27 @@ private:
                     emit_load_field(ast_.type(mem.type).prim, mem.size, mem.offset);
                     return sema::to_valtype(ast_.type(mem.type));
                 }
+                if (sym.kind == sema::SymKind::host) {
+                    // 宿主常量（§9）：注册期已经知道值，直接发一条常量指令。
+                    const auto& ref = sema_.host_refs[sym.index];
+                    const auto* hs = find_host_symbol(ref);
+                    if (hs == nullptr) {
+                        emit_default(want);
+                        return want;
+                    }
+                    switch (hs->result) {
+                        case abi::Scalar::i32:
+                        case abi::Scalar::boolean:
+                            cb_->i32_const(static_cast<std::int32_t>(hs->const_bits));
+                            return ValType::i32;
+                        case abi::Scalar::i64:
+                            cb_->i64_const(static_cast<std::int64_t>(hs->const_bits));
+                            return ValType::i64;
+                        case abi::Scalar::f64:
+                            cb_->f64_const(std::bit_cast<double>(hs->const_bits));
+                            return ValType::f64;
+                    }
+                }
                 if (sym.kind != sema::SymKind::local) {
                     error(ErrCode::low_unsupported, e, "该标识符不能作为值使用");
                     cb_->i32_const(0);
@@ -3627,6 +3701,31 @@ private:
         if (sym.kind == sema::SymKind::builtin) {
             const auto bi = static_cast<sema::Builtin>(sym.index);
             return lower_builtin_call(e, bi, cs);
+        }
+        if (sym.kind == sema::SymKind::host) {
+            // 宿主注册的自由函数（§9）：实参位模式直接上栈，零封送。
+            if (sym.index >= host_func_of_ref_.size() ||
+                host_func_of_ref_[sym.index] == kNoImport) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：宿主函数没有对应的 import（预扫描漏了）");
+                emit_default(want);
+                return want;
+            }
+            const auto& ref = sema_.host_refs[sym.index];
+            const auto* hs = find_host_symbol(ref);
+            if (hs == nullptr) {
+                emit_default(want);
+                return want;
+            }
+            for (std::size_t i = 0; i < hs->params.size(); ++i) {
+                const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+                const auto want_vt = scalar_valtype(hs->params[i]);
+                const auto got = lower_expr(arg, want_vt);
+                coerce(*cb_, got, want_vt);
+            }
+            cb_->call(host_func_of_ref_[sym.index]);
+            if (!hs->has_result) return ValType::empty;
+            return scalar_valtype(hs->result);
         }
         // 成员函数：先压接收者，再落实参
         if (sym.kind == sema::SymKind::method) {
@@ -4303,6 +4402,8 @@ private:
     std::vector<std::uint32_t> user_globals_{};  // 用户全局的 wasm 全局索引（按声明序）
     std::array<bool, abi::kRtCount> needed_{};
     std::array<std::uint32_t, abi::kRtCount> rt_index_{};
+    /// 宿主符号 → funcidx（下标与 `sema_.host_refs` 对齐；常量项为 kNoImport）。
+    std::vector<std::uint32_t> host_func_of_ref_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};

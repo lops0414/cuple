@@ -57,6 +57,7 @@ cupel_add_unit_test(cupel_unit_lang
     lang/gc_test.cpp
     lang/thread_test.cpp
     lang/chan_test.cpp
+    lang/interop_test.cpp
 )
 
 # 测试设施自测（§18.7.8）：不是语言特性测试，测的是"断言失败会不会把 CI 挂死"。

@@ -182,6 +182,24 @@ VM 在读取前用 `LinearMemory::in_bounds` 校验 `h + 4 + len + 1`，失败�
 `cupel.abi` 只依赖 `cupel.core` 与 `cupel.wasm:types`（用 `FuncType` 描述签名），
 因此不构成依赖环（登记见设计稿 §15.4 与 `tools/ci/check_deps.py`）。
 
+### 2.4 宿主导入（`cpp.<mod>` 模块族）
+
+`cupel` 是唯一由运行时实现的模块；**其余导入一律是宿主提供的**，模块名固定写成
+`cpp.<mod>`（`<mod>` 就是宿主 `ModuleBuilder{reg, "<mod>"}` 的第一个实参）。
+
+| 项 | 规则 |
+|---|---|
+| 模块名前缀 | 必须是 `cpp.`；否则编译期就报"未声明的标识符"，运行期报 `E_RT_0404` |
+| 符号名 | 脚本侧写成 `<mod>::<名字>`，注册侧只写 `<名字>` |
+| 支持的形状 | 自由函数（标量形参/返回值）、常量 |
+| 标量集合 | `bool` → i32（0/1）、`int` → i32、`long long` → i64、`double`/`float` → f64 |
+| 常量 | 编译期折成 `i32_const`/`i64_const`/`f64_const`，**运行期不产生调用** |
+| 缺注册 | `E_LINK_0500`（不是 `E_RT_04xx`：错在宿主侧，不在脚本） |
+
+形状层在 `cupel.abi`（`HostSymbol` / `HostModuleDesc` / `HostSchema`），
+实现层在 `cupel.interop`（`HostRegistry` / `ModuleBuilder`）。注册示例见
+`../guide/10-host-interop.md` 与 `examples/host/host_demo.cpp`。
+
 ## 3. 未实现的内建（明确不存在）
 
 | 名字 | 状态 | 何时 |

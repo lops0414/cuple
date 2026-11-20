@@ -1,0 +1,335 @@
+// cupel.interop —— 宿主互操作 Facade（§9）：声明式注册表 + 零反射的调用 thunk。
+//
+// 宿主程序的唯一入口。脚本侧看到的是 `import cpp.<模块名>;` 之后的
+// `<模块名>::函数(...)` / `<模块名>::常量`，与用 cupel 自己的函数没有区别。
+//
+// 分两半实现（依赖图要求）：
+//   · 形状（abi::HostSchema / HostSymbol）：前端与执行器都要看，放在 cupel.abi；
+//   · 实现（本模块）：std::function 分发表 + 宏 + 模板推导，宿主才用得到。
+// 因此 sema/lower 永远不会依赖本模块。
+export module cupel.interop;
+
+import std;
+import cupel.core;
+import cupel.abi;
+
+export namespace cupel::interop {
+
+// ————————————————————————————————————————————————————————————————————————
+// 标量映射：C++ 类型 → abi::Scalar（只支持能进 wasm 标量车道的那几类）
+// ————————————————————————————————————————————————————————————————————————
+
+namespace detail {
+
+template <class T>
+struct scalar_map {
+    // 没有特化 = 这个 C++ 类型不能直接注册（比如 std::string / 指针 / 聚合）。
+    // 不用 static_assert 卡在这里，而是让下面的 static_assert 给出带类型名的消息。
+    static constexpr bool supported = false;
+    static constexpr abi::Scalar value = abi::Scalar::i32;
+};
+
+template <>
+struct scalar_map<bool> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::boolean;
+};
+template <>
+struct scalar_map<int> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::i32;
+};
+template <>
+struct scalar_map<unsigned int> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::i32;
+};
+template <>
+struct scalar_map<long long> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::i64;
+};
+template <>
+struct scalar_map<unsigned long long> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::i64;
+};
+template <>
+struct scalar_map<double> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::f64;
+};
+template <>
+struct scalar_map<float> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::f64;
+};
+
+template <class T>
+inline constexpr bool supported_v = scalar_map<std::remove_cvref_t<T>>::supported;
+
+template <class T>
+inline constexpr auto scalar_of = scalar_map<std::remove_cvref_t<T>>::value;
+
+/// 函数形态：返回类型与形参表（成员函数指针、函数指针、无捕获 lambda 都归一到这里）。
+template <class>
+struct fn_traits;
+
+template <class R, class... A>
+struct fn_traits<R (*)(A...)> {
+    using ret = R;
+    using args = std::tuple<A...>;
+};
+
+template <class R, class... A>
+struct fn_traits<R(A...)> : fn_traits<R (*)(A...)> {};
+
+template <class C, class R, class... A>
+struct fn_traits<R (C::*)(A...)> : fn_traits<R (*)(A...)> {};
+
+template <class C, class R, class... A>
+struct fn_traits<R (C::*)(A...) const> : fn_traits<R (*)(A...)> {};
+
+/// 位模式 → C++ 标量。i32 必须先符号扩展：wasm 车道上它是 32 位，高位是脏的。
+template <class T>
+[[nodiscard]] auto from_bits(std::uint64_t w) noexcept -> T {
+    if constexpr (std::is_same_v<T, double>) {
+        return std::bit_cast<double>(w);
+    } else if constexpr (std::is_same_v<T, float>) {
+        return static_cast<float>(std::bit_cast<double>(w));
+    } else if constexpr (std::is_same_v<T, bool>) {
+        return w != 0;
+    } else if constexpr (std::is_signed_v<T>) {
+        const auto bits = scalar_of<T> == abi::Scalar::i32
+                              ? static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(w))))
+                              : w;
+        return static_cast<T>(static_cast<std::int64_t>(bits));
+    } else {
+        return static_cast<T>(w);
+    }
+}
+
+/// C++ 标量 → 位模式（i32 车道只留低 32 位）。
+template <class T>
+[[nodiscard]] auto to_bits(T v) noexcept -> std::uint64_t {
+    if constexpr (std::is_same_v<T, double>) {
+        return std::bit_cast<std::uint64_t>(v);
+    } else if constexpr (std::is_same_v<T, float>) {
+        return std::bit_cast<std::uint64_t>(static_cast<double>(v));
+    } else if constexpr (std::is_same_v<T, bool>) {
+        return v ? 1u : 0u;
+    } else if constexpr (scalar_of<T> == abi::Scalar::i32) {
+        return static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
+    } else if constexpr (std::is_signed_v<T>) {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(v));
+    } else {
+        return static_cast<std::uint64_t>(v);
+    }
+}
+
+}  // namespace detail
+
+// ————————————————————————————————————————————————————————————————————————
+// 注册：ModuleBuilder（宏里那个 `m`）+ HostRegistry（VM 持有的表）
+// ————————————————————————————————————————————————————————————————————————
+
+/// 一个可调用的宿主实现：实参是位模式数组，返回值是位模式。
+using HostThunk = std::function<std::uint64_t(std::span<const std::uint64_t>)>;
+
+class HostRegistry;
+
+/// 宏 `CUPEL_HOST_MODULE(name, m) { ... }` 里的那个 `m`。
+/// 只活在一次注册过程中：析构时把攒下的描述与实现交给 registry。
+class ModuleBuilder {
+public:
+    ModuleBuilder(HostRegistry& reg, std::string_view module_name);
+    ModuleBuilder(const ModuleBuilder&) = delete;
+    auto operator=(const ModuleBuilder&) -> ModuleBuilder& = delete;
+    ~ModuleBuilder();
+
+    /// 注册自由函数 / 成员函数指针 / 无捕获 lambda（`+[](int a) { return a; }`）。
+    /// 形参与返回类型必须是 §9.3 允许的标量（`bool` / `int` / `long long` / `double`）。
+    template <auto F>
+    void function(std::string_view name) {
+        using Tr = detail::fn_traits<decltype(F)>;
+        using Ret = typename Tr::ret;
+        check_args<typename Tr::args>();
+        check_one<Ret>();
+
+        abi::HostSymbol sym{};
+        sym.name = std::string{name};
+        sym.has_result = !std::is_void_v<Ret>;
+        if constexpr (!std::is_void_v<Ret>) sym.result = detail::scalar_of<Ret>;
+        add_params<typename Tr::args>(sym);
+        desc_.symbols.push_back(std::move(sym));
+
+        auto* self = this;
+        impl_.push_back(Impl{desc_.name, std::string{name},
+                             [self](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                 return self->template call<F, Tr>(a);
+                             }});
+    }
+
+    /// 注册常量：脚本侧写 `<模块名>::<名字>`，类型取自 C++ 实参。
+    template <class T>
+    void constant(std::string_view name, T value) {
+        static_assert(detail::supported_v<T>,
+                      "宿主常量只支持 bool / int / long long / double（§9.3 的 inline 标量路径）");
+        abi::HostSymbol sym{};
+        sym.name = std::string{name};
+        sym.is_constant = true;
+        sym.has_result = true;
+        sym.result = detail::scalar_of<T>;
+        sym.const_bits = detail::to_bits<T>(value);
+        desc_.symbols.push_back(std::move(sym));
+    }
+
+private:
+    struct Impl {
+        std::string module{};
+        std::string name{};
+        HostThunk thunk{};
+    };
+
+    template <class Tuple, std::size_t... I>
+    void add_params_impl(abi::HostSymbol& sym, std::index_sequence<I...>) {
+        (sym.params.push_back(detail::scalar_of<std::tuple_element_t<I, Tuple>>), ...);
+    }
+    template <class Tuple>
+    void add_params(abi::HostSymbol& sym) {
+        if constexpr (std::tuple_size_v<Tuple> == 0) {
+            (void)sym;
+        } else {
+            add_params_impl<Tuple>(sym, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
+    }
+
+    template <class T>
+    static constexpr void check_one() {
+        if constexpr (!std::is_void_v<T>) {
+            static_assert(detail::supported_v<T>,
+                          "宿主函数只支持 bool / int / long long / double 及其组合（§9.3）");
+        }
+    }
+    template <class Tuple, std::size_t... I>
+    static constexpr void check_args_impl(std::index_sequence<I...>) {
+        (check_one<std::tuple_element_t<I, Tuple>>(), ...);
+    }
+    template <class Tuple>
+    static constexpr void check_args() {
+        check_args_impl<Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+    }
+
+    template <auto F, class Tr, std::size_t... I>
+    auto call_impl(std::span<const std::uint64_t> a, std::index_sequence<I...>) -> std::uint64_t {
+        using Ret = typename Tr::ret;
+        using Args = typename Tr::args;
+        if constexpr (std::is_void_v<Ret>) {
+            F(detail::from_bits<std::tuple_element_t<I, Args>>(a[I])...);
+            return 0;
+        } else {
+            return detail::to_bits<Ret>(F(detail::from_bits<std::tuple_element_t<I, Args>>(a[I])...));
+        }
+    }
+    template <auto F, class Tr>
+    auto call(std::span<const std::uint64_t> a) -> std::uint64_t {
+        return call_impl<F, Tr>(a, std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
+    }
+
+    HostRegistry& reg_;
+    abi::HostModuleDesc desc_{};
+    std::vector<Impl> impl_{};
+};
+
+/// VM 持有的宿主符号表：一份描述（给编译期）+ 一份实现（给执行期）。
+class HostRegistry {
+public:
+    void add(abi::HostModuleDesc desc, std::vector<HostThunk> thunks);
+
+    [[nodiscard]] auto schema() const noexcept -> const abi::HostSchema& { return schema_; }
+
+    [[nodiscard]] auto thunk_of(std::string_view module, std::string_view symbol) const
+        -> const HostThunk* {
+        for (const auto& t : thunks_) {
+            if (t.module == module && t.symbol == symbol) return &t.thunk;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] auto symbol_count() const noexcept -> std::size_t { return thunks_.size(); }
+
+    /// 给 interp 用的分发器：一次调用落到某个注册项的实现上。
+    [[nodiscard]] auto invoker() const -> abi::HostInvoker;
+
+private:
+    friend class ModuleBuilder;
+    struct Bound {
+        std::string module{};
+        std::string symbol{};
+        HostThunk thunk{};
+    };
+    abi::HostSchema schema_{};
+    std::vector<Bound> thunks_{};
+};
+
+// —— 实现（模块内部，非导出名字）——
+
+inline ModuleBuilder::ModuleBuilder(HostRegistry& reg, std::string_view module_name)
+    : reg_(reg) {
+    desc_.name = std::string{module_name};
+}
+
+inline ModuleBuilder::~ModuleBuilder() {
+    if (desc_.name.empty()) return;
+    std::vector<HostThunk> out;
+    out.reserve(impl_.size());
+    for (auto& i : impl_) out.push_back(std::move(i.thunk));
+    // 描述与实现的顺序必须一一对应：find 出的是第 k 个宿主函数，就要调第 k 个实现。
+    reg_.add(std::move(desc_), std::move(out));
+    desc_ = abi::HostModuleDesc{};
+    impl_.clear();
+}
+
+inline void HostRegistry::add(abi::HostModuleDesc desc, std::vector<HostThunk> thunks) {
+    // 实现按 desc.symbols 里"非常量"的顺序排（常量没有实现），注册期就对一遍。
+    std::size_t k = 0;
+    for (const auto& s : desc.symbols) {
+        if (s.is_constant) continue;
+        Bound b{};
+        b.module = desc.name;
+        b.symbol = s.name;
+        b.thunk = k < thunks.size() ? std::move(thunks[k]) : HostThunk{};
+        ++k;
+        thunks_.push_back(std::move(b));
+    }
+    schema_.modules.push_back(std::move(desc));
+}
+
+inline auto HostRegistry::invoker() const -> abi::HostInvoker {
+    return [this](std::string_view mod, std::string_view sym,
+                  std::span<const std::uint64_t> args) -> std::uint64_t {
+        if (const auto* t = thunk_of(mod, sym); t != nullptr && *t) return (*t)(args);
+        return 0;
+    };
+}
+
+// ————————————————————————————————————————————————————————————————————————
+// 宿主侧模块的形态（§9.2）：
+//
+//   struct host_demo {
+//       static void register_into(::cupel::interop::HostRegistry& reg) {
+//           ::cupel::interop::ModuleBuilder m{reg, "host_demo"};
+//           m.function<&host_sqrt>("sqrt");
+//           m.constant("MAX_BUFFER", 4096);
+//       }   // ← m 在这里析构，整张表交给 registry
+//   };
+//
+// 原稿写的是 `CUPEL_HOST_MODULE(host_demo, m) { ... }` 宏。**C++20 模块不导出宏**：
+// 宏在模块接口单元的 TU 里有效，import 方看不到，宿主必须 `#include` 一个头文件才行，
+// 而那违背 §9.2「宿主侧唯一入口，禁止 #include 本项目头」。所以 v1 用上面这个
+// 两行模板代替宏——`m.register_module<host_demo>()` 的调用形态与设计稿完全一致。
+// 差异已登记在 draft §15.4。
+// ————————————————————————————————————————————————————————————————————————
+
+}  // namespace cupel::interop

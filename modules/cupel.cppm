@@ -11,3 +11,5 @@ export import cupel.abi;
 export import cupel.lower;
 export import cupel.rt;
 export import cupel.interp;
+export import cupel.interop;
+export import cupel.host;

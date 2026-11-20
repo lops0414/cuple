@@ -1,0 +1,226 @@
+# 10 · 宿主互操作
+
+> 适用版本：v0.4　｜　对应设计章节：§9　｜　前置章节：01、03、04
+
+## 1. 本章目标
+
+- 能写出**成对**的两半代码：宿主侧的注册（C++）与脚本侧的 `import cpp.<mod>;`。
+- 能解释一条宿主调用要过的三道接缝：**形状**（注册表 → 语义）→ **降级**（一条 import + 一次 call）→ **执行**（落到 thunk）。
+- 能排查两类典型失败：`E_LINK_0500`（宿主没接这一棒）与 `E_SEMA_02xx`（形状对不上）。
+
+## 2. 前置知识
+
+- 需要先读：[03-types-and-values.md](03-types-and-values.md)（标量类型与它们的宽度）、[04-functions-and-parameters.md](04-functions-and-parameters.md)（函数值与调用）。
+- 需要知道的 C++ 背景：会写自由函数、知道 `bool` / `int` / `long long` / `double` 的内存宽度即可；
+  模板只需要"看得懂 `f<&impl>("名字")` 是把函数**本身**当模板实参传进去"，不需要会写。
+
+## 3. 可运行示例
+
+先看**纯 cupel 版**——它和后面的宿主版签名完全一样，脚本侧一个字符都不用改：
+
+```cpp2 run
+import std;
+
+sqrt_like: (x: f64) -> f64 = {
+    return std::sqrt(x);
+}
+
+add_like: (a: i64, b: i64) -> i64 = {
+    return a + b;
+}
+
+is_even_like: (n: i64) -> bool = {
+    return n % 2 == 0;
+}
+
+main: () -> int = {
+    std::println("sqrt_like(16) = (sqrt_like(16.0))$");
+    std::println("add_like(40, 2) = (add_like(40, 2))$");
+    std::println("is_even_like(42) = (is_even_like(42))$");
+    return 0;
+}
+```
+
+<!-- output:
+sqrt_like(16) = 4
+add_like(40, 2) = 42
+is_even_like(42) = true
+-->
+
+现在把这三个函数**搬到宿主里**注册，名字换成 `host_demo::` 前缀。宿主侧只多一段声明式注册：
+
+```cpp2
+// examples/host/host_demo.cpp（宿主侧，C++）
+struct host_demo {
+    static void register_into(cupel::interop::HostRegistry& reg) {
+        cupel::interop::ModuleBuilder m{reg, "host_demo"};
+
+        m.function<&host_sqrt>("sqrt");        // f64 -> f64
+        m.function<&host_add>("add");          // i64,i64 -> i64
+        m.function<&host_is_even>("is_even");  // i64    -> bool
+
+        m.constant("MAX_BUFFER", 4096);        // 常量：编译进脚本
+        m.constant("EPSILON", 1e-9);
+    }
+};
+```
+
+脚本侧就变成了两个 token 的差别（`import` + `前缀::`）：
+
+```cpp2
+// examples/10_interop.cp2（脚本侧）
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    r := host_demo::sqrt(16.0);
+    std::println("sqrt(16) = (r)$");
+    check(r == 4.0, "sqrt 结果错误");
+    return 0;
+}
+```
+
+真正能跑起来的完整版本在 [`examples/10_interop.cp2`](../../examples/10_interop.cp2)，
+由 [`examples/host/host_demo.cpp`](../../examples/host/host_demo.cpp) 提供注册表；
+`ctest -R cupel_host_demo` 会把它跑一遍。
+
+## 4. 要点讲解
+
+### 4.1 一条宿主调用过三道接缝
+
+```
+注册表（宿主，C++）      语义（cupel.sema）        降级（cupel.lower）        执行（cupel.interp）
+──────────────────      ────────────────────      ──────────────────────      ──────────────────────
+m.function<&f>("sqrt")   host_demo::sqrt 解析成     发一条 import             调用落到那条 thunk，
+  ↓ abi::HostSymbol      SymKind::host + 类型        cpp.host_demo / sqrt       实参是 64 位位模式
+  name/params/result       并检查实参个数与类型       实参按形参宽度转换          返回值按 result 回写
+```
+
+关键点是**形状只有一份**：宿主注册时算出的 `abi::HostSymbol`（名字、形参表、返回类型、常量位模式）
+既喂给语义分析，也喂给执行期的分派表，中间没有任何反射或字符串查找。
+
+> 为什么形状住在 `cupel.abi` 而不是 `cupel.interop`：前端（sema/lower）必须能看见形状，
+> 但它不该依赖"注册表的实现"（那会把 `std::function` 分发拖进编译器前端）。依赖方向上
+> `core → wasm → abi → sema/lower/interp`，`interop` 只在宿主侧出现。
+
+### 4.2 标量车道：宽度与符号
+
+宿主函数的形参与返回值只允许落在四条车道上，宽度必须记牢——超范围不是"截断"而是**错值**：
+
+| cupel 类型 | 寄存器宽度 | 宿主 C++ 类型 | 交换格式 |
+|---|---|---|---|
+| `bool` | i32 | `bool` | 0 / 1 |
+| `i32` | i32 | `int` | 低 32 位，按**符号位**解释 |
+| `i64` | i64 | `long long` | 完整 64 位 |
+| `f64` | f64 | `double` | IEEE-754 位模式 |
+
+实参在降级时按形参宽度**显式转换**，所以脚本里写 `host_demo::sqrt(4)`（字面量是 `i32`）也能到 `f64` 形参上：
+
+```cpp2 run
+import std;
+
+main: () -> int = {
+    // 整型字面量喂给 f64 形参：降级侧插一条 f64_convert_i32
+    quarter := 1.0 / 4.0;
+    std::println("1/4 = (quarter)$");
+
+    // i32 与 i64 的宽度差：同一个数在两条车道上
+    narrow: i32 = 100;
+    wide: i64 = 100;
+    std::println("narrow = (narrow)$ wide = (wide)$");
+
+    // bool 落到 i32 车道上就是 0/1
+    flag := narrow > 50;
+    std::println("flag = (flag)$");
+    return 0;
+}
+```
+
+<!-- output:
+1/4 = 0.25
+narrow = 100 wide = 100
+flag = true
+-->
+
+> 反过来（`f64` → `i32` 形参）同样是显式转换，但**会丢小数**：`host_demo::negate(1.7)` 得到 `-1`。
+> 这不是 bug，是"按形参类型转换"的定义；要避免就在脚本侧把类型写明确。
+
+### 4.3 常量是立即数，不是函数
+
+`m.constant("MAX_BUFFER", 4096)` 注册的项在编译期就折成一条常量指令，运行期**不产生调用**：
+
+```cpp2 run
+import std;
+
+// 常量取用与字面量没有区别：可以出现在任意表达式里，也可以参与常量折叠
+MAX_BUFFER: i32 = 4096;
+
+main: () -> int = {
+    std::println("max = (MAX_BUFFER)$");
+    std::println("half = (MAX_BUFFER / 2)$");
+    check(MAX_BUFFER == 4096, "常量值错误");
+    return 0;
+}
+```
+
+<!-- output:
+max = 4096
+half = 2048
+-->
+
+所以常量不能带参数、不能当函数调用（`host_demo::MAX_BUFFER()` 会得到 `E_SEMA_02xx`：
+"是宿主常量，不能调用"）。好处是它没有调用开销，也能被降级器直接折进 `i32_const`。
+
+### 4.4 注册表的两半：schema 给的形状 + invoker 给的实现
+
+宿主能改的只有一处——`register_into`。VM 内部把它拆成两份：
+
+| 半边 | 类型 | 谁用 | 缺了会怎样 |
+|---|---|---|---|
+| `schema()` | `abi::HostSchema` | 语义分析、降级（决定"能不能写"） | 编译期就报"未声明的标识符" |
+| `invoker()` | `abi::HostInvoker` | 执行期（真正调用） | `E_LINK_0500` |
+
+这就是 `bind_host(schema, invoker)` 为什么要**两个参数一起给**：只给 schema 会让合法导入
+调用到空实现（静默返回 0），只给 invoker 则在编译期就过不去。
+
+### 4.5 v1 的边界
+
+本节实现的是**自由函数 + 常量 + 标量**这条最短路径。以下内容随 §9.3 / §9.6 的 handle 路径交付，
+现在写会得到明确的"未支持"诊断，而不是静默错值：
+
+| 能力 | 状态 | 现在的替代写法 |
+|---|---|---|
+| 自由函数、常量 | ✅ v1 | —— |
+| 标量形参/返回值（`bool`/`int`/`long long`/`double`） | ✅ v1 | —— |
+| 宿主 `class`/`struct` 实例（字段、方法、构造） | 待交付 | 把状态留在宿主侧，用"传 id + 调函数"表达 |
+| 枚举、属性（property） | 待交付 | 用整数常量代替 |
+| 宿主 → 脚本回调（把脚本函数存进宿主） | 待交付 | 用事件队列 + 轮询函数表达 |
+| 字符串跨边界 | 待交付 | 只在宿主内部用字符串，边界上走整数 id |
+
+## 5. 常见错误
+
+| 报错 / 现象 | 原因 | 修法 |
+|---|---|---|
+| `E_LINK_0500`：脚本 import 了宿主符号，但注册表里没有 | 编译时带了注册表，执行期没 `bind_host` / 没 `register_module<T>()` | 宿主侧补 `vm.register_module<host_demo>()`；或检查两边的符号名是否拼得一样 |
+| `E_SEMA_0200`：未声明的标识符 `host_demo` | 忘了写 `import cpp.host_demo;` | 补 import；模块名要与 `ModuleBuilder{reg, "host_demo"}` 的第一个参数一致 |
+| `E_SEMA_0202`：宿主函数需要 2 个实参，实际 1 | 实参个数与注册时的形参表不一致 | 改脚本，或改注册项的形参 |
+| `E_SEMA_0201`：第 1 个实参应为 i64，实际 string | 标量车道之外的实参（`string` 还不在 v1 边界内） | 改成整数 id，或在宿主侧把字符串处理掉 |
+| `E_SEMA_02xx`：`host_demo::MAX_BUFFER` 是宿主常量，不能调用 | 常量没有形参表 | 去掉括号 |
+| 宿主函数"返回 0"但看起来跑过了 | 只调了 `bind_host(schema, {})`，invoker 是空的 | 两个参数一起给：`bind_host(&reg.schema(), reg.invoker())` |
+
+## 6. 与 C++ 的差异
+
+| 议题 | C++（原稿 §9.2 的形态） | cupel（v1 落地） | 为什么 |
+|---|---|---|---|
+| 注册入口 | 宏 `CUPEL_HOST_MODULE(host_demo, m) { ... }` | `struct host_demo { static void register_into(HostRegistry&); }` | **C++20 模块不导出宏**：宏在模块接口单元的 TU 里有效，import 方看不到；要让它工作就得 `#include` 一个头，而那违背"宿主侧唯一入口" |
+| 调用期开销 | 虚函数 / `std::function` 分发 | 编译期生成的 `extern "C"` thunk + 直接调用 | 零反射：形状在编译期已知，执行期只搬位模式 |
+| 值传递 | 引用、指针、`const&` | **只有标量**，按位模式传 | 跨语言边界的引用没有生命期保证；v1 先守住"能证明安全"的那部分 |
+| 字符串 | `std::string` 直接传 | 待交付（§9.3 handle 路径） | 字符串要么复制要么共享，两条都需要生命期规则 |
+| 错误传播 | 异常可以穿越边界 | 边界上只有返回值；失败走 trap 或返回码 | §23 的异常不穿越 wasm 帧（§9 风险 7） |
+
+## 7. 延伸阅读
+
+- 语言参考：[../reference/builtins.md](../reference/builtins.md)（宿主导入与 `cpp.<mod>` 前缀规则）
+- 错误码：[../reference/errors.md](../reference/errors.md)（`E_LINK_0500` 与 `E_SEMA_02xx`）
+- 示例：[`examples/10_interop.cp2`](../../examples/10_interop.cp2) + [`examples/host/host_demo.cpp`](../../examples/host/host_demo.cpp)
+- 相关设计章节：§9（互操作）、§22（RAII 与 handle 生命期）、§23（异常边界）

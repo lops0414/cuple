@@ -39,7 +39,7 @@ target_link_libraries(cupel_wasm PUBLIC cupel_core)
 add_library(cupel_sema ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_sema PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.sema.cppm)
-target_link_libraries(cupel_sema PUBLIC cupel_syntax cupel_wasm)
+target_link_libraries(cupel_sema PUBLIC cupel_syntax cupel_wasm cupel_abi)
 
 add_library(cupel_abi ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_abi PUBLIC FILE_SET CXX_MODULES FILES
@@ -67,15 +67,28 @@ target_sources(cupel_interp PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.interp.cppm)
 target_link_libraries(cupel_interp PUBLIC cupel_core cupel_wasm cupel_abi cupel_rt)
 
+# 宿主互操作（§9）：注册表 + 宏。只描述形状，不做编译，因此可以被前端读。
+add_library(cupel_interop ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
+target_sources(cupel_interop PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.interop.cppm)
+target_link_libraries(cupel_interop PUBLIC cupel_core cupel_abi)
+
 # 伞模块（§17.2 第 5 条）：仅供宿主一次性使用；内部代码禁止 import cupel;
 add_library(cupel_umbrella ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_umbrella PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.cppm)
 target_link_libraries(cupel_umbrella PUBLIC
-    cupel_core cupel_syntax cupel_sema cupel_lower cupel_wasm cupel_abi cupel_rt cupel_interp)
+    cupel_core cupel_syntax cupel_sema cupel_lower cupel_wasm cupel_abi cupel_rt cupel_interp
+    cupel_interop cupel_driver cupel_host)
 
 # 编译驱动：把各域串成流水线，只被 tools/ 使用（不属于运行时域）。
 add_library(cupel_driver ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_driver PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.driver.cppm)
 target_link_libraries(cupel_driver PUBLIC cupel_lower cupel_interp)
+
+# 宿主门面（§9.2）：cupel::VM = 编译 + 装载 + 绑定注册表 + 执行。
+add_library(cupel_host ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
+target_sources(cupel_host PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.host.cppm)
+target_link_libraries(cupel_host PUBLIC cupel_core cupel_abi cupel_driver cupel_interop cupel_interp)

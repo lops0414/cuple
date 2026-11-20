@@ -29,13 +29,23 @@
 | `07_managed_graph.cp2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
 | `08_threads.cp2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
 | `09_channels.cp2` | **通道与 go**：`chan<T>(cap)`、`<-` 收发、`close`、`for ch do`、`select` | FEAT-GO-001, FEAT-CHAN-001..005 | 否 |
-| `10_interop.cp2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..004 | **是**（`host/host_demo.cpp`）|
+| `10_interop.cp2` | **宿主互操作**：`import cpp.<mod>`、自由函数、常量、标量封送 | FEAT-INT-001..005 | **是**（`host/host_demo.cpp`）|
 
-运行全部（除 10）：
+运行全部：
 
 ```bash
-for f in examples/0*.cp2 examples/1[0-9]_*.cp2; do cupel "$f" || echo "FAILED: $f"; done
+# 01–09：进程内执行，docexec 逐字节比对「期望输出」
+cupel-docexec --dir=examples --only=01,02,03,04,05,06,07,08,09
+
+# 10：脚本侧 import 了 cpp.host_demo，必须有注册表；
+#     --host=host_demo 让 docexec 在本进程内绑一份示例宿主（形状同 host/host_demo.cpp）
+cupel-docexec --dir=examples --only=10 --host=host_demo
+
+# 真正的宿主程序（§9.2 的宿主侧写法）——同一份脚本，由宿主自己跑
+host_demo examples/10_interop.cp2
 ```
+
+`ctest -L examples` 会把这三条都跑一遍（`cupel_examples` / `cupel_example_10_interop` / `cupel_host_demo`）。
 
 ## 示例即 stdlib 表面的契约
 
@@ -50,6 +60,7 @@ for f in examples/0*.cp2 examples/1[0-9]_*.cp2; do cupel "$f" || echo "FAILED: $
 | 同步 | `std::mutex` / `std::scoped_lock` / `std::condition_variable` / `std::atomic<T>` / `std::memory_order` |
 | 线程 | `thread::spawn` / `join` / `detach` / `current_id` |
 | 通道 | `chan<T>(cap)` / `<-` 收发 / `close` / `for ch do (v)`（关闭即结束）/ `select` |
+| 互操作 | `import cpp.<mod>;` + `<mod>::函数(...)` / `<mod>::常量`（形状由宿主注册表提供）|
 | GC | `gc::collect` / `gc::stats`（`gc::root` 见 §9.6，宿主侧用）|
 | 时间 | `std::after(ms)`（select 超时惯用法）/ `std::chrono` |
 | 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败打印 msg 并退出码 1，不参与逐字节比对）|

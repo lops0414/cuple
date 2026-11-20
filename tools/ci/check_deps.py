@@ -31,7 +31,9 @@ MODULE = re.compile(r"^\s*(?:export\s+)?module\s+cupel(?::([a-z_]+)|\.([a-z_]+))
 ALLOWED: dict[str, set[str]] = {
     "core": set(),
     "syntax": {"core"},
-    "sema": {"core", "syntax", "wasm"},
+    # sema / interop 都只读 `cupel.abi` 里的**形状**（HostSchema 等），不碰运行时；
+    # abi 只依赖 core + wasm，因此不构成环（§9 分两半实现的直接原因）。
+    "sema": {"core", "syntax", "wasm", "abi"},
     "wasm": {"core"},
     "abi": {"core", "wasm"},
     "lower": {"core", "syntax", "sema", "wasm", "abi"},
@@ -39,8 +41,11 @@ ALLOWED: dict[str, set[str]] = {
     "gc": {"core", "rt"},
     "sched": {"core", "rt", "gc"},
     "interp": {"core", "wasm", "abi", "rt", "gc", "sched"},
-    "interop": {"core", "interp", "rt"},
+    "interop": {"core", "abi", "interp", "rt"},
     "stdlib": {"core", "interop", "rt"},
+    # host 是宿主侧门面（cupel::VM）：把 driver / interop / interp 黏在一起，
+    # 只被伞模块与宿主程序使用，领域模块不得依赖它。
+    "host": {"core", "abi", "driver", "interp", "interop"},
     # driver 不是运行时域：只服务 tools/，因此可以横跨前端与执行器
     "driver": {"core", "syntax", "sema", "wasm", "abi", "lower", "interp"},
     "test": set(),

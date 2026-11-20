@@ -191,6 +191,17 @@ private:
     std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs_{};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     std::vector<std::vector<std::uint64_t>> thread_globals_{};
+    // —— 宿主互操作（§9）——
+
+public:
+    /// 绑定宿主注册表：`schema` 决定"哪些导入合法"，`invoker` 负责真正调用。
+    /// 两者一起给：只给 schema 会让合法导入调用到空实现（静默返回 0）。
+    void bind_host(const abi::HostSchema* schema, abi::HostInvoker invoker) {
+        host_schema_ = schema;
+        host_invoker_ = std::move(invoker);
+    }
+
+private:
     /// 通道对象（§6.3）：句柄是 1 起的下标，元素槽固定 8 字节（abi::kChanElemBytes）。
     /// 缓冲用 deque 而不是手工环形数组：v0.3 的通道是语义先行，性能随 §6.6 的
     /// futex 唤醒一起做（届时才需要"两个等待队列 + 环形缓冲"）。
@@ -200,6 +211,9 @@ private:
         bool closed{};
     };
     std::vector<ChanObj> chans_{};
+    /// 宿主注册表（§9）：为空 = 这个 VM 不认识任何宿主模块。
+    const abi::HostSchema* host_schema_{nullptr};
+    abi::HostInvoker host_invoker_{};
     [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
         if (handle == 0 || handle > chans_.size()) return nullptr;
         return &chans_[handle - 1];
@@ -738,9 +752,31 @@ auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const a
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     const auto& imp = module_.imports[import_index];
     if (imp.module != abi::kRuntimeModule) {
-        return failure(ErrCode::rt_missing_import, SourcePos{},
-                       std::format("未知导入模块 '{}'（只提供 '{}'）", imp.module,
-                                   abi::kRuntimeModule));
+        // 宿主模块（§9）：`cpp.<mod>`。先看注册表里有没有这个符号——没有就是
+        // 链接错误（E_LINK_0500），不是运行错误：宿主该做的是补注册，不是改脚本。
+        constexpr std::string_view kHostPrefix = "cpp.";
+        if (!imp.module.starts_with(kHostPrefix)) {
+            return failure(ErrCode::rt_missing_import, SourcePos{},
+                           std::format("未知导入模块 '{}'（运行时只提供 '{}'，宿主模块必须以 "
+                                       "'cpp.' 开头）",
+                                       imp.module, abi::kRuntimeModule));
+        }
+        const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
+        const auto qualified = std::format("{}::{}", mod, imp.name);
+        const auto* sym = host_schema_ != nullptr ? host_schema_->find(qualified) : nullptr;
+        if (sym == nullptr || host_invoker_ == nullptr) {
+            return failure(ErrCode::link_missing_host, SourcePos{},
+                           std::format("脚本 import 了宿主符号 '{}'，但注册表里没有——"
+                                       "宿主侧需要注册同名项（m.function / m.constant）",
+                                       qualified));
+        }
+        // 实参按 wasm 签名逆序弹出（栈顶是最后一个实参），再交给宿主分发器。
+        const auto& ft = imp.type;
+        std::vector<std::uint64_t> args(ft.params.size(), 0);
+        for (std::size_t i = ft.params.size(); i-- > 0;) args[i] = pop();
+        const auto r = host_invoker_(mod, imp.name, args);
+        if (!ft.results.empty()) push(r);
+        return std::nullopt;
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,

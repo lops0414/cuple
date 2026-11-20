@@ -203,3 +203,12 @@ FEAT-HOST-004	§9.5	`register_module<T>()` 之后执行期自动绑定注册表�
 EXC-UNWIND-002	§23.4	try 体自己作用域里的对象在进 handler 之前逆序销毁	done	Tests/Unit/lang/exception_test.cpp	1
 EXC-UNWIND-003	§23.4	catch 变量在 handler 出口析构（循环内每轮各一次）	done	Tests/Unit/lang/exception_test.cpp	1
 EXC-UNWIND-004	§23.4	嵌套 try + 重抛时每层只销毁自己 try 体内的对象	done	Tests/Unit/lang/exception_test.cpp	1
+WASM-EH-001	§3.2	EH 三个操作码字节值（throw 0x08 / throw_ref 0x0A / try_table 0x1F）	done	Tests/Unit/wasm/eh_test.cpp	1
+WASM-EH-002	§3.2	tag 节往返，类型索引指向真实存在的无结果函数类型	done	Tests/Unit/wasm/eh_test.cpp	1
+WASM-EH-003	§3.2	try_table 的 catch 表往返（形态 + tag + 相对深度 + 落点回填）	done	Tests/Unit/wasm/eh_test.cpp	1
+WASM-EH-004	§3.2	throw_ref 无立即数，编出来只有 1 个字节	done	Tests/Unit/wasm/eh_test.cpp	1
+WASM-EH-005	§3.3	catch 落点标签深度越界必须被拒绝（解码或校验二选一拦住）	done	Tests/Unit/wasm/eh_test.cpp	1
+RT-EH-001	§23.4	try_table 分派到 catch 落点并把 tag 载荷带出来	done	Tests/Unit/interp/eh_test.cpp	1
+RT-EH-002	§23.4	catch_all_ref + throw_ref 跨帧重抛同一异常对象（载荷不换身份）	done	Tests/Unit/interp/eh_test.cpp	1
+RT-EH-003	§23.7	未捕获异常报 E_RT_0400，不把函数当正常返回	done	Tests/Unit/interp/eh_test.cpp	1
+RT-EH-004	§23.4	catch 子句按书写顺序匹配第一个 tag 相同的子句	done	Tests/Unit/interp/eh_test.cpp	1

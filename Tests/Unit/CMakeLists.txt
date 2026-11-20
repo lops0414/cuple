@@ -25,6 +25,7 @@ cupel_add_unit_test(cupel_unit_wasm
     wasm/binary_instr_test.cpp
     wasm/validate_stack_test.cpp
     wasm/module_roundtrip_test.cpp
+    wasm/eh_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_rt
@@ -48,6 +49,7 @@ cupel_add_unit_test(cupel_unit_interp
     interp/call_test.cpp
     interp/e2e_test.cpp
     interp/table_test.cpp
+    interp/eh_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_lang

@@ -127,6 +127,9 @@ inline constexpr std::uint16_t kFlagNoBody = 1u << 7;
 inline constexpr std::uint16_t kFlagOverride = 1u << 8;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
 /// 成员访问用的是 `->`（`p->f`）：先取出指针里的地址，再在其上做成员查找。
 inline constexpr std::uint16_t kFlagArrowAccess = 1u << 9;
+/// 类型声明带 `@managed`（§5/§22.5：引用语义 + 由 GC 回收）。
+/// 变量/成员里存的是 4 字节句柄，析构不调用、由 finalizer 取代（§22.6）。
+inline constexpr std::uint16_t kFlagManaged = 1u << 10;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
@@ -451,6 +454,7 @@ private:
                 out += ' ';
                 out += name_text(n.a);
                 if ((n.flags & kFlagValueType) != 0) out += " @value";
+                if ((n.flags & kFlagManaged) != 0) out += " @managed";
                 break;
             default:
                 break;

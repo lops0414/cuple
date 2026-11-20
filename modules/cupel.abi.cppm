@@ -41,10 +41,25 @@ enum class Rt : std::uint8_t {
     mem_copy = 19,     // (i32 dst, i32 src, i32 bytes) -> ()
     /// 定点浮点打印（§2.1 插值里的 `(x:.2f)$`）：位数由脚本侧给。
     print_f64_fixed = 20,  // (f64 v, i32 decimals) -> ()
+    // —— 托管堆（§5 GC：@managed 的唯一分配来源）——
+    /// `@managed` 对象分配：返回载荷地址（4 字节句柄），16 字节对齐。
+    /// 第二个实参是 finalizer 的 wasm 函数索引（0 = 没有 finalizer）。
+    gc_alloc = 21,        // (i32 size, i32 fin_func) -> i32 handle
+    gc_collect = 22,      // () -> ()            显式触发一次标记-清除
+    gc_live_bytes = 23,   // () -> i32           当前存活载荷字节
+    gc_total_bytes = 24,  // () -> i32           累计分配载荷字节
+    gc_count = 25,        // () -> i32           已完成的回收次数
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::print_f64_fixed) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::gc_count) + 1;
+
+/// 托管对象头（位于载荷之前，句柄 = 载荷地址）：
+///   +0  u32 size      载荷字节
+///   +4  u32 mark      标记位（1 = 本轮可达）
+///   +8  u32 finalizer finalizer 的 wasm 函数索引（0 = 没有）
+///   +12 u32 reserved  保留（对齐到 16 字节）
+inline constexpr std::uint32_t kGcHeaderBytes = 16;
 
 /// 导入函数名（wasm import 的 field 名）。
 [[nodiscard]] constexpr auto rt_name(Rt r) noexcept -> std::string_view {
@@ -70,6 +85,11 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::print_f64_f
         case Rt::str_to_i64: return "str_to_i64";
         case Rt::mem_copy: return "mem_copy";
         case Rt::print_f64_fixed: return "print_f64_fixed";
+        case Rt::gc_alloc: return "gc_alloc";
+        case Rt::gc_collect: return "gc_collect";
+        case Rt::gc_live_bytes: return "gc_live_bytes";
+        case Rt::gc_total_bytes: return "gc_total_bytes";
+        case Rt::gc_count: return "gc_count";
     }
     return "?";
 }
@@ -86,6 +106,12 @@ inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::print_f64_f
         case Rt::print_f64: return cupel::wasm::FuncType{{V::f64}, {}};
         case Rt::print_f64_fixed: return cupel::wasm::FuncType{{V::f64, V::i32}, {}};
         case Rt::print_nl: return cupel::wasm::FuncType{{}, {}};
+        // GC：分配收 (size, finalizer)，查询/回收无参返回标量
+        case Rt::gc_alloc: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::gc_collect: return cupel::wasm::FuncType{{}, {}};
+        case Rt::gc_live_bytes:
+        case Rt::gc_total_bytes:
+        case Rt::gc_count: return cupel::wasm::FuncType{{}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

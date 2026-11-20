@@ -100,6 +100,22 @@ private:
         std::uint32_t stack_base{};  // 进入时的操作数栈高度（返回值落到这里）
     };
 
+    /// 托管对象（§5 GC）：对象头 16 字节 + 载荷。句柄 = 载荷的线性内存偏移。
+    struct GcObject {
+        std::uint32_t offset{};  ///< 载荷偏移（对脚本可见的句柄）
+        std::uint32_t size{};    ///< 载荷字节
+        std::uint32_t fin{};     ///< finalizer 的 wasm 函数索引（0 = 没有）
+        bool marked{};           ///< 本轮标记位
+        bool pending_final{};    ///< 已判定不可达、等 finalizer 跑完再释放
+        bool freed{};            ///< 已释放（块在 free 列表里）
+    };
+
+    /// 一次待执行的 finalizer（安全点执行，不重入解释器）。
+    struct FinalizerJob {
+        std::uint32_t fn{};
+        std::uint32_t handle{};
+    };
+
     auto instantiate() -> Status;
     auto exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt)
         -> Result<std::uint64_t>;
@@ -122,6 +138,18 @@ private:
     /// 只增不减、8 字节对齐；不够就 memory.grow。这是 §23.5「expected 装箱」与字符串
     /// 拼接的唯一分配来源，脚本侧看不到分配器。
     auto host_alloc(std::uint32_t size) -> std::uint32_t;
+    // —— 托管堆（§5：标记-清除，保守扫描根）——
+    /// 分配一个托管对象：返回载荷句柄；`fin` 是 finalizer 的函数索引（0 = 无）。
+    auto gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t;
+    /// 显式回收：标记 → 清除；不可达且带 finalizer 的对象先排队，安全点执行。
+    void gc_collect();
+    /// 把"看起来像句柄"的 32 位值当作根标记（保守扫描，§15.4 施工差异）。
+    void gc_mark_word(std::uint64_t w);
+    void gc_mark_object(std::uint32_t idx);
+    /// 释放一个对象块（进入 free 列表，供后续分配复用）。
+    void gc_release_block(std::uint32_t offset);
+    /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
+    void gc_safe_point();
     /// 取字符串头里的长度与正文起点；越界返回 false（调用方转 trap）。
     [[nodiscard]] auto str_view(std::uint32_t hdr, std::string_view& out) -> bool;
 
@@ -159,6 +187,22 @@ private:
     std::optional<Diagnostic> trap_{};
     /// 堆游标（§23.5）；instantiate 时设到线性内存初始末尾。
     std::uint32_t heap_top_{};
+
+    // —— GC 状态（§5）——
+    std::vector<GcObject> gc_objects_{};
+    std::unordered_map<std::uint32_t, std::uint32_t> gc_index_{};  // 载荷偏移 → 对象下标
+    std::vector<std::uint32_t> gc_free_{};                          // 可复用的对象下标
+    std::vector<FinalizerJob> gc_jobs_{};                           // 待执行的 finalizer
+    std::uint64_t gc_total_bytes_{};
+    std::uint64_t gc_live_bytes_{};
+    std::uint32_t gc_runs_{};
+    std::uint64_t gc_alloc_since_{};
+    std::uint32_t gc_threshold_{64 * 1024};  ///< 累计分配超过它就自动回收一次
+    bool gc_running_{};
+    bool finalizer_active_{};
+    std::uint32_t finalizer_offset_{};
+    std::uint32_t finalizer_base_{};
+    std::vector<std::uint32_t> gc_mark_stack_{};
 };
 
 }  // namespace cupel::interp
@@ -487,8 +531,158 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
     return static_cast<std::uint32_t>(begin);
 }
 
-auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {
-    const auto len = static_cast<std::uint32_t>(load_mem(hdr, 0, abi::kStringLenBytes));
+// ---------------------------------------------------------------------------
+// 托管堆（§5）：标记-清除 + 保守根扫描 + 安全点 finalizer
+// ---------------------------------------------------------------------------
+
+auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
+    if (size == 0) size = 4;
+    size = (size + 7u) & ~7u;
+    // 自动触发：上次回收之后又分配了超过阈值，就先回收一次（§5.2）。
+    // 回收发生在"分配之前"，所以新对象不会因为阈值而立刻被判定不可达。
+    if (!gc_running_ && gc_alloc_since_ + size > gc_threshold_) gc_collect();
+
+    std::uint32_t idx = 0xFFFF'FFFFu;
+    for (std::size_t k = 0; k < gc_free_.size(); ++k) {
+        const auto cand = gc_free_[k];
+        if (gc_objects_[cand].size < size) continue;
+        idx = cand;
+        gc_free_.erase(gc_free_.begin() + static_cast<std::ptrdiff_t>(k));
+        break;
+    }
+
+    std::uint32_t payload = 0;
+    if (idx != 0xFFFF'FFFFu) {
+        payload = gc_objects_[idx].offset;
+        gc_objects_[idx].size = size;
+        gc_objects_[idx].fin = fin;
+        gc_objects_[idx].marked = false;
+        gc_objects_[idx].pending_final = false;
+        gc_objects_[idx].freed = false;
+    } else {
+        const auto base = host_alloc(size + abi::kGcHeaderBytes);
+        if (trap_) return 0;
+        payload = base + abi::kGcHeaderBytes;
+        GcObject o{};
+        o.offset = payload;
+        o.size = size;
+        o.fin = fin;
+        gc_objects_.push_back(o);
+        idx = static_cast<std::uint32_t>(gc_objects_.size() - 1);
+        gc_index_[payload] = idx;
+    }
+
+    // 复用块必须重新归零：上一任租客的字节会把新对象变成"读到脏数据"的陷阱。
+    for (std::uint32_t k = 0; k < size; k += 4) memory_.write(payload + k, 4, 0);
+    // 对象头：size / mark / finalizer / reserved
+    memory_.write(payload - abi::kGcHeaderBytes, 4, size);
+    memory_.write(payload - abi::kGcHeaderBytes + 4, 4, 0);
+    memory_.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
+    memory_.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
+
+    gc_total_bytes_ += size;
+    gc_live_bytes_ += size;
+    gc_alloc_since_ += size;
+    return payload;
+}
+
+void Vm::gc_mark_word(std::uint64_t w) {
+    const auto h = static_cast<std::uint32_t>(w & 0xFFFF'FFFFull);
+    const auto it = gc_index_.find(h);
+    if (it == gc_index_.end()) return;
+    auto& o = gc_objects_[it->second];
+    if (o.marked || o.freed || o.pending_final) return;
+    o.marked = true;
+    gc_mark_stack_.push_back(h);
+}
+
+void Vm::gc_collect() {
+    if (gc_running_) return;
+    gc_running_ = true;
+    for (auto& o : gc_objects_) {
+        if (!o.freed && !o.pending_final) o.marked = false;
+    }
+
+    // 根集合（§5.3）：全局变量 + 所有帧的局部 + 操作数栈 + 活动异常载荷。
+    // 这是**保守**扫描：任何 32 位值只要等于某个对象载荷偏移就被当作引用。
+    // 精确 gcmap 随 §26 的 HIR 类型信息交付（§15.4 已登记该差异）。
+    gc_mark_stack_.clear();
+    for (auto w : globals_) gc_mark_word(w);
+    for (auto w : locals_) gc_mark_word(w);
+    for (auto w : stack_) gc_mark_word(w);
+    for (const auto& e : exns_) gc_mark_word(e.payload);
+
+    while (!gc_mark_stack_.empty()) {
+        const auto h = gc_mark_stack_.back();
+        gc_mark_stack_.pop_back();
+        const auto it = gc_index_.find(h);
+        if (it == gc_index_.end()) continue;
+        const auto& o = gc_objects_[it->second];
+        for (std::uint32_t k = 0; k + 4 <= o.size; k += 4) {
+            gc_mark_word(memory_.read(h + k, 4));
+        }
+    }
+
+    // 清除：不可达 → 有 finalizer 的进队列（安全点执行后释放），否则立即释放。
+    for (auto& o : gc_objects_) {
+        if (o.freed || o.pending_final || o.marked) continue;
+        if (o.fin != 0) {
+            o.pending_final = true;
+            gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
+            gc_jobs_.push_back(FinalizerJob{o.fin, o.offset});
+        } else {
+            gc_release_block(o.offset);
+        }
+    }
+    gc_runs_ += 1;
+    gc_alloc_since_ = 0;
+    gc_running_ = false;
+}
+
+void Vm::gc_release_block(std::uint32_t offset) {
+    const auto it = gc_index_.find(offset);
+    if (it == gc_index_.end()) return;
+    auto& o = gc_objects_[it->second];
+    if (o.freed) return;
+    if (o.marked || !o.pending_final) {
+        gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
+    }
+    o.freed = true;
+    o.pending_final = false;
+    o.marked = false;
+    gc_free_.push_back(it->second);
+}
+
+void Vm::gc_safe_point() {
+    // 上一个 finalizer 已经返回：它保护的对象现在可以真正释放了。
+    if (finalizer_active_ && frames_.size() <= finalizer_base_) {
+        gc_release_block(finalizer_offset_);
+        finalizer_active_ = false;
+        finalizer_offset_ = 0;
+    }
+    if (finalizer_active_ || gc_jobs_.empty()) return;
+
+    const auto job = gc_jobs_.front();
+    gc_jobs_.erase(gc_jobs_.begin());
+    const auto imported = module_.imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    if (job.fn < imported || job.fn >= total) {
+        gc_release_block(job.handle);  // finalizer 索引无效：直接释放，不让内存泄漏
+        return;
+    }
+    const auto& callee = module_.funcs[job.fn - imported];
+    const auto local_base = static_cast<std::uint32_t>(locals_.size());
+    const auto stack_base = static_cast<std::uint32_t>(stack_.size());
+    locals_.resize(local_base + callee.total_locals(), 0);
+    if (!locals_.empty() && callee.total_locals() > 0) locals_[local_base] = job.handle;
+    finalizer_base_ = static_cast<std::uint32_t>(frames_.size());
+    frames_.push_back(
+        Frame{&callee, 0, local_base, static_cast<std::uint32_t>(ctrls_.size()), stack_base});
+    finalizer_active_ = true;
+    finalizer_offset_ = job.handle;
+}
+
+auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const auto len = static_cast<std::uint32_t>(load_mem(hdr, 0, abi::kStringLenBytes));
     if (trap_) return false;
     const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return false;
@@ -509,7 +703,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
-                          abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed}) {
+                          abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
+                          abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
+                          abi::Rt::gc_total_bytes, abi::Rt::gc_count}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -533,6 +729,28 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto digits = static_cast<int>(as_u32(pop()));
                 const auto v = f64_of_bits(pop());
                 output_ += std::format("{:.{}f}", v, digits);
+                return std::nullopt;
+            }
+            case abi::Rt::gc_alloc: {
+                const auto fin = as_u32(pop());
+                const auto size = as_u32(pop());
+                push(gc_alloc(size, fin));
+                return std::nullopt;
+            }
+            case abi::Rt::gc_collect: {
+                gc_collect();
+                return std::nullopt;
+            }
+            case abi::Rt::gc_live_bytes: {
+                push(gc_live_bytes_);
+                return std::nullopt;
+            }
+            case abi::Rt::gc_total_bytes: {
+                push(gc_total_bytes_);
+                return std::nullopt;
+            }
+            case abi::Rt::gc_count: {
+                push(gc_runs_);
                 return std::nullopt;
             }
             case abi::Rt::print_bool: {
@@ -744,6 +962,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     exns_.clear();
     trap_.reset();
     stats_ = {};
+    // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
+    gc_jobs_.clear();
+    finalizer_active_ = false;
+    gc_mark_stack_.clear();
 
     const auto& entry_fn = module_.funcs[entry - imported];
     locals_.assign(entry_fn.total_locals(), 0);
@@ -759,6 +981,11 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     };
 
     while (!frames_.empty()) {
+        // 安全点（§5.1）：刚被判定不可达的托管对象的 finalizer 在这里执行。
+        // 用"压一个普通调用帧"的方式跑，而不是重入 exec —— 解释器的状态只有一套，
+        // 重入会让外层 exec 持有的 frames_ 引用失效（曾经在别处踩过同样的坑）。
+        gc_safe_point();
+        if (frames_.empty()) break;
         auto& fr = frames_.back();
 
         if (fr.pc >= fr.fn->code.size()) {

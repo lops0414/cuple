@@ -785,9 +785,10 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         const auto text = ts_.text_of(ann);
         if (text == "value") ast_->node(node).flags |= kFlagValueType;
         else if (text == "interface") ast_->node(node).flags |= kFlagInterface;
+        else if (text == "managed") ast_->node(node).flags |= kFlagManaged;
         else {
             report(ErrCode::low_unsupported, ann,
-                   std::format("未知注解 '@{}'（v0.1 支持 @value / @interface）", text));
+                   std::format("未知注解 '@{}'（支持 @value / @interface / @managed）", text));
         }
     }
     if (!expect(Tok::kw_type)) co_return kNoNode;

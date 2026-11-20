@@ -38,7 +38,7 @@
 | 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/map/set/string/slice、std 模块、字符串插值 | §8 | 待写（v0.4）|
 | 09 | [09-concurrency.md](guide/09-concurrency.md) | `go` 与 `thread`、mutex/condvar/rwlock/semaphore/atomic、chan、内存序、死锁排查 | **§6** | 待写（v0.3）|
 | 10 | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册类型与函数、`CUPEL_HOST_MODULE`、handle 生命周期、异常边界 | **§9** | 待写（v0.4）|
-| **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`defer` 脱糖、GC 边界、反例集 | **§22** | 待写（v0.1）|
+| **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`@managed`/GC 边界、finalizer 约束、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
 | **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | 待写（v0.1）|
 | **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | REPL 用法与命令、续行判定、`Ctrl-C` 中断、CLI 选项与退出码 | **§24** | 待写（v0.1）|
 | 14 | [14-embedding.md](guide/14-embedding.md) | 把 VM 嵌进宿主程序、线程 attach、多 VM 隔离、热重载 | §9.5 §6.6 | 待写（v0.5）|

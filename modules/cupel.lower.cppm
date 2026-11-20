@@ -202,6 +202,13 @@ private:
         if (uses_kind(ast_.root(), NodeKind::make_unique)) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
+        // 只要程序里定义了 @managed 类型，构造点就需要 gc_alloc 这个导入。
+        // 静态就能判定，不必等真正降级到构造点才发现"少了导入"。
+        for (const auto& ti : sema_.types) {
+            if (!ti.is_managed) continue;
+            needed_[static_cast<std::size_t>(abi::Rt::gc_alloc)] = true;
+            break;
+        }
         // 契约违反走 print_str + unreachable（§2.1：默认"可恢复"的完整形态随
         // §17.2 运行时域交付；v0.1 的可观测行为 = 消息 + 陷阱）
         if (uses_kind(ast_.root(), NodeKind::contract)) {
@@ -362,6 +369,18 @@ private:
                         case sema::Builtin::mutex_unlock:
                             needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
                             break;
+                        case sema::Builtin::gc_collect:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_collect)] = true;
+                            break;
+                        case sema::Builtin::gc_live:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_live_bytes)] = true;
+                            break;
+                        case sema::Builtin::gc_total:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_total_bytes)] = true;
+                            break;
+                        case sema::Builtin::gc_num:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_count)] = true;
+                            break;
                         default: break;
                     }
                 }
@@ -451,6 +470,9 @@ private:
         bool is_host{false};
         bool is_vector{false};              // std::vector<T>：帧内 {ptr,len,cap} 三格
         bool is_ptr_object{false};          // std::unique_ptr<T>：帧内一格 i32（指针，0 = 空）
+        /// @managed 的引用：帧内一格 i32（GC 句柄）。出口**不清零就会变成 GC 的假根**：
+        /// 保守扫描看到槽里残留的旧句柄，会把已经不可达的对象当成活的（§5.3）。
+        bool is_managed{false};
         bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
     };
 
@@ -494,6 +516,11 @@ private:
                 auto ccs = ast_.children(c);
                 // 成员方法调用可能退化成虚派发，需要 1 个 i32 暂存接收者
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::method) {
+                    out.push_back(ValType::i32);
+                }
+                // @managed 构造：句柄先落一个 i32 暂存槽，再在 GC 堆上构造
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor &&
+                    is_managed(ast_.node(c).type)) {
                     out.push_back(ValType::i32);
                 }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
@@ -1081,6 +1108,12 @@ private:
     }
 
     void emit_destroy_slot(const ObjSlot& o) {
+        if (o.is_managed) {
+            // 托管对象不析构：作用域出口只是把句柄格清零（否则它会被 GC 当成根）。
+            cb_->i32_const(0);
+            cb_->local_set(o.ptr_slot);
+            return;
+        }
         if (o.live_local == kNoSlot) return;
         cb_->local_get(o.live_local);
         cb_->if_(ValType::empty);
@@ -1127,13 +1160,24 @@ private:
         return idx == sema::kNoType ? nullptr : &sema_.types[idx];
     }
 
+    /// `@managed` 类型的引用：4 字节 GC 句柄，分配走 gc_alloc（§5）。
+    [[nodiscard]] auto is_managed(TypeId t) const -> bool {
+        const auto* ti = type_info(t);
+        return ti != nullptr && ti->is_managed;
+    }
+
     /// 预扫描：为对象变量（用户类型）与锁守卫分配帧偏移与生命周期标志。
     /// 声明是否需要一个"对象槽"（帧内存储 + 生命周期标志 + 出口析构）。
     /// 集中一处判定：collect_frame_slots 与 lower_stmt 的分派都问它，
     /// 否则"某处只判了 user"这类漏项会让新类型静默走标量通路（曾经踩过两次）。
-    [[nodiscard]] static auto needs_object_slot(Prim p) noexcept -> bool {
-        return p == Prim::user || p == Prim::vector_ || p == Prim::unique_ptr_ ||
-               p == Prim::lock_;
+    [[nodiscard]] auto needs_object_slot(TypeId t) const -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::user) {
+            // @managed 的引用是 4 字节句柄（在 GC 堆上），不进帧、不析构（§22.5/§22.6）。
+            const auto* ti = type_info(t);
+            return ti == nullptr || !ti->is_managed;
+        }
+        return p == Prim::vector_ || p == Prim::unique_ptr_ || p == Prim::lock_;
     }
 
     void collect_frame_slots(NodeId id) {
@@ -1144,20 +1188,22 @@ private:
                 // `move f: T` 把所有权接过来：返回时必须销毁。
                 // `this` 不是所有权转移（对象属于调用者），绝不能在这里销毁。
                 if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::move_ &&
-                    ast_.type(n.b).prim == Prim::user) {
+                    ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                    /*from_param=*/true);
                 }
             } else if (n.kind == NodeKind::brace_init) {
                 add_temp_slot(c, n.type);
             } else if (n.kind == NodeKind::call) {
-                // `f(Tracked())`：实参位置的构造需要一个帧内临时对象
+                // `f(Tracked())`：实参位置的构造需要一个帧内临时对象。
+                // `@managed` 例外：它分配在 GC 堆上，句柄本来就是一个值（§5）。
                 auto ccs = ast_.children(c);
-                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor) {
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor &&
+                    !is_managed(n.type)) {
                     add_temp_slot(c, n.type);
                 }
             } else if (n.kind == NodeKind::decl) {
-                if (needs_object_slot(ast_.type(n.b).prim)) {
+                if (needs_object_slot(n.b) || is_managed(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, false);
                 }
             } else if (n.kind == NodeKind::catch_clause) {
@@ -1183,25 +1229,28 @@ private:
         const auto prim = ast_.type(type).prim;
         o.is_vector = prim == Prim::vector_;
         o.is_ptr_object = prim == Prim::unique_ptr_;
+        o.is_managed = prim == Prim::user && is_managed(type);
         o.is_host = prim != Prim::user && !o.is_vector && !o.is_ptr_object;
         std::uint32_t size = 4;
         std::uint32_t align = 4;
         if (o.is_vector) {
             size = kVectorBytes;  // {ptr:i32, len:i32, cap:i32}
-        } else if (!o.is_host) {
+        } else if (!o.is_host && !o.is_managed) {
             if (const auto* ti = type_info(type)) {
                 size = ti->size;
                 align = ti->align;
             }
         }
-        if (from_param) {
+        if (o.is_managed) {
+            o.offset = 0;  // 句柄就存在 sema 分配的局部槽里，不额外占帧
+        } else if (from_param) {
             o.offset = 0;  // 不占本帧存储：对象本体属于调用者
         } else {
             frame_size_ = (frame_size_ + align - 1) / align * align;
             o.offset = frame_size_;
             frame_size_ += size;
         }
-        o.live_local = next_local(base);
+        o.live_local = o.is_managed ? kNoSlot : next_local(base);
         if (o.is_vector) o.iter_slot = next_local(base);
         obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
         obj_slots_.push_back(o);
@@ -1253,10 +1302,10 @@ private:
             const auto& n = ast_.node(c);
             if (n.kind != NodeKind::param) continue;
             if ((n.flags & kFlagThisParam) != 0) continue;
-            if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user) {
+            if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                /*from_param=*/true);
-            } else if (n.pass == Pass::inout && ast_.type(n.b).prim == Prim::user) {
+            } else if (n.pass == Pass::inout && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                 // inout 只借用地址：不拥有对象，天然不析构（live_init=false）
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
                                /*from_param=*/true);
@@ -1301,7 +1350,7 @@ private:
             cb.op(WOp::i32_add);
             cb.global_set(0);
             for (const auto& o : obj_slots_) {
-                if (o.ptr_slot == kNoSlot || o.is_host || o.from_param) continue;
+                if (o.ptr_slot == kNoSlot || o.is_host || o.from_param || o.is_managed) continue;
                 cb.local_get(fp_local_);
                 cb.i32_const(static_cast<std::int32_t>(o.offset));
                 cb.op(WOp::i32_add);
@@ -1643,6 +1692,21 @@ private:
         // 按值持有：lower_expr 可能为临时对象继续 push obj_slots_，引用会悬垂
         const ObjSlot o = obj_slots_[oi];
         NodeId init = n.first_child;
+
+        if (o.is_managed) {
+            // `@managed` 声明：初始化器求值出句柄（构造已经在 lower_call 里完成分配），
+            // 槽里存句柄。出口只清零，不析构——对象交给 GC（§22.5）。
+            const auto want = ValType::i32;
+            if (init != kNoNode) {
+                const auto got = lower_expr(init, want);
+                coerce(*cb_, got, want);
+            } else {
+                cb_->i32_const(0);
+            }
+            cb_->local_set(o.ptr_slot);
+            scopes_.back().push_back(oi);
+            return;
+        }
 
         if (o.is_host) {
             // std::unique_lock(m)：构造即加锁，作用域出口解锁（RAII 由宿主原语承担）
@@ -2102,7 +2166,7 @@ private:
                 lower_try(s);
                 return false;
             case NodeKind::decl: {
-                if (needs_object_slot(ast_.type(n.b).prim)) {
+                if (needs_object_slot(n.b) || is_managed(n.b)) {
                     lower_object_decl(s, n);
                     return false;
                 }
@@ -3248,6 +3312,53 @@ private:
             return lower_method_call(e, callee, cs, sym.index);
         }
         if (sym.kind == sema::SymKind::ctor) {
+            // `@managed`：对象分配在 GC 堆上，表达式的结果是 4 字节句柄（§5）。
+            // 与 unique_ptr 的差别只有两点：分配走 gc_alloc、没有 delete；
+            // 析构函数不在这里调用，它被登记成 finalizer（§22.6）。
+            const auto ctor_type = ast_.node(e).type;
+            if (is_managed(ctor_type)) {
+                const auto* ti = type_info(ctor_type);
+                const auto size = ti != nullptr ? ti->size : 4u;
+                const auto slot = scratch_local(ValType::i32);
+                if (slot == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：@managed 构造需要 1 个临时局部，预扫描没算够");
+                    emit_default(want);
+                    return want;
+                }
+                std::int32_t fin = 0;
+                if (ti != nullptr && ti->dtor != kNoNode) {
+                    if (auto f = func_index_.find(ti->dtor); f != func_index_.end()) {
+                        fin = static_cast<std::int32_t>(f->second);
+                    }
+                }
+                cb_->i32_const(static_cast<std::int32_t>(size));
+                cb_->i32_const(fin);
+                cb_->call(rt_index(abi::Rt::gc_alloc));
+                cb_->local_set(slot);
+                ObjSlot cell{};
+                cell.ptr_slot = slot;
+                emit_member_defaults(cell, ti);
+                if (auto f = func_index_.find(sym.index); f != func_index_.end()) {
+                    cb_->local_get(slot);
+                    auto params = ctor_params(sym.index);
+                    for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
+                        const auto arg_vt =
+                            i < params.size()
+                                ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
+                                : ValType::i32;
+                        const auto got = lower_expr(cs[i + 1], arg_vt);
+                        coerce(*cb_, got, arg_vt);
+                    }
+                    cb_->call(f->second);
+                }
+                cb_->local_get(slot);
+                // 句柄已经压到栈上，暂存槽必须立刻清零：留在局部里的旧句柄会被
+                // 保守根扫描当成活引用，让这个对象永远不可回收（§5.3 的代价）。
+                cb_->i32_const(0);
+                cb_->local_set(slot);
+                return ValType::i32;
+            }
             // 表达式位置的构造（实参、容器元素……）：分配一个帧内临时对象，
             // 生命周期跟随所在作用域（§15.4 施工差异：v0.1 不做语句级临时析构）。
             const auto oi = add_temp_slot(e, ast_.node(e).type);
@@ -3511,6 +3622,19 @@ private:
             }
             case sema::Builtin::mutex_new: {
                 cb_->call(rt_index(abi::Rt::mutex_new));
+                return ValType::i32;
+            }
+            case sema::Builtin::gc_collect: {
+                cb_->call(rt_index(abi::Rt::gc_collect));
+                return ValType::empty;
+            }
+            case sema::Builtin::gc_live:
+            case sema::Builtin::gc_total:
+            case sema::Builtin::gc_num: {
+                const auto r = bi == sema::Builtin::gc_live ? abi::Rt::gc_live_bytes
+                               : bi == sema::Builtin::gc_total ? abi::Rt::gc_total_bytes
+                                                               : abi::Rt::gc_count;
+                cb_->call(rt_index(r));
                 return ValType::i32;
             }
             case sema::Builtin::lock_new: {

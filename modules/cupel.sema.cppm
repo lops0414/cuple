@@ -52,6 +52,12 @@ enum class Builtin : std::uint8_t {
     vector_push,         // v.push_back(x) -> void（容量增长 + 元素拷贝构造）
     vector_size,         // v.size() -> int
     vector_sort,         // v.sort(cmp) -> void（冒泡排序，cmp 是无捕获 lambda / 函数名）
+    // GC（§5）：托管堆的显式回收与统计。字段查询拆成独立函数而不是 stats() 返回
+    // 聚合体——导入 ABI 只有标量，聚合返回要么装箱要么加类型，收益不值这个复杂度。
+    gc_collect,     // gc::collect() -> void
+    gc_live,        // gc::live_bytes() -> int
+    gc_total,       // gc::total_bytes() -> int
+    gc_num,         // gc::num_collections() -> int
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -89,6 +95,10 @@ struct TypeInfo {
     std::uint32_t align{1};
     bool is_value{false};      // @value：值语义（拷贝/移动由编译器生成）
     bool is_interface{false};  // @interface：动态派发（v0.4 交付，v0.1 只登记）
+    /// @managed（§5/§22.5）：引用语义 + 由 GC 回收。变量与成员里存的是 4 字节句柄，
+    /// `size/align` 仍然是**对象载荷**尺寸（分配器要用），但 `size_align_of` 对
+    /// 托管类型的引用返回 {4,4}——两者必须分开看，否则帧会为句柄留出整个对象。
+    bool is_managed{false};
     bool laid_out{false};
     bool laying_out{false};
     std::vector<MemberLayout> members{};
@@ -420,6 +430,17 @@ private:
                 ti.name = n.a;
                 ti.is_value = (n.flags & kFlagValueType) != 0;
                 ti.is_interface = (n.flags & kFlagInterface) != 0;
+                ti.is_managed = (n.flags & kFlagManaged) != 0;
+                if (ti.is_managed) {
+                    if (ti.is_value) {
+                        error_at(ErrCode::sema_type_mismatch, c,
+                                 "@managed 与 @value 互斥（值语义 vs 引用语义，§22.5）");
+                    }
+                    if (ti.is_interface) {
+                        error_at(ErrCode::sema_type_mismatch, c,
+                                 "@managed 与 @interface 互斥（托管对象携带 finalizer，不做派发）");
+                    }
+                }
                 const auto idx = static_cast<std::uint32_t>(result_.types.size());
                 types_by_name_.emplace(n.a, idx);
                 type_by_decl_.emplace(c, idx);
@@ -446,6 +467,12 @@ private:
         return kNoType;
     }
 
+    /// `@managed` 类型的引用（变量/成员/形参/返回值）：语义上是一个 GC 句柄。
+    [[nodiscard]] auto is_managed_type(TypeId t) const -> bool {
+        const auto idx = type_index_of(t);
+        return idx != kNoType && result_.types[idx].is_managed;
+    }
+
     [[nodiscard]] static auto prim_size(Prim p) noexcept -> std::uint32_t {
         switch (p) {
             case Prim::bool_:
@@ -469,7 +496,10 @@ private:
         if (r.prim == Prim::user) {
             auto it = types_by_name_.find(r.pointee);
             if (it == types_by_name_.end()) return {4, 4};
+            // @managed 的引用只有 4 字节句柄：成员/局部/形参都按这个宽度排布。
+            // 对象载荷尺寸由 layout_type 单独给出（分配器读 ti.size）。
             layout_type(it->second);
+            if (result_.types[it->second].is_managed) return {4, 4};
             return {result_.types[it->second].size, result_.types[it->second].align};
         }
         const auto sz = prim_size(r.prim);
@@ -891,10 +921,9 @@ private:
             declare(ast_.node(c).a, ptype, true, c);
         }
 
-        // 按值返回用户类型 → sret。隐藏形参追加在参数列表**末尾**：
-        //  · 不影响"this 必须是第一个参数"的判定；
-        //  · 不打乱既有形参的槽号（槽号 = 形参下标，调用点与 callee 天然一致）。
-        if (ast_.type(current_return_).prim == Prim::user) {
+        // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
+        // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
+        if (ast_.type(current_return_).prim == Prim::user && !is_managed_type(current_return_)) {
             current_func_->has_sret = true;
             current_func_->sret_type = current_return_;
             current_func_->sret_slot = current_func_->param_count;
@@ -1917,6 +1946,10 @@ private:
             case Builtin::string_size: return t_i32();
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
+            case Builtin::gc_collect: return t_void();
+            case Builtin::gc_live:
+            case Builtin::gc_total:
+            case Builtin::gc_num: return t_i32();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
             case Builtin::lock_new: return t_prim(Prim::lock_);
@@ -2181,6 +2214,17 @@ private:
                 return n.type;
             }
             case Builtin::none: break;
+            case Builtin::gc_collect:
+            case Builtin::gc_live:
+            case Builtin::gc_total:
+            case Builtin::gc_num: {
+                if (cs.size() != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("'{}' 不接受实参", ast_.name_text(ast_.node(cs[0]).a)));
+                }
+                n.type = builtin_type(bi);
+                return n.type == t_void() ? kInvalidTypeId : n.type;
+            }
         }
         return kInvalidTypeId;
     }
@@ -2191,6 +2235,10 @@ private:
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
+        if (name == "gc::collect") return Builtin::gc_collect;
+        if (name == "gc::live_bytes") return Builtin::gc_live;
+        if (name == "gc::total_bytes") return Builtin::gc_total;
+        if (name == "gc::num_collections") return Builtin::gc_num;
         return std::nullopt;
     }
 

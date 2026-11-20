@@ -1,0 +1,243 @@
+// @managed / GC（§5 / FEAT-GC-001..004）。GC 的正确性只有"真跑 + 真数"能证明：
+// 句柄语义、环回收、finalizer 时机、统计口径，任何一条错了都表现为"输出对但内存不对"。
+import std;
+import cupel.core;
+import cupel.driver;
+import cupel.interp;
+import cupel.test;
+#include "framework.hpp"
+
+using namespace cupel;
+
+namespace {
+
+struct Ran {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{};
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto has_code(ErrCode c) const -> bool {
+        for (const auto& d : diagnostics) {
+            if (d.code == c) return true;
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] auto run_source(std::string_view src) -> Ran {
+    Ran out{};
+    auto c = driver::compile_text(std::string{src}, "<gc>");
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    auto rc = vm->run("_start");
+    out.output = std::string{vm->output()};
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    return out;
+}
+
+}  // namespace
+
+// FEAT-GC-001：@managed 是引用语义。两个变量拿同一个句柄，通过一个写、另一个看得见——
+// 这正是"值语义的 RAII 做不到、而图结构需要"的那一半。
+CUPEL_TEST(gc, managed_is_reference_semantics) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    a := Node(1);
+    b := a;              // 句柄拷贝：没有对象复制、没有 second dtor
+    b.id = 42;
+    std::println("a.id=(a.id)$ b.id=(b.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a.id=42 b.id=42\n"});
+}
+
+// FEAT-GC-002：环（a ⇄ b）在整体不可达后必须被回收——引用计数做不到这件事。
+CUPEL_TEST(gc, cycle_is_collected) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    {
+        a := Node(1);
+        b := Node(2);
+        a.next = b;
+        b.next = a;      // 环
+        gc::collect();
+        std::println("reachable live=(gc::live_bytes())$");
+    }
+    gc::collect();
+    std::println("after drop live=(gc::live_bytes())$ runs=(gc::num_collections())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"reachable live=32\nafter drop live=0 runs=2\n"});
+}
+
+// FEAT-GC-003：析构降级为 finalizer —— 时机是"某次回收"，不是作用域出口。
+CUPEL_TEST(gc, destructor_becomes_finalizer) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+    operator=: (move this) = { std::println("finalize (id)$"); }
+}
+main: () -> int = {
+    {
+        n := Node(7);
+    }
+    std::println("scope left");
+    gc::collect();
+    std::println("collected");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"scope left\nfinalize 7\ncollected\n"});
+}
+
+// finalizer 只在对象不可达时跑：可达对象即使显式 collect 也不许 finalize。
+CUPEL_TEST(gc, live_object_is_not_finalized) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+    operator=: (move this) = { std::println("finalize (id)$"); }
+}
+main: () -> int = {
+    n := Node(5);
+    gc::collect();
+    std::println("still alive id=(n.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"still alive id=5\n"});
+}
+
+// FEAT-GC-004：统计口径——allocated 只增、live 随回收回落、runs 数回收次数。
+CUPEL_TEST(gc, stats_are_monotonic_and_consistent) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    {
+        a := Node(1);
+        b := Node(2);
+    }
+    gc::collect();
+    t := gc::total_bytes();
+    l := gc::live_bytes();
+    std::println("total=(t)$ live=(l)$ runs=(gc::num_collections())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"total=16 live=0 runs=1\n"});
+}
+
+// 托管对象可以按值返回：返回的是句柄，不复制对象；成员写入对调用者可见。
+CUPEL_TEST(gc, return_handle_not_copy) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+make: (i: i64) -> Node = {
+    n := Node(i);
+    return n;
+}
+main: () -> int = {
+    a := make(11);
+    b := make(12);
+    a.id = 111;
+    std::println("a=(a.id)$ b=(b.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=111 b=12\n"});
+}
+
+// @managed 与 @value 互斥：一个是引用语义、一个是值语义，混用没有意义（§22.5）。
+CUPEL_TEST(gc, managed_and_value_are_exclusive) {
+    auto r = run_source(R"(
+Bad: @managed @value type = { id: i64 = 0; }
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// 托管成员在对象载荷里只占 4 字节（句柄）：布局宽度错了，GC 扫描就会读到假引用。
+CUPEL_TEST(gc, managed_member_is_handle_sized) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    parent: Node = ();
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    a := Node(1);
+    std::println("live=(gc::live_bytes())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    // 8(id) + 4(parent) + 4(next)
+    CUPEL_CHECK_EQ(r.output, std::string{"live=16\n"});
+}
+
+// 自动触发：分配量超过阈值时不必显式 collect 也会回收（否则长跑程序会无界增长）。
+CUPEL_TEST(gc, automatic_collection_on_pressure) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    pad: i64 = 0;
+    operator=: (out this, i: i64) = { pad = i; }
+}
+main: () -> int = {
+    for 0 ..< 20000 do (i) {
+        n := Node(i);          // 每个 8 字节，累计 160 KiB > 64 KiB 阈值
+    }
+    gc::collect();             // 收尾：让"存活量"只反映真正可达的对象
+    std::println("runs>0: (gc::num_collections() > 0)$ live=(gc::live_bytes())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"runs>0: true live=0\n"});
+}

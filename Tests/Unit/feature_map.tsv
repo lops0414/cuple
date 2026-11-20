@@ -179,3 +179,9 @@ FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII �
 FEAT-THR-004	§6	`std::condition_variable`：wait(guard, pred) 谓词求值；无等待者时是死锁陷阱而不是静默挂起	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-005	§6.3	`shared` 全局：跨执行体可见（cupel.threads 自定义节 + 标记句柄）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-006	§6.3	未标 shared 的全局默认每线程一份：spawn 重置、退出恢复（支持嵌套）	done	Tests/Unit/lang/thread_test.cpp	2
+FEAT-CHAN-001	§6.3	`chan<T>(cap)`：容量/长度查询、容量是硬上限、元素类型限整数/bool	done	Tests/Unit/lang/chan_test.cpp	4
+FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`；严格 FIFO，空且未关闭即报错	done	Tests/Unit/lang/chan_test.cpp	3
+FEAT-CHAN-003	§6.3	`close()`：残值仍可读完、读空后给零值、关闭后再发即报错	done	Tests/Unit/lang/chan_test.cpp	2
+FEAT-CHAN-004	§6.3	`for ch do (v)`：排空到"已关闭且缓冲已空"；未关闭就想排空 = 报错	done	Tests/Unit/lang/chan_test.cpp	2
+FEAT-CHAN-005	§6.3	`select`：按书写顺序取第一个就绪分支，支持收/发/default；都不就绪且无 default 报错	done	Tests/Unit/lang/chan_test.cpp	4
+FEAT-GO-001	§6.3	`go f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1

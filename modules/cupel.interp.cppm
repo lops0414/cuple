@@ -191,6 +191,19 @@ private:
     std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs_{};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     std::vector<std::vector<std::uint64_t>> thread_globals_{};
+    /// 通道对象（§6.3）：句柄是 1 起的下标，元素槽固定 8 字节（abi::kChanElemBytes）。
+    /// 缓冲用 deque 而不是手工环形数组：v0.3 的通道是语义先行，性能随 §6.6 的
+    /// futex 唤醒一起做（届时才需要"两个等待队列 + 环形缓冲"）。
+    struct ChanObj {
+        std::size_t cap{};
+        std::deque<std::int64_t> buf{};
+        bool closed{};
+    };
+    std::vector<ChanObj> chans_{};
+    [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
+        if (handle == 0 || handle > chans_.size()) return nullptr;
+        return &chans_[handle - 1];
+    }
     std::vector<bool> shared_global_{};
     std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
     std::vector<CtrlFrame> ctrls_{};
@@ -738,7 +751,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count, abi::Rt::thread_begin,
-                          abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify}) {
+                          abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
+                          abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
+                          abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
+                          abi::Rt::chan_ready, abi::Rt::chan_writable, abi::Rt::chan_done}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -935,6 +951,88 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 (void)pop();
                 return std::nullopt;  // 顺序执行体：没有等待者
             }
+            case abi::Rt::chan_new: {
+                const auto cap = as_i32(pop());
+                if (cap <= 0) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "chan<T>(cap) 的容量必须 > 0：v0.3 只支持带缓冲通道，"
+                                   "无缓冲收发需要能挂起的调度器（§15.4）");
+                }
+                chans_.push_back(ChanObj{});
+                chans_.back().cap = static_cast<std::size_t>(cap);
+                push(chans_.size());  // 句柄 = 1 起的下标
+                return std::nullopt;
+            }
+            case abi::Rt::chan_send: {
+                const auto v = as_i64(pop());
+                const auto h = as_u32(pop());
+                auto* c = chan_of(h);
+                if (c == nullptr) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("无效的通道句柄 {}", h));
+                }
+                if (c->closed) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "向已关闭的通道发送（§6.3：关闭是单向的）");
+                }
+                if (c->buf.size() >= c->cap) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("通道已满（cap={}）且没有接收方："
+                                               "v0.3 无法挂起发送方（§15.4）",
+                                               c->cap));
+                }
+                c->buf.push_back(v);
+                return std::nullopt;
+            }
+            case abi::Rt::chan_recv: {
+                const auto h = as_u32(pop());
+                auto* c = chan_of(h);
+                if (c == nullptr) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("无效的通道句柄 {}", h));
+                }
+                if (!c->buf.empty()) {
+                    push(static_cast<std::uint64_t>(c->buf.front()));
+                    c->buf.pop_front();
+                    return std::nullopt;
+                }
+                if (c->closed) {
+                    push(0);  // 关闭且排空：零值（Go 语义）
+                    return std::nullopt;
+                }
+                return failure(ErrCode::rt_trap, SourcePos{},
+                               "通道为空且未关闭：v0.3 无法挂起接收方"
+                               "（生产者是否忘了 ch.close()？§15.4）");
+            }
+            case abi::Rt::chan_close: {
+                if (auto* c = chan_of(as_u32(pop())); c != nullptr) c->closed = true;
+                return std::nullopt;
+            }
+            case abi::Rt::chan_len: {
+                const auto* c = chan_of(as_u32(pop()));
+                push(c == nullptr ? 0u : static_cast<std::uint64_t>(c->buf.size()));
+                return std::nullopt;
+            }
+            case abi::Rt::chan_cap: {
+                const auto* c = chan_of(as_u32(pop()));
+                push(c == nullptr ? 0u : static_cast<std::uint64_t>(c->cap));
+                return std::nullopt;
+            }
+            case abi::Rt::chan_ready: {
+                const auto* c = chan_of(as_u32(pop()));
+                push((c != nullptr && (!c->buf.empty() || c->closed)) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::chan_writable: {
+                const auto* c = chan_of(as_u32(pop()));
+                push((c != nullptr && !c->closed && c->buf.size() < c->cap) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::chan_done: {
+                const auto* c = chan_of(as_u32(pop()));
+                push((c != nullptr && c->closed && c->buf.empty()) ? 1u : 0u);
+                return std::nullopt;
+            }
         }
     }
     return failure(ErrCode::rt_missing_import, SourcePos{},
@@ -1035,6 +1133,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     finalizer_active_ = false;
     gc_mark_stack_.clear();
     thread_globals_.clear();
+    // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
+    chans_.clear();
 
     const auto& entry_fn = module_.funcs[entry - imported];
     locals_.assign(entry_fn.total_locals(), 0);

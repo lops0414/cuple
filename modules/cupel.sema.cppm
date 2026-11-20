@@ -67,6 +67,10 @@ enum class Builtin : std::uint8_t {
     thread_spawn,      // thread::spawn(f, args...) -> thread
     thread_join,       // t.join() -> void
     check_assert,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
+    // —— 通道（§6.3）——
+    chan_close,        // ch.close() -> void（关闭后仍可把残值读完）
+    chan_len,          // ch.len() -> int
+    chan_cap,          // ch.cap() -> int
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -288,6 +292,22 @@ private:
         return is_integer(t) || is_float(t) || t.prim == Prim::bool_ || t.prim == Prim::string_;
     }
 
+    /// `chan<T>` 的元素类型（非通道返回 kInvalidTypeId）。
+    [[nodiscard]] auto chan_elem_of(TypeId id) -> TypeId {
+        if (id == kInvalidTypeId) return kInvalidTypeId;
+        const auto t = ast_.type(id);
+        if (t.prim != Prim::chan_) return kInvalidTypeId;
+        const auto args = ast_.type_args_at(t.args);
+        return args.empty() ? kInvalidTypeId : args[0];
+    }
+
+    /// 通道值要能上栈：整数/布尔之外的元素类型在 v0.3 无法单值承载。
+    [[nodiscard]] auto is_chan_elem(TypeId id) -> bool {
+        if (id == kInvalidTypeId) return false;
+        const auto t = ast_.type(id);
+        return is_integer(t) || t.prim == Prim::bool_;
+    }
+
     [[nodiscard]] auto tname(TypeId id) -> std::string {
         auto t = ast_.type(id);
         switch (t.prim) {
@@ -335,6 +355,11 @@ private:
             }
             case Prim::condvar_: return "std::condition_variable";
             case Prim::thread_: return "thread";
+            case Prim::chan_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "chan<?>";
+                return std::format("chan<{}>", tname(args[0]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -1236,9 +1261,15 @@ private:
                     if (r.prim == Prim::vector_) {
                         const auto args = ast_.type_args_at(r.args);
                         if (!args.empty()) elem = args[0];
+                    } else if (r.prim == Prim::chan_) {
+                        // `for ch do (v)`（§6.3）：把通道里的值一个个取完，
+                        // 收口条件是"已关闭且缓冲已空"（lower 的循环条件据此生成）。
+                        elem = chan_elem_of(rt);
+                        n.flags |= kFlagChanRange;
                     } else {
                         error_at(ErrCode::low_unsupported, cs[0],
-                                 std::format("for 的范围表达式必须是 std::vector<T>，实际 {}",
+                                 std::format("for 的范围表达式必须是 std::vector<T> 或 chan<T>，"
+                                             "实际 {}",
                                              tname(rt)));
                     }
                 }
@@ -1249,6 +1280,121 @@ private:
                 if (elem != kInvalidTypeId) declare(ast_.node(cs[1]).a, elem, false, cs[1]);
                 analyze_block(cs[2], false);
                 scopes_.pop_back();
+                return kInvalidTypeId;
+            }
+            case NodeKind::go_stmt: {
+                // `go f(args);`（§6.3）：被调必须是**具名函数**（v0.3 没有函数值），
+                // 实参在进入新执行体后求值。返回类型丢弃。
+                auto cs = ast_.children(s);
+                if (cs.empty()) {
+                    error_at(ErrCode::sema_arity_mismatch, s, "go 缺少被调用的函数");
+                    return kInvalidTypeId;
+                }
+                const auto call = cs[0];
+                const auto callee = ast_.node(call).first_child;
+                if (callee == kNoNode || ast_.node(callee).kind != NodeKind::name) {
+                    error_at(ErrCode::low_unsupported, s,
+                             "go 的目标必须是具名函数调用：go f(args);"
+                             "（函数值/闭包随 §17.2 交付）");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(call, kInvalidTypeId);
+                if (result_.symbols[callee].kind != SymKind::func) {
+                    error_at(ErrCode::sema_call_non_function, callee,
+                             "go 的目标必须是已声明的函数");
+                }
+                return kInvalidTypeId;
+            }
+            case NodeKind::select_stmt: {
+                // `select { case ... }`（§6.3）：多路复用。语义是"按书写顺序取第一个
+                // 就绪分支"（v0.3 没有抢占式调度，随机化选择只会让输出不可复现）。
+                auto cases = ast_.children(s);
+                if (cases.empty()) {
+                    error_at(ErrCode::sema_arity_mismatch, s, "select 至少需要一个 case");
+                    return kInvalidTypeId;
+                }
+                bool saw_default = false;
+                for (auto c : cases) {
+                    auto& cn = ast_.node(c);
+                    auto ccs = ast_.children(c);
+                    const auto kind = static_cast<SelectCaseKind>(cn.a);
+                    if (kind == SelectCaseKind::default_) {
+                        if (saw_default) {
+                            error_at(ErrCode::sema_type_mismatch, c,
+                                     "select 只能有一个 default 分支");
+                        }
+                        saw_default = true;
+                        if (!ccs.empty()) analyze_block(ccs.back(), false);
+                        continue;
+                    }
+                    if (kind == SelectCaseKind::recv_discard) {
+                        const auto ct = analyze_expr(ccs[0], kInvalidTypeId);
+                        if (ct != kInvalidTypeId && ast_.type(ct).prim != Prim::chan_) {
+                            error_at(ErrCode::sema_type_mismatch, ccs[0],
+                                     std::format("select 的 `<-` 操作数必须是 chan<T>，实际 {}",
+                                                 tname(ct)));
+                        }
+                        analyze_block(ccs.back(), false);
+                        continue;
+                    }
+                    // pending：`case X <- Y:`，方向看哪一侧是通道。
+                    // 先看右侧——接收是主用法，且右侧是通道时左侧名字可能**还没声明**
+                    // （`case v <- ch:` 就地声明 v，Go 风格），先求值它就会报"未声明"。
+                    const auto yt = analyze_expr(ccs[1], kInvalidTypeId);
+                    const bool y_is_chan =
+                        yt != kInvalidTypeId && ast_.type(yt).prim == Prim::chan_;
+                    if (y_is_chan) {
+                        // 接收分支：左侧若无声明，就地声明为该 case 作用域里的局部变量
+                        cn.a = static_cast<std::uint32_t>(SelectCaseKind::recv);
+                        const auto elem = chan_elem_of(yt);
+                        const bool is_name = ast_.node(ccs[0]).kind == NodeKind::name;
+                        if (!is_name) {
+                            error_at(ErrCode::sema_type_mismatch, ccs[0],
+                                     "select 接收分支的绑定目标必须是变量名：`case v <- ch:`");
+                            analyze_block(ccs.back(), false);
+                            continue;
+                        }
+                        scopes_.emplace_back();  // 绑定变量只在分支体内可见
+                        const auto& sym = result_.symbols[ccs[0]];
+                        if (sym.kind == SymKind::none) {
+                            if (elem != kInvalidTypeId) {
+                                declare(ast_.node(ccs[0]).a, elem, false, ccs[0]);
+                            }
+                        } else {
+                            // 已声明：走正常表达式解析（顺带把 node.symbol 绑上），
+                            // 再检查元素类型能不能写进它。
+                            const auto xt = analyze_expr(ccs[0], kInvalidTypeId);
+                            if (elem != kInvalidTypeId && xt != kInvalidTypeId &&
+                                !assignable(elem, xt)) {
+                                error_at(ErrCode::sema_type_mismatch, ccs[0],
+                                         std::format("通道元素是 {}，绑定变量是 {}",
+                                                     tname(elem), tname(xt)));
+                            }
+                        }
+                        ast_.node(ccs[0]).type = elem;
+                        analyze_block(ccs.back(), false);
+                        scopes_.pop_back();
+                        continue;
+                    }
+                    // 剩下的只可能是发送：左侧必须是通道
+                    const auto xt = analyze_expr(ccs[0], kInvalidTypeId);
+                    if (xt == kInvalidTypeId || ast_.type(xt).prim != Prim::chan_) {
+                        error_at(ErrCode::sema_type_mismatch, c,
+                                 "select 分支要求恰好一侧是 chan<T>："
+                                 "`case v <- ch:`（收）/ `case ch <- v:`（发）");
+                        analyze_block(ccs.back(), false);
+                        continue;
+                    }
+                    cn.a = static_cast<std::uint32_t>(SelectCaseKind::send);
+                    const auto elem = chan_elem_of(xt);
+                    if (elem != kInvalidTypeId && yt != kInvalidTypeId &&
+                        !assignable(elem, yt)) {
+                        error_at(ErrCode::sema_type_mismatch, ccs[1],
+                                 std::format("通道元素是 {}，发送的是 {}", tname(elem),
+                                             tname(yt)));
+                    }
+                    analyze_block(ccs.back(), false);
+                }
                 return kInvalidTypeId;
             }
             case NodeKind::block: {
@@ -1330,6 +1476,75 @@ private:
         if (e == kNoNode) return kInvalidTypeId;
         auto& n = ast_.node(e);
         switch (n.kind) {
+            case NodeKind::chan_new: {
+                // `chan<T>(cap)`（§6.3）：元素限定为整数/布尔（v0.3 边界见 §15.4）。
+                const auto elem = n.b;
+                const auto ep = ast_.type(elem);
+                if (elem != kInvalidTypeId && !is_integer(ep) && ep.prim != Prim::bool_) {
+                    error_at(ErrCode::low_unsupported, e,
+                             std::format("chan<T> 的元素类型必须是整数或 bool，实际 {}"
+                                         "（句柄/聚合元素随 §6.3 完整通道交付）",
+                                         tname(elem)));
+                }
+                auto cs = ast_.children(e);
+                if (cs.empty()) {
+                    error_at(ErrCode::sema_arity_mismatch, e,
+                             "chan<T> 需要容量实参：chan<T>(cap)");
+                } else {
+                    const auto ct = analyze_expr(cs[0], t_i32());
+                    if (ct != kInvalidTypeId && !is_integer(ast_.type(ct))) {
+                        error_at(ErrCode::sema_type_mismatch, cs[0],
+                                 std::format("通道容量必须是整数，实际 {}", tname(ct)));
+                    }
+                }
+                return n.type;
+            }
+            case NodeKind::chan_send: {
+                // `ch <- v`：发送。左侧必须是 chan<T>，右侧可赋给 T。
+                auto cs = ast_.children(e);
+                if (cs.size() != 2) return kInvalidTypeId;
+                const auto ct = analyze_expr(cs[0], kInvalidTypeId);
+                if (ct == kInvalidTypeId) {
+                    (void)analyze_expr(cs[1], kInvalidTypeId);
+                    return kInvalidTypeId;
+                }
+                if (ast_.type(ct).prim != Prim::chan_) {
+                    // 右侧才是通道？那是"接收"的反向写法（草案的 `v <- ch`）。
+                    // 落地口径只保留前缀接收，这里给一句明确的改写提示。
+                    const auto rt = analyze_expr(cs[1], kInvalidTypeId);
+                    if (rt != kInvalidTypeId && ast_.type(rt).prim == Prim::chan_) {
+                        error_at(ErrCode::sema_type_mismatch, e,
+                                 "接收请写成前缀形式：v := <-ch（`v <- ch` 不是接收）");
+                    } else {
+                        error_at(ErrCode::sema_type_mismatch, cs[0],
+                                 std::format("`<-` 的左侧必须是 chan<T>，实际 {}", tname(ct)));
+                    }
+                    return kInvalidTypeId;
+                }
+                const auto elem = chan_elem_of(ct);
+                const auto vt = analyze_expr(cs[1], elem);
+                if (elem != kInvalidTypeId && vt != kInvalidTypeId &&
+                    !assignable(elem, vt)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("通道元素是 {}，发送的是 {}", tname(elem), tname(vt)));
+                }
+                n.type = t_void();
+                return kInvalidTypeId;
+            }
+            case NodeKind::chan_recv: {
+                // `<-ch`：接收，表达式值就是元素。
+                auto cs = ast_.children(e);
+                if (cs.empty()) return kInvalidTypeId;
+                const auto ct = analyze_expr(cs[0], kInvalidTypeId);
+                if (ct == kInvalidTypeId) return kInvalidTypeId;
+                if (ast_.type(ct).prim != Prim::chan_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[0],
+                             std::format("`<-` 的操作数必须是 chan<T>，实际 {}", tname(ct)));
+                    return kInvalidTypeId;
+                }
+                n.type = chan_elem_of(ct);
+                return n.type;
+            }
             case NodeKind::brace_init: {
                 // `T{ .f = v, ... }`（§2.1 指定初始化）：类型必须是已定义的用户类型，
                 // 每个字段都必须存在，值必须可赋给字段类型。
@@ -1989,6 +2204,11 @@ private:
             case Prim::thread_:
                 if (name == "join") return Builtin::thread_join;
                 return std::nullopt;
+            case Prim::chan_:
+                if (name == "close") return Builtin::chan_close;
+                if (name == "len") return Builtin::chan_len;
+                if (name == "cap") return Builtin::chan_cap;
+                return std::nullopt;
             default: return std::nullopt;
         }
     }
@@ -2022,6 +2242,9 @@ private:
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_load: return t_prim(Prim::int64);
             case Builtin::thread_spawn: return t_prim(Prim::thread_);
+            case Builtin::chan_len:
+            case Builtin::chan_cap: return t_i32();
+            case Builtin::chan_close:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:
@@ -2338,6 +2561,9 @@ private:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:
+            case Builtin::chan_close:
+            case Builtin::chan_len:
+            case Builtin::chan_cap:
                 // 这些只以成员调用形式出现，走到这里说明被当成了自由函数
                 error_at(ErrCode::sema_call_non_function, call,
                          "该内建只能以成员调用形式使用（obj.method(...)）");

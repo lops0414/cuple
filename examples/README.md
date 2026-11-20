@@ -10,8 +10,9 @@
 
 1. **可执行**：每个示例都必须能被 `cupel` 直接跑通，零外部依赖（除 `10_interop` 需要宿主）。
 2. **输出即断言**：文件头注释里的"期望输出"由 `tools/docexec` 抽取比对，不一致即 CI fail。
-   **并发生序不确定的示例（`08`、`09`）例外**：它们头部写 `// 输出：不确定顺序，以断言为准`，
+   **并发生序不确定的示例（`08`）例外**：头部写 `// 输出：不确定顺序，以断言为准`，
    由内建 `check(cond, msg)` 断言不变量，CI 只校验"断言全过 + 退出码 0"。
+   `09_channels` 在 v0.3 的确定性执行体下输出完全可复现，因此仍然逐行比对。
 3. **特性回链**：示例头部的 `FEAT-xxx-nnn` 必须存在于 `Tests/Unit/feature_map.tsv`，
    且状态为 `done`；反之，状态为 `done` 的特性若没有任何示例覆盖，也 fail。
 
@@ -27,7 +28,7 @@
 | `06_containers.cp2` | vector（标量元素）、ranges 循环、`pre/post` 契约、无捕获 lambda + `sort` | FEAT-STD-001..002, FEAT-CONTRACT-001, FEAT-LAMBDA-001 | 否 |
 | `07_managed_graph.cp2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
 | `08_threads.cp2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
-| `09_channels.cp2` | `go` + `chan` + `select` 管道 | FEAT-GO-001, FEAT-CHAN-001..003 | 否 |
+| `09_channels.cp2` | **通道与 go**：`chan<T>(cap)`、`<-` 收发、`close`、`for ch do`、`select` | FEAT-GO-001, FEAT-CHAN-001..005 | 否 |
 | `10_interop.cp2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..004 | **是**（`host/host_demo.cpp`）|
 
 运行全部（除 10）：

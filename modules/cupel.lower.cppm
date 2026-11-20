@@ -182,6 +182,74 @@ private:
     }
 
     // —— 导入预扫描：先确定需要哪些运行时导入，再声明用户函数（索引空间稳定）——
+    /// 通道用例清单（§6.3）：一次遍历把"要用到哪些 chan_* 导入"定下来。
+    /// 逐个导入精确登记而不是"用了通道就全开"——漏登记的代价是 funcidx 退化成 0
+    /// （表现为莫名其妙的字符串打印），所以这个结构必须是穷尽的。
+    struct ChanUses {
+        bool make{false};      // chan<T>(cap)
+        bool send{false};      // ch <- v
+        bool recv{false};      // <-ch
+        bool select{false};    // select { ... }
+        bool range{false};     // for ch do (v)
+        bool close{false};
+        bool len{false};
+        bool cap{false};
+    };
+
+    void scan_chan_uses(NodeId id, ChanUses& u) const {
+        if (id == kNoNode) return;
+        const auto& n = ast_.node(id);
+        switch (n.kind) {
+            case NodeKind::chan_new: u.make = true; break;
+            case NodeKind::chan_send: u.send = true; break;
+            case NodeKind::chan_recv: u.recv = true; break;
+            case NodeKind::select_stmt: u.select = true; break;
+            case NodeKind::for_range:
+                if ((n.flags & kFlagChanRange) != 0) u.range = true;
+                break;
+            case NodeKind::call: {
+                const auto callee = n.first_child;
+                if (callee != kNoNode && sema_.symbols[callee].kind == sema::SymKind::builtin) {
+                    switch (static_cast<sema::Builtin>(sema_.symbols[callee].index)) {
+                        case sema::Builtin::chan_close: u.close = true; break;
+                        case sema::Builtin::chan_len: u.len = true; break;
+                        case sema::Builtin::chan_cap: u.cap = true; break;
+                        default: break;
+                    }
+                }
+                break;
+            }
+            default: break;
+        }
+        for (auto c : ast_.children(id)) scan_chan_uses(c, u);
+    }
+
+    void prescan_chan_imports() {
+        ChanUses u{};
+        scan_chan_uses(ast_.root(), u);
+        auto need = [this](abi::Rt r) { needed_[static_cast<std::size_t>(r)] = true; };
+        if (u.make) need(abi::Rt::chan_new);
+        if (u.send) need(abi::Rt::chan_send);
+        if (u.recv) need(abi::Rt::chan_recv);
+        if (u.close) need(abi::Rt::chan_close);
+        if (u.len) need(abi::Rt::chan_len);
+        if (u.cap) need(abi::Rt::chan_cap);
+        if (u.range) {
+            // `for ch do (v)`：先看"关没关空"，非空就收
+            need(abi::Rt::chan_done);
+            need(abi::Rt::chan_recv);
+        }
+        if (u.select) {
+            // 分支就绪判定 + 命中后真正收发；都不就绪且没有 default 时要报错退出
+            need(abi::Rt::chan_ready);
+            need(abi::Rt::chan_writable);
+            need(abi::Rt::chan_send);
+            need(abi::Rt::chan_recv);
+            need(abi::Rt::print_str);
+            need(abi::Rt::trap);
+        }
+    }
+
     /// 整棵子树里是否出现过 `std::vector<...>`（见 prescan_imports 的用处）。
     [[nodiscard]] auto uses_vector(NodeId id) const -> bool {
         const auto& n = ast_.node(id);
@@ -237,6 +305,8 @@ private:
         if (uses_kind(ast_.root(), NodeKind::contract)) {
             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
         }
+        // 通道（§6.3）：再晚也必须在这里定下来，理由同上（funcidx 空间不可变）
+        prescan_chan_imports();
         // sret 的出口要整块搬对象（§15.4）：一样必须在"声明内部函数"之前定下来，
         // 否则 import_func 会让已分配的 funcidx 整体错位。
         for (const auto& info : sema_.funcs) {
@@ -354,6 +424,11 @@ private:
                                                                : abi::Rt::str_eq;
                     needed_[static_cast<std::size_t>(rt)] = true;
                 }
+            }
+            if (ast_.node(c).kind == NodeKind::go_stmt) {
+                // `go f(args);`：与 thread::spawn 走同一对 begin/end（§6.3）
+                needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
+                needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
             }
             if (ast_.node(c).kind == NodeKind::call) {
                 auto callee = ast_.node(c).first_child;
@@ -581,6 +656,17 @@ private:
             } else if (cn.kind == NodeKind::for_range) {
                 out.push_back(ValType::i32);  // 容器地址 / 范围终点
                 out.push_back(ValType::i32);  // 元素下标
+            } else if (cn.kind == NodeKind::go_stmt) {
+                out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
+            } else if (cn.kind == NodeKind::select_stmt) {
+                // 每个非 default 分支 1 个 i32：该分支的通道句柄（只求值一次）
+                for (auto cc : ast_.children(c)) {
+                    if (static_cast<SelectCaseKind>(ast_.node(cc).a) ==
+                        SelectCaseKind::default_) {
+                        continue;
+                    }
+                    out.push_back(ValType::i32);
+                }
             } else if (cn.kind == NodeKind::index) {
                 out.push_back(ValType::i32);  // 容器头地址
                 out.push_back(ValType::i32);  // 下标
@@ -2292,6 +2378,26 @@ private:
             }
             case NodeKind::while_stmt: return lower_while(s);
             case NodeKind::for_range: return lower_for_range(s);
+            case NodeKind::go_stmt: {
+                // `go f(args);`（§6.3）：v0.3 的执行体是确定性顺序调度（§15.4），
+                // 与 thread::spawn 完全同构：进入新执行体 → 调用 → 恢复旧执行体。
+                auto cs = ast_.children(s);
+                if (cs.empty()) return false;
+                const auto tok = scratch_local(ValType::i32);
+                if (tok == kNoSlot) {
+                    error(ErrCode::low_unsupported, s,
+                          "内部错误：go 需要 1 个临时局部，预扫描没算够");
+                    return false;
+                }
+                cb_->call(rt_index(abi::Rt::thread_begin));
+                cb_->local_set(tok);
+                const auto vt = lower_expr(cs[0], ValType::empty);
+                if (vt != ValType::empty) cb_->op(WOp::drop);
+                cb_->local_get(tok);
+                cb_->call(rt_index(abi::Rt::thread_end));
+                return false;
+            }
+            case NodeKind::select_stmt: return lower_select(s);
             case NodeKind::break_stmt: {
                 if (loop_stack_.empty()) {
                     error(ErrCode::low_unsupported, s, "break 不在循环内");
@@ -2536,6 +2642,81 @@ private:
         }
     }
 
+    /// `select { case ... }`（§6.3）：**按书写顺序取第一个就绪分支**。
+    /// v0.3 的执行体是确定性顺序调度，随机就绪选择只会让输出不可复现；
+    /// 真调度器下的随机化随 §6.6 交付。default 一律放到最后发射——
+    /// 写在第几行都不改变"仅当所有分支都不就绪时才走"的语义。
+    auto lower_select(NodeId s) -> bool {
+        auto cases = ast_.children(s);
+        if (cases.empty()) return false;
+        const auto exit_level = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        bool has_default = false;
+        NodeId default_block = kNoNode;
+        for (auto c : cases) {
+            auto ccs = ast_.children(c);
+            const auto kind = static_cast<SelectCaseKind>(ast_.node(c).a);
+            if (kind == SelectCaseKind::default_) {
+                has_default = true;
+                default_block = ccs.empty() ? kNoNode : ccs.back();
+                continue;
+            }
+            const auto ch = scratch_local(ValType::i32);
+            if (ch == kNoSlot) {
+                error(ErrCode::low_unsupported, c,
+                      "内部错误：select 每个分支需要 1 个临时局部，预扫描没算够");
+                break;
+            }
+            // 通道句柄只求值一次：`case <- next() ...` 不该在判定与收发之间取两次。
+            // 取哪个子节点当通道由分支种类决定（收发两向的子节点顺序不同）：
+            //   send    = [通道, 值, 块]
+            //   recv    = [绑定名, 通道, 块]
+            //   discard = [通道, 块]
+            const auto chan_index =
+                (kind == SelectCaseKind::recv && ccs.size() >= 3) ? 1u : 0u;
+            const auto got = lower_expr(ccs[chan_index], ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->local_set(ch);
+            cb_->local_get(ch);
+            cb_->call(rt_index(kind == SelectCaseKind::send ? abi::Rt::chan_writable
+                                                            : abi::Rt::chan_ready));
+            cb_->if_(ValType::empty);  // 非零 = 就绪：进入分支
+            push_ctrl();
+
+            // 就绪：真正收发，再跑分支体，最后跳出整个 select
+            cb_->local_get(ch);
+            if (kind == SelectCaseKind::send) {
+                const auto v = lower_expr(ccs[1], ValType::i64);
+                coerce(*cb_, v, ValType::i64);
+                cb_->call(rt_index(abi::Rt::chan_send));
+            } else if (kind == SelectCaseKind::recv) {
+                cb_->call(rt_index(abi::Rt::chan_recv));
+                coerce(*cb_, ValType::i64,
+                       sema::to_valtype(ast_.type(ast_.node(ccs[0]).type)));
+                cb_->local_set(sema_.symbols[ccs[0]].index);
+            } else {
+                cb_->call(rt_index(abi::Rt::chan_recv));
+                cb_->op(WOp::drop);  // `case <- ch:`：收下就丢
+            }
+            lower_block_stmts(ccs.back());
+            cb_->br(static_cast<std::uint32_t>(level() - 1 - exit_level));
+            cb_->end();  // if（就绪分支）
+            pop_ctrl();
+        }
+        if (has_default) {
+            lower_block_stmts(default_block);
+        } else {
+            emit_print_str(
+                "select: 所有分支都不可就绪，且没有 default —— v0.3 无法挂起（§15.4）\n");
+            cb_->i32_const(1);
+            cb_->call(rt_index(abi::Rt::trap));
+        }
+        cb_->end();
+        pop_ctrl();
+        return false;
+    }
+
     auto lower_while(NodeId s) -> bool {
         auto cs = ast_.children(s);
         if (cs.size() < 2) return false;
@@ -2570,15 +2751,20 @@ private:
         auto cs = ast_.children(s);
         if (cs.size() < 3) return false;
         const bool int_range = ast_.node(cs[0]).kind == NodeKind::range_expr;
+        const bool chan_range = (ast_.node(s).flags & kFlagChanRange) != 0;
         std::int32_t esize = 4;
         TypeId elem = kInvalidType;
         TypeId vec_type = kInvalidType;
         auto rs = ast_.children(cs[0]);
         const NodeId end_expr = int_range ? rs[1] : kNoNode;
-        if (!int_range) {
+        if (!int_range && !chan_range) {
             vec_type = ast_.node(cs[0]).type;
             elem = vector_elem(vec_type);
             esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        } else if (chan_range) {
+            const auto ct = ast_.type(ast_.node(cs[0]).type);
+            const auto cargs = ast_.type_args_at(ct.args);
+            if (!cargs.empty()) elem = cargs[0];
         }
         const auto va = scratch_local(ValType::i32);  // 容器地址 / 整数范围的终点
         const auto iv = scratch_local(ValType::i32);
@@ -2599,6 +2785,13 @@ private:
             cb_->local_set(va);
             cb_->i32_const(0);
             cb_->local_set(iv);
+        } else if (chan_range) {
+            // 通道句柄只求值一次（`for f() do` 不该每轮取一条新通道）
+            const auto got = lower_expr(cs[0], ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->local_set(va);
+            cb_->i32_const(0);
+            cb_->local_set(iv);  // 通道循环没有下标，这格空着（保持两格布局统一）
         } else {
             // 容器 {ptr,len,cap} 的地址
             const auto got = lower_expr(cs[0], ValType::i32);
@@ -2616,19 +2809,32 @@ private:
         push_ctrl();
         loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size()});
 
-        // 出口条件 i >= 上限：整数范围是 va 里存的终点值本身，
-        // 容器是 va 指向的头里的 len
-        cb_->local_get(iv);
-        if (int_range) {
+        // 出口条件：整数范围是 va 里存的终点值本身，
+        // 容器是 va 指向的头里的 len，通道是"已关闭且缓冲已空"
+        if (chan_range) {
             cb_->local_get(va);
+            cb_->call(rt_index(abi::Rt::chan_done));
+            cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
         } else {
-            cb_->local_get(va);
-            cb_->load(WOp::i32_load, 2, kVecLenOff);
+            cb_->local_get(iv);
+            if (int_range) {
+                cb_->local_get(va);
+            } else {
+                cb_->local_get(va);
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+            }
+            cb_->op(WOp::i32_ge_s);
+            cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
         }
-        cb_->op(WOp::i32_ge_s);
-        cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
 
-        if (int_range) {
+        if (chan_range) {
+            // 循环变量 = 收到的值（元素宽度统一按 8 字节槽收，再收窄到变量槽）
+            cb_->local_get(va);
+            cb_->call(rt_index(abi::Rt::chan_recv));
+            const auto vvt = sema::to_valtype(ast_.type(ast_.node(cs[1]).type));
+            coerce(*cb_, ValType::i64, vvt);
+            cb_->local_set(sym.index);
+        } else if (int_range) {
             // 循环变量是**下标的拷贝**（标量值语义，不是引用）。
             // 下标本身永远是 i32；变量槽可能是 i64（`for 0 ..< n` 里 n 是 i64），
             // 此时要显式扩展，否则槽类型校验当场抓住。
@@ -2665,10 +2871,12 @@ private:
 
         lower_block_stmts(cs[2]);
 
-        cb_->local_get(iv);
-        cb_->i32_const(1);
-        cb_->op(WOp::i32_add);
-        cb_->local_set(iv);
+        if (!chan_range) {
+            cb_->local_get(iv);
+            cb_->i32_const(1);
+            cb_->op(WOp::i32_add);
+            cb_->local_set(iv);
+        }
         cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_level));
 
         cb_->end();  // loop
@@ -2684,6 +2892,43 @@ private:
         if (e == kNoNode) return ValType::empty;
         const auto& n = ast_.node(e);
         switch (n.kind) {
+            case NodeKind::chan_new: {
+                // `chan<T>(cap)`：句柄由宿主分配，容量在 v0.3 必须 > 0
+                auto cs = ast_.children(e);
+                if (!cs.empty()) {
+                    const auto got = lower_expr(cs[0], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(1);
+                }
+                cb_->call(rt_index(abi::Rt::chan_new));
+                return ValType::i32;
+            }
+            case NodeKind::chan_send: {
+                // `ch <- v`：先压句柄、再压值（元素槽固定 8 字节，见 abi::kChanElemBytes）
+                auto cs = ast_.children(e);
+                if (cs.size() != 2) return ValType::empty;
+                const auto ch = lower_expr(cs[0], ValType::i32);
+                coerce(*cb_, ch, ValType::i32);
+                const auto v = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, v, ValType::i64);
+                cb_->call(rt_index(abi::Rt::chan_send));
+                return ValType::empty;
+            }
+            case NodeKind::chan_recv: {
+                // `<-ch`：收到的值从 8 字节槽里收回，再按目标槽宽度收窄
+                auto cs = ast_.children(e);
+                if (cs.empty()) {
+                    emit_default(want);
+                    return want;
+                }
+                const auto ch = lower_expr(cs[0], ValType::i32);
+                coerce(*cb_, ch, ValType::i32);
+                cb_->call(rt_index(abi::Rt::chan_recv));
+                const auto out = sema::to_valtype(ast_.type(n.type));
+                coerce(*cb_, ValType::i64, out == ValType::empty ? ValType::i32 : out);
+                return out == ValType::empty ? ValType::i32 : out;
+            }
             case NodeKind::brace_init: {
                 ValType out = ValType::i32;
                 lower_brace_init(e, n, out);
@@ -3636,6 +3881,25 @@ private:
                     cb_->op(WOp::drop);
                 }
                 return ValType::empty;  // 顺序执行体：任务已经在 spawn 点跑完
+            }
+            case sema::Builtin::chan_close:
+            case sema::Builtin::chan_len:
+            case sema::Builtin::chan_cap: {
+                // 接收者是通道句柄（i32）：只以成员调用形式出现（sema 已保证）
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (bi == sema::Builtin::chan_close) {
+                    cb_->call(rt_index(abi::Rt::chan_close));
+                    return ValType::empty;
+                }
+                cb_->call(rt_index(bi == sema::Builtin::chan_len ? abi::Rt::chan_len
+                                                                 : abi::Rt::chan_cap));
+                return ValType::i32;
             }
             case sema::Builtin::atomic_fetch_add:
             case sema::Builtin::atomic_load:

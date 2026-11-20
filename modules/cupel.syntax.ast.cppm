@@ -50,6 +50,24 @@ enum class NodeKind : std::uint8_t {
     range_expr,     // `a ..< b`（§2.1 整数范围）：children = [起点, 终点]（终点不含）
     contract,       // `pre(...)` / `post(...)`（§2.1 契约）：flags 位 0=pre、1=post，child0 = 条件
     format_spec,    // 插值里的格式说明符 `(x:.2f)$`：a = 格式串，child0 = 表达式
+    // —— 通道与协程（§6.3）——
+    chan_new,       // `chan<T>(cap)`：b = 元素类型，child0 = 容量表达式
+    chan_send,      // `ch <- v`：child0 = 通道，child1 = 值
+    chan_recv,      // `<-ch`：child0 = 通道（表达式值 = 收到的元素）
+    go_stmt,        // `go f(args);`：child0 = 调用表达式（进入新执行体后立刻运行）
+    select_stmt,    // `select { case ... }`：children = select_case*
+    select_case,    // 一个分支：a = SelectCaseKind，children = [通道, 值/绑定名, 块]
+};
+
+/// select 分支的种类（存 Node::a）。
+/// `pending` 是语法层的初始态：`case X <- Y:` 的方向要靠类型判定（哪一侧是 `chan<T>`），
+/// 解析器不知道类型，所以先挂 pending，由 sema 改写成 recv / send。
+enum class SelectCaseKind : std::uint8_t {
+    pending = 0,     // `case X <- Y:`：方向待定（children = [X, Y, 块]）
+    recv = 1,        // `case v <- ch:`：接收并写入 v（children = [通道, 绑定名, 块]）
+    recv_discard = 2,// `case <- ch:`：接收后丢弃（children = [通道, 块]）
+    send = 3,        // `case ch <- v:`：发送（children = [通道, 值, 块]）
+    default_ = 4,    // `case default:`：都不就绪时执行（children = [块]）
 };
 
 /// 运算符（含复合赋值）。
@@ -104,6 +122,9 @@ enum class Prim : std::uint8_t {
     condvar_,
     /// `thread::spawn` 返回的线程句柄（i32）：join 消费它（v0.3 为确定性执行体）。
     thread_,
+    /// `chan<T>`（§6.3）：宿主侧不透明句柄（4 字节 i32），元素槽固定 8 字节。
+    /// 是**引用类型**：赋值/传参只搬句柄，多个变量看到的是同一条通道。
+    chan_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -139,6 +160,8 @@ inline constexpr std::uint16_t kFlagArrowAccess = 1u << 9;
 inline constexpr std::uint16_t kFlagManaged = 1u << 10;
 /// 模块级变量带 `shared`（§6.3）：跨线程共享；不写则每线程一份（thread-local）。
 inline constexpr std::uint16_t kFlagShared = 1u << 11;
+/// `for ch do (v)`（§6.3）：范围表达式是 `chan<T>`，收口条件是"已关闭且缓冲已空"。
+inline constexpr std::uint16_t kFlagChanRange = 1u << 12;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {

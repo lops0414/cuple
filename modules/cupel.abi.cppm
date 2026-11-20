@@ -57,10 +57,31 @@ enum class Rt : std::uint8_t {
     /// 条件变量等待：ready = 谓词求值结果；0 表示"需要挂起"（顺序执行体下即死锁）。
     cv_wait = 28,        // (i32 cv, i32 ready) -> ()
     cv_notify = 29,      // (i32 cv) -> ()
+    // —— 通道（§6.3）：句柄是宿主侧不透明 i32，元素槽固定 8 字节（i64 承载）——
+    // 元素宽度统一到 8 字节的原因：导入 ABI 只有标量，环形缓冲区的"一格"必须是定宽，
+    // 否则每次收发都要多带一个宽度参数（那等于把类型信息搬到运行期，得不偿失）。
+    chan_new = 30,       // (i32 cap) -> i32 handle
+    /// 发送：满 / 已关闭时**由运行时自己陷阱**（消息里带原因），脚本侧不接返回值。
+    chan_send = 31,      // (i32 h, i64 v) -> ()
+    /// 接收：空且未关闭 → 陷阱（v0.3 无法挂起）；空且已关闭 → 返回 0（零值）。
+    chan_recv = 32,      // (i32 h) -> i64
+    chan_close = 33,     // (i32 h) -> ()
+    chan_len = 34,       // (i32 h) -> i32
+    chan_cap = 35,       // (i32 h) -> i32
+    /// 可接收（缓冲非空，或已关闭——关闭后仍可把残值读完）：select 的分支就绪判定。
+    chan_ready = 36,     // (i32 h) -> i32
+    /// 可发送（未关闭且未满）：select 发送分支的就绪判定。
+    chan_writable = 37,  // (i32 h) -> i32
+    /// 已关闭且缓冲已空：`for ch do (v)` 的收尾条件。
+    chan_done = 38,      // (i32 h) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::cv_notify) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::chan_done) + 1;
+
+/// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
+/// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
+inline constexpr std::uint32_t kChanElemBytes = 8;
 
 /// 托管对象头（位于载荷之前，句柄 = 载荷地址）：
 ///   +0  u32 size      载荷字节
@@ -102,6 +123,15 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_end: return "thread_end";
         case Rt::cv_wait: return "cv_wait";
         case Rt::cv_notify: return "cv_notify";
+        case Rt::chan_new: return "chan_new";
+        case Rt::chan_send: return "chan_send";
+        case Rt::chan_recv: return "chan_recv";
+        case Rt::chan_close: return "chan_close";
+        case Rt::chan_len: return "chan_len";
+        case Rt::chan_cap: return "chan_cap";
+        case Rt::chan_ready: return "chan_ready";
+        case Rt::chan_writable: return "chan_writable";
+        case Rt::chan_done: return "chan_done";
     }
     return "?";
 }
@@ -128,6 +158,16 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_end: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::cv_wait: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::cv_notify: return cupel::wasm::FuncType{{V::i32}, {}};
+        // 通道：创建收容量、收发收/给 8 字节槽，查询全是 i32 布尔/长度
+        case Rt::chan_new: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::chan_send: return cupel::wasm::FuncType{{V::i32, V::i64}, {}};
+        case Rt::chan_recv: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
+        case Rt::chan_close: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::chan_len:
+        case Rt::chan_cap:
+        case Rt::chan_ready:
+        case Rt::chan_writable:
+        case Rt::chan_done: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

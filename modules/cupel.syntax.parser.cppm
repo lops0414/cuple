@@ -78,6 +78,10 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
         case Tok::l_square:
         case Tok::dot:
         case Tok::arrow: return {kPostfixBp, kPostfixBp};
+        // `<-`：唯一新增的中缀运算符（§2.4.6-D）。落在"赋值之上、`||`（10）之下"，
+        // 左结合。草案写的是"低于赋值、高于比较"，但那样 `x := <-ch` 的前缀形态
+        // 与 `ch <- v` 会共用同一个绑定力区间，反而更难解释；落地口径记在 §15.4。
+        case Tok::l_arrow: return {kAssignBp + 1, kAssignBp + 2};
         default: return kNoBinding;
     }
 }
@@ -166,6 +170,8 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::atomic") return Prim::atomic_;
     if (name == "std::condition_variable") return Prim::condvar_;
     if (name == "std::scoped_lock") return Prim::lock_;   // 与 unique_lock 同形（RAII 加锁）
+    // `chan<T>`：类型构造子走 type 语法位，不新增关键字（§2.4.6 表 1 第 2 条）
+    if (name == "chan") return Prim::chan_;
     return Prim::invalid;
 }
 
@@ -174,7 +180,8 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     switch (p) {
         case Prim::vector_:
         case Prim::unique_ptr_:
-        case Prim::atomic_: return 1;
+        case Prim::atomic_:
+        case Prim::chan_: return 1;
         case Prim::expected_: return 2;
         default: return 0;
     }
@@ -352,6 +359,10 @@ private:
     auto parse_unsafe_block() -> coro::Task<NodeId>;
     auto parse_while() -> coro::Task<NodeId>;
     auto parse_for() -> coro::Task<NodeId>;
+    /// `go f(args);`（§6.3）
+    auto parse_go() -> coro::Task<NodeId>;
+    /// `select { case ... }`（§6.3）
+    auto parse_select() -> coro::Task<NodeId>;
     auto parse_if() -> coro::Task<NodeId>;
     auto parse_expression(int min_bp) -> coro::Task<NodeId>;
     auto parse_prefix() -> coro::Task<NodeId>;
@@ -922,6 +933,15 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
 
     if (check(Tok::kw_unsafe)) co_return co_await parse_unsafe_block();
 
+    // `go f(args);`（§6.3）：只有语句形态，没有"go 表达式"——一个执行体的启动
+    // 不产生可用的值（Go 也一样）。`go` 已在关键字表里（§2.4.6 表 1 第 1 条）。
+    if (check(Tok::kw_go)) co_return co_await parse_go();
+
+    // `select { case ... }`：上下文关键字（`select` 后必须紧跟 `{`），不占关键字名额。
+    if (check(Tok::identifier) && kind(1) == Tok::l_brace && ts_.text_of(peek()) == "select") {
+        co_return co_await parse_select();
+    }
+
     // throw(e) / try { } catch(e: T) { }：v0.1 用标识符识别（cpp2 里它们是库函数形态）
     if (check(Tok::identifier) && kind(1) == Tok::l_paren && ts_.text_of(peek()) == "throw") {
         co_return co_await parse_throw();
@@ -1068,6 +1088,71 @@ auto Parser::parse_for() -> coro::Task<NodeId> {
     co_return node;
 }
 
+auto Parser::parse_go() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // go
+    // `go` 后面必须是**调用表达式**（`f(args)` 或 `o.m(args)`）：一个执行体要跑什么
+    // 必须是可判定的，写成任意表达式会让"求值时机"变得不可解释。
+    auto call = co_await parse_expression(kPrefixBp);
+    if (call == kNoNode) co_return kNoNode;
+    if (ast_->node(call).kind != NodeKind::call) {
+        report(ErrCode::syn_unexpected_token, t,
+               "go 后面必须是调用表达式：go f(args);");
+        co_return kNoNode;
+    }
+    auto node = ast_->make(NodeKind::go_stmt, span_of(t));
+    ast_->add_child(node, call);
+    if (!expect(Tok::semicolon)) co_return kNoNode;
+    co_return node;
+}
+
+auto Parser::parse_select() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // select
+    if (!expect(Tok::l_brace)) co_return kNoNode;
+    auto node = ast_->make(NodeKind::select_stmt, span_of(t));
+    while (!check(Tok::r_brace) && !check(Tok::eof)) {
+        const auto ct = peek();
+        if (!(ct.kind == Tok::identifier && ts_.text_of(ct) == "case")) {
+            report(ErrCode::syn_unexpected_token, ct, "select 里只能是 `case ...:`");
+            co_return kNoNode;
+        }
+        take();  // case
+        auto cs = ast_->make(NodeKind::select_case, span_of(ct));
+        if (check(Tok::identifier) && ts_.text_of(peek()) == "default") {
+            take();
+            ast_->node(cs).a = static_cast<std::uint32_t>(SelectCaseKind::default_);
+        } else if (check(Tok::l_arrow)) {
+            // `case <- ch:`：接收后丢弃（唯一能"只看不问"的形态）
+            take();
+            auto chan = co_await parse_expression(0);
+            if (chan == kNoNode) co_return kNoNode;
+            ast_->add_child(cs, chan);
+            ast_->node(cs).a = static_cast<std::uint32_t>(SelectCaseKind::recv_discard);
+        } else {
+            // `case X <- Y:`：方向由类型定（同中缀 `<-`），先挂 pending。
+            // 左操作数用 kAssignBp+2 作下界解析：`<-` 的绑定力正好是 kAssignBp+1，
+            // 这样它不会被提前吃掉（否则 `case ch <- v:` 会整条变成中缀 send 表达式）。
+            auto lhs = co_await parse_expression(kAssignBp + 2);
+            if (lhs == kNoNode) co_return kNoNode;
+            ast_->add_child(cs, lhs);
+            if (!expect(Tok::l_arrow)) co_return kNoNode;
+            auto rhs = co_await parse_expression(0);
+            if (rhs == kNoNode) co_return kNoNode;
+            ast_->add_child(cs, rhs);
+            ast_->node(cs).a = static_cast<std::uint32_t>(SelectCaseKind::pending);
+        }
+        if (!expect(Tok::colon)) co_return kNoNode;
+        auto body = co_await parse_block();
+        if (body == kNoNode) co_return kNoNode;
+        ast_->add_child(cs, body);
+        ast_->add_child(node, cs);
+    }
+    if (!expect(Tok::r_brace)) co_return kNoNode;
+    match(Tok::semicolon);
+    co_return node;
+}
+
 auto Parser::parse_if() -> coro::Task<NodeId> {
     DepthGuard g{this};
     const auto t = take();  // if
@@ -1126,6 +1211,16 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             auto node = ast_->make(nk, span_of(t));
             ast_->node(node).op = op;
             ast_->add_child(node, operand);
+            co_return node;
+        }
+        case Tok::l_arrow: {
+            // `<-ch` 前缀形态 = **接收**（§2.4.6-D）。中缀形态是发送，方向由
+            // "哪一侧是 chan<T>" 在 sema 里定；前缀没有二义，这里直接建 recv 节点。
+            take();
+            auto chan = co_await parse_expression(kPrefixBp);
+            if (chan == kNoNode) co_return kNoNode;
+            auto node = ast_->make(NodeKind::chan_recv, span_of(t));
+            ast_->add_child(node, chan);
             co_return node;
         }
         case Tok::int_lit: {
@@ -1201,6 +1296,33 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                         if (!match(Tok::comma)) break;
                     }
                 }
+                if (!expect(Tok::r_paren)) co_return kNoNode;
+                co_return node;
+            }
+            if (std_type_of(name) == Prim::chan_ && check(Tok::lt)) {
+                // `chan<T>(cap)`：通道构造（§6.3）。容量是必填表达式——v0.3 只支持
+                // 带缓冲通道（无缓冲收发需要真调度器，边界见 §15.4）。
+                take();  // '<'
+                auto elem = parse_type();
+                if (elem == kInvalidType) co_return kNoNode;
+                if (!expect_generic_close()) co_return kNoNode;
+                TypeRef r{};
+                r.prim = Prim::chan_;
+                r.args = ast_->add_type_args(std::vector<TypeId>{elem});
+                const auto tid = ast_->add_type(r);
+                if (!check(Tok::l_paren)) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           "chan<T> 后面必须跟容量实参：chan<T>(cap)"
+                           "（v0.3 只支持带缓冲通道，见 §15.4）");
+                    co_return kNoNode;
+                }
+                take();  // '('
+                auto node = ast_->make(NodeKind::chan_new, span_of(t));
+                ast_->node(node).b = elem;
+                ast_->node(node).type = tid;
+                auto cap = co_await parse_expression(0);
+                if (cap == kNoNode) co_return kNoNode;
+                ast_->add_child(node, cap);
                 if (!expect(Tok::r_paren)) co_return kNoNode;
                 co_return node;
             }
@@ -1497,6 +1619,19 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
 
         const auto bp = binding_power(op_tok.kind);
         if (bp.left == 0 || bp.left <= min_bp) break;
+
+        // `ch <- v`：发送（§6.3）。语法层不判方向——"哪一侧是通道"是类型信息，
+        // 归 sema；这里只把形状建成 send，sema 会拒绝"左侧不是 chan<T>"。
+        if (op_tok.kind == Tok::l_arrow) {
+            take();
+            auto rhs = co_await parse_expression(bp.right);
+            if (rhs == kNoNode) co_return kNoNode;
+            auto node = ast_->make(NodeKind::chan_send, ast_->node(lhs).span);
+            ast_->add_child(node, lhs);
+            ast_->add_child(node, rhs);
+            lhs = node;
+            continue;
+        }
 
         // 尾缀：调用 / 索引 / 成员（不走递归，同一个循环里吃掉）
         if (op_tok.kind == Tok::l_paren) {

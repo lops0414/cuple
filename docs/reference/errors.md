@@ -104,6 +104,10 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 | `E_RT_0403` | `rt_stack_overflow` | 调用栈深度超限 | 无限递归（默认上限 100000 帧）|
 | `E_RT_0404` | `rt_missing_import` | 导入无实现 | 宿主未提供 `cupel.print_str` |
 | `E_RT_0405` | `rt_bad_handle` | 句柄 generation 过期 | 使用已回收对象的句柄（v0.3 GC 启用后）|
+| `E_RT_0406` | `rt_script_io` | 脚本文件打不开 | 宿主调 `cupel::VM::run_file` 传了不存在的路径 |
+
+> `E_RT_0406` 与 `E_RT_0404` 必须分开：前者是"路径不对"（宿主查路径），后者是
+> "导入没人接"（宿主补注册项）。混成一个码，宿主第一眼就会去查错的地方。
 
 运行时错误统一以 `cupel: 运行时错误 E_RT_04xx：<说明>` 打到 stderr，退出码 1；
 `main` 正常返回时退出码就是返回值。

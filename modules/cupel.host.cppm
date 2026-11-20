@@ -24,7 +24,8 @@ struct RunResult {
 
 class VM {
 public:
-    /// 注册一个 `CUPEL_HOST_MODULE` 声明出来的模块：脚本侧 `import cpp.<名字>;` 即可用。
+    /// 注册一个带 `static void register_into(interop::HostRegistry&)` 的类型：
+    /// 脚本侧 `import cpp.<名字>;` 即可用（形态见 examples/host/host_demo.cpp）。
     template <class Module>
     void register_module() {
         Module::register_into(registry_);
@@ -48,7 +49,9 @@ public:
         -> std::expected<RunResult, Diagnostic> {
         auto text = driver::read_file(path);
         if (!text) {
-            return std::unexpected(Diagnostic{ErrCode::rt_missing_import, SourcePos{}, Span{0, 0},
+            // 单开一个码（E_RT_0406）："文件没读到"和"脚本要求宿主导入但没人接"
+            // 是两件事，宿主侧的修法也不一样（查路径 vs 补注册项）。
+            return std::unexpected(Diagnostic{ErrCode::rt_script_io, SourcePos{}, Span{0, 0},
                                               std::format("打不开脚本文件 '{}'", path)});
         }
         return run_source(std::move(*text), path);

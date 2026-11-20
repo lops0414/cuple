@@ -196,3 +196,7 @@ FEAT-INT-005	§9.2	形状不匹配在语义层挡掉：实参个数 / 实参类�
 FEAT-LOOP-001	§2.1	整数范围循环里的 `continue` 仍然自增（落点在自增之前，不是 loop 头）	done	Tests/Unit/lang/loop_test.cpp	2
 FEAT-LOOP-002	§2.1	`while` 里的 `continue` 落回条件判定；`break` 从循环的 exit block 出去	done	Tests/Unit/lang/loop_test.cpp	1
 FEAT-LOOP-003	§2.1	`for a ..< b` 的起点生效（下标不是写死从 0 开始）	done	Tests/Unit/lang/loop_test.cpp	1
+FEAT-HOST-001	§9.5	`cupel::VM` 门面：run_source 输出/退出码/诊断，compile 只出产物不执行	done	Tests/Unit/host/vm_test.cpp	3
+FEAT-HOST-002	§9.5	`run_file` 读不到文件 → E_RT_0406（与 E_RT_0404「导入没人接」分开）	done	Tests/Unit/host/vm_test.cpp	1
+FEAT-HOST-003	§9.5	每次执行都是全新线性内存：模块级状态不跨次保留	done	Tests/Unit/host/vm_test.cpp	1
+FEAT-HOST-004	§9.5	`register_module<T>()` 之后执行期自动绑定注册表（宿主不必手动 bind）	done	Tests/Unit/host/vm_test.cpp	1

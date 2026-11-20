@@ -327,6 +327,10 @@ private:
         if (uses_kind(ast_.root(), NodeKind::contract)) {
             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
         }
+        // 下标越界的陷阱也带一句消息（§4.4.8），同样要 print_str
+        if (uses_kind(ast_.root(), NodeKind::index)) {
+            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+        }
         // 通道（§6.3）：再晚也必须在这里定下来，理由同上（funcidx 空间不可变）
         prescan_chan_imports();
         // sret 的出口要整块搬对象（§15.4）：一样必须在"声明内部函数"之前定下来，
@@ -1784,13 +1788,16 @@ private:
         const auto got1 = lower_expr(cs[1], ValType::i32);
         coerce(*cb_, got1, ValType::i32);
         cb_->local_set(ix);
-        // if (ix >= len) unreachable —— 越界是陷阱，不是异常（§4.4.8）
+        // if (ix >= len) —— 越界是陷阱，不是异常（§4.4.8）。
+        // 先打印一句人话再 unreachable：光秃秃的 "执行到 unreachable" 在 CI 日志里
+        // 和"指令预算耗尽"长得一模一样，定位要多花十分钟。
         cb_->local_get(ix);
         cb_->local_get(hd);
         cb_->load(WOp::i32_load, 2, kVecLenOff);
         cb_->op(WOp::i32_ge_u);
         cb_->if_(ValType::empty);
         push_ctrl();
+        emit_print_str("vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
         cb_->unreachable();
         cb_->end();
         pop_ctrl();
@@ -2062,7 +2069,13 @@ private:
                    sema_.symbols[init].kind == sema::SymKind::local) {
             // `g := other`：成员逐一复制（@value 值语义；对象本体仍是各自独立存储）
             const auto src = sema_.symbols[init].index;
-            if (ti != nullptr) {
+            if (ast_.type(ast_.node(init).type).prim == Prim::vector_) {
+                // 容器整体拷贝没有定义好的语义：浅拷贝 = 两个句柄指同一份头（谁释放？），
+                // 深拷贝 = 逐元素复制（用户类型元素要拷构造）。
+                // v0.1 两者都不做——但**必须报错**：静默得到一个空容器，是"数据凭空消失"。
+                error(ErrCode::low_unsupported, init,
+                      "容器不能整体拷贝（v0.1）：请新建一个 std::vector 并逐个 push_back");
+            } else if (ti != nullptr) {
                 for (const auto& m : ti->members) {
                     const auto prim = ast_.type(m.type).prim;
                     cb_->local_get(o.ptr_slot);

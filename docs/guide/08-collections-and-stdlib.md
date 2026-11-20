@@ -1,0 +1,238 @@
+# 08 · 容器与标准库
+
+> 适用版本：v0.4　｜　对应设计章节：§8　｜　前置章节：03、04、06
+
+## 1. 本章目标
+
+- 用 `std::vector<T>` 做"一个变长数组"，并知道它的元素在哪、什么时候扩、越界会怎样。
+- 用 `std::string` 的 `size` / `+` / `==`，并说清"内容不可变、拼接产生新串"这条口径。
+- 分清**已交付的 stdlib 子集**与**还没交付的**（`map`/`set`/`optional`/`pair`），
+  不照着 C++ 的记忆写。
+
+## 2. 前置知识
+
+- 需要先读：[03-types-and-values.md](03-types-and-values.md)（标量宽度）、
+  [06-control-flow.md](06-control-flow.md)（`for xs do (v)` 的遍历形态）。
+- 需要知道的 C++ 背景：熟悉 `std::vector` / `std::string` 的常用操作即可。
+  cupel 的 stdlib 是 C++ 标准库的**子集 + 同名**，不是另一套设计。
+
+## 3. 可运行示例
+
+```cpp2 run
+import std;
+
+main: () -> int = {
+    // 初始化列表一次定容；元素是标量，直接按值存取
+    nums := std::vector<i64>{ 5, 3, 9, 1, 7 };
+    std::println("初始 size = (nums.size())$");
+
+    nums.push_back(2);                  // 尾插：满了就扩容（容量翻倍）
+    std::println("push_back 后 size = (nums.size())$");
+
+    // 比较器是无捕获 lambda：λ-lifting 成普通函数，零开销
+    nums.sort([](a: i64, b: i64) -> bool = { return a < b; });
+    std::print("升序:");
+    for nums do (v) { std::print("[(v)$]"); }
+    std::println("");
+
+    std::println("nums[0] = (nums[0])$ nums[5] = (nums[5])$");
+    return 0;
+}
+```
+
+<!-- output:
+初始 size = 5
+push_back 后 size = 6
+升序:[1][2][3][5][7][9]
+nums[0] = 1 nums[5] = 9
+-->
+
+`for nums do (v)` 的 `v` 是元素的**值拷贝**（标量元素），改它不影响容器；
+要下标就写 `for 0 ..< nums.size() do (i)`。
+
+## 4. 要点讲解
+
+### 4.1 `vector` 的元素在宿主堆上，指针/长度/容量三字头
+
+`std::vector<T>` 在脚本里是一个 **4 字节句柄**，指向宿主侧的一个三字头：
+`{ptr, len, cap}`。元素本体在线性内存（宿主堆）上，按 `T` 的宽度紧排。
+
+```cpp2 run
+import std;
+
+main: () -> int = {
+    v := std::vector<i64>{ 10, 20, 30 };
+    std::println("size = (v.size())$");
+
+    // 尾部追加：容量不够时整块搬走，句柄本身不变（脚本看不到这层）
+    sum: i64 = 0;
+    for 0 ..< 3 do (i) {
+        v.push_back(v[i] * 2);
+    }
+    for v do (x) {
+        sum += x;
+    }
+    std::println("size = (v.size())$ sum = (sum)$");
+    return 0;
+}
+```
+
+<!-- output:
+size = 3
+size = 6 sum = 180
+-->
+
+三个直接后果：
+
+1. **元素是标量时没有额外开销**：`vector<i64>` 就是一串 8 字节整数，不存在"装箱"。
+2. **`push_back` 可能触发扩容搬移**，所以**不要**在循环里持有"元素地址"——
+   指针会在扩容后失效。
+3. **容器不能整体拷贝**。`w := v` 会报
+   `E_LOW_0300 容器不能整体拷贝（v0.1）`：浅拷贝该由谁释放、深拷贝要不要拷用户类型元素，
+   这两条语义都还没定，所以 v0.1 直接禁止，而不是给一个空容器（那等于"数据凭空消失"）。
+   要复制内容就新建一个再逐元素 `push_back`。
+
+> `vector<std::unique_ptr<T>>`（多态容器的惯用写法）已经可用，见
+> [`examples/05_interfaces.cp2`](../../examples/05_interfaces.cp2)：元素是 4 字节句柄，
+> 容器析构时逐个走虚析构。
+
+### 4.2 越界是陷阱，不是异常
+
+`v[i]` 在降级时插了一条边界检查：`i >= len` 就**打印一句人话再 trap**。
+它**不会** `throw`，所以 `try`/`catch` 接不住：
+
+```cpp2
+// 这段会停下（不是 catch）
+v := std::vector<i64>{ 1, 2, 3 };
+std::println("(v[9])$");
+```
+
+实际输出：
+
+```text
+vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()
+cupel: 运行时错误 E_RT_0400：执行到 unreachable
+```
+
+这不是"标准库实现偷懒"，是刻意的：越界访问意味着**程序逻辑已经错了**，把它变成可捕获的
+异常，等于鼓励"catch 一下继续跑"，那是把 bug 藏起来。要安全就写
+`if i < v.size() { ... }`。
+
+### 4.3 `string`：内容不可变，拼接产生新串
+
+`std::string` 的接口目前很小，但都是"值"语义——`+` 产生一个新串，不修改两侧：
+
+```cpp2 run
+import std;
+
+greet: (name: std::string) -> std::string = {
+    return "hello, " + name;
+}
+
+main: () -> int = {
+    s: std::string = "cupel";
+    std::println("size = (s.size())$");
+
+    t := greet(s);
+    std::println("t = (t)$");
+    std::println("拼完 s 还是 (s)$  size = (s.size())$");
+
+    if s == "cupel" { std::println("== 比内容，不比地址"); }
+    return 0;
+}
+```
+
+<!-- output:
+size = 5
+t = hello, cupel
+拼完 s 还是 cupel  size = 5
+== 比内容，不比地址
+-->
+
+已经交付的 `string` 表面：
+
+| 成员/运算 | 语义 |
+|---|---|
+| `s.size()` / `s.length()` | 字节长度（UTF-8 下不等于"字数"）|
+| `a + b` | 拼成一个新串 |
+| `a == b` / `a != b` | 按**内容**比较 |
+| `s as i64` | 解析成整数，失败走异常通道（见 [07 章](07-errors-and-safety.md)）|
+
+> `s[0]` 下标、子串、查找**尚未交付**。要按字节处理就先转成别的形状，
+> 或者把它当作不透明的标识串（大多数脚本里它本来就只用来拼消息）。
+
+### 4.4 已经交付 vs 还没交付
+
+说实话比让读者猜要好。当前 stdlib 子集（`examples/` 与 `feature_map.tsv` 是唯一事实来源）：
+
+| 类别 | 已交付 | 未交付 |
+|---|---|---|
+| 数组 | `std::vector<T>`：`{...}` 初始化、`push_back`、`size`/`length`、`v[i]`、`sort(cmp)` | `pop_back` / `insert` / `erase` / `resize` / 迭代器 |
+| 字符串 | `std::string`：`size`、`+`、`==`/`!=`、`as i64` | 下标、子串、`find`、格式化说明符 |
+| 键值 | —— | `std::map` / `std::set` / `std::pair` |
+| 可选值 | —— | `std::optional`（用 `std::expected<T, E>` 的 `value` 通道暂代）|
+| 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |
+| 数值 | `std::sqrt` | 其余数学函数 |
+
+写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`（`std::map`）或
+`E_SYN_0101`（`std::optional<i64>` 目前连泛型解析都不认）。**两者都不是"忘了 import"**。
+
+### 4.5 用 `vector` + lambda 替代 map 的临时办法
+
+在 `std::map` 交付前，"计数"这类需求可以用两个平行数组表达——它不优雅，但语义是对的：
+
+```cpp2 run
+import std;
+
+main: () -> int = {
+    // 键是 0..3 的整数编号，值是计数
+    counts := std::vector<i64>{ 0, 0, 0, 0 };
+    items := std::vector<i64>{ 2, 0, 2, 3, 2 };
+
+    for items do (k) {
+        counts[k] += 1;              // 键就是下标
+    }
+    for 0 ..< counts.size() do (i) {
+        std::println("key (i)$ -> (counts[i])$");
+    }
+    return 0;
+}
+```
+
+<!-- output:
+key 0 -> 1
+key 1 -> 0
+key 2 -> 3
+key 3 -> 1
+-->
+
+## 5. 常见错误
+
+| 报错 / 现象 | 原因 | 修法 |
+|---|---|---|
+| `E_SEMA_0200`：未声明的标识符 `std::map` | `map` 未交付 | 用编号 + `vector` 替代（§4.5），或等 §8 的容器批次 |
+| `E_SYN_0101`：期望 `identifier` | 写了 `std::optional<i64>()` 这类未支持的泛型名 | 同上；`vector` 是唯一可带类型实参的容器 |
+| 越界后进程直接停 | `v[i]` 越界 = trap（§4.4.8） | 先 `if i < v.size()`；或改用 `for xs do (v)` |
+| `push_back` 之后原来的元素值"变了" | 扩容把元素搬到新位置，旧地址失效 | 不要在扩容前后持有元素地址；先 `reserve` 不提供，就避免"边遍历边 push" |
+| `E_LOW_0300`：容器不能整体拷贝（v0.1） | 写了 `w := v` | 新建一个 `std::vector<T>` 再逐元素 `push_back` |
+| `s.size()` 与"字数"不等 | 它是 UTF-8 **字节**长度 | 中文/emoji 按字节算；要字数得自己按码位统计 |
+| `s[0]` 编译不过 | `string` 下标未交付 | 见 §4.4 表 |
+
+## 6. 与 C++ 的差异
+
+| 议题 | C++ | cupel | 为什么 |
+|---|---|---|---|
+| 容器元素存放 | 默认堆上（`new`/allocator） | 宿主堆 + 4 字节句柄；脚本看不到 allocator | 脚本不该管分配策略；句柄让"传容器"变成传一个整数 |
+| 越界 | `operator[]` 未定义行为，`at()` 抛异常 | 一律 trap（带消息） | 越界是逻辑错误；给它一条可 grep 的诊断，不给"恢复"的错觉 |
+| 迭代器 | 有，且是泛型算法的核心 | 暂不提供，用 `for xs do (v)` 与下标 | 迭代器需要泛型 + 所有权规则，先不引入 |
+| `string` | 可变、可下标、可原地 `+=` | 目前是**不可变值**（`+` 产生新串） | 不可变串让"共享"没有生命期问题；可变形态随 §8 的引用计数批次 |
+| stdlib 范围 | 巨大 | **明确列出的子集**（上面的表） | 文档承诺必须与实现一致，否则读者按记忆写必然报错 |
+| 未交付的容器 | `map`/`set`/`optional` | 没有 | 用 `expected` 与编号 + `vector` 过渡，不假装有 |
+
+## 7. 延伸阅读
+
+- 示例：[`examples/06_containers.cp2`](../../examples/06_containers.cp2)（vector + sort + 契约）、
+  [`examples/05_interfaces.cp2`](../../examples/05_interfaces.cp2)（`vector<unique_ptr<T>>`）
+- 错误码：[../reference/errors.md](../reference/errors.md)（`E_RT_0400` 越界 / `E_SEMA_0200` 未声明）
+- 下一章：[09-concurrency.md](09-concurrency.md)
+- 相关设计章节：§8（stdlib）、§4.4.8（越界即陷阱）

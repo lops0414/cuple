@@ -5,7 +5,7 @@
 >
 > 本目录是**唯一正式文档入口**：一章一个 Markdown 文件，示例代码可执行、与发布版本同步。
 
-当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：01–06、09–11）
+当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：01–11）
 
 > 三章基调（务必先读）：**11 所有权与 RAII**、**12 异常**、**13 REPL 与 CLI**。
 > 它们决定了这门语言的性格——销毁是确定的、失败是可选的通道、交互与批处理走同一条执行路径。
@@ -34,8 +34,8 @@
 | 04 | [04-functions-and-parameters.md](guide/04-functions-and-parameters.md) | `in/inout/move/out/forward`、函数值、lambda、重载 | §2.1 §2.2 | ✅ 已交付（v0.1）|
 | 05 | [05-classes-and-objects.md](guide/05-classes-and-objects.md) | class、`this`、`operator=` 三形态、继承、`@value`/`@interface` 元函数 | §2.1 §4 | ✅ 已交付（v0.2）|
 | 06 | [06-control-flow.md](guide/06-control-flow.md) | if/while/for、`is`/`as`、表达式化控制流、契约 `pre/post` | §2.1 §12 | ✅ 已交付（v0.2；`is` 未交付，见 4.6）|
-| 07 | [07-errors-and-safety.md](guide/07-errors-and-safety.md) | 四通道错误模型、`expected`、trap 不可捕获、`unsafe` 块边界 | §10 §23.5 | 待写（v0.2）|
-| 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/map/set/string/slice、std 模块、字符串插值 | §8 | 待写（v0.4）|
+| 07 | [07-errors-and-safety.md](guide/07-errors-and-safety.md) | 四通道错误模型、`expected`、trap 不可捕获、`unsafe` 块边界 | §10 §23.5 | ✅ 已交付（v0.2；`unsafe` 降级未交付，见 4.5）|
+| 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/string 子集、std 模块、字符串插值、未交付清单 | §8 | ✅ 已交付（v0.4；map/set/optional 未交付，见 4.4）|
 | **09** | [09-concurrency.md](guide/09-concurrency.md) | `go` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|
 | **10** | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册函数与常量、`register_into`、标量封送、`E_LINK_0500`、v1 边界 | **§9** | ✅ 已交付（v0.4，标量路径）|
 | **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`@managed`/GC 边界、finalizer 约束、反例集 | **§22** §5 | ✅ 已交付（v0.2）|

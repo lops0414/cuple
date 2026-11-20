@@ -483,3 +483,24 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"code = 7\n"});
 }
+
+// 容器整体拷贝必须**报错**，不能给一个空容器：
+// `w := v` 曾经静默产出一个 size = 0 的 vector（元素"凭空消失"）。
+CUPEL_TEST(exc, vector_whole_copy_is_rejected) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3 };
+    w := v;
+    std::println("(w.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    bool said{false};
+    for (const auto& d : r.diagnostics) {
+        if (d.message.find("容器不能整体拷贝") != std::string::npos) said = true;
+    }
+    CUPEL_CHECK(said);
+}

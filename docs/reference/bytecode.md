@@ -1,0 +1,185 @@
+# 字节码参考（构造 → 指令序列）
+
+> 适用版本：v0.4　｜　规范基线：WebAssembly Core 2.0 + 异常处理提案（EH）
+>
+> 本文不是 opcode 全表——全表在 `modules/cupel.wasm.types.cppm` 的 `Op` 枚举里（取值即规范 opcode）。
+> 这里回答的是另一半问题：**一段 cupel 代码会被编成什么样的指令序列**，以及读 wat 时那些注解是什么。
+
+## 1. 模块的固定骨架
+
+每个 cupel 模块都按下面的顺序产出 section（顺序由规范强制，`validate` 会拒掉乱序）：
+
+| # | section | 本实现里总是/可能有什么 |
+|---|---|---|
+| 1 | `type` | 所有用到的函数签名（去重后）|
+| 2 | `import` | `cupel.*` 的运行时导入（按 `abi::Rt` 顺序前 N 项）+ `cpp.<mod>` 宿主导入 |
+| 3 | `function` | 每个脚本函数一条 |
+| 5 | `memory` | 恒有一条：`(memory <初始页> <初始页 + 16>)` |
+| 13 | `tag` | 每个不同的异常载荷类型一条（只有用到异常时）|
+| 6 | `global` | 帧指针（只有确实需要帧内对象时）+ 脚本的模块级全局 |
+| 7 | `export` | `_start` 与 `main` 都指向脚本的 `main` |
+| 10 | `code` | 函数体 |
+| 11 | `data` | 从 `1024` 起：vtable 表 + 字符串池 |
+| 0 | `custom` | 可选 `cupel.gcmap`（GC 位图；其他工具必须忽略）|
+
+`table` / `elem` 段**永远不出现**（没有间接调用，见 [指南 15](../guide/15-bytecode-and-wasm.md) §4.6）。
+
+## 2. 栈、帧与局部变量
+
+- 操作数栈：规范的值栈，`validate` 逐条核对类型栈（不等高立即 `E_WASM_0304`）。
+- 局部变量：**形参在前，临时槽在后**；临时槽由 `collect_scratch` 在降级前算好，顺序固定。
+- 帧内对象（成员字段、临时聚合）不在值栈上，而在线性内存的帧区：
+  全局 0 号是**帧指针**（`i32`、可变），函数序言保存/递减、尾声恢复。
+- **sret 约定**：按值返回用户类型（聚合）时，调用者提供目的地址，作为**隐藏的第一形参**传进去，
+  函数的 wasm 返回值是 `void`。所以"返回一个大对象"在字节码里是 `i32.const <addr>; call $f`，
+  而不是"压一个值再传回来"。
+
+## 3. 控制流映射
+
+### 3.1 `if`（表达式）
+
+```cpp2
+x: i32 = 3;
+if x > 1 { x = 1; }
+```
+
+```text
+i32.const 3
+local_set $0
+local_get $0
+i32.const 1
+i32.gt_s
+if (result ())
+  i32.const 1
+  local_tee $0
+  drop
+end
+```
+
+`if` 是表达式，但它在这里的"结果类型"是 `()`——分支不产生值时就退化成普通条件块。
+赋值 `x = 1` 编译成 `const; local_tee; drop`：`local_tee` 保留值是为了让"赋值也是表达式"成立，
+不需要值的地方立刻 `drop`。
+
+### 3.2 `while`（block + loop）
+
+```cpp2
+i: i32 = 0;
+while i < 3 { i += 1; }
+```
+
+```text
+i32.const 0
+local_set $0
+block (result ())
+  loop (result ())
+    local_get $0
+    i32.const 3
+    i32.lt_s
+    i32.eqz                 ; 条件取反
+    br_if @17(pop 1)        ; 真 → 跳出 block（@ 后面是相对深度）
+    local_get $0
+    i32.const 1
+    i32.add
+    local_tee $0
+    drop
+    br @4(pop 0)            ; 回到 loop 头
+  end
+end
+```
+
+固定套路：**`block` = 出口，`loop` = 回边**。`break` 编成跳到 `block`，`continue` 编成跳到 `loop`。
+条件用 `eqz` 取反 + `br_if` 出循环，因此循环体里不需要再判一次条件。
+
+### 3.3 `for 0 ..< n`（比 while 多一层）
+
+为了 `continue` 仍然执行 `i += 1`，`for` 的body被套在一个**内层 block**（cont 块）里：
+
+```
+block(exit) { loop { 条件? br_if exit; 绑定变量; block(cont) { 体 } ; i += 1; br loop } }
+```
+
+`continue` 跳到 `cont` 块出口，于是自然落到 `i += 1`（这就是"`continue` 死循环"那个 bug 的修法，
+见 `Tests/Unit/lang/loop_test.cpp` 的 `FEAT-LOOP-001`）。
+
+### 3.4 短路 `&&` / `||`
+
+`a && b` 编成 `a; if(result i32) { b } else { i32.const 0 }`，`||` 同理取反。
+没有"两次求值"的中间形态——求值次数必须与源码一致。
+
+## 4. 数据布局
+
+| 东西 | 布局 | 从哪来 |
+|---|---|---|
+| 字符串 | `[len u32][UTF-8 bytes][0x00]`，头部偏移当句柄 | 数据段（常量）或 `str_concat`（运行期）|
+| `std::vector<T>` | 帧内 12 字节：`{ptr:i32@0, len:i32@4, cap:i32@8}` | 句柄指向的三字头 |
+| 对象 | 成员按声明顺序，`vptr` 在 offset 0（有虚函数时）| 帧区内 |
+| 通道槽 | 定宽 8 字节（窄类型扩到 i64）| 宿主侧环形缓冲 |
+| 托管对象头 | `size@0, mark@4, finalizer@8, reserved@12`，句柄 = 载荷地址 | `gc_alloc` |
+
+访存指令**必须带静态偏移**（`i32.load offset=4`），反汇编会把偏移打出来——
+"字段错位"类 bug（对象头抢了 offset 0 是典型）全靠它定位。
+
+## 5. 异常映射
+
+| 源码 | 指令 |
+|---|---|
+| `throw(x)` | `throw $e<k>`（`k` 对应一条 `tag`）|
+| `try { … } catch(e: T) { … }` | `try_table (catch $e<k> @L) … end`，跳到 catch 块的标签 |
+| `catch(_)` / `catch_all` | `try_table (catch_all @L)` |
+| `rethrow()` | `throw_ref` |
+| 未捕获 | 执行器报 `E_RT_0400`，退出码 1 |
+
+载荷规则：标量直接进 tag 参数；用户类型先装箱到宿主堆，tag 里只带那个 `i32` 句柄。
+
+## 6. 导入表
+
+39 个 `cupel.*` 导入（`abi::Rt`，顺序即 funcidx），分族见
+[指南 15](../guide/15-bytecode-and-wasm.md) §4.3；逐条签名见 [builtins.md](builtins.md) §2。
+两条不变量：
+
+1. **funcidx 空间不可变**：所有导入必须在声明任何内部函数**之前**登记（`prescan_imports`）。
+   漏登记的表现不是"少一个导入"，而是"某条调用静默落到别的函数上"——所以 `rt_index_` 的初值是
+   `kNoImport`（`0xFFFFFFFF`）而不是 `0`。
+2. **导入只有标量车道**：`bool`/`int` → `i32`、`long long` → `i64`、`double` → `f64`；
+   聚合一律传地址（`i32`）。
+
+## 7. 反汇编注解（`cupel-wat` 的私有格式）
+
+标准 wat 里没有这些写法，它们是本实现为了让 dump 可读而加的：
+
+| 注解 | 含义 |
+|---|---|
+| `br @17(pop 1)` | 目标相对深度 `17`；跳转时展开的栈值是 `1` 个（`pop` 计数）|
+| `(result value)` / `(result ())` | 该 block/loop/if 的结果元数（有值 / 无值）|
+| `throw $e0` | 抛到第 0 条 tag |
+| `(data (i32.const 1024) "33 bytes")` | 数据段只打字节数（内容混有 vtable 指针，转义文本更难核对）|
+| `local_set $3` | 局部槽序号（形参在前，临时槽在后）|
+
+## 8. 自检链
+
+| 环节 | 谁做 | 失败码 |
+|---|---|---|
+| 结构合法性（section 顺序/长度、LEB128 完整性）| `wasm::decode` | `E_WASM_0302` / `E_WASM_0305` |
+| 类型栈校验（每条指令的出入栈）| `wasm::validate` | `E_WASM_0304` |
+| 逐字节快照（token/AST/wat）| `cupel-golden` | 快照不一致即失败 |
+| 反汇编器自检 | `cupel-wat --check` | 解码/校验失败 |
+
+`E_WASM_0304` 意味着**编译器 bug**，不是脚本写错；带上 `CUPEL_DUMP_ON_ERROR=1` 的产物报 issue。
+
+## 9. 刻意未使用的 wasm 特性
+
+| 特性 | 为什么不用 |
+|---|---|
+| `table` / `elem` / `call_indirect` | 没有一等函数值（λ-lifting 后全是直接 `call`）|
+| SIMD（`v128`） | 脚本层没有向量类型；加了也没有可达路径 |
+| threads 指令 / 原子内存 | 并发由宿主导入实现（`thread_begin` / `mutex_*` / `chan_*`），线性内存里不需要原子指令 |
+| `memory64` | 指针就是 `i32`，保持 wasm32 |
+| wasm GC | `@managed` 的回收在宿主对象表里做，不依赖引擎的 GC 提案 |
+| 多内存 / 多表 | 单内存模型足够；数据/帧区/堆用偏移区分 |
+
+## 10. 相关文档
+
+- 指令的全量 opcode 表：`modules/cupel.wasm.types.cppm`（`enum class Op`）+ 规范附录
+- 读 wat 的入门：[指南 15 · 字节码与 wasm](../guide/15-bytecode-and-wasm.md)
+- 导入签名：[builtins.md](builtins.md) §2
+- 错误码：[errors.md](errors.md) §6（`E_WASM_03xx`）

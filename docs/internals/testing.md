@@ -1,0 +1,188 @@
+# 测试与门禁
+
+> 适用版本：v0.4　｜　读者：要加用例、要改门禁、或要判断"这个改动该被谁拦住"的人　｜　对应设计章节：§18、§20、§21
+
+## 1. 一张表：谁在拦什么
+
+| 门禁 | 数量（v0.4）| 拦住什么 | 命令 |
+|---|---|---|---|
+| 单元测试 | 10 个可执行文件 / 420 个用例 / 40 个测试文件 | 语言与各域的行为 | `ctest` |
+| Golden 快照 | 1 项（token / AST / wat 三类）| 编译器**行为漂移**（产物变了）| `ctest -R golden` |
+| 文档示例 | 1 项 / 57 个 `cpp2 run` 块 | 文档腐烂（示例编不过、输出过期）| `ctest -R docs` |
+| 示例语料 | 3 项（01–09、10、host_demo）| 端到端可运行 + 输出逐字节 | `ctest -R examples` |
+| CLI 契约 | 1 项 / 11 个断言 | 退出码 0/1/2/65 与 `stdout` 纯净 | `ctest -R cli` |
+| 静态门禁 | 4 项（include / deps / feature_map / hygiene）| 纪律问题（见 §7）| `ctest -R ci` |
+
+合计 20 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：
+`cupel_unit_harness`（验尸自测）与 `cupel_host_demo`（真宿主程序）。
+
+## 2. 单元测试
+
+### 2.1 一个域一个可执行文件
+
+`Tests/Unit/CMakeLists.txt` 里每个域一行 `cupel_add_unit_test(cupel_unit_<domain> …)`。
+用例文件按域分组，**一个特性至少一个落点**（§18.1）。
+
+### 2.2 宏
+
+```cpp
+import std;
+import cupel.test;
+#include "framework.hpp"          // 只转发宏，不含任何标准库头
+
+CUPEL_TEST(arith, add_wraps_i32) {
+    auto r = run_source("main: () -> int = { … }");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK_EQ(r.output, std::string{"42\n"});
+    CUPEL_CHECK_DIAG(r.diagnostics, ErrCode::sema_type_mismatch, 3);
+}
+```
+
+| 宏 | 用途 |
+|---|---|
+| `CUPEL_TEST(suite, case)` | 注册一个用例（静态注册，名字 `suite.case`）|
+| `CUPEL_CHECK(expr)` | 布尔断言 |
+| `CUPEL_CHECK_EQ/NE(a, b)` | 相等/不等（含格式化输出）|
+| `CUPEL_CHECK_DIAG(diags, code, line)` | 断言"第一条诊断 = 某错误码 + 某行" |
+
+### 2.3 失败怎么收尾
+
+- **fail-fast**：断言失败立即走 `fatal::die(Kind::check, …)`，写现场（stderr + 同目录
+  `fatal_trap.txt`）并以**码 3** 退出。
+- 唯一聚合模式是 `--collect`：跑完全部用例，仍然以码 3 收尾——判据只看"非 0 且是 3/4"，
+  不靠解析输出文本。
+
+```bash
+build/Tests/Unit/cupel_unit_lang.exe --filter=interop      # 只跑一个子集
+build/Tests/Unit/cupel_unit_lang.exe --list                # 列出全部用例名
+```
+
+### 2.4 `feature_map.tsv` 是"用例的账本"
+
+`Tests/Unit/feature_map.tsv` 一行一条特性：
+
+```
+feature_id   章节   特性   状态   测试文件   用例数
+FEAT-INT-004 §9.4  编译时有注册、运行期未绑 → E_LINK_0500  done  Tests/Unit/lang/interop_test.cpp  1
+```
+
+门禁（`tools/ci/check_feature_map.py`）核对三件事：
+
+1. 源码里每个 `CUPEL_TEST` 都能被某个 `feature_id` 认领（按测试文件 + 用例数）；
+2. 表里写的用例数 = 实际扫出来的用例数；
+3. `status` 只能是 `done` / `pending` / `partial`，`pending` 的条目必须真的没有用例。
+
+所以"删了一个用例忘了改表"和"加了一个用例没登记"都会在 `cupel_ci_feature_map` 上失败。
+
+## 3. Golden 快照
+
+`Tests/Golden/*.cpp2` 每个源文件配三类文本快照：`*.tokens.txt` / `*.ast.txt` / `*.wat.txt`。
+
+```bash
+build/tools/cupel-golden.exe --dir=Tests/Golden              # 比对
+build/tools/cupel-golden.exe --dir=Tests/Golden --update     # 更新（改完必须人工 review diff）
+```
+
+差异意味着"编译器的产物变了"，**不是"测试过期了"**。`--update` 之后要人工读一遍 diff：
+多了一条指令、少了一个 `local_set`，背后往往是语义变化。
+
+## 4. 文档示例（doccheck）
+
+`docs/**/*.md` 里所有标记 ` ```cpp2 run ` 的代码块会被抽出来编译执行，
+并与紧邻的 `<!-- output: … -->` **逐字节**比对（去尾部空行）。
+
+```
+build/tools/cupel-doccheck.exe --dir=docs --filter=13 -v
+```
+
+要求：写伪代码、输出过期、用了未实现特性，三种情况都会红。所以文档里的每段示例都是"能跑的"。
+
+## 5. 示例语料（docexec）
+
+`examples/*.cp2` 的期望输出写在**文件头注释**里：
+
+```
+// 期望输出：
+//   hello, world
+//   exit code = 0
+```
+
+`docexec` 额外校验**退出码**这一行；并发生序不确定的示例用 `// 输出：不确定顺序` 声明，
+此时只校验"跑通 + 退出码 0"。
+
+```bash
+build/tools/cupel-docexec.exe --dir=examples --only=01,02
+build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需要宿主注册表的那一个
+```
+
+`CUPEL_EXAMPLES` 是"本里程碑承诺全绿的编号前缀"，**不用 CACHE 变量**：否则第一次 configure 的值
+会被永久记住，加了新示例也不会真的跑。
+
+## 6. CLI 契约（`Tests/cli/`）
+
+`cli_exit_codes.cmake` 用 CMake 脚本（不是 CTest 属性）精确断言退出码：
+
+| 用例 | 期望 |
+|---|---|
+| `cupel ok.cp2` | 0，且 stdout 只有 `cli ok\n` |
+| `--stats` | 0，stdout 仍只有程序输出 |
+| `--check` | 0，stdout 为空 |
+| 语法错 | 65，stderr 有 `E_SYN_` |
+| 运行时 trap | 1，stderr 有 `E_RT_0401` |
+| `--max-steps=1` | 1，stderr 有 `E_RT_0400` |
+| 无参数 | 2，stderr 有 `REPL`，且**立刻返回**（不挂住）|
+| `--max-steps=abc` / `=0` / 未知选项 / 两个脚本 | 2 |
+
+> 为什么用 CMake 脚本：CTest 只能判"过/不过"，判不了"具体是哪个码"。而这里要的正是精确的码。
+> 同理，`stderr` 里只比对 ASCII 片段（错误码、选项名）——CMake 的 `execute_process` 在 Windows 上
+> 会按控制台代码页解码子进程输出，中文子串比不中，这是工具链限制而不是被检查的行为。
+
+## 7. 静态门禁
+
+| 门禁 | 规则 | 为什么 |
+|---|---|---|
+| `check_include.py` | `modules/`、`src/`、`tools/` 禁止任何 `#include <…>`（`cupel.core.fatal` 例外）| 全项目模块化，禁止"混着头文件用" |
+| `check_deps.py` | 只允许 `ALLOWED` 表里的依赖边；无环；分区不对外 | 依赖图塌陷成完全图就再也拆不开 |
+| `check_feature_map.py` | 每个 `CUPEL_TEST` 都有归属、数量一致 | "有用例但没人知道它测的是哪条特性"等于没有 |
+| `check_hygiene.py` | §18.7.9 的禁止清单 | 见下 |
+
+`check_hygiene.py` 的禁止清单（命中即失败）：
+
+1. `DebugBreak` / `__debugbreak` / `int 3`——无调试器时变错误对话框；
+2. `MessageBox*`；
+3. 直调 `_CrtDbgReport`（绕过统一出口，证据格式不一致）；
+4. `system("pause")` / `getchar()` / `std::cin.get()` 收尾——挂死 CI；
+5. `Tests/` 下 `catch (...)` 后继续跑——把"崩了"变成"静默跑完"；
+6. CTest 用 `PASS_REGULAR_EXPRESSION` 判成败——崩了的进程可能因输出里恰好有某个词被判通过；
+7. 测试 TU 里自写 SEH（`__try` / `__except` / `AddVectoredExceptionHandler`）——与设施抢接管权；
+8. 抑制白名单（`no_sanitize` / `ASAN_OPTIONS=…suppressions`）——§21.9 要求必须为空。
+
+豁免只有两处：`Tests/support/`（它就是那个统一出口）与 `modules/cupel.core.fatal.cppm`。
+
+## 8. 致命路径怎么被验证（harness 自测）
+
+`Tests/Unit/harness/` 不是语言特性测试，它测的是"**断言失败会不会把 CI 挂死**"：
+
+| 文件 | 验什么 |
+|---|---|
+| `fatal_trap_test.cpp` | 起子进程 `--die=<kind>` 故意死一次，父进程检查退出码（3/4）与现场文件内容 |
+| `exit_code_test.cpp` | 用环境变量强制失败，验证"失败 → 码 3"、"信号 → 码 4"两条契约 |
+
+这条链路存在的理由很实际：MSVC Debug 运行库在 `assert` / `_STL_VERIFY` / 越界上会走 `_CrtDbgReport`，
+默认弹模态框把进程挂住——脚本拿不到退出码，CI 卡死且无法自动判因。设施把这七条路径全部接管，
+统一成"写现场 → 立刻退出"。
+
+## 9. 加一条用例的完整流程
+
+1. 在对应域的测试文件里写 `CUPEL_TEST(suite, case)`；`import` 需要的域模块。
+2. 若该用例属于**新特性**：在 `feature_map.tsv` 加一行（`feature_id` / 章节 / 描述 / `done` / 文件 / 用例数 1）。
+   若属于已有特性：把那一行的用例数 +1。
+3. 跑 `python tools/ci/check_feature_map.py .` 确认账本对得上。
+4. `ctest` 全绿后提交（pre-commit hook 会重跑四个静态门禁）。
+
+## 10. 相关文档
+
+- 架构与数据流：[architecture.md](architecture.md)
+- 模块与依赖纪律：[modules.md](modules.md)
+- 错误码全表：[../reference/errors.md](../reference/errors.md)
+- 设计章节：§18（测试）、§18.7（致命断言设施）、§20（文档纪律）、§21（插桩与抑制）

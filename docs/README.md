@@ -54,9 +54,9 @@
 
 | 目录 | 内容 | 读者 |
 |---|---|---|
-| [`reference/`](reference/) | 语言参考：`grammar.md`（EBNF 全文）、`builtins.md`、`bytecode.md`（指令表 + 规范章节对照）| 查手册的人 |
-| [`internals/`](internals/) | 实现内幕：`architecture.md`、`gc.md`、`scheduler.md`、`modules.md`、`testing.md` | 贡献者 |
-| [`features/`](features/) | 特性提案与设计记录，文件名与 `Tests/Unit/feature_map.tsv` 的 `feature_id` 对应 | 评审者 |
+| [`reference/`](reference/) | 语言参考：[`grammar.md`](reference/grammar.md)（EBNF，已实现子集）、[`builtins.md`](reference/builtins.md)（内建与导入 ABI）、[`bytecode.md`](reference/bytecode.md)（构造 → 指令序列）、[`errors.md`](reference/errors.md)（错误码全表）| 查手册的人 |
+| [`internals/`](internals/) | 实现内幕：[`architecture.md`](internals/architecture.md)（数据流与关键决定）、[`modules.md`](internals/modules.md)（依赖纪律）、[`gc.md`](internals/gc.md)（托管堆与回收）、[`scheduler.md`](internals/scheduler.md)（执行体与调度现状）、[`testing.md`](internals/testing.md)（测试与门禁）| 贡献者 |
+| [`features/`](features/) | 未交付特性的设计记录（一条特性一个文件，文件名 = `feature_id`）；约定见 [`features/README.md`](features/README.md) | 评审者 |
 
 ## 四、写作规范（贡献文档前必读）
 

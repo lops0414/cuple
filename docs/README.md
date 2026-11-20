@@ -5,7 +5,7 @@
 >
 > 本目录是**唯一正式文档入口**：一章一个 Markdown 文件，示例代码可执行、与发布版本同步。
 
-当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：01–11）
+当前版本：**v0.9（设计草案）**　指南状态：**框架就绪，正文随实现逐章交付**（已交付：01–13）
 
 > 三章基调（务必先读）：**11 所有权与 RAII**、**12 异常**、**13 REPL 与 CLI**。
 > 它们决定了这门语言的性格——销毁是确定的、失败是可选的通道、交互与批处理走同一条执行路径。
@@ -16,7 +16,7 @@
 
 | 你是谁 | 建议路径 |
 |---|---|
-| **第一次接触**（想先跑起来） | 01（含 REPL 十分钟上手）→ 02 → 03 → 08 |
+| **第一次接触**（想先跑起来） | 01（构建 + 第一个程序）→ 13（CLI 用法与退出码）→ 02 → 03 → 08 |
 | **C++ 程序员**（想快速上手） | 02 → 04 → 05 → 11 → 12 → 07 → 09 → 10 → 16（重点看"与 C++ 的差异"小节）|
 | **脚本语言用户**（Python/Lua 背景） | 01 → 02 → 03 → 06 → 08 → 11 → 09 |
 | **要嵌入到自己程序里** | 01 → 10 → 14 → 15 → 16 |
@@ -39,8 +39,8 @@
 | **09** | [09-concurrency.md](guide/09-concurrency.md) | `go` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|
 | **10** | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册函数与常量、`register_into`、标量封送、`E_LINK_0500`、v1 边界 | **§9** | ✅ 已交付（v0.4，标量路径）|
 | **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`@managed`/GC 边界、finalizer 约束、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
-| **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | 待写（v0.1）|
-| **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | REPL 用法与命令、续行判定、`Ctrl-C` 中断、CLI 选项与退出码 | **§24** | 待写（v0.1）|
+| **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | ✅ 已交付（v0.2）|
+| **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | CLI 五个选项、`stdout`/`stderr` 分工、四条退出码、`--stats` 口径、REPL 未交付的现状 | **§24** | ✅ 已交付（v0.1 CLI；REPL 待 v0.2，见 4.7）|
 | 14 | [14-embedding.md](guide/14-embedding.md) | 把 VM 嵌进宿主程序、线程 attach、多 VM 隔离、热重载 | §9.5 §6.6 | 待写（v0.5）|
 | 15 | [15-bytecode-and-wasm.md](guide/15-bytecode-and-wasm.md) | 产出 `.wasm`、与 wasm 工具链互操作、wasm32 限制与 EH/threads 依赖 | §3 §7 | 待写（v0.5）|
 | 16 | [16-performance-tuning.md](guide/16-performance-tuning.md) | 性能写法建议、基准方法、与 Wren 的对比口径 | **§19** | 待写（v0.6）|

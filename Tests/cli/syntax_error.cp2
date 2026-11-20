@@ -1,0 +1,5 @@
+// CLI 契约门禁用例：语法错误 → 编译期诊断，退出码 65（EX_DATAERR）。
+main: () -> int = {
+    y := 1
+    return 0
+}

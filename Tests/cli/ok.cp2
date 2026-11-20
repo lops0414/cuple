@@ -1,0 +1,8 @@
+// CLI 契约门禁用例：正常退出（退出码 0，stdout 只有这一行）。
+// 不要往这个文件里加输出：cli_exit_codes.cmake 会逐字节比对 stdout。
+import std;
+
+main: () -> int = {
+    std::println("cli ok");
+    return 0;
+}

@@ -86,6 +86,17 @@ add_test(NAME cupel_host_demo
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(cupel_host_demo PROPERTIES LABELS "examples")
 
+# CLI 契约（§24.1）：退出码 0/1/2/65 + "stdout 只有脚本输出"这两件事被指南 13 章
+# 当成 shell 判据来教，所以它们本身也得有门禁。判据写在 cli_exit_codes.cmake 里：
+# CTest 只能判过/不过，判不了"具体是哪个码"，所以这里退一步用 CMake 脚本自己比对。
+add_test(NAME cupel_cli_exit_codes
+         COMMAND ${CMAKE_COMMAND}
+                 -DCUPEL=$<TARGET_FILE:cupel>
+                 -DCLI=${CMAKE_CURRENT_SOURCE_DIR}/cli
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/cli_exit_codes.cmake
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(cupel_cli_exit_codes PROPERTIES LABELS "ci" TIMEOUT 120)
+
 # ——— CI 静态门禁（§18.5）———
 # 这些检查原来只挂在 git hook 上，意味着"绕过 hook 提交"就没人管；进 CTest 才是同一套判据。
 find_package(Python3 COMPONENTS Interpreter QUIET)

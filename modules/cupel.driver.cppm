@@ -45,7 +45,8 @@ struct CompileResult {
 [[nodiscard]] auto compile_file(const std::string& path, CompileOptions opt = {})
     -> CompileResult;
 
-/// 把诊断按 "path:line:col: E_XXX_0000 message" + 源码行 + 脱字符打印到 stdout。
+/// 把诊断按 "path:line:col: E_XXX_0000 message" + 源码行 + 脱字符打印到 stderr
+/// （§24.2：stdout 留给脚本输出，诊断不能混进管道）。
 void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src);
 
 /// 诊断行文本截断宽度（超长行不刷屏）。
@@ -114,7 +115,7 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             // 调试用：CUPEL_DUMP_ON_ERROR=1 时把（非法）产物打出来，否则校验错误
             // 只剩一句"pc=N 栈不符"，定位得靠猜。
             if (std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr) {
-                std::println("{}", wasm::disassemble(*decoded));
+                std::println(std::cerr, "{}", wasm::disassemble(*decoded));
             }
             r.diagnostics.push_back(Diagnostic{
                 ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
@@ -139,18 +140,18 @@ auto compile_file(const std::string& path, CompileOptions opt) -> CompileResult 
 
 void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src) {
     for (const auto& d : diags) {
-        std::println("{}:{}:{}: {} {}", src.path(), d.pos.line, d.pos.col,
+        std::println(std::cerr, "{}:{}:{}: {} {}", src.path(), d.pos.line, d.pos.col,
                      to_code_string(d.code), d.message);
         auto line = std::string{src.line_text(d.pos.line)};
         if (line.empty()) continue;
         const bool trunc = line.size() > kMaxDiagLineWidth;
         if (trunc) line.resize(kMaxDiagLineWidth);
-        std::println("  {}{}", line, trunc ? " ..." : "");
+        std::println(std::cerr, "  {}{}", line, trunc ? " ..." : "");
         const auto col = d.pos.col > 0 ? d.pos.col - 1 : 0;
         if (col <= line.size()) {
             std::string caret(col, ' ');
             caret += '^';
-            std::println("  {}", caret);
+            std::println(std::cerr, "  {}", caret);
         }
     }
 }

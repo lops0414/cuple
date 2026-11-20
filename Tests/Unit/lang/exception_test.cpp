@@ -504,3 +504,95 @@ main: () -> int = {
     }
     CUPEL_CHECK(said);
 }
+
+// §23.4 try 体**自己**作用域里的对象：异常跳进 handler 时没有作用域出口可走，
+// 必须由 handler 入口补一次逆序销毁。曾经的缺陷是只有跨函数展开才析构，
+// 同一个 try 体里声明的对象被整段跳过。
+CUPEL_TEST(exc, dtors_of_try_body_run_before_handler) {
+    auto r = run_source(R"(
+import std;
+Res: @value type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+    operator=: (move this) = { std::println("dtor (id)$"); }
+}
+
+main: () -> int = {
+    a := Res(9);
+    try {
+        b := Res(1);
+        c := Res(2);
+        throw("boom");
+    }
+    catch(e: std::string) { std::println("caught (e)$"); }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    // c 先于 b（LIFO），且两者都在 handler 之前；a 不在 try 体内，活到函数出口
+    CUPEL_CHECK_EQ(r.output, std::string{"dtor 2\ndtor 1\ncaught boom\nafter\ndtor 9\n"});
+}
+
+// §23.4 catch 变量自己也有清理责任：handler 结束就该析构。
+// 放在循环里最能看出来——每轮重新绑定同一个槽，析构必须每轮各一次。
+CUPEL_TEST(exc, catch_variable_is_destroyed_at_handler_exit) {
+    auto r = run_source(R"(
+import std;
+Err: @value type = {
+    code: i64 = 0;
+    operator=: (out this, c: i64) = { code = c; }
+    operator=: (move this) = { std::println("dtor err (code)$"); }
+}
+
+main: () -> int = {
+    i: i64 = 0;
+    while i < 2 {
+        try { throw(Err(i)); }
+        catch(e: Err) { std::println("caught (e.code)$"); }
+        i += 1;
+    }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"caught 0\ndtor err 0\ncaught 1\ndtor err 1\nafter\n"});
+}
+
+// §23.4 嵌套 try + 重抛：每一层只销毁"属于自己 try 体"的对象，
+// 既不能提前销毁外层的，也不能把内层已经销毁的再销毁一次。
+CUPEL_TEST(exc, nested_try_destroys_only_its_own_scope) {
+    auto r = run_source(R"(
+import std;
+Res: @value type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+    operator=: (move this) = { std::println("dtor (id)$"); }
+}
+
+deep: () = {
+    z := Res(30);
+    throw("deep");
+}
+
+main: () -> int = {
+    a := Res(10);
+    try {
+        b := Res(20);
+        try { deep(); }
+        catch(e: std::string) { std::println("inner caught (e)$"); throw("re"); }
+    }
+    catch(e: std::string) { std::println("outer caught (e)$"); }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"dtor 30\ninner caught deep\ndtor 20\nouter caught re\nafter\ndtor 10\n"});
+}

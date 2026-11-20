@@ -134,6 +134,48 @@ caught 1 after unwinding
 世界已经是"资源都放掉了"的状态。这也意味着：**不要在析构函数里 `throw`**，
 那会在展开过程中再抛一个异常（"双重异常"），运行时只能直接 trap。
 
+同一条规则也管**写在 `try` 体里**的对象，哪怕 `throw` 和它们在同一函数、同一层括号内：
+
+```cpp2 run
+import std;
+
+Res: @value type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("  dtor (name)$"); }
+}
+
+main: () -> int = {
+    keep := Res("outer-scope");          // 不在 try 里：活到函数出口
+    try {
+        x := Res("in-try-1");
+        y := Res("in-try-2");
+        throw("boom");
+    }
+    catch(e: std::string) {
+        std::println("caught (e)$");
+    }
+    std::println("after handler");
+    return 0;
+}
+```
+
+<!-- output:
+  dtor in-try-2
+  dtor in-try-1
+caught boom
+after handler
+  dtor outer-scope
+-->
+
+`x`/`y` 在进 `catch` 之前就没了，`keep` 一路活到函数返回。实现上这是 handler 入口的一次
+**补偿销毁**：异常分支是 wasm 的 `br` 直达 handler，中间没有作用域出口可走，所以降级层
+在每条 handler 的第一条指令处，把归属该 `try` 体的对象槽逆序销毁一遍（正常路径已经把
+"存活"标志清零，补偿对它们是空操作，绝不会二次析构）。
+
+顺带一提，`catch` 的绑定变量自己也是这个 handler 作用域的局部对象——`handler` 一结束就析构，
+即使在循环里每轮重新绑定，也是**每轮各析构一次**。
+
 ### 4.3 `rethrow()`：记账后往上抛
 
 裸 `throw;` 在 cppfront 里是语法错误（源码 `parse.h` 明文禁止），cupel 提供一个**函数**

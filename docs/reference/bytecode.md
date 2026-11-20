@@ -131,6 +131,44 @@ block(exit) { loop { 条件? br_if exit; 绑定变量; block(cont) { 体 } ; i +
 
 载荷规则：标量直接进 tag 参数；用户类型先装箱到宿主堆，tag 里只带那个 `i32` 句柄。
 
+### 5.1 展开时的析构补偿
+
+正常路径靠"作用域出口"发析构；异常路径没有出口——`catch` 把控制流直接 `br` 到 handler
+的块标签，中间的作用域字节码一条都不执行。所以**每条 handler 的第一条指令**是一段补偿：
+
+```
+block $done                                   ; 跳出整个 try 的落点
+  block (result <payload>)                    ; 每个 typed catch 一个落点（从外到内）
+    try_table (catch $e0 @…) … (catch_all @0)
+      <try 体>
+      <try 体各层作用域的正常退出析构>
+      br $done
+    end
+  end
+  <补偿：归属本 try 体的对象槽逆序销毁>        ; ← 只有异常路径走得到这里
+  local_set $payload
+  <handler 体>
+  <handler 作用域的析构（含 catch 绑定变量）>
+  br $done
+end
+```
+
+两条不变量：
+
+1. **补偿只碰 `try` 体自己的槽**。对象槽由 `collect_frame_slots` 在降级前一次性分好，
+   降级过程中不再增长，所以"槽号区间"不能用；归属关系由 AST 子树决定
+   （`collect_obj_slots_in`），推入顺序即构造顺序，逆序遍历即 LIFO。
+2. **补偿靠"存活标志"去重**。每个槽有一个 `i32` 存活位，`emit_destroy_slot` 的第一条
+   指令就是读它做 `if`，销毁前先清零。因此正常路径已经销毁过的对象，在补偿里是空操作，
+   不会二次析构；也不会因为"重复发一遍补偿"而漏掉或重复。
+
+跨函数展开是另一套：函数如果"有对象槽 **且** 可能抛"，整个函数体被
+`try_table (catch_all_ref)` 包住，异常出口处 `emit_destroy_all_slots()` + `throw_ref`。
+两层机制分工不同——函数级兜住"逃出本函数"，handler 级兜住"被本函数捕获"。
+
+**已知限制**：`try` 体内 `return` 走的仍是正常路径（`emit_destroy_scopes_from(0)`），
+不会额外触发补偿；但此刻存活标志都还为 1，不会被二次销毁。
+
 ## 6. 导入表
 
 39 个 `cupel.*` 导入（`abi::Rt`，顺序即 funcidx），分族见

@@ -2561,6 +2561,17 @@ private:
         for (auto it = obj_slots_.rbegin(); it != obj_slots_.rend(); ++it) emit_destroy_slot(*it);
     }
 
+    /// 收集 AST 子树里"拥有对象槽"的声明（按遍历顺序 push，即构造顺序）。
+    /// 嵌套函数体跳过：它们的槽属于各自那次 lower_function，不在本帧的 obj_slots_ 里。
+    void collect_obj_slots_in(NodeId id, std::vector<std::uint32_t>& out) const {
+        const auto it = obj_of_decl_.find(id);
+        if (it != obj_of_decl_.end()) out.push_back(it->second);
+        for (auto c : ast_.children(id)) {
+            if (ast_.node(c).kind == NodeKind::func_decl) continue;
+            collect_obj_slots_in(c, out);
+        }
+    }
+
     /// `try { } catch(e: T) { } [catch(_) { }]` 的降级。
     /// 结构（每个 catch 一个 block 作为分支落点，最内层是 catch_all）：
     ///   block $done
@@ -2598,6 +2609,13 @@ private:
         auto cs = ast_.children(s);
         if (cs.empty()) return;
         const auto body = cs[0];
+        // try 体里构造的对象在异常路径上没有作用域出口可走：分支直接落到 handler，
+        // 所以要在**每个** handler 入口补一次逆序销毁。对象槽是 collect_frame_slots
+        // 事先一次性分好的，降级过程中 obj_slots_ 不再增长，因此不能靠"区间"，
+        // 必须按 AST 子树把归属本 try 体的槽挑出来。
+        std::vector<std::uint32_t> owned;
+        collect_obj_slots_in(body, owned);
+        std::sort(owned.begin(), owned.end());
 
         struct Typed {
             NodeId clause;
@@ -2647,6 +2665,10 @@ private:
         cb_->try_table(ValType::empty, clauses);
 
         lower_block_stmts(body);
+        const auto emit_try_body_cleanup = [this, &owned] {
+            // 正常路径已经把 live 标志清了，这里对它们是空操作（emit_destroy_slot 有守卫）
+            for (auto it = owned.rbegin(); it != owned.rend(); ++it) emit_destroy_slot(obj_slots_[*it]);
+        };
         cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
         cb_->end();  // try_table 的 end（try_table 不占标签，ctrl_ 不变）
 
@@ -2654,6 +2676,7 @@ private:
         if (has_all) {
             cb_->end();
             pop_ctrl();
+            emit_try_body_cleanup();
             auto inner = ast_.children(catch_all);
             if (!inner.empty()) lower_block_stmts(inner[0]);
             cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
@@ -2661,6 +2684,10 @@ private:
         for (std::size_t i = 0; i < typed.size(); ++i) {
             cb_->end();
             pop_ctrl();
+            emit_try_body_cleanup();
+            // handler 自己也是一层作用域：catch 变量的清理责任在这里结束，
+            // 不能挂到函数最外层——try 在循环里时每轮都会重新绑定同一个槽。
+            scopes_.emplace_back();
             // 载荷落栈：用户类型是箱地址（i32），先存进临时槽——既用于拷回对象槽，
             // 也让 rethrow() 能原样重抛同一个箱子（身份不变）。
             const auto vt = payload_vt(typed[i].type);
@@ -2678,6 +2705,8 @@ private:
             auto inner = ast_.children(typed[i].clause);
             if (!inner.empty()) lower_block_stmts(inner[0]);
             rethrow_stack_.pop_back();
+            emit_destroy_scopes_from(scopes_.size() - 1);
+            scopes_.pop_back();
             cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
         }
 

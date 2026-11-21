@@ -656,3 +656,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=8 b=9 size=2\n"});
 }
+// FEAT-STD-014：vector.clear / vector.empty。
+CUPEL_TEST(container, vector_clear_and_empty) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    a := v.empty();
+    v.clear();
+    b := v.empty();
+    n := v.size();
+    std::println("a=(a)$ b=(b)$ n=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=true n=0\n"});
+}

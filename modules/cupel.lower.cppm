@@ -5563,6 +5563,30 @@ private:
                 cb_->load(load_op(size, res.prim), log2_align(size), off);
                 return vt;
             }
+            case sema::Builtin::vector_clear: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(0);
+                cb_->load(WOp::i32_store, 2, kVecLenOff);
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_empty: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                cb_->op(WOp::i32_eqz);
+                return ValType::i32;
+            }
             case sema::Builtin::vector_size: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {

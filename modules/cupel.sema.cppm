@@ -96,6 +96,8 @@ enum class Builtin : std::uint8_t {
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
     vector_pop,
+    vector_clear,
+    vector_empty,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -2799,6 +2801,8 @@ private:
                 if (name == "sort") return Builtin::vector_sort;
                 if (name == "resize") return Builtin::vector_resize;
                 if (name == "pop_back") return Builtin::vector_pop;
+                if (name == "clear") return Builtin::vector_clear;
+                if (name == "empty") return Builtin::vector_empty;
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
@@ -2851,6 +2855,8 @@ private:
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
             case Builtin::set_size: return {0, 0};
+            case Builtin::vector_clear: return {0, 0};
+            case Builtin::vector_empty: return {0, 0};
             case Builtin::map_contains: return {1, 1};
             case Builtin::map_erase: return {1, 1};
             case Builtin::string_substr: return {2, 2};
@@ -2879,6 +2885,8 @@ private:
             case Builtin::string_append: return t_prim(Prim::string_);
             case Builtin::string_trim: return t_prim(Prim::string_);
             case Builtin::vector_size: return t_i32();
+            case Builtin::vector_clear: return t_void();
+            case Builtin::vector_empty: return t_bool();
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:

@@ -56,6 +56,8 @@ enum class Builtin : std::uint8_t {
     expected_has_value,  // e.has_value() -> bool
     expected_value,      // e.value() -> T
     expected_error,      // e.error() -> E
+    optional_has_value,  // optional<T>.has_value() -> bool
+    optional_value_or,   // optional<T>.value_or(default) -> T
     make_unexpected,     // std::unexpected(x) -> std::unexpected（只在 expected 上下文里被吸收）
     rethrow_ref,         // rethrow()：重抛当前 catch 的异常（§23.1：cpp2 不允许裸 throw;）
     // std::vector<T>（§8 标准库映射、§15.4）：帧内 {ptr,len,cap}，元素在宿主堆上
@@ -2823,6 +2825,10 @@ private:
                 if (name == "value") return Builtin::expected_value;
                 if (name == "error") return Builtin::expected_error;
                 return std::nullopt;
+            case Prim::optional_:
+                if (name == "has_value") return Builtin::optional_has_value;
+                if (name == "value_or") return Builtin::optional_value_or;
+                return std::nullopt;
             case Prim::atomic_:
                 if (name == "fetch_add") return Builtin::atomic_fetch_add;
                 if (name == "load") return Builtin::atomic_load;
@@ -2861,6 +2867,8 @@ private:
             case Builtin::set_erase: return {1, 1};
             case Builtin::set_clear: return {0, 0};
             case Builtin::set_size: return {0, 0};
+            case Builtin::optional_has_value: return {0, 0};
+            case Builtin::optional_value_or: return {1, 1};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
             case Builtin::map_contains: return {1, 1};
@@ -2881,6 +2889,8 @@ private:
         switch (b) {
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
+            case Builtin::optional_has_value: return t_bool();
+            case Builtin::optional_value_or: return kInvalidTypeId;  // 由成员类型实参给出
             case Builtin::string_size: return t_i32();
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
@@ -3184,6 +3194,9 @@ private:
                 if (args.size() == 2) {
                     t = (*bi == Builtin::expected_value) ? args[0] : args[1];
                 }
+            } else if (*bi == Builtin::optional_value_or) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 1) t = args[0];
             } else {
                 t = builtin_type(*bi);
             }

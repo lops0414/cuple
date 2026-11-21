@@ -697,3 +697,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=false c=0\n"});
 }
+// FEAT-STD-016：optional<@managed>.has_value / value_or。
+CUPEL_TEST(container, optional_has_value_and_value_or) {
+    auto r = run_source(R"(
+import std;
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    o: std::optional<Node> = {};
+    a := o.has_value();
+    fallback := Node(1);
+    v := o.value_or(fallback);
+    o = Node(7);
+    b := o.has_value();
+    w := o.value_or(fallback);
+    std::println("a=(a)$ v=(v.id)$ b=(b)$ w=(w.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false v=1 b=true w=7\n"});
+}

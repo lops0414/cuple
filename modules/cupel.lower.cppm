@@ -5538,6 +5538,48 @@ private:
                 }
                 return payload_vt;
             }
+            case sema::Builtin::optional_has_value: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(0);
+                cb_->op(WOp::i32_ne);
+                return ValType::i32;
+            }
+            case sema::Builtin::optional_value_or: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                if (recv != kNoNode) {
+                    const auto got = lower_expr(recv, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(0);
+                cb_->op(WOp::i32_ne);
+                cb_->if_(ValType::i32);
+                push_ctrl();
+                if (recv != kNoNode) {
+                    const auto got = lower_expr(recv, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->else_();
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->end();
+                pop_ctrl();
+                return ValType::i32;
+            }
             case sema::Builtin::expected_has_value:
             case sema::Builtin::expected_value:
             case sema::Builtin::expected_error: {

@@ -179,6 +179,9 @@ FEAT-GC-003	§22.6	托管对象的析构降级为 finalizer：时机在回收时
 FEAT-GC-004	§5	gc::collect / live_bytes / total_bytes / num_collections 统计；分配压力自动触发	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-005	§8	`std::optional<T>`（T 限 @managed，4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-006	§5.1	异步 GC：分配超阈值自动启动后台标记/清扫（SATB 写屏障 + 快照根，与 mutator 并行）；gc::phase / concurrent_cycles 为只读诊断	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-007	§5.1	高压下的循环引用回收：300 个环（9000 节点）+ 3 万垃圾，自动并发回收后 live=0	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-008	§5.1	SATB 插入屏障压力：标记期间持续把新节点挂到链尾，2 万节点链遍历完整	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-009	§19.2	GC 高压吞吐冒烟：1 万节点链 + 2 万垃圾在 30s 宽松上限内完成（防 O(n²)/死锁）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-THR-001	§6	`thread::spawn(f, args...)` + `t.join()`：确定性顺序执行体（v0.3 边界，§15.4）	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1

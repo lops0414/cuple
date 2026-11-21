@@ -300,3 +300,99 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"concurrent=true phase=0 live=0\n"});
 }
+
+// FEAT-GC-007：大量**循环引用**在高压分配下也必须整组回收（引用计数做不到）。
+// 9000 个环节点形成 300 个环，再灌 3 万个垃圾触发自动并发回收，最后 live 必须归零。
+CUPEL_TEST(gc, many_cycles_reclaimed_under_pressure) {
+    auto r = run_source(R"(
+Ring: @managed type = {
+    id: i64 = 0;
+    next: Ring = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    for 0 ..< 300 do (ring) {
+        head := Ring(0);
+        cur := head;
+        for 1 ..< 30 do (i) {
+            n := Ring(i);
+            cur.next = n;
+            cur = n;
+        }
+        cur.next = head;        // 闭合成环
+    }
+    // 高压：继续分配，触发多轮后台并发标记/清扫
+    for 0 ..< 30000 do (i) { junk := Ring(i); }
+    gc::collect();
+    std::println("live=(gc::live_bytes())$ runs>0=(gc::num_collections() > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"live=0 runs>0=true\n"});
+}
+
+// FEAT-GC-008：标记期间**持续插入新引用**（SATB 插入屏障的压力测试）。
+// 2 万个节点边分配边挂到链尾，自动回收会同时发生；遍历必须完整走到 19999。
+// 任何一个新节点被误扫掉，遍历就会断（越界/错 id），不是只靠 live 计数。
+CUPEL_TEST(gc, write_barrier_keeps_chain_under_marking) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 1 ..< 20000 do (i) {
+        n := Node(i);
+        cur.next = n;        // 标记进行中：新值必须被 SATB 屏障标灰
+        cur = n;
+    }
+    gc::collect();           // 同步收口
+    p := head;
+    for 0 ..< 19999 do (i) { p = p.next; }
+    std::println("last=(p.id)$ ok=(p.id == 19999)$ live>0=(gc::live_bytes() > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"last=19999 ok=true live>0=true\n"});
+}
+
+// 吞吐冒烟：同一套高压负载必须在宽松上限内跑完（防止 GC 退化成 O(n²) 或死锁）。
+// 上限刻意给得很大（30s），只拦截数量级回归，不作为性能基准。
+CUPEL_TEST(gc, high_pressure_throughput_smoke) {
+    const auto begin = std::chrono::steady_clock::now();
+    auto r = run_source(R"(
+Node: @managed type = {
+    a: i64 = 0;
+    b: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { a = i; b = i; }
+}
+main: () -> int = {
+    live := Node(0);
+    cur := live;
+    for 0 ..< 10000 do (i) {
+        n := Node(i);
+        cur.next = n;
+        cur = n;
+        for 0 ..< 2 do (k) { junk := Node(k); }
+    }
+    gc::collect();
+    std::println("live>0=(gc::live_bytes() > 0)$ runs>0=(gc::num_collections() > 0)$");
+    return 0;
+}
+)");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count();
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"live>0=true runs>0=true\n"});
+    CUPEL_CHECK(elapsed < 30000);
+}

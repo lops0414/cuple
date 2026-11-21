@@ -54,6 +54,12 @@
   `$env:PATH`，并检查 `clang_rt.asan_dynamic-x86_64.dll` 存在；缺任何一个立即
   `exit 1`，**不得**再启动测试二进制。`Set-ExecutionPolicy` 只改当前进程，
   不碰机器/用户策略。
+- 第二道防线：ASan 构建的 `cupel_asan_runtime` 目标会把 ASan DLL 与
+  `Microsoft.VC*.DebugCRT` 的全部 DLL 复制到各可执行文件目录（`tools`、`Tests/Unit`、
+  `examples`、构建根），Windows 加载器会优先在 exe 同目录找到它们。即使 PATH 没设，
+  也不应再弹“找不到 clang_rt.asan_dynamic-x86_64.dll”。
+- 若仍出现该弹窗：说明运行的不是 ASan 构建目录里的 exe，或复制目标没跑；
+  先确认 `dumpbin`/文件存在，再重跑，禁止用弹窗补 DLL。
 - 每个 `pwsh` 调用都是新进程，父会话的 PATH 不会自动继承；**每次**跑 sanitizer
   都要重新 dot-source，不能假设“上次设过了”。
 - 不允许通过弹窗/对话框补 DLL；缺运行库时只允许静默失败并报告路径。

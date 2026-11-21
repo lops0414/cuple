@@ -162,6 +162,8 @@ inline constexpr std::uint16_t kFlagManaged = 1u << 10;
 inline constexpr std::uint16_t kFlagShared = 1u << 11;
 /// `for ch do (v)`（§6.3）：范围表达式是 `chan<T>`，收口条件是"已关闭且缓冲已空"。
 inline constexpr std::uint16_t kFlagChanRange = 1u << 12;
+/// `range_expr` 是闭区间 `a ..= b`（终点含）；开区间 `a ..< b` 不带此位（§2.1）
+inline constexpr std::uint16_t kFlagRangeInclusive = 1u << 13;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {

@@ -208,7 +208,7 @@ main: () -> int = {
     }
     cv.notify_one();
     g2 := std::unique_lock(gate);
-    cv.wait(g2, []() -> bool { return ready > 0; });
+    cv.wait(g2, :() -> bool { return ready > 0; });
     std::println("ready = (ready)$");
     return 0;
 }

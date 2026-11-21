@@ -104,3 +104,23 @@ CUPEL_TEST(parse_control, is_and_as_are_not_in_the_v01_subset) {
     Parsed p{"f: (x: int) -> bool = { return x is int; }"};
     CUPEL_CHECK(!p.ok());
 }
+
+// 闭区间 `..=` 与开区间 `..<` 的差别落在 range_expr 的标志位上，
+// 语法层只记录，不在这里做 +1（降级层才把终点改成排他上界）。
+CUPEL_TEST(parse_control, inclusive_range_sets_flag) {
+    Parsed p{
+        "f: (n: int) = {\n"
+        "    for 1 ..= n do (i) { }\n"
+        "    for 1 ..< n do (j) { }\n"
+        "}"};
+    CUPEL_CHECK(p.ok());
+    const auto body = p.body_of_first_func();
+    const auto incl = p.child(body, 0);
+    const auto excl = p.child(body, 1);
+    CUPEL_CHECK(p.kind(incl) == NodeKind::for_range);
+    CUPEL_CHECK(p.kind(excl) == NodeKind::for_range);
+    const auto incl_range = p.child(incl, 0);
+    const auto excl_range = p.child(excl, 0);
+    CUPEL_CHECK((p.ast().node(incl_range).flags & kFlagRangeInclusive) != 0);
+    CUPEL_CHECK((p.ast().node(excl_range).flags & kFlagRangeInclusive) == 0);
+}

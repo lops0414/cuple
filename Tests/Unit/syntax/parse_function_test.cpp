@@ -105,3 +105,18 @@ CUPEL_TEST(parse_function, declaration_without_body_is_e_low_0300) {
     CUPEL_CHECK(p.diags().front().code == ErrCode::low_unsupported);
     CUPEL_CHECK_EQ(p.nodes().size(), std::size_t{0});
 }
+
+// v0.17 ㉞：cpp2 的 lambda 形态是 `:(...) -> T = { ... }`（无捕获列表），
+// 不是 Cpp1 的 `[](...) {}`。语法层把它提升成挂在当前函数下的合成函数。
+CUPEL_TEST(parse_function, cpp2_lambda_with_leading_colon) {
+    Parsed p{
+        "f: () = {\n"
+        "    pred := :(x: int) -> bool = { return x > 0; };\n"
+        "}"};
+    CUPEL_CHECK(p.ok());
+    bool found = false;
+    for (auto c : p.ast().children(p.item(0))) {
+        if (p.kind(c) == NodeKind::func_decl && p.name(c).starts_with("_lambda_")) found = true;
+    }
+    CUPEL_CHECK(found);
+}

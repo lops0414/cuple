@@ -376,6 +376,8 @@ private:
     auto parse_for() -> coro::Task<NodeId>;
     /// `go f(args);`（§6.3）
     auto parse_go() -> coro::Task<NodeId>;
+    /// cpp2 无捕获 lambda：`:(...) -> T = { ... }`（intro 是 `:` 或兼容形态的 `[]`）
+    auto parse_lambda(const Token& intro) -> coro::Task<NodeId>;
     /// `select { case ... }`（§6.3）
     auto parse_select() -> coro::Task<NodeId>;
     auto parse_if() -> coro::Task<NodeId>;
@@ -1055,8 +1057,9 @@ auto Parser::parse_for() -> coro::Task<NodeId> {
     // Pratt 当成员访问吃掉），那部分随 §26.3 的 ranges 里程碑再放开。
     // 词法层照常切出 dot/dot/lt 三个记号，这里按位置识别，不动词法。
     NodeId range = kNoNode;
-    // 词法把 `..` 切成单个 dot_dot 记号，所以 `0 ..< n` 是 [起点, dot_dot, lt]。
-    if (kind(1) == Tok::dot_dot && kind(2) == Tok::lt &&
+    // 词法把 `..` 切成单个 dot_dot 记号，所以 `0 ..< n` 是 [起点, dot_dot, lt]，
+    // `0 ..= n` 是 [起点, dot_dot, eq]（闭区间）。
+    if (kind(1) == Tok::dot_dot && (kind(2) == Tok::lt || kind(2) == Tok::eq) &&
         (check(Tok::int_lit) || check(Tok::identifier))) {
         const auto st = take();  // 起点（单记号）
         NodeId start = kNoNode;
@@ -1068,10 +1071,12 @@ auto Parser::parse_for() -> coro::Task<NodeId> {
             ast_->node(start).a = ast_->intern(ts_.text_of(st));
         }
         take();  // '..'
-        take();  // '<'
+        const bool inclusive = check(Tok::eq);
+        take();  // '<' 或 '='
         auto end = co_await parse_expression(0);
         if (end == kNoNode) co_return kNoNode;
         range = ast_->make(NodeKind::range_expr, span_of(st));
+        if (inclusive) ast_->node(range).flags |= kFlagRangeInclusive;
         ast_->add_child(range, start);
         ast_->add_child(range, end);
     } else {
@@ -1398,45 +1403,23 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             ast_->node(node).a = ast_->intern(name);
             co_return node;
         }
+        case Tok::colon: {
+            // cpp2 的唯一 lambda 形态：`:(...) -> T = { ... }`（v0.17 ㉞）。
+            // 没有捕获列表——无捕获即函数指针语义。`[]` 形态保留给旧脚本。
+            if (kind(1) != Tok::l_paren) {
+                report(ErrCode::syn_unexpected_token, t,
+                       "意外的记号 ':'（lambda 形如 `:(x: int) -> int = { ... }`）");
+                take();
+                co_return kNoNode;
+            }
+            const auto intro = take();  // ':'
+            co_return co_await parse_lambda(intro);
+        }
         case Tok::l_square: {
-            // 无捕获 lambda（§2.1 FEAT-LAMBDA-001）：λ-lifting —— 语法层直接把它
-            // 造成一个合成函数声明，挂在**外层函数**的子声明里（collect_functions_in
-            // 的 DFS 会把它登记进全局函数表），表达式位置留下一个指向它的名字。
-            // 无捕获 = 函数指针语义，没有闭包环境要搬运；捕获列表随 §17.2 交付。
-            const auto t = take();  // '['
+            // 兼容 Cpp1 写法的无捕获 lambda：`[](...) -> T = { ... }`（§2.1 FEAT-LAMBDA-001）。
+            const auto intro = take();  // '['
             if (!expect(Tok::r_square)) co_return kNoNode;
-            if (current_fn_ == kNoNode) {
-                report(ErrCode::syn_unexpected_token, t, "lambda 只能出现在函数体内");
-                co_return kNoNode;
-            }
-            // '(' 不在这里吃：parse_param_list 自己消费它（双吃会报"期望 '('"）
-            auto lfn = ast_->make(NodeKind::func_decl, span_of(t));
-            ast_->node(lfn).a = ast_->intern(std::format("_lambda_{}", lambda_count_++));
-            if (!parse_param_list(lfn)) co_return kNoNode;
-            TypeId ret = kInvalidType;
-            if (match(Tok::arrow)) ret = parse_type();
-            if (ret == kInvalidType) {
-                TypeRef v{};
-                v.prim = Prim::void_;
-                ret = ast_->add_type(v);
-            }
-            ast_->node(lfn).b = ret;
-            match(Tok::eq);  // `= { ... }` 与 `{ ... }` 两种体形态都收
-            if (!check(Tok::l_brace)) {
-                report(ErrCode::syn_expected_token, peek(),
-                       "lambda 体必须是块 `= { ... }` 或 `{ ... }`");
-                co_return kNoNode;
-            }
-            const auto outer_fn = current_fn_;
-            current_fn_ = lfn;
-            auto body = co_await parse_block();
-            current_fn_ = outer_fn;
-            if (body == kNoNode) co_return kNoNode;
-            ast_->add_child(lfn, body);
-            ast_->add_child(current_fn_, lfn);  // 挂靠外层函数（在 body 之前加，无妨）
-            auto ref = ast_->make(NodeKind::name, span_of(t));
-            ast_->node(ref).a = ast_->node(lfn).a;  // 指向合成函数名
-            co_return ref;
+            co_return co_await parse_lambda(intro);
         }
         case Tok::kw_unsafe: {
             // unsafe { } 作为表达式：v0.1 只支持语句位置。
@@ -1457,6 +1440,45 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             take();
             co_return kNoNode;
     }
+}
+
+auto Parser::parse_lambda(const Token& intro) -> coro::Task<NodeId> {
+    // λ-lifting（FEAT-LAMBDA-001）：语法层直接把它造成一个合成函数声明，
+    // 挂在**外层函数**的子声明里（collect_functions_in 的 DFS 会把它登记进
+    // 全局函数表），表达式位置留下一个指向它的名字。
+    // 无捕获 = 函数指针语义，没有闭包环境要搬运；捕获列表随 §17.2 交付。
+    if (current_fn_ == kNoNode) {
+        report(ErrCode::syn_unexpected_token, intro, "lambda 只能出现在函数体内");
+        co_return kNoNode;
+    }
+    // '(' 不在这里吃：parse_param_list 自己消费它（双吃会报"期望 '('"）
+    auto lfn = ast_->make(NodeKind::func_decl, span_of(intro));
+    ast_->node(lfn).a = ast_->intern(std::format("_lambda_{}", lambda_count_++));
+    if (!parse_param_list(lfn)) co_return kNoNode;
+    TypeId ret = kInvalidType;
+    if (match(Tok::arrow)) ret = parse_type();
+    if (ret == kInvalidType) {
+        TypeRef v{};
+        v.prim = Prim::void_;
+        ret = ast_->add_type(v);
+    }
+    ast_->node(lfn).b = ret;
+    match(Tok::eq);  // `= { ... }` 与 `{ ... }` 两种体形态都收
+    if (!check(Tok::l_brace)) {
+        report(ErrCode::syn_expected_token, peek(),
+               "lambda 体必须是块 `= { ... }` 或 `{ ... }`");
+        co_return kNoNode;
+    }
+    const auto outer_fn = current_fn_;
+    current_fn_ = lfn;
+    auto body = co_await parse_block();
+    current_fn_ = outer_fn;
+    if (body == kNoNode) co_return kNoNode;
+    ast_->add_child(lfn, body);
+    ast_->add_child(current_fn_, lfn);  // 挂靠外层函数（在 body 之前加，无妨）
+    auto ref = ast_->make(NodeKind::name, span_of(intro));
+    ast_->node(ref).a = ast_->node(lfn).a;  // 指向合成函数名
+    co_return ref;
 }
 
 auto Parser::make_string_node(const Token& t) -> NodeId {

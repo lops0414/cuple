@@ -30,7 +30,7 @@ main: () -> int = {
     std::println("push_back 后 size = (nums.size())$");
 
     // 比较器是无捕获 lambda：λ-lifting 成普通函数，零开销
-    nums.sort([](a: i64, b: i64) -> bool = { return a < b; });
+    nums.sort(:(a: i64, b: i64) -> bool = { return a < b; });
     std::print("升序:");
     for nums do (v) { std::print("[(v)$]"); }
     std::println("");

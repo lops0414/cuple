@@ -125,3 +125,23 @@ main: () -> int = {
     // 1 + 2 + 4 + 5 = 12（跳过 3）
     CUPEL_CHECK_EQ(r.output, (std::string{"sum = 12\n"}));
 }
+
+// 闭区间 `a ..= b`（§2.1）：终点含在循环里；`a ..< b` 不含。
+// 两者共用同一套计数循环，`..=` 只是在降级时把排他上界加一。
+CUPEL_TEST(loop, inclusive_range_includes_endpoint) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    sum: i64 = 0;
+    for 1 ..= 3 do (i) { sum += i; }
+    std::println("sum = (sum)$");
+    n: i64 = 0;
+    for 0 ..= 0 do (i) { n += 1; }
+    std::println("hits = (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, (std::string{"sum = 6\nhits = 1\n"}));
+}

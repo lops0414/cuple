@@ -2970,6 +2970,13 @@ private:
             const auto got = lower_expr(end_expr, sema::to_valtype(ast_.type(ast_.node(cs[1]).type)));
             coerce(*cb_, got, ValType::i32);
             cb_->local_set(va);
+            // 闭区间 `a ..= b` 把排他上界加一，循环其余部分与 `..<` 完全共用。
+            if ((ast_.node(cs[0]).flags & kFlagRangeInclusive) != 0) {
+                cb_->local_get(va);
+                cb_->i32_const(1);
+                cb_->op(WOp::i32_add);
+                cb_->local_set(va);
+            }
             // 起点也要求值：`for 1 ..< 6` 从 1 开始，不能把下标写死成 0
             const auto sgot = lower_expr(rs[0], ValType::i32);
             coerce(*cb_, sgot, ValType::i32);

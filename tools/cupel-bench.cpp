@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
     std::vector<std::uint64_t> run_ns{};
     std::uint64_t steps = 0;
     std::int64_t last_rc = 0;
+    cupel::interp::Vm::GcStats gc{};
     for (std::size_t k = 0; k < iterations; ++k) {
         auto vm = cupel::interp::Vm::load(compiled.wasm);
         if (!vm) {
@@ -95,6 +96,7 @@ int main(int argc, char** argv) {
         }
         last_rc = *rc;
         steps = vm->run_stats().steps;
+        gc = vm->gc_stats();
         run_ns.push_back(t1 - t0);
     }
 
@@ -108,6 +110,9 @@ int main(int argc, char** argv) {
         std::println(R"(  "run_ns": {},)", run_med);
         std::println(R"(  "steps": {},)", steps);
         std::println(R"(  "wasm_bytes": {},)", bytes);
+        std::println(R"(  "gc_total_bytes": {},)", gc.total_bytes);
+        std::println(R"(  "gc_live_bytes": {},)", gc.live_bytes);
+        std::println(R"(  "gc_runs": {},)", gc.runs);
         std::println(R"(  "iterations": {},)", iterations);
         std::println(R"(  "exit_code": {})", last_rc);
         std::println("}}");
@@ -119,6 +124,8 @@ int main(int argc, char** argv) {
     std::println("执行中位数     {:.3f} ms", static_cast<double>(run_med) / 1e6);
     std::println("指令数         {}", steps);
     std::println("模块大小       {} 字节", bytes);
+    std::println("GC 总量/存活   {} / {} 字节（{} 轮）", gc.total_bytes, gc.live_bytes,
+                 gc.runs);
     if (run_med > 0) {
         const auto mips = static_cast<double>(steps) * 1e9 / static_cast<double>(run_med) / 1e6;
         std::println("吞吐           {:.1f} M 指令/秒", mips);

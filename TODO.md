@@ -204,7 +204,8 @@
 - [ ] 文档与实现逐章同步审计（其余章节/过时数字/命令）
 - [ ] 示例语料扩展（§25 要求的压力/互操作/并发样例）
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
-- [ ] deltablue 基准与完整指标报告（RSS/GC 占比/扩展比）
+- [x] cupel-bench 输出 GC total/live/runs
+- [ ] deltablue 基准与 RSS/扩展比完整报告
 
 ## 12. 性能与内存正确性（§19 / §21）
 

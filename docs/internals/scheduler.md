@@ -12,8 +12,9 @@
 - `chan` 满/空、`select` 无就绪分支、`mutex` 争用、`join` 等待都会**让出**并在恢复后重试；
 - `thread` 型执行体有独立全局视图，`shared` 全局走共享单元。
 
-**还不是真 M:N**：所有执行体仍跑在一个 OS 线程上，没有 worker 池、futex 唤醒和抢占。
-这部分是 F4-b2，语言表面不变。
+**thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
+`join` 用 `binary_semaphore` 等待；但池当前只有 **1 个 worker**，因此仍是串行执行。
+真正的 N worker 并行、futex 唤醒与抢占是 F4-b2d/b2e，语言表面不变。
 
 ## 2. 执行体状态
 

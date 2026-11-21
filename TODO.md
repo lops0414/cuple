@@ -103,7 +103,8 @@
 - [x] **F4-b2b1** `WorkerPool`：atomic 自旋队列 + `counting_semaphore` 唤醒 + `binary_semaphore` 完成（独立测试）
 - [x] **F4-b2b2a** shared 全局位图/共享单元迁入 `SharedState`（多 worker 共享同一格）
 - [x] **F4-b2b2b** `Vm::fork_for_thread()`：私有模块/普通全局 + 共享 `SharedState`；shared 全局跨 fork 可见
-- [ ] **F4-b2b2c** 把 `thread::spawn/join` 接到 WorkerPool（投递 fork 的 Vm + 完成信号）
+- [x] **F4-b2b2c** `thread::spawn/join` 投递到 WorkerPool（fork Vm + binary_semaphore 完成；当前池大小 1）
+- [ ] **F4-b2b2d** 打开 N worker 并行：通道/mutex/cv 跨线程同步 + GC 停止世界
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试

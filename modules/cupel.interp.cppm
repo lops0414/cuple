@@ -67,8 +67,8 @@ public:
                               RunOptions options = {}) -> Result<std::uint64_t>;
 
     /// 捕获的 stdout 内容（CLI 负责转发到真实 stdout）。
-    [[nodiscard]] auto output() const noexcept -> std::string_view { return output_; }
-    void clear_output() { output_.clear(); }
+    [[nodiscard]] auto output() const noexcept -> std::string_view { return shared_->output; }
+    void clear_output() { shared_->output.clear(); }
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
@@ -275,7 +275,6 @@ private:
     /// 线性内存走 cupel.rt（§4/§21.6）：64 KiB 页语义 + 末尾警戒页毒化都收敛在那里，
     /// 解释器只负责"先 in_bounds 再读写"，不再自己索引 vector。
     std::vector<std::uint64_t> globals_{};
-    std::string output_{};
     RunStats stats_{};
 
     // —— 执行期状态（run 开始时清空）——
@@ -315,6 +314,13 @@ private:
         std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes{};
         std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
         std::vector<ChanObj> chans{};
+        /// F4-b2c：thread 型执行体任务（池任务完成时 release）。
+        struct ThreadTask {
+            std::binary_semaphore done{0};
+        };
+        std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
+        /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
+        std::string output{};
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
         std::vector<bool> shared_global{};
         std::vector<std::uint64_t> shared_values{};
@@ -353,6 +359,8 @@ private:
     /// 与 ctx_.locals 平行的句柄标记（参数/局部）。
     static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
     static constexpr std::uint32_t kNoCallback = 0xFFFF'FFFFu;
+    /// thread 型任务的 token 标记（低位是 thread_tasks 下标）。
+    static constexpr std::uint32_t kThreadTokenBit = 0x4000'0000u;
     std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
@@ -469,12 +477,23 @@ private:
     std::binary_semaphore idle_{0};
 };
 
+/// F4-b2c：默认 worker 池（当前串行 1 worker；N worker 在 b2d/b2e 打开）。
+auto default_worker_pool() -> WorkerPool&;
+
+/// 当前线程是否正在执行 worker 任务（嵌套 spawn 时避免池内自等待）。
+inline thread_local bool t_on_worker = false;
+
 }  // namespace cupel::interp
 
 // ============================================================================
 // 实现
 // ============================================================================
 namespace cupel::interp {
+
+auto default_worker_pool() -> WorkerPool& {
+    static WorkerPool pool{1};
+    return pool;
+}
 
 namespace {
 
@@ -658,6 +677,7 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
         return fail<std::int64_t>(ErrCode::rt_trap, SourcePos{},
                                   std::format("导出项 '{}' 不是函数", entry));
     }
+    shared_->output.clear();
     auto raw = invoke(e->index, {}, options);
     if (!raw) return std::unexpected(raw.error());
 
@@ -689,7 +709,6 @@ auto Vm::invoke(std::uint32_t func_index, std::span<const std::uint64_t> args,
             ErrCode::rt_trap, SourcePos{},
             std::format("入口实参个数 {} 与签名 {} 不符", args.size(), ft.to_string()));
     }
-    output_.clear();
     return exec(func_index, args, options);
 }
 
@@ -837,6 +856,32 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
     if (func < imported || func >= total) return 0;
     const auto& callee = module_.funcs[func - imported];
+    if (is_thread) {
+        auto task = std::make_shared<SharedState::ThreadTask>();
+        shared_->thread_tasks.push_back(task);
+        auto worker = std::make_shared<Vm>(fork_for_thread());
+        std::vector<std::uint64_t> argv(nargs);
+        for (std::uint32_t i = 0; i < nargs; ++i) {
+            argv[i] = load_mem(args, i * 8u, 8);
+        }
+        const auto fidx = func;
+        const auto token = kThreadTokenBit | static_cast<std::uint32_t>(shared_->thread_tasks.size());
+        if (t_on_worker) {
+            // 嵌套 spawn：没有空闲 worker 可等，直接在独立 Vm 上同步跑完。
+            (void)worker->invoke(fidx, argv);
+            task->done.release();
+            return token;
+        }
+        default_worker_pool().submit(
+            [worker = std::move(worker), fidx, argv = std::move(argv), task]() mutable {
+                const bool prev = t_on_worker;
+                t_on_worker = true;
+                (void)worker->invoke(fidx, argv);
+                t_on_worker = prev;
+                task->done.release();
+            });
+        return token;
+    }
     FiberState f{};
     f.is_thread = is_thread;
     if (is_thread) {
@@ -884,7 +929,7 @@ auto Vm::host_print_str(std::uint32_t hdr) -> Status {
     if (ctx_.trap) return ctx_.trap;
     const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return ctx_.trap;
-    output_.append(reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len);
+    shared_->output.append(reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len);
     return std::nullopt;
 }
 
@@ -1493,22 +1538,22 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return host_print_str(hdr);
             }
             case abi::Rt::print_i32: {
-                output_ += std::to_string(as_i32(pop()));
+                shared_->output += std::to_string(as_i32(pop()));
                 return std::nullopt;
             }
             case abi::Rt::print_i64: {
-                output_ += std::to_string(as_i64(pop()));
+                shared_->output += std::to_string(as_i64(pop()));
                 return std::nullopt;
             }
             case abi::Rt::print_f64: {
-                output_ += std::format("{}", f64_of_bits(pop()));
+                shared_->output += std::format("{}", f64_of_bits(pop()));
                 return std::nullopt;
             }
             case abi::Rt::print_f64_fixed: {
                 // 插值里的 `(x:.2f)$`：定点位数由脚本侧给（§2.1）
                 const auto digits = static_cast<int>(as_u32(pop()));
                 const auto v = f64_of_bits(pop());
-                output_ += std::format("{:.{}f}", v, digits);
+                shared_->output += std::format("{:.{}f}", v, digits);
                 return std::nullopt;
             }
             case abi::Rt::gc_alloc: {
@@ -1547,11 +1592,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::print_bool: {
-                output_ += (as_u32(pop()) != 0) ? "true" : "false";
+                shared_->output += (as_u32(pop()) != 0) ? "true" : "false";
                 return std::nullopt;
             }
             case abi::Rt::print_nl: {
-                output_ += '\n';
+                shared_->output += '\n';
                 return std::nullopt;
             }
             case abi::Rt::trap: {
@@ -1633,6 +1678,14 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::fiber_join: {
                 const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        shared_->thread_tasks[idx]->done.acquire();
+                    }
+                    push(0);
+                    return std::nullopt;
+                }
                 const auto idx = token == 0 ? 0xFFFF'FFFFu : token - 1u;
                 if (idx >= fibers_.size() || fibers_[idx].done) {
                     if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].waiting_on = 0;

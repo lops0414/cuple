@@ -885,3 +885,22 @@ main: (args: std::vector<std::string>) -> int = {
     CUPEL_CHECK(rc.has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"n=2\n[one]\n[two]\n"});
 }
+// FEAT-STD-022：值类型 optional<i64>（装箱 flag/value，has_value/value_or）。
+CUPEL_TEST(container, optional_value_type) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    o: std::optional<i64> = ();
+    a := o.has_value();
+    b := o.value_or(9);
+    o = 5;
+    c := o.has_value();
+    d := o.value_or(9);
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=9 c=true d=5\n"});
+}

@@ -1317,6 +1317,10 @@ private:
             if (args.size() == 1 && f.prim == Prim::user && is_managed_type(args[0])) {
                 return args[0] == from;
             }
+            // 值类型 optional<标量>：允许从同宽度数值吸收（装箱由 lower 完成）。
+            if (args.size() == 1 && is_numeric(ast_.type(args[0])) && is_numeric(f)) {
+                return true;
+            }
             return false;
         }
         if (f.prim == Prim::optional_) return false;

@@ -525,6 +525,25 @@ private:
                 needed_[static_cast<std::size_t>(abi::Rt::argv_vector)] = true;
             }
         }
+        // optional<标量> 的装箱需要 optional_new；扫描 AST 里的可选类型。
+        bool need_optional = false;
+        const auto has_opt_scalar = [&](TypeId t) {
+            if (t == 0 || ast_.type(t).prim != Prim::optional_) return false;
+            const auto oa = ast_.type_args_at(ast_.type(t).args);
+            return oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64;
+        };
+        std::function<void(NodeId)> scan_opt = [&](NodeId id) {
+            if (id == kNoNode) return;
+            const auto& nd = ast_.node(id);
+            if (has_opt_scalar(nd.type) || (nd.kind == NodeKind::decl && has_opt_scalar(nd.b))) {
+                need_optional = true;
+            }
+            for (auto c : ast_.children(id)) scan_opt(c);
+        };
+        scan_opt(ast_.root());
+        if (need_optional) {
+            needed_[static_cast<std::size_t>(abi::Rt::optional_new)] = true;
+        }
         walk_calls(ast_.root());
         // 返回 expected 的函数要在出口装箱（§23.5），箱子来自宿主堆
         for (const auto& info : sema_.funcs) {
@@ -4552,6 +4571,30 @@ private:
         if ((n.flags & kFlagOperatorCall) != 0) {
             return lower_operator_call(e, lhs, rhs, n.b, want);
         }
+        // 值类型 optional<标量>：`o = 5` 装箱成 16 字节 {flag,value}。
+        const auto lty = ast_.type(ast_.node(lhs).type);
+        if (n.op == Op::assign && lty.prim == Prim::optional_ &&
+            ast_.node(lhs).kind == NodeKind::name &&
+            sema_.symbols[lhs].kind == sema::SymKind::local) {
+            const auto oargs = ast_.type_args_at(lty.args);
+            const auto is_num = [&](TypeId id) {
+                const auto p = ast_.type(id).prim;
+                return p == Prim::int8 || p == Prim::int16 || p == Prim::int32 ||
+                       p == Prim::int64 || p == Prim::uint8 || p == Prim::uint16 ||
+                       p == Prim::uint32 || p == Prim::uint64 || p == Prim::float32 ||
+                       p == Prim::float64;
+            };
+            if (oargs.size() == 1 && is_num(oargs[0]) &&
+                is_num(ast_.node(rhs).type)) {
+                const auto got = lower_expr(rhs, ValType::i64);
+                coerce(*cb_, got, ValType::i64);
+                cb_->call(rt_index(abi::Rt::optional_new));
+                cb_->local_set(sema_.symbols[lhs].index);
+                cb_->local_get(sema_.symbols[lhs].index);
+                return ValType::i32;
+            }
+        }
+
         // `m[k] += delta`（std::map）：宿主侧"缺失键先插 0 再加"。
         if (ast_.node(lhs).kind == NodeKind::index &&
             ast_.type(ast_.node(ast_.node(lhs).first_child).type).prim == Prim::map_) {
@@ -5665,6 +5708,31 @@ private:
             }
             case sema::Builtin::optional_has_value: {
                 const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                TypeId ot = 0;
+                bool scalar = false;
+                if (recv != kNoNode) {
+                    ot = ast_.node(recv).type;
+                    if (ast_.type(ot).prim == Prim::optional_) {
+                        const auto oa = ast_.type_args_at(ast_.type(ot).args);
+                        scalar = oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64;
+                    }
+                }
+                if (scalar) {
+                    // handle != 0 && box.flag != 0
+                    (void)lower_expr(recv, ValType::i32);
+                    cb_->i32_const(0);
+                    cb_->op(WOp::i32_ne);
+                    cb_->if_(ValType::i32);
+                    push_ctrl();
+                    (void)lower_expr(recv, ValType::i32);
+                    cb_->load(WOp::i32_load, 2, 0);
+                    cb_->else_();
+                    cb_->i32_const(0);
+                    cb_->end();
+                    pop_ctrl();
+                    return ValType::i32;
+                }
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
@@ -5678,6 +5746,38 @@ private:
             case sema::Builtin::optional_value_or: {
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                TypeId ot = 0;
+                if (recv != kNoNode) ot = ast_.node(recv).type;
+                if (ot != 0 && ast_.type(ot).prim == Prim::optional_) {
+                    const auto oa = ast_.type_args_at(ast_.type(ot).args);
+                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64) {
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->i32_const(0);
+                        cb_->op(WOp::i32_eq);// 空 → 默认
+                        cb_->if_(ValType::i64);
+                        push_ctrl();
+                        if (cs.size() > 1) {
+                            const auto got = lower_expr(cs[1], ValType::i64);
+                            coerce(*cb_, got, ValType::i64);
+                        } else {
+                            cb_->i64_const(0);
+                        }
+                        cb_->else_();
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->load(WOp::i64_load, 3, 8);
+                        cb_->end();
+                        pop_ctrl();
+                        return ValType::i64;
+                    }
+                }
                 if (recv != kNoNode) {
                     const auto got = lower_expr(recv, ValType::i32);
                     coerce(*cb_, got, ValType::i32);

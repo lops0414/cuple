@@ -6,6 +6,7 @@
 
 | 日期 | 参照文件 | 章节/行 | 偏差描述 | 决策 |
 |---|---|---|---|---|
+| 2026-11-21 | modules/cupel.interp.cppm | §8 | 值类型 optional<i64> 用宿主堆 16 字节 {flag,value} 装箱；装箱不参与 GC/finalizer，重复赋值会留下旧箱 | 语义正确（不可变载荷），后续可改为 GC 分配或复用槽 |
 | 2026-11-21 | modules/cupel.lower.cppm | §2.4 | `is` 已支持静态（同型/接口向上）与运行时向下（对象 vptr 对比目标类型方法表）；只对带方法表的类型有效，纯标量走静态判定 | vptr 对比是当前对象模型的等价实现；wasm GC 落地后可换成 ref.test |
 | 2026-11-21 | modules/cupel.interp.cppm | §5.1/§5.3 | GC 控制面仍用 `std::recursive_mutex`（对象表/free 表/内存增长同临界区；临界区内会 host_alloc） | 按 AGENTS 0.1 登记为性能边界；TODO 迁移项：拆成 atomic/semaphore，临界区最小化 |
 | 2026-11-21 | examples/10_interop.cc2、host/host_demo.cpp | §9.3/§9.6 | 宿主类型 handle + generation / `__release` / 作用域自动 release / `std::string` 编组 / 回调 / `script_ref` + `gc::root` 已落地；仅剩**带捕获闭包**与宿主侧对象成员调用 API | 回调支持无捕获 lambda/函数名；F8 清零 |

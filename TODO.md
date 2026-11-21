@@ -225,7 +225,7 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | fiber 与 `thread::spawn/join` 均已协作式调度（独立全局视图）；仍单 OS 线程，无 futex/worker 池/抢占 | `docs/deviations.md` | 实现 worker 池 + futex + 抢占；协作调度部分已清零 |
+| F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 已跑在 `min(hardware,4)` worker 上，支持共享全局/chan/cv/join 与 STW GC；仍缺工作窃取、迁移与抢占，TSan 未全绿 | `docs/deviations.md` | 实现 work-stealing + 迁移/抢占，F4-b2e 验收；已完成的协作/worker 部分不再回退 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）

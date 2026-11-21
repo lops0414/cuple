@@ -77,6 +77,7 @@ enum class Builtin : std::uint8_t {
     expected_value,      // e.value() -> T
     expected_error,      // e.error() -> E
     expected_value_or,   // e.value_or(default) -> T
+    expected_error_or,   // e.error_or(default) -> E
     optional_has_value,  // optional<T>.has_value() -> bool
     optional_value,     // o.value() -> T（空则 trap）
     optional_value_or,  // o.value_or(v)   // optional<T>.value_or(default) -> T
@@ -3141,6 +3142,7 @@ private:
                 if (name == "value") return Builtin::expected_value;
                 if (name == "error") return Builtin::expected_error;
                 if (name == "value_or") return Builtin::expected_value_or;
+                if (name == "error_or") return Builtin::expected_error_or;
                 return std::nullopt;
             case Prim::optional_:
                 if (name == "has_value") return Builtin::optional_has_value;
@@ -3206,6 +3208,7 @@ private:
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
+            case Builtin::expected_error_or: return {1, 1};
             case Builtin::optional_value_or: return {1, 1};
             case Builtin::optional_value: return {0, 0};
             case Builtin::vector_clear: return {0, 0};
@@ -3623,6 +3626,9 @@ private:
             } else if (*bi == Builtin::expected_value_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[0];
+            } else if (*bi == Builtin::expected_error_or) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 2) t = args[1];
             } else if (*bi == Builtin::optional_value_or || *bi == Builtin::optional_value) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];

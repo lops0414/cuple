@@ -2365,3 +2365,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"AB\n"});
 }
+// FEAT-STD-086：expected.error_or + 直接初始化（T / unexpected）。
+CUPEL_TEST(container, expected_error_or) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a: std::expected<i64, std::string> = 7;
+    b: std::expected<i64, std::string> = std::unexpected("bad");
+    std::println("(a.has_value())$ (b.has_value())$");
+    std::println("a=[(a.error_or(\"none\"))$] b=[(b.error_or(\"none\"))$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"true false\na=[none] b=[bad]\n"});
+}

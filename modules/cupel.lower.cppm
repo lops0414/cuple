@@ -3411,7 +3411,20 @@ private:
                         return false;
                     }
                 }
-                if (init != kNoNode && (dty.prim == Prim::map_ || dty.prim == Prim::set_) &&
+                if (init != kNoNode && dty.prim == Prim::expected_) {
+                    const auto et = ast_.type(ast_.node(init).type);
+                    if (et.prim == Prim::expected_) {
+                        (void)lower_expr(init, ValType::i32);
+                    } else if (et.prim == Prim::unexpected_) {
+                        emit_expected_box(false, et.pointee, init);
+                    } else {
+                        emit_expected_box(true, ast_.node(init).type, init);
+                    }
+                    cb_->local_set(sym.index);
+                    return false;
+                }
+                if (init != kNoNode &&
+                    (dty.prim == Prim::map_ || dty.prim == Prim::set_) &&
                     ast_.type(ast_.node(init).type).prim == dty.prim) {
                     const auto got = lower_expr(init, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
@@ -7146,6 +7159,42 @@ private:
                 cb_->end();
                 pop_ctrl();
                 return ValType::i32;
+            }
+            case sema::Builtin::expected_error_or: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto h = scratch_local(ValType::i32);
+                if (h == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：expected.error_or 需要 1 个临时局部");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->local_set(h);
+                const auto et = ast_.type(ast_.node(e).type);
+                const auto vt = sema::to_valtype(et);
+                const auto size = (vt == ValType::i64 || vt == ValType::f64) ? 8u : 4u;
+                cb_->local_get(h);
+                cb_->load(WOp::i32_load, 2, abi::kExpectedFlagOffset);
+                cb_->if_(vt);
+                push_ctrl();
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], vt);
+                    coerce(*cb_, got, vt);
+                } else {
+                    emit_default(vt);
+                }
+                cb_->else_();
+                cb_->local_get(h);
+                cb_->load(load_op(size, et.prim), log2_align(size), abi::kExpectedErrorOffset);
+                cb_->end();
+                pop_ctrl();
+                return vt;
             }
             case sema::Builtin::expected_value_or: {
                 const auto& cal = ast_.node(cs[0]);

@@ -136,6 +136,7 @@ enum class Builtin : std::uint8_t {
     str_split_ws,
     /// `File.read_all()`
     file_read_all,
+    fs_exists,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3063,6 +3064,7 @@ private:
                 if (name == "close") return Builtin::file_close;
                 if (name == "is_open") return Builtin::file_is_open;
                 if (name == "read_all") return Builtin::file_read_all;
+        if (name == "std::fs_exists") return Builtin::fs_exists;
                 return std::nullopt;
             case Prim::string_:
                 if (name == "size" || name == "length") return Builtin::string_size;
@@ -3206,6 +3208,7 @@ private:
             case Builtin::set_contains: return {1, 1};
             case Builtin::set_erase: return {1, 1};
             case Builtin::set_clear: return {0, 0};
+            case Builtin::fs_exists: return {1, 1};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
@@ -3345,6 +3348,7 @@ private:
             case Builtin::set_clear: return t_void();
             case Builtin::set_values: return kInvalidTypeId;
             case Builtin::file_read_all: return t_prim(Prim::string_);
+            case Builtin::fs_exists: return t_bool();
             case Builtin::vector_resize:
             case Builtin::vector_pop:
             case Builtin::str_split_ws:
@@ -3839,6 +3843,15 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
+            case Builtin::fs_exists: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_exists 需要 1 个路径实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_bool();
+            }
             case Builtin::runtime_debug_gc: {
                 if (cs.size() != 1) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -3856,6 +3869,7 @@ private:
         if (name == "std::format") return Builtin::format_call;
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
+        if (name == "std::fs_exists") return Builtin::fs_exists;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

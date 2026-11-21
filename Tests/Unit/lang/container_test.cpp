@@ -2413,3 +2413,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"error=[bad]\n"});
 }
+// FEAT-STD-089：std::fs_exists(path)。
+CUPEL_TEST(container, fs_exists) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::fs_exists(".");
+    b := std::fs_exists("__cupel_definitely_missing__");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

@@ -337,6 +337,7 @@ FEAT-STD-085	§8	std::format 的 `{:c}` 字符说明符	done	Tests/Unit/lang/con
 FEAT-STD-086	§10	expected.error_or + 直接初始化（T / unexpected）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-087	§8	std::format 组合宽度+字符（`{:>3c}`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-088	§10	std::error 最小消息类型 + error().message()	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-089	§8	std::fs_exists(path)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

@@ -237,7 +237,7 @@
 - [x] `docs/internals/modules.md` 与工具约束同步（bench 最小 Win32 声明）
 - [x] `docs/internals/architecture.md` 数字/优化器描述同步（612 用例/371 特性/22 CTest）
 - [x] `docs/internals/performance.md` 补线程扩展观测（1 vs 8 线程）
-- [ ] 其余章节的文档与实现同步审计
+- [x] `docs/internals` 六个文档与实现同步（architecture / gc / modules / scheduler / testing / performance）
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
 - [ ] 压力/互操作/并发示例语料扩展
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁

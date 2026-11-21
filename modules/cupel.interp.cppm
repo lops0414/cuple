@@ -344,7 +344,7 @@ private:
         /// 已提交但尚未完成的 thread 任务数（含排队中，用于跨线程通道阻塞）。
         std::atomic<int> threads_pending{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
-        std::unordered_map<std::uint32_t, std::shared_ptr<std::binary_semaphore>> cv_sems{};
+        std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
         std::vector<bool> shared_global{};
         std::vector<std::uint64_t> shared_values{};
@@ -378,6 +378,16 @@ private:
     [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
         if (handle == 0 || handle > shared_->chans.size()) return nullptr;
         return &shared_->chans[handle - 1];
+    }
+    /// cv 等待信号量（按句柄懒创建，锁保护 map）。
+    auto cv_sem_of(std::uint32_t handle)
+        -> std::shared_ptr<std::counting_semaphore<1000000>> {
+        shared_->lock_chan();
+        auto& slot = shared_->cv_sems[handle];
+        if (!slot) slot = std::make_shared<std::counting_semaphore<1000000>>(0);
+        auto sem = slot;
+        shared_->unlock_chan();
+        return sem;
     }
     /// 与 ctx_.stack 平行的"可能是 GC 句柄"标记（F3 操作数栈根位图）。
     /// 与 ctx_.locals 平行的句柄标记（参数/局部）。
@@ -2019,17 +2029,26 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             case abi::Rt::cv_wait: {
                 const auto ready = as_u32(pop());
                 const auto cv = as_u32(pop());
-                (void)cv;
-                if (ready == 0) {
-                    return failure(ErrCode::rt_trap, SourcePos{},
-                                   "condition_variable::wait 的谓词为假，但当前执行体没有"
-                                   "其它可运行线程（v0.3 是确定性顺序调度，无法挂起）");
+                if (ready != 0) return std::nullopt;
+                if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
+                    shared_->threads_pending.load(std::memory_order_acquire) > 0) {
+                    cv_sem_of(cv)->acquire();
+                    return std::nullopt;
                 }
-                return std::nullopt;
+                if (has_other_runnable()) {
+                    push(static_cast<std::uint64_t>(cv));
+                    push(0);
+                    ctx_.yield_requested = true;
+                    return std::nullopt;
+                }
+                return failure(ErrCode::rt_trap, SourcePos{},
+                               "condition_variable::wait 的谓词为假，但当前执行体没有"
+                               "其它可运行线程（无法挂起）");
             }
             case abi::Rt::cv_notify: {
-                (void)pop();
-                return std::nullopt;  // 顺序执行体：没有等待者
+                const auto cv = as_u32(pop());
+                cv_sem_of(cv)->release();
+                return std::nullopt;
             }
             case abi::Rt::chan_new: {
                 const auto cap = as_i32(pop());

@@ -191,7 +191,7 @@ FEAT-SCHED-002	§6.5	fork_for_thread：私有 Vm 共享 SharedState，shared 全
 FEAT-THR-001	§6	`thread::spawn(f, args...)` 创建 thread 型执行体；`t.join()` 让出等待	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1
-FEAT-THR-004	§6	`std::condition_variable`：wait(guard, pred) 谓词求值；无等待者时是死锁陷阱而不是静默挂起	done	Tests/Unit/lang/thread_test.cpp	2
+FEAT-THR-004	§6	`std::condition_variable`：wait(guard, pred) 谓词求值；无等待者时是死锁陷阱而不是静默挂起	done	Tests/Unit/lang/thread_test.cpp	3
 FEAT-THR-005	§6.3	`shared` 全局：跨执行体可见（cupel.threads 自定义节 + 标记句柄）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-006	§6.3	未标 shared 的全局每执行体一份；shared 全局走共享单元（§6.3）	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-CHAN-001	§6.3	`chan<T>(cap)`：容量/长度查询、容量是硬上限、元素类型限整数/bool	done	Tests/Unit/lang/chan_test.cpp	4

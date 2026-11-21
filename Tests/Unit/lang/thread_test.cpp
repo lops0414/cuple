@@ -276,3 +276,35 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"sum=6\n"});
 }
+// FEAT-THR-004：跨 worker 的条件变量等待（谓词循环 + 信号量唤醒）。
+CUPEL_TEST(thread, condition_variable_across_threads) {
+    auto r = run_source(R"(
+import std;
+shared ready: std::condition_variable = ();
+shared flag: std::atomic<i64> = 0;
+shared m: std::mutex = ();
+
+setter: () = {
+    flag.store(1);
+    ready.notify_one();
+}
+
+waiter: () -> i64 = {
+    guard := std::unique_lock(m);
+    ready.wait(guard, :() -> bool = { return flag.load() == 1; });
+    return flag.load();
+}
+
+main: () -> int = {
+    t1 := thread::spawn(waiter);
+    t2 := thread::spawn(setter);
+    t2.join();
+    t1.join();
+    std::println("woke=(flag.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"woke=1\n"});
+}

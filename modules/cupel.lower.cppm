@@ -5139,12 +5139,15 @@ private:
                 return ValType::i64;
             }
             case sema::Builtin::cv_wait: {
-                // `cv.wait(guard, pred)`：谓词由 lowering 直接调用（不是宿主回调），
-                // 结果交给 VM：ready=0 表示"需要挂起"，顺序执行体下即死锁 → 陷阱。
+                // `cv.wait(guard, pred)`：谓词循环；未就绪时 cv_wait 阻塞/让出，
+                // 返回后重新求值谓词（跨 worker 用信号量唤醒）。
+                const auto exit_level = level();
+                cb_->block(ValType::empty);
+                push_ctrl();
+                cb_->loop(ValType::empty);
+                push_ctrl();
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
-                // 实参顺序 = 导入签名 (cv, ready)：cv 先压栈，谓词结果后压栈。
-                (void)lower_expr(recv, ValType::i32);
                 std::uint32_t pf = 0;
                 bool has_pred = false;
                 if (cs.size() > 2) {
@@ -5163,7 +5166,19 @@ private:
                 } else {
                     cb_->call(pf);
                 }
+                cb_->if_(ValType::empty);  // 谓词为真 → 退出等待
+                push_ctrl();
+                cb_->br(static_cast<std::uint32_t>(level() - 1 - exit_level));
+                cb_->end();
+                pop_ctrl();
+                (void)lower_expr(recv, ValType::i32);
+                cb_->i32_const(0);  // ready=false：真正阻塞/让出
                 cb_->call(rt_index(abi::Rt::cv_wait));
+                cb_->br(0);  // 重新求值谓词
+                cb_->end();
+                pop_ctrl();
+                cb_->end();
+                pop_ctrl();
                 return ValType::empty;
             }
             case sema::Builtin::cv_notify_one: {

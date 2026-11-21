@@ -147,7 +147,8 @@
 - [ ] 值类型 `std::optional<T>`（非 @managed）
 - [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）
-- [ ] `std::error` 错误类型体系与 `expected` 完整 API
+- [x] `expected<T,E>.value_or(default)`
+- [ ] `std::error` 错误类型体系与 `expected` 其余 API
 
 ## 7. 宿主互操作（§9）
 

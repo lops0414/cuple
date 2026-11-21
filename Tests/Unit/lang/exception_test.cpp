@@ -611,3 +611,23 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output,
                    std::string{"dtor 30\ninner caught deep\ndtor 20\nouter caught re\nafter\ndtor 10\n"});
 }
+
+// ERR-EXPECTED-001（补充）：expected.value_or 的有值/错误两分支。
+CUPEL_TEST(exc, expected_value_or) {
+    auto r = run_source(R"(
+import std;
+f: (ok: bool) -> std::expected<i64, std::string> = {
+    if ok { return 5; }
+    return std::unexpected("e");
+}
+main: () -> int = {
+    a := f(true).value_or(9);
+    b := f(false).value_or(9);
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=5 b=9\n"});
+}

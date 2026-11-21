@@ -5673,6 +5673,38 @@ private:
                 pop_ctrl();
                 return ValType::i32;
             }
+            case sema::Builtin::expected_value_or: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(WOp::i32_load, 2, abi::kExpectedFlagOffset);
+                const auto res = ast_.type(ast_.node(e).type);
+                const auto vt = sema::to_valtype(res);
+                const auto size = (vt == ValType::i64 || vt == ValType::f64) ? 8u : 4u;
+                cb_->if_(vt);
+                push_ctrl();
+                // 有值分支：重新求值接收者并 load 值
+                if (cal.kind == NodeKind::member) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(load_op(size, res.prim), log2_align(size), abi::kExpectedValueOffset);
+                cb_->else_();
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], vt);
+                    coerce(*cb_, got, vt);
+                } else {
+                    emit_default(vt);
+                }
+                cb_->end();
+                pop_ctrl();
+                return vt;
+            }
             case sema::Builtin::expected_has_value:
             case sema::Builtin::expected_value:
             case sema::Builtin::expected_error: {

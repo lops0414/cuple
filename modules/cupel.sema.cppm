@@ -61,6 +61,7 @@ enum class Builtin : std::uint8_t {
     expected_has_value,  // e.has_value() -> bool
     expected_value,      // e.value() -> T
     expected_error,      // e.error() -> E
+    expected_value_or,   // e.value_or(default) -> T
     optional_has_value,  // optional<T>.has_value() -> bool
     optional_value_or,   // optional<T>.value_or(default) -> T
     make_unexpected,     // std::unexpected(x) -> std::unexpected（只在 expected 上下文里被吸收）
@@ -2854,6 +2855,7 @@ private:
                 if (name == "has_value") return Builtin::expected_has_value;
                 if (name == "value") return Builtin::expected_value;
                 if (name == "error") return Builtin::expected_error;
+                if (name == "value_or") return Builtin::expected_value_or;
                 return std::nullopt;
             case Prim::optional_:
                 if (name == "has_value") return Builtin::optional_has_value;
@@ -2898,6 +2900,7 @@ private:
             case Builtin::set_clear: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
+            case Builtin::expected_value_or: return {1, 1};
             case Builtin::optional_value_or: return {1, 1};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
@@ -2926,6 +2929,7 @@ private:
         switch (b) {
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
+            case Builtin::expected_value_or: return kInvalidTypeId;
             case Builtin::optional_has_value: return t_bool();
             case Builtin::optional_value_or: return kInvalidTypeId;  // 由成员类型实参给出
             case Builtin::string_size: return t_i32();
@@ -3238,6 +3242,9 @@ private:
                 if (args.size() == 2) {
                     t = (*bi == Builtin::expected_value) ? args[0] : args[1];
                 }
+            } else if (*bi == Builtin::expected_value_or) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 2) t = args[0];
             } else if (*bi == Builtin::optional_value_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];

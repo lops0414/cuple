@@ -264,7 +264,8 @@
 
 - [x] `cupel run file.cc2`、`--emit=wasm|wat|ast`、退出码
 - [x] `cupel-docexec` / `cupel-doccheck` / bench 冒烟工具
-- [ ] **F9** REPL（无参数时的交互模式；当前明确报未交付并退出 2）
+- [x] `--repl` 逐行基础（每行独立编译执行，无跨行状态）
+- [ ] **F9** REPL 持久会话 / 无参数交互模式
 - [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
 - [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）

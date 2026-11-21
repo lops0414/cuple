@@ -20,6 +20,7 @@ struct Options {
     bool check_only{false};
     bool opt{false};
     bool opt_stats{false};
+    bool repl{false};
     cupel::interp::RunOptions run{};
     std::vector<std::string> script_args{};
 };
@@ -37,6 +38,7 @@ void usage(std::ostream& os) {
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
+    std::println(os, "  --repl            从 stdin 逐行执行（基础 REPL，无跨行状态）");
     std::println(os, "  -h, --help        显示本帮助");
     std::println(os, "");
     std::println(os, "输出流：stdout 只有脚本输出；诊断/反汇编/统计/提示全走 stderr。");
@@ -60,6 +62,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--dump-wasm") {
             opt.dump_wasm = true;
+            continue;
+        }
+        if (a == "--repl") {
+            opt.repl = true;
             continue;
         }
         if (a == "--check") {
@@ -100,6 +106,33 @@ int main(int argc, char** argv) {
         }
         std::println(std::cerr, "cupel: 未知选项 '{}'（-h 查看帮助）", a);
         return 2;
+    }
+    if (opt.repl) {
+        std::string line{};
+        while (std::getline(std::cin, line)) {
+            if (line == ":quit" || line == ":q") break;
+            if (line.empty()) continue;
+            const auto src =
+                "import std;\nmain: () -> int = {\n" + line + "\nreturn 0;\n}\n";
+            auto c = cupel::driver::compile_text(src, "<repl>");
+            if (!c.ok()) {
+                cupel::driver::print_diagnostics(c.diagnostics, *c.source);
+                continue;
+            }
+            auto vm = cupel::interp::Vm::load(std::move(c.wasm));
+            if (!vm) {
+                std::println(std::cerr, "cupel: REPL 装载失败：{}", vm.error().message);
+                continue;
+            }
+            auto rc = vm->run("_start");
+            if (!rc) {
+                std::println(std::cerr, "cupel: REPL 运行失败：{}", rc.error().message);
+                continue;
+            }
+            std::cout << vm->output();
+            std::cout.flush();
+        }
+        return 0;
     }
     if (opt.input.empty()) {
         // §24.1 的 REPL 形态在 v0.2 交付（§24.3 需要会话模块 + 保留线性内存）；

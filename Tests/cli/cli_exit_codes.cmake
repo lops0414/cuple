@@ -154,6 +154,27 @@ if(DEFINED CUPELC AND DEFINED OUT)
     file(REMOVE_RECURSE "${OUT}/_cupelc_cache")
 endif()
 
+# ⑫ cupel --repl：从 stdin 逐行执行（基础 REPL）
+if(DEFINED CUPEL AND DEFINED OUT)
+    file(WRITE "${OUT}/_repl_in.txt" "std::println(\"repl ok\");\n:quit\n")
+    execute_process(COMMAND "${CUPEL}" --repl
+                    INPUT_FILE "${OUT}/_repl_in.txt"
+                    OUTPUT_VARIABLE ro
+                    ERROR_VARIABLE re
+                    RESULT_VARIABLE rr)
+    math(EXPR n "${checks} + 1")
+    set(checks ${n})
+    string(REGEX REPLACE "\r?\n+$" "" ro_trim "${ro}")
+    if(NOT rr EQUAL 0 OR NOT ro_trim STREQUAL "repl ok")
+        message(SEND_ERROR "  ✗ cupel --repl: rc=${rr} out=\"${ro}\" err=\"${re}\"")
+        math(EXPR f "${failures} + 1")
+        set(failures ${f})
+    else()
+        message(STATUS "  ✓ cupel --repl")
+    endif()
+    file(REMOVE "${OUT}/_repl_in.txt")
+endif()
+
 if(failures GREATER 0)
     message(FATAL_ERROR "CLI 契约：${checks} 项里 ${failures} 项不符")
 endif()

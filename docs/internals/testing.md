@@ -10,7 +10,7 @@
 | Golden 快照 | 1 项（token / AST / wat 三类）| 编译器**行为漂移**（产物变了）| `ctest -R golden` |
 | 文档示例 | 1 项 / 58 个 `cpp2 run` 块 | 文档腐烂（示例编不过、输出过期）| `ctest -R docs` |
 | 示例语料 | 3 项（01–09/11/12 经 docexec；10 经宿主；host_demo）| 端到端可运行 + 输出逐字节 | `ctest -R examples` |
-| CLI 契约 | 1 项 / 15 个断言 | 退出码 0/1/2/65 与 `stdout` 纯净 | `ctest -R cli` |
+| CLI 契约 | 1 项 / 16 个断言 | 退出码 0/1/2/65 与 `stdout` 纯净 | `ctest -R cli` |
 | 静态门禁 | 5 项（include / deps / feature_map / hygiene / feature_links）| 纪律问题（见 §7）| `ctest -R "ci\|feature_links"` |
 
 合计 22 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：

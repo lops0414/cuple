@@ -464,8 +464,9 @@ private:
     std::unique_ptr<GcThreadState> gc_thread_{std::make_unique<GcThreadState>()};
 };
 
-/// F4-b2b：轻量 worker 池（AGENTS §0.1：atomic 队列 + counting_semaphore 唤醒，
-/// 完成用 binary_semaphore；不使用 mutex/condition_variable/future）。
+/// F4-b2e：每 worker 一个本地双端队列 + 空闲时从别人**前端**偷任务。
+/// AGENTS §0.1：队列锁用 atomic_flag 自旋，唤醒用 counting_semaphore，
+/// 完成用 binary_semaphore；不使用 mutex/condition_variable。
 class WorkerPool {
 public:
     explicit WorkerPool(unsigned workers = 0) {
@@ -473,9 +474,13 @@ public:
             workers = std::thread::hardware_concurrency();
             if (workers == 0) workers = 1;
         }
+        queues_.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i) {
+            queues_.push_back(std::make_unique<WorkerQueue>());
+        }
         threads_.reserve(workers);
         for (unsigned i = 0; i < workers; ++i) {
-            threads_.emplace_back([this] { worker_loop(); });
+            threads_.emplace_back([this, i] { worker_loop(i); });
         }
     }
     WorkerPool(const WorkerPool&) = delete;
@@ -489,10 +494,13 @@ public:
     }
 
     void submit(std::function<void()> fn) {
+        const auto n = queues_.size();
+        const auto idx = static_cast<std::size_t>(next_.fetch_add(1, std::memory_order_relaxed)) % n;
         {
-            spin_lock();
-            tasks_.push_back(std::move(fn));
-            spin_unlock();
+            auto& q = *queues_[idx];
+            q.lock();
+            q.tasks.push_back(std::move(fn));
+            q.unlock();
         }
         pending_.fetch_add(1, std::memory_order_acq_rel);
         wake_.release();
@@ -505,49 +513,82 @@ public:
     }
 
     [[nodiscard]] auto size() const noexcept -> std::size_t { return threads_.size(); }
+    [[nodiscard]] auto stolen() const noexcept -> std::uint64_t {
+        return stolen_.load(std::memory_order_relaxed);
+    }
 
 private:
-    void worker_loop() {
+    struct WorkerQueue {
+        std::deque<std::function<void()>> tasks{};
+        std::atomic_flag flag{};
+        void lock() {
+            while (flag.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        void unlock() { flag.clear(std::memory_order_release); }
+    };
+
+    void worker_loop(unsigned me) {
         while (true) {
             wake_.acquire();
             if (stop_.load(std::memory_order_acquire) && empty()) return;
-            auto fn = pop();
+            auto fn = pop_local(me);
+            if (!fn) fn = steal(me);
             if (!fn) continue;
             (*fn)();
             if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) idle_.release();
         }
     }
 
-    void spin_lock() {
-        while (flag_.test_and_set(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-    }
-    void spin_unlock() { flag_.clear(std::memory_order_release); }
-
-    [[nodiscard]] auto empty() -> bool {
-        spin_lock();
-        const bool e = tasks_.empty();
-        spin_unlock();
-        return e;
-    }
-    auto pop() -> std::optional<std::function<void()>> {
-        spin_lock();
-        if (tasks_.empty()) {
-            spin_unlock();
+    auto pop_local(unsigned me) -> std::optional<std::function<void()>> {
+        auto& q = *queues_[me];
+        q.lock();
+        if (q.tasks.empty()) {
+            q.unlock();
             return std::nullopt;
         }
-        auto fn = std::move(tasks_.front());
-        tasks_.pop_front();
-        spin_unlock();
+        auto fn = std::move(q.tasks.back());
+        q.tasks.pop_back();
+        q.unlock();
         return fn;
     }
 
+    /// 从其他 worker 的**前端**偷（与本地后端相反，降低争用）。
+    auto steal(unsigned me) -> std::optional<std::function<void()>> {
+        const auto n = queues_.size();
+        for (std::size_t k = 1; k < n; ++k) {
+            const auto victim = (me + k) % n;
+            auto& q = *queues_[victim];
+            q.lock();
+            if (q.tasks.empty()) {
+                q.unlock();
+                continue;
+            }
+            auto fn = std::move(q.tasks.front());
+            q.tasks.pop_front();
+            q.unlock();
+            stolen_.fetch_add(1, std::memory_order_relaxed);
+            return fn;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] auto empty() -> bool {
+        for (auto& qp : queues_) {
+            auto& q = *qp;
+            q.lock();
+            const bool e = q.tasks.empty();
+            q.unlock();
+            if (!e) return false;
+        }
+        return true;
+    }
+
+    std::vector<std::unique_ptr<WorkerQueue>> queues_{};
     std::vector<std::thread> threads_{};
-    std::deque<std::function<void()>> tasks_{};
-    std::atomic_flag flag_{};
+    std::atomic<unsigned> next_{0};
     std::atomic<bool> stop_{false};
     std::atomic<unsigned> pending_{0};
+    std::atomic<std::uint64_t> stolen_{0};
     std::counting_semaphore<> wake_{0};
     std::binary_semaphore idle_{0};
 };

@@ -358,3 +358,13 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"total=400000\n"});
 }
+// FEAT-SCHED-003：worker 池的本地队列 + 偷取路径（排空/计数正确）。
+CUPEL_TEST(thread, worker_pool_completes_all_tasks) {
+    cupel::interp::WorkerPool pool{4};
+    std::atomic<int> count{0};
+    for (int i = 0; i < 400; ++i) {
+        pool.submit([&count] { count.fetch_add(1, std::memory_order_relaxed); });
+    }
+    pool.wait_idle();
+    CUPEL_CHECK_EQ(count.load(std::memory_order_relaxed), 400);
+}

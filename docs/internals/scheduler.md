@@ -14,7 +14,7 @@
 
 **thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
 `join` 用 `binary_semaphore` 等待。池当前 **min(hardware, 4) 个 worker**：多个 thread 可真正并行；
-shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC；最后一个 worker 结束后的安全点自动补做一轮（静止点 GC）。
+shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC；最后一个 worker 结束后的安全点自动补做一轮（静止点 GC）。worker 池使用每线程本地队列，空闲时从别人队列前端偷任务。
 通道/cv 的跨线程阻塞、原子堆分配、停止世界 GC、N=hardware 与抢占仍是 F4-b2d2/b2e。
 
 ## 2. 执行体状态
@@ -62,7 +62,8 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 2. **Worker 池**（遵守 AGENTS §0.1）：
    - 就绪队列用 `std::atomic` 索引 + `std::counting_semaphore<>` 唤醒，不用 mutex；
    - 任务完成用 `std::binary_semaphore`，不用 `future/promise`；
-   - 每个 worker 一个常驻线程，执行体可在 worker 间迁移（work stealing 后续）。
+   - 每个 worker 一个常驻线程 + 本地双端队列；空闲 worker 从其他队列**前端**偷任务
+  （work stealing 已落地；运行中执行体的迁移与抢占仍待 F4-b2e 收尾）。
 3. **futex**：线性内存 4 字节字 + 每字等待队列；`wait(addr, expected)` 在值不匹配时
    立即返回，否则挂起；`notify` 用 atomic 发布 + 信号量唤醒。替换现有的
    “睡到截止点/自旋”实现。

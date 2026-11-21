@@ -1218,6 +1218,11 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         }
                         mod.gc_layouts.push_back(std::move(fields));
                     }
+                    mod.gc_global_map = sub.u8() != 0;
+                    const auto ng = sub.u32();
+                    for (std::uint32_t i = 0; i < ng && sub.ok(); ++i) {
+                        mod.gc_global_handles.push_back(sub.u32());
+                    }
                 }
                 break;
             }

@@ -442,6 +442,20 @@ private:
                 out.push_back(f.depth);
             }
         }
+        // 全局根位图：present=1 时 VM 只扫描列出的 wasm global 索引。
+        out.push_back(1);
+        std::vector<std::uint32_t> gh{};
+        for (std::size_t i = 0; i < sema_.globals.size() && i < user_globals_.size(); ++i) {
+            const auto gt = sema_.globals[i].type;
+            bool handle = is_managed(gt);
+            if (!handle && ast_.type(gt).prim == Prim::optional_) {
+                const auto args = ast_.type_args_at(ast_.type(gt).args);
+                handle = args.size() == 1 && is_managed(args[0]);
+            }
+            if (handle) gh.push_back(user_globals_[i]);
+        }
+        put32(static_cast<std::uint32_t>(gh.size()));
+        for (auto idx : gh) put32(idx);
         return out;
     }
 

@@ -408,6 +408,9 @@ struct WasmModule {
     std::vector<std::uint32_t> shared_globals{};
     /// `cupel.gcmap`：按 sema 类型下标排列的字段位图（layout id = 下标 + 1）。
     std::vector<std::vector<GcFieldDesc>> gc_layouts{};
+    /// gcmap 的全局根位图：present 时只扫描列表里的全局句柄槽。
+    bool gc_global_map{false};
+    std::vector<std::uint32_t> gc_global_handles{};
 
     /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
     [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {

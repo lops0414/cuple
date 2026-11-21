@@ -11,7 +11,7 @@
 | 2026-11-21 | modules/cupel.syntax.parser.cppm | §12.1 | 只有 AST 慢速路径；"Parser 单遍直发、不物化 AST"与优化器（§26）尚未实现 | v0.2.5/v0.16 里程碑交付；当前所有功能走同一慢速路径 |
 | 2026-11-21 | tools/cupel.cpp | §24 | REPL 未交付：无参数时明确报"v0.2 交付"并以码 2 退出 | v0.2 里程碑交付；CLI 契约测试已锁退出码 |
 | 2026-11-21 | modules/cupel.sema.cppm | §2.9 | 泛型 `-> _` 用"第一个参数的实际类型"推导；无约束/特化/偏特化 | v1 诚实边界；示例与测试只依赖该形态 |
-| 2026-11-21 | modules/cupel.interp.cppm | §5.1/§5.3 | GC 已异步并发；**对象字段与 vector 容器**已按 `cupel.gcmap` 精确扫描，但根/操作数栈仍是保守扫描；无分代/无精确局部栈位图 | 对象/容器部分已修复；根与栈位图（F3 剩余部分）随下一阶段补齐 |
+| 2026-11-21 | modules/cupel.interp.cppm | §5.1/§5.3 | GC 异步并发；**对象字段、vector 容器、全局根**已按 `cupel.gcmap` 精确扫描，但帧局部/操作数栈仍是保守扫描 | 对象/容器/全局已修复；局部与栈位图（F3 剩余）下一阶段补齐 |
 | 2026-11-21 | modules/cupel.sema.cppm、examples/07 | §5.2 | 曾暴露脚本侧 `gc::collect/live_bytes/total_bytes/num_collections/phase/concurrent_cycles` | **已修复**：脚本侧只保留 `runtime.debug_gc()`；统计改为 C++ `Vm::gc_stats()`（FAIL F1 清零） |
 | 2026-11-21 | modules/cupel.sema.cppm、lower.cppm | §22.11 | stdlib 容器**整体拷贝**（`w := v`）仍被拒绝（`E_LOW_0300`）；v0.12 要求深拷贝 | 深拷贝需要逐元素拷贝构造/析构的递归簿记；在 §8 容器批次补齐，当前不静默浅拷贝 |
 | 2026-11-21 | modules/cupel.sema.cppm、parser.cppm | §8 | `std::optional<T>` 只支持 `T` 为 `@managed`（4 字节句柄）；值类型 optional 需要 flag+载荷布局 | 随 §8 stdlib 交付；其它形态 sema 明确报错 |

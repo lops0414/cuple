@@ -813,8 +813,14 @@ void Vm::gc_start_async() {
         gc_thread_->gray.clear();
         gc_thread_->assist_active = 0;
         // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
-        // 保守扫描；精确 gcmap 的差异登记在 docs/deviations.md。
-        for (auto w : globals_) gc_mark_word(w);
+        // 全局：gcmap 给出句柄位图时只扫列出的槽；局部/操作数栈仍保守（F3 剩余）。
+        if (module_.gc_global_map) {
+            for (auto gi : module_.gc_global_handles) {
+                if (gi < globals_.size()) gc_mark_word(globals_[gi]);
+            }
+        } else {
+            for (auto w : globals_) gc_mark_word(w);
+        }
         for (auto w : locals_) gc_mark_word(w);
         for (auto w : stack_) gc_mark_word(w);
         for (const auto& e : exns_) gc_mark_word(e.payload);

@@ -512,3 +512,23 @@ main: () -> int = { return 0; }
     }
     CUPEL_CHECK(saw_vector);
 }
+// gcmap 也携带全局根位图（present 标志）；即使当前没有 managed 全局，也要显式编码。
+CUPEL_TEST(gc, gcmap_global_map_is_emitted) {
+    auto c = driver::compile_text(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    n := Node(1);
+    runtime.debug_gc();
+    return 0;
+}
+)",
+                                  "<gcmap-global>");
+    CUPEL_CHECK(c.ok());
+    auto m = wasm::decode(c.wasm);
+    CUPEL_CHECK(static_cast<bool>(m));
+    if (!m) return;
+    CUPEL_CHECK(m->gc_global_map);
+}

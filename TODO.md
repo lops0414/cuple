@@ -145,7 +145,7 @@
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
-- [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取）
+- [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取），迭代同步
 - [ ] 更多 map 键类型（当前键限 string）与其他值类型
 - [x] `optional<@managed>` 的 has_value / value_or
 - [x] 值类型 `std::optional<i64>` / `optional<std::string>`（装箱 flag/value）

@@ -3898,6 +3898,11 @@ private:
             cb_->local_get(va);
             cb_->local_get(iv);
             cb_->call(rt_index(abi::Rt::map_val_at));
+            if (vprim == Prim::string_) {
+                cb_->op(WOp::i32_wrap_i64);  // 句柄以 i64 存表，写回 pair 的 i32 字段
+            } else if (vprim == Prim::float64) {
+                cb_->op(WOp::f64_reinterpret_i64);
+            }
             cb_->load(store_op(vsize, vprim), log2_align(vsize), off1);
             cb_->local_get(o->ptr_slot);
             cb_->local_set(sym.index);

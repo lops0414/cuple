@@ -98,7 +98,11 @@
 - [x] `shared` 全局与线程局部快照（嵌套 spawn）
 - [x] **F4-a** 协作式 fiber 调度：每 fiber 一份 `ExecCtx`、1000 指令量子、chan 满/空与 select 让出
 - [x] **F4-b1** `thread::spawn/join` 协作式线程执行体 + shared/thread-local 全局语义
-- [ ] **F4-b2** 真 M:N：worker 线程池 + futex wait/notify + 抢占式安全点
+- [ ] **F4-b2a** `SharedState`：线性内存/堆/GC/通道/宿主表收拢，worker 各持私有 `Vm`
+- [ ] **F4-b2b** worker 池：atomic 就绪队列 + `counting_semaphore` 唤醒 + `binary_semaphore` 完成
+- [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
+- [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
+- [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试
 - [ ] futex 原语（`memory.atomic.wait/notify`）与阻塞唤醒
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
 - [ ] 无缓冲通道的挂起语义（当前必须容量 > 0）

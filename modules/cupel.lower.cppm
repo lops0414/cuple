@@ -347,6 +347,8 @@ private:
             need(abi::Rt::map_clear);
             need(abi::Rt::map_clone);
             need(abi::Rt::map_get_or);
+            need(abi::Rt::str_from_i64);
+            need(abi::Rt::str_to_i64);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -1299,6 +1301,21 @@ private:
     [[nodiscard]] auto vector_elem(TypeId vec_type) const -> TypeId {
         const auto args = ast_.type_args_at(ast_.type(vec_type).args);
         return args.empty() ? kInvalidType : args[0];
+    }
+
+    void lower_map_key(TypeId map_type, NodeId key) {
+        const auto ma = ast_.type_args_at(ast_.type(map_type).args);
+        const auto kp = ma.empty() ? Prim::string_ : ast_.type(ma[0]).prim;
+        if (kp == Prim::int64 || kp == Prim::int32 || kp == Prim::int16 ||
+            kp == Prim::int8 || kp == Prim::uint64 || kp == Prim::uint32 ||
+            kp == Prim::uint16 || kp == Prim::uint8) {
+            const auto got = lower_expr(key, ValType::i64);
+            coerce(*cb_, got, ValType::i64);
+            cb_->call(rt_index(abi::Rt::str_from_i64));
+        } else {
+            const auto got = lower_expr(key, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        }
     }
 
     /// 类型尺寸/对齐（lower 侧只需 pair/vector/托管句柄/标量这几类；用户类型查 TypeInfo）。
@@ -3889,11 +3906,17 @@ private:
             const auto vprim = args.size() == 2 ? ast_.type(args[1]).prim : Prim::int64;
             const auto vsize = static_cast<std::uint32_t>(type_size(args.size() == 2 ? args[1]
                                                                                    : kInvalidType));
+            const auto kprim = args.size() == 2 ? ast_.type(args[0]).prim : Prim::string_;
             cb_->local_get(o->ptr_slot);
             cb_->local_get(va);
             cb_->local_get(iv);
             cb_->call(rt_index(abi::Rt::map_key_at));
-            cb_->load(WOp::i32_store, 2, 0);
+            if (kprim == Prim::int64) {
+                cb_->call(rt_index(abi::Rt::str_to_i64));
+                cb_->load(WOp::i64_store, 3, 0);
+            } else {
+                cb_->load(WOp::i32_store, 2, 0);
+            }
             cb_->local_get(o->ptr_slot);
             cb_->local_get(va);
             cb_->local_get(iv);
@@ -4256,8 +4279,9 @@ private:
                     const auto args = ast_.type_args_at(ast_.type(ast_.node(n.first_child).type).args);
                     const auto vt = args.size() == 2 ? sema::to_valtype(ast_.type(args[1]))
                                                      : ValType::i64;
+                    const auto mt = ast_.node(n.first_child).type;
                     (void)lower_expr(n.first_child, ValType::i32);
-                    (void)lower_expr(ast_.node(n.first_child).next_sibling, ValType::i32);
+                    lower_map_key(mt, ast_.node(n.first_child).next_sibling);
                     cb_->call(rt_index(abi::Rt::map_get));
                     if (vt == ValType::f64) {
                         cb_->op(WOp::f64_reinterpret_i64);
@@ -4778,13 +4802,13 @@ private:
         if (ast_.node(lhs).kind == NodeKind::index &&
             ast_.type(ast_.node(ast_.node(lhs).first_child).type).prim == Prim::map_) {
             const auto ics = ast_.children(lhs);
-            const auto args = ast_.type_args_at(
-                ast_.type(ast_.node(ast_.node(lhs).first_child).type).args);
+            const auto mt = ast_.node(ast_.node(lhs).first_child).type;
+            const auto args = ast_.type_args_at(ast_.type(mt).args);
             const auto vt = args.size() == 2 ? sema::to_valtype(ast_.type(args[1]))
                                              : ValType::i64;
             if (n.op == Op::assign) {
                 (void)lower_expr(ics[0], ValType::i32);  // 表句柄
-                (void)lower_expr(ics[1], ValType::i32);  // 键字符串
+                lower_map_key(mt, ics[1]);
                 if (vt == ValType::f64) {
                     const auto got = lower_expr(rhs, ValType::f64);
                     coerce(*cb_, got, ValType::f64);
@@ -4818,7 +4842,7 @@ private:
                 return vt;
             }
             (void)lower_expr(ics[0], ValType::i32);  // 表句柄
-            (void)lower_expr(ics[1], ValType::i32);  // 键字符串
+            lower_map_key(mt, ics[1]);
             const auto delta = lower_expr(rhs, ValType::i64);
             coerce(*cb_, delta, ValType::i64);
             cb_->call(rt_index(abi::Rt::map_add));
@@ -6491,15 +6515,16 @@ private:
             case sema::Builtin::map_contains:
             case sema::Builtin::map_erase: {
                 const auto& cal = ast_.node(cs[0]);
+                TypeId mt = 0;
                 if (cal.kind == NodeKind::member) {
+                    mt = ast_.node(cal.first_child).type;
                     const auto got = lower_expr(cal.first_child, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                 } else {
                     cb_->i32_const(0);
                 }
-                if (cs.size() > 1) {
-                    const auto got = lower_expr(cs[1], ValType::i32);
-                    coerce(*cb_, got, ValType::i32);
+                if (cs.size() > 1 && mt != 0) {
+                    lower_map_key(mt, cs[1]);
                 } else {
                     cb_->i32_const(0);
                 }
@@ -6510,9 +6535,10 @@ private:
             case sema::Builtin::map_get_or: {
                 const auto& cal = ast_.node(cs[0]);
                 auto vt = ValType::i64;
+                TypeId mt = 0;
                 if (cal.kind == NodeKind::member) {
-                    const auto mt = ast_.type(ast_.node(cal.first_child).type);
-                    const auto ma = ast_.type_args_at(mt.args);
+                    mt = ast_.node(cal.first_child).type;
+                    const auto ma = ast_.type_args_at(ast_.type(mt).args);
                     if (ma.size() == 2) vt = sema::to_valtype(ast_.type(ma[1]));
                 }
                 if (cal.kind == NodeKind::member) {
@@ -6521,9 +6547,8 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                if (cs.size() > 1) {
-                    const auto k = lower_expr(cs[1], ValType::i32);
-                    coerce(*cb_, k, ValType::i32);
+                if (cs.size() > 1 && mt != 0) {
+                    lower_map_key(mt, cs[1]);
                 } else {
                     cb_->i32_const(0);
                 }

@@ -1354,3 +1354,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=one\nb=two\nx=1.5\n"});
 }
+// FEAT-STD-036：map<i64,V>：整数键按十进制串编码，迭代还原为 i64。
+CUPEL_TEST(container, map_i64_keys) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<i64, i64>();
+    m[1] = 10;
+    m[2] = 20;
+    m[-3] = 30;
+    a := m[1];
+    b := m[2];
+    c := m[-3];
+    d := m.get_or(7, 70);
+    n := m.size();
+    std::println("(a)$ (b)$ (c)$ (d)$ n=(n)$");
+    for m do (kv) { std::println("(kv.first)$=(kv.second)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"10 20 30 70 n=3\n-3=30\n1=10\n2=20\n"});
+}

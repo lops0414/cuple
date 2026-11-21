@@ -1573,7 +1573,9 @@ private:
                     } else if (r.prim == Prim::map_) {
                         // `for m do (kv)`：按索引顺序产出 std::pair<K, V>（值语义快照）。
                         const auto args = ast_.type_args_at(r.args);
-                        if (args.size() == 2 && ast_.type(args[0]).prim == Prim::string_ &&
+                        if (args.size() == 2 &&
+                            (ast_.type(args[0]).prim == Prim::string_ ||
+                             ast_.type(args[0]).prim == Prim::int64) &&
                             (is_scalar_elem(ast_.type(args[1]).prim) ||
                              ast_.type(args[1]).prim == Prim::string_)) {
                             TypeRef pr{};

@@ -27,6 +27,21 @@
 - 新增/修改调度、并发、GC、互操作代码时，review 的第一条就是"这里为什么不是
   atomic/semaphore/futex"。违反本条的改动视为性能缺陷，不得合入。
 
+## 0.2 静默运行：禁止弹窗打扰用户
+
+- 自动化执行**不得**打开新的控制台窗口、终端窗口、GUI 程序或系统对话框。
+  用户在工作，任何黑窗/弹窗都视为严重干扰。
+- Windows 下启动任何可执行文件（测试、示例、工具）必须：
+  1. 优先在当前 harness 的 pwsh 里直接运行并把 stdout/stderr 重定向到文件；
+  2. 确需 `Start-Process` 时，必须带 `-WindowStyle Hidden` 且重定向
+     `-RedirectStandardOutput` / `-RedirectStandardError`，禁止默认 `-NoNewWindow` 之外
+     会新建窗口的写法；
+  3. 禁止 `cmd /c start`、`explorer`、`wt`、`start-process` 打开 GUI、`Invoke-Item`。
+- 禁止打开浏览器、记事本、图片查看器、Office 等应用来"查看结果"；
+  需要看图就用 `read_image`，需要看文件就用 `read`。
+- 一旦发现弹窗：立即关闭并改用静默方式，不得重复。
+- 这条规则优先级高于"方便调试"；任何测试/示例都必须支持无窗口运行。
+
 ## 1. 初稿只由用户修订（硬规则）
 
 - `draft/Cupel设计初稿.md` **只能由用户本人修订**。任何 agent **不得**编辑、格式化、

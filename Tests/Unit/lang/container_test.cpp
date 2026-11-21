@@ -2551,3 +2551,28 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"hello\n"});
 }
+// FEAT-STD-096：std::fs_write_text(path, text)。
+CUPEL_TEST(container, fs_write_text) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_write_test.txt";
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_write_text("{}", "hello");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::string content{};
+    if (std::ifstream f{path, std::ios::binary}) {
+        content.assign(std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{});
+    }
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(content, std::string{"hello"});
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

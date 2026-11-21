@@ -33,6 +33,7 @@ struct Symbol {
 enum class Builtin : std::uint8_t {
     none = 0,
     println,
+    format_call,
     print,
     sqrt_f64,
     // 宿主句柄类型的内建操作（§8 标准库映射；§9 互操作 ABI）
@@ -3519,6 +3520,20 @@ private:
         auto& n = ast_.node(call);
         result_.symbols[n.first_child] = Symbol{SymKind::builtin, static_cast<std::uint32_t>(bi)};
         switch (bi) {
+            case Builtin::format_call: {
+                if (cs.size() < 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::format 至少需要一个格式串");
+                    return kInvalidTypeId;
+                }
+                const auto fmt = cs[1];
+                if (ast_.node(fmt).kind != NodeKind::string_lit) {
+                    error_at(ErrCode::sema_type_mismatch, fmt,
+                             "std::format 的格式串必须是字符串字面量");
+                }
+                for (std::size_t i = 2; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+                return t_prim(Prim::string_);
+            }
             case Builtin::println:
             case Builtin::print: {
                 // 第一个实参必须是字符串字面量（格式串），其余任意标量
@@ -3670,6 +3685,7 @@ private:
 
     [[nodiscard]] static auto builtin_of(std::string_view name) -> std::optional<Builtin> {
         if (name == "std::println") return Builtin::println;
+        if (name == "std::format") return Builtin::format_call;
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::unexpected") return Builtin::make_unexpected;

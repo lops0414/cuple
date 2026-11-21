@@ -131,7 +131,8 @@
 - [x] `std::pair`、`std::map<std::string, i64>`（add/get/key_at/val_at/迭代）
 - [x] `std::optional<T>`（仅 @managed）、`std::expected<T,E>`、`std::unexpected`
 - [x] `std::unique_ptr`、`chan<T>`、`thread`、`std::atomic`、`std::mutex`、`std::condition_variable`、`std::after`
-- [ ] 完整 `std::format` 语法与浮点/布尔插值
+- [x] `std::format` 基础 `{}` 占位（字符串/整数）
+- [ ] `std::format` 完整语法、浮点/布尔与格式说明符
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`

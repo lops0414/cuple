@@ -1248,3 +1248,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"3.5 2.25 9.5\n"});
 }
+// FEAT-STD-030：std::format 基础 {} 占位（字符串/整数）。
+CUPEL_TEST(container, std_format_basic) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::format("a={} b={} c={}", 1, "x", 42);
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=x c=42\n"});
+}

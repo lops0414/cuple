@@ -836,6 +836,11 @@ private:
                         case sema::Builtin::print:
                             prescan_print_args(c);
                             break;
+                        case sema::Builtin::format_call:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                            break;
                         case sema::Builtin::file_open:
                             needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
                             break;
@@ -1088,6 +1093,10 @@ private:
                 }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
+                    if (cb2 == sema::Builtin::format_call) {
+                        out.push_back(ValType::i32);
+                        out.push_back(ValType::i32);
+                    }
                     if (cb2 == sema::Builtin::thread_spawn) {
                         out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
                     }
@@ -5582,6 +5591,74 @@ private:
                 cb_->end();
                 pop_ctrl();
                 return ValType::empty;
+            }
+            case sema::Builtin::format_call: {
+                if (cs.size() < 2 || ast_.node(cs[1]).kind != NodeKind::string_lit) {
+                    emit_default(ValType::i32);
+                    return ValType::empty;
+                }
+                const auto fmt = ast_.string_at(ast_.node(cs[1]).a);
+                std::vector<std::string_view> segs{};
+                std::size_t pos = 0;
+                while (true) {
+                    const auto hit = fmt.find("{}", pos);
+                    if (hit == std::string_view::npos) {
+                        segs.push_back(fmt.substr(pos));
+                        break;
+                    }
+                    segs.push_back(fmt.substr(pos, hit - pos));
+                    pos = hit + 2;
+                }
+                const auto nargs = cs.size() - 2;
+                if (segs.size() != nargs + 1) {
+                    error(ErrCode::sema_arity_mismatch, cs[1],
+                          std::format("std::format：格式串有 {} 个占位符，实际 {} 个实参",
+                                      segs.size() - 1, nargs));
+                    emit_default(ValType::i32);
+                    return ValType::empty;
+                }
+                const auto acc = scratch_local(ValType::i32);
+                const auto tmp = scratch_local(ValType::i32);
+                if (acc == kNoSlot || tmp == kNoSlot) {
+                    error(ErrCode::low_unsupported, cs[0],
+                          "内部错误：std::format 需要 2 个临时局部，预扫描没算够");
+                    emit_default(ValType::i32);
+                    return ValType::empty;
+                }
+                cb_->i32_const(static_cast<std::int32_t>(intern_string(segs[0])));
+                cb_->local_set(acc);
+                for (std::size_t i = 0; i < nargs; ++i) {
+                    const auto arg = cs[i + 2];
+                    const auto t = ast_.type(ast_.node(arg).type);
+                    if (t.prim == Prim::string_) {
+                        (void)lower_expr(arg, ValType::i32);
+                    } else if (t.prim == Prim::int8 || t.prim == Prim::int16 ||
+                               t.prim == Prim::int32 || t.prim == Prim::int64 ||
+                               t.prim == Prim::uint8 || t.prim == Prim::uint16 ||
+                               t.prim == Prim::uint32 || t.prim == Prim::uint64) {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        cb_->call(rt_index(abi::Rt::str_from_i64));
+                    } else {
+                        error(ErrCode::low_unsupported, arg,
+                              "std::format 目前只支持字符串与整数实参（浮点/布尔待补）");
+                        cb_->i32_const(static_cast<std::int32_t>(intern_string("")));
+                    }
+                    cb_->local_set(tmp);
+                    cb_->local_get(acc);
+                    cb_->local_get(tmp);
+                    cb_->call(rt_index(abi::Rt::str_concat));
+                    cb_->local_set(acc);
+
+                    cb_->i32_const(static_cast<std::int32_t>(intern_string(segs[i + 1])));
+                    cb_->local_set(tmp);
+                    cb_->local_get(acc);
+                    cb_->local_get(tmp);
+                    cb_->call(rt_index(abi::Rt::str_concat));
+                    cb_->local_set(acc);
+                }
+                cb_->local_get(acc);
+                return ValType::i32;
             }
             case sema::Builtin::println:
             case sema::Builtin::print: {

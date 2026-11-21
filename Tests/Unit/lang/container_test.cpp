@@ -2073,3 +2073,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 2 3\n"});
 }
+// FEAT-STD-071：vector<f32> 默认升序（f32 换位暂存）。
+CUPEL_TEST(container, vector_f32_sort) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<f32>();
+    v.push_back(3.5);
+    v.push_back(1.5);
+    v.push_back(2.5);
+    v.sort();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 3.5\n"});
+}

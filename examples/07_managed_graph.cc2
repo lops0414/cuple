@@ -1,7 +1,7 @@
 // ===========================================================================
 // 07_managed_graph.cc2 —— GC 的边界：@managed 是显式 opt-in
 // 特性：FEAT-GC-001（@managed 引用语义）/ FEAT-GC-002（环可回收）
-//       FEAT-GC-003（析构降级为 finalizer）/ FEAT-GC-004（gc::stats）
+//       FEAT-GC-003（析构降级为 finalizer）
 // 运行：cupel examples/07_managed_graph.cc2
 // 期望输出：
 //   tree has 3 children; root id = 1
@@ -10,7 +10,6 @@
 //     [finalize] node 2
 //     [finalize] node 3
 //     [finalize] node 4
-//   gc: allocated=96 live=0 cycles=1
 //   orphan id = 99
 // ===========================================================================
 //
@@ -61,10 +60,8 @@ main: () -> int = {
     }
     std::println("--- tree unreachable ---");
 
-    // --- 触发一次回收，观察 finalizer 与统计 ---
-    gc::collect();
-    // 统计走三个独立函数（§8：GC 统计不做聚合返回，避免为诊断引入结构体 ABI）
-    std::println("gc: allocated=(gc::total_bytes())$ live=(gc::live_bytes())$ cycles=(gc::num_collections())$");
+    // --- 调试用同步回收，观察 finalizer（生产代码不应依赖手动回收）---
+    runtime.debug_gc();
 
     // --- 需要"确定时刻释放"的资源，不要靠 finalizer ---
     //     正确做法：资源仍用 RAII 值类型持有，托管对象只持有它的值副本或显式句柄。

@@ -636,24 +636,8 @@ private:
                         case sema::Builtin::mutex_unlock:
                             needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
                             break;
-                        case sema::Builtin::gc_collect:
+                        case sema::Builtin::runtime_debug_gc:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_collect)] = true;
-                            break;
-                        case sema::Builtin::gc_live:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_live_bytes)] = true;
-                            break;
-                        case sema::Builtin::gc_total:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_total_bytes)] = true;
-                            break;
-                        case sema::Builtin::gc_num:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_count)] = true;
-                            break;
-                        case sema::Builtin::gc_phase:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_phase)] = true;
-                            break;
-                        case sema::Builtin::gc_concurrent:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_concurrent_cycles)] =
-                                true;
                             break;
                         case sema::Builtin::thread_spawn:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
@@ -4941,26 +4925,9 @@ private:
                 cb_->call(rt_index(abi::Rt::mutex_new));
                 return ValType::i32;
             }
-            case sema::Builtin::gc_collect: {
+            case sema::Builtin::runtime_debug_gc: {
                 cb_->call(rt_index(abi::Rt::gc_collect));
                 return ValType::empty;
-            }
-            case sema::Builtin::gc_phase: {
-                cb_->call(rt_index(abi::Rt::gc_phase));
-                return ValType::i32;
-            }
-            case sema::Builtin::gc_concurrent: {
-                cb_->call(rt_index(abi::Rt::gc_concurrent_cycles));
-                return ValType::i32;
-            }
-            case sema::Builtin::gc_live:
-            case sema::Builtin::gc_total:
-            case sema::Builtin::gc_num: {
-                const auto r = bi == sema::Builtin::gc_live ? abi::Rt::gc_live_bytes
-                               : bi == sema::Builtin::gc_total ? abi::Rt::gc_total_bytes
-                                                               : abi::Rt::gc_count;
-                cb_->call(rt_index(r));
-                return ValType::i32;
             }
             case sema::Builtin::lock_new: {
                 // std::unique_lock(m)：句柄即互斥量本身，构造时加锁

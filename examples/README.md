@@ -53,7 +53,7 @@ for f in examples/0*.cc2 examples/1[12]_*.cc2; do cupel "$f" || echo "FAILED: $f
 | 同步 | `std::mutex` / `std::scoped_lock` / `std::condition_variable` / `std::atomic<T>` / `std::memory_order` |
 | 线程 | `thread::spawn` / `join` / `detach` / `current_id` |
 | 通道 | `chan<T>(cap)` / `<-` 收发 / `close` / `for ch do (v)`（关闭即结束）/ `select` |
-| GC | `gc::collect` / `gc::stats`（`gc::root` 见 §9.6，宿主侧用）|
+| GC | `runtime.debug_gc()`（唯一调试入口；脚本侧无手动 GC API，§5.2）|
 | 时间 | `std::after(ms)`（select 超时惯用法）/ `std::chrono` |
 | 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败打印 msg 并退出码 1，不参与逐字节比对）|
 

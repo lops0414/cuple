@@ -16,6 +16,7 @@ struct Ran {
     bool ran{false};
     std::string output{};
     std::int64_t rc{};
+    interp::Vm::GcStats stats{};
     std::vector<Diagnostic> diagnostics{};
 
     [[nodiscard]] auto has_code(ErrCode c) const -> bool {
@@ -26,7 +27,7 @@ struct Ran {
     }
 };
 
-[[nodiscard]] auto run_source(std::string_view src) -> Ran {
+[[nodiscard]] auto run_source(std::string_view src, interp::RunOptions opt = {}) -> Ran {
     Ran out{};
     auto c = driver::compile_text(std::string{src}, "<gc>");
     out.diagnostics = c.diagnostics;
@@ -38,7 +39,7 @@ struct Ran {
         out.diagnostics.push_back(vm.error());
         return out;
     }
-    auto rc = vm->run("_start");
+    auto rc = vm->run("_start", opt);
     out.output = std::string{vm->output()};
     if (!rc) {
         out.diagnostics.push_back(rc.error());
@@ -46,6 +47,7 @@ struct Ran {
     }
     out.ran = true;
     out.rc = *rc;
+    out.stats = vm->gc_stats();
     return out;
 }
 
@@ -86,17 +88,16 @@ main: () -> int = {
         b := Node(2);
         a.next = b;
         b.next = a;      // 环
-        gc::collect();
-        std::println("reachable live=(gc::live_bytes())$");
+        runtime.debug_gc();
     }
-    gc::collect();
-    std::println("after drop live=(gc::live_bytes())$ runs=(gc::num_collections())$");
+    runtime.debug_gc();
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"reachable live=32\nafter drop live=0 runs=2\n"});
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
+    CUPEL_CHECK(r.stats.runs >= 2u);
 }
 
 // FEAT-GC-003：析构降级为 finalizer —— 时机是"某次回收"，不是作用域出口。
@@ -112,7 +113,7 @@ main: () -> int = {
         n := Node(7);
     }
     std::println("scope left");
-    gc::collect();
+    runtime.debug_gc();
     std::println("collected");
     return 0;
 }
@@ -132,7 +133,7 @@ Node: @managed type = {
 }
 main: () -> int = {
     n := Node(5);
-    gc::collect();
+    runtime.debug_gc();
     std::println("still alive id=(n.id)$");
     return 0;
 }
@@ -154,16 +155,15 @@ main: () -> int = {
         a := Node(1);
         b := Node(2);
     }
-    gc::collect();
-    t := gc::total_bytes();
-    l := gc::live_bytes();
-    std::println("total=(t)$ live=(l)$ runs=(gc::num_collections())$");
+    runtime.debug_gc();
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"total=16 live=0 runs=1\n"});
+    CUPEL_CHECK_EQ(r.stats.total_bytes, 16u);
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
+    CUPEL_CHECK(r.stats.runs >= 1u);
 }
 
 // 托管对象可以按值返回：返回的是句柄，不复制对象；成员写入对调用者可见。
@@ -211,14 +211,14 @@ Node: @managed type = {
 }
 main: () -> int = {
     a := Node(1);
-    std::println("live=(gc::live_bytes())$");
+    runtime.debug_gc();   // a 仍可达：live 必须保留一个对象
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     // 8(id) + 4(parent) + 4(next)
-    CUPEL_CHECK_EQ(r.output, std::string{"live=16\n"});
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 16u);
 }
 
 // 自动触发：分配量超过阈值时不必显式 collect 也会回收（否则长跑程序会无界增长）。
@@ -232,14 +232,14 @@ main: () -> int = {
     for 0 ..< 20000 do (i) {
         n := Node(i);          // 每个 8 字节，累计 160 KiB > 64 KiB 阈值
     }
-    gc::collect();             // 收尾：让"存活量"只反映真正可达的对象
-    std::println("runs>0: (gc::num_collections() > 0)$ live=(gc::live_bytes())$");
+    runtime.debug_gc();        // 收尾：让"存活量"只反映真正可达的对象
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"runs>0: true live=0\n"});
+    CUPEL_CHECK(r.stats.runs > 0u);
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
 }
 
 // @managed 元素进 vector / optional：容器里存的是 4 字节句柄（值语义），
@@ -273,7 +273,7 @@ main: () -> int = {
 }
 
 // FEAT-GC-006：异步 GC——后台标记线程与 mutator 并行；SATB 屏障保证标记期
-// 新写入的引用不被漏标；`gc::phase`/`gc::concurrent_cycles` 给出可观测证据。
+// 新写入的引用不被漏标；统计通过 C++ 层 Vm::gc_stats() 观测（脚本侧无 GC API）。
 CUPEL_TEST(gc, async_mark_overlaps_mutator) {
     auto r = run_source(R"(
 Node: @managed type = {
@@ -291,14 +291,15 @@ main: () -> int = {
     x: i64 = 0;
     for 0 ..< 200000 do (i) { x += i; }
 
-    gc::collect();                // 同步收口：join 当前周期，再保证回收完成
-    std::println("concurrent=(gc::concurrent_cycles() > 0)$ phase=(gc::phase())$ live=(gc::live_bytes())$");
+    runtime.debug_gc();           // 同步收口：join 当前周期，再保证回收完成
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"concurrent=true phase=0 live=0\n"});
+    CUPEL_CHECK(r.stats.concurrent_cycles > 0u);
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
+    CUPEL_CHECK_EQ(r.stats.phase, 0);
 }
 
 // FEAT-GC-007：大量**循环引用**在高压分配下也必须整组回收（引用计数做不到）。
@@ -323,14 +324,14 @@ main: () -> int = {
     }
     // 高压：继续分配，触发多轮后台并发标记/清扫
     for 0 ..< 30000 do (i) { junk := Ring(i); }
-    gc::collect();
-    std::println("live=(gc::live_bytes())$ runs>0=(gc::num_collections() > 0)$");
+    runtime.debug_gc();
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"live=0 runs>0=true\n"});
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
+    CUPEL_CHECK(r.stats.runs > 0u);
 }
 
 // FEAT-GC-008：标记期间**持续插入新引用**（SATB 插入屏障的压力测试）。
@@ -351,16 +352,17 @@ main: () -> int = {
         cur.next = n;        // 标记进行中：新值必须被 SATB 屏障标灰
         cur = n;
     }
-    gc::collect();           // 同步收口
+    runtime.debug_gc();      // 同步收口
     p := head;
     for 0 ..< 19999 do (i) { p = p.next; }
-    std::println("last=(p.id)$ ok=(p.id == 19999)$ live>0=(gc::live_bytes() > 0)$");
+    std::println("last=(p.id)$ ok=(p.id == 19999)$");
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"last=19999 ok=true live>0=true\n"});
+    CUPEL_CHECK_EQ(r.output, std::string{"last=19999 ok=true\n"});
+    CUPEL_CHECK(r.stats.live_bytes > 0u);
 }
 
 // 吞吐冒烟：同一套高压负载必须在宽松上限内跑完（防止 GC 退化成 O(n²) 或死锁）。
@@ -383,8 +385,7 @@ main: () -> int = {
         cur = n;
         for 0 ..< 2 do (k) { junk := Node(k); }
     }
-    gc::collect();
-    std::println("live>0=(gc::live_bytes() > 0)$ runs>0=(gc::num_collections() > 0)$");
+    runtime.debug_gc();
     return 0;
 }
 )");
@@ -393,6 +394,69 @@ main: () -> int = {
                              .count();
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"live>0=true runs>0=true\n"});
+    CUPEL_CHECK(r.stats.live_bytes > 0u);
+    CUPEL_CHECK(r.stats.runs > 0u);
     CUPEL_CHECK(elapsed < 30000);
+}
+// FEAT-GC-010：GOGC 触发公式——每轮结束后 goal = max(64 KiB, live × 2)。
+CUPEL_TEST(gc, gogc_goal_tracks_live) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 1 ..< 8192 do (i) {
+        n := Node(i);
+        cur.next = n;
+        cur = n;
+    }
+    runtime.debug_gc();   // 同步一轮，goal 按本轮存活量重算
+    std::println("last=(cur.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"last=8191\n"});
+    CUPEL_CHECK(r.stats.live_bytes >= 131072u);       // 8192 × 16B
+    CUPEL_CHECK(r.stats.goal_bytes >= 262144u);       // 2×live
+    CUPEL_CHECK(r.stats.goal_bytes >= r.stats.live_bytes * 2u);
+}
+
+// FEAT-GC-011：GC assist——标记期的分配者按分配量分摊标记工作。
+CUPEL_TEST(gc, assist_marks_during_marking) {
+    interp::RunOptions opt{};
+    opt.gc_goal_bytes = 256 * 1024;  // 先把 1.5 万节点链建完再触发，让标记有真实工作量
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 1 ..< 15000 do (i) {
+        n := Node(i);
+        cur.next = n;
+        cur = n;
+    }
+    // 目标：这一批垃圾会触发异步标记；标记扫描 2 万节点链的同时，
+    // mutator 还在分配，assist 必须接手一部分标记工作。
+    for 0 ..< 15000 do (i) { junk := Node(i); }
+    runtime.debug_gc();
+    std::println("last=(cur.id)$");
+    return 0;
+}
+)", opt);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"last=14999\n"});
+    CUPEL_CHECK(r.stats.assist_calls > 0u);
+    CUPEL_CHECK(r.stats.assist_marks > 0u);
+    CUPEL_CHECK(r.stats.live_bytes > 0u);
 }

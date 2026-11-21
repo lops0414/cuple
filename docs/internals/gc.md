@@ -69,8 +69,8 @@ idle --(分配超阈值，自动)--> marking --(标记栈+屏障队列全空)-->
 - **并发清扫**：marking 结束后在同一后台线程里 sweep；对象表、free list、
   finalizer 队列与分配路径共用一把递归锁，分配与清扫因此互斥但不阻塞标记。
 - **触发是后台无感的**：分配累计超过阈值就在分配路径里启动后台标记，脚本不需要、
-  也没有显式的"启动异步回收"API；`gc::collect()` 只是"启动 + 等它结束"的同步收口，
-  保留给测试/示例做可复现断言。
+  也没有显式的"启动异步回收"API；`runtime.debug_gc()` 是唯一调试入口（同步跑完一轮，
+不属于生产 API）。
 
 ### 4.2 根集合
 
@@ -111,19 +111,21 @@ exns_   （活动异常载荷的句柄）
 finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) §4.5：不抛、不分配大对象、
 不假设其它对象的存活。
 
-## 5. 观测：三个计数 + 一次手动回收
+## 5. 观测与调试（脚本侧无 GC API）
 
-| 导入 | 脚本侧写法 | 含义 | 用途 |
-|---|---|---|---|
-| `gc_live_bytes` | `gc::live_bytes()` | 当前存活载荷字节 | 判断"是不是真泄漏了" |
-| `gc_total_bytes` | `gc::total_bytes()` | 累计分配字节 | 分配压力 |
-| `gc_count` | `gc::num_collections()` | 已完成回收次数 | 是否真的在回收 |
-| `gc_collect` | `gc::collect()` | 启动一轮回收并**等待完成**（同步收口）| 让断言可复现（不等阈值）|
-| `gc_phase` | `gc::phase()` | 0 idle / 1 marking / 2 sweeping | 观测相位 |
-| `gc_concurrent_cycles` | `gc::concurrent_cycles()` | 与 mutator 实际重叠的轮数 | 异步行为的可观测证据 |
+初稿 §5.2：**脚本侧没有手动 GC API**；唯一的调试入口是 `runtime.debug_gc()`（同步跑完
+一轮回收，仅示例/调试使用）。统计不进入语言表面：
 
-示例 `07_managed_graph.cc2` 就是这么断言的：显式 `gc::collect()` 之后看 `live` 与 `runs` 的变化，
-而不是"内存归零"——保守扫描会留一些灰区，判据必须是"次数增加且 live 不再增长"。
+| 观测点 | C++ 层 | 含义 |
+|---|---|---|
+| `Vm::gc_stats().live_bytes` | 单测/工具 | 当前存活载荷字节 |
+| `.total_bytes` / `.runs` | 单测/工具 | 累计分配 / 已完成回收次数 |
+| `.goal_bytes` | 单测/工具 | 下一次自动回收的分配目标（GOGC） |
+| `.phase` / `.concurrent_cycles` | 单测/工具 | 相位 / 与 mutator 实际重叠的轮数 |
+| `.assist_marks` / `.assist_calls` | 单测/工具 | 分配者/安全点分摊的标记工作量 |
+
+示例 `07_managed_graph.cc2` 用 `runtime.debug_gc()` 触发 finalizer，再以 finalizer 输出
+作为可观察证据；GC 统计由 `gc_test` 通过 `Vm::gc_stats()` 断言。
 
 ## 6. 与其他机制的接缝
 

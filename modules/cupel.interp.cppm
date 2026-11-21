@@ -25,6 +25,8 @@ struct RunOptions {
     std::uint64_t max_steps{200'000'000};    // 指令预算
     std::uint32_t max_frames{100'000};       // 调用栈深度上限
     std::size_t max_stack_values{1u << 20};  // 操作数栈上限
+    /// 首轮自动 GC 的分配目标（GOGC 目标的可配置起点；后续轮次按存活量重算）。
+    std::uint64_t gc_goal_bytes{64 * 1024};
 };
 
 /// 一次执行的统计信息（供 CLI 输出与测试断言）。
@@ -71,8 +73,11 @@ public:
     struct GcStats {
         std::uint64_t total_bytes{};
         std::uint64_t live_bytes{};
+        std::uint64_t goal_bytes{};  ///< 下一次自动回收的分配目标（GOGC）
         std::uint32_t runs{};
         std::uint32_t concurrent_cycles{};
+        std::uint64_t assist_marks{};  ///< 分配者/安全点分摊的标记对象数
+        std::uint64_t assist_calls{};  ///< 分摊入口被调用的次数（诊断）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
@@ -156,7 +161,7 @@ private:
     // —— 托管堆（§5：标记-清除，保守扫描根）——
     /// 分配一个托管对象：返回载荷句柄；`fin` 是 finalizer 的函数索引（0 = 无）。
     auto gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t;
-    /// 显式回收：启动一轮标记（异步），并**等待**它完成；测试与 `gc::collect` 的同步语义。
+    /// 显式回收：启动一轮标记（异步），并**等待**它完成（`runtime.debug_gc()` 的实现）。
     void gc_collect();
     /// 启动一轮并发标记（§5.1）：立即返回，标记线程与 mutator 并行；已有周期则忽略。
     void gc_start_async();
@@ -164,6 +169,10 @@ private:
     void gc_join();
     /// 标记线程主体：SATB 屏障队列 + 标记栈，最后并发清扫。
     void gc_mark_worker();
+    /// 分配者分摊标记（GC assist）：标记至多 `size/64` 个对象（至少 1 个）。
+    void gc_assist(std::uint32_t size);
+    /// 标记一个句柄并把它的子引用压进共享灰队列（worker/assist 共用）。
+    void gc_mark_handle(std::uint32_t h);
     /// SATB 写屏障：把 [addr, addr+n) 覆盖前后的 4 字节字塞进屏障队列（标记期有效）。
     void gc_barrier_range(std::uint32_t addr, std::uint32_t n);
     /// 把"看起来像句柄"的 32 位值当作根标记（保守扫描，docs/deviations.md）。
@@ -280,6 +289,15 @@ private:
         std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
         std::atomic<std::uint32_t> concurrent_cycles{0};
         std::uint64_t mark_start_steps{};
+        /// 共享灰色队列（worker 与 GC assist 都从这里取活）。
+        std::vector<std::uint32_t> gray{};
+        /// 正在扫描的 assist 数量：worker 必须等它归零才能切 sweep。
+        std::uint32_t assist_active{0};
+        std::uint64_t assist_marks{0};
+        std::uint64_t assist_calls{0};
+        /// GOGC：下一次触发的分配目标 = 上次存活 × (100+percent)/100，下限 64 KiB。
+        std::uint64_t goal_bytes{64 * 1024};
+        std::uint32_t gogc_percent{100};
     };
     std::unique_ptr<GcThreadState> gc_thread_{std::make_unique<GcThreadState>()};
     std::vector<GcObject> gc_objects_{};
@@ -290,7 +308,6 @@ private:
     std::uint64_t gc_live_bytes_{};
     std::uint32_t gc_runs_{};
     std::uint64_t gc_alloc_since_{};
-    std::uint32_t gc_threshold_{64 * 1024};  ///< 累计分配超过它就自动回收一次
     bool finalizer_active_{};
     std::uint32_t finalizer_offset_{};
     std::uint32_t finalizer_base_{};
@@ -700,9 +717,12 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
     size = (size + 7u) & ~7u;
     std::uint32_t payload = 0;
     bool should_start = false;
+    bool assisting = false;
     {
         std::lock_guard lk(gc_thread_->mu);
-        const bool concurrent = gc_thread_->phase.load(std::memory_order_relaxed) != 0;
+        const auto phase = gc_thread_->phase.load(std::memory_order_relaxed);
+        const bool concurrent = phase != 0;
+        assisting = phase == 1;
 
         std::uint32_t idx = 0xFFFF'FFFFu;
         for (std::size_t k = 0; k < gc_free_.size(); ++k) {
@@ -745,18 +765,19 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
         gc_total_bytes_ += size;
         gc_live_bytes_ += size;
         gc_alloc_since_ += size;
-        should_start = gc_thread_->phase.load(std::memory_order_relaxed) == 0 &&
-                       gc_alloc_since_ > gc_threshold_;
+        should_start = !concurrent && gc_alloc_since_ >= gc_thread_->goal_bytes;
     }
-    // 阈值触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
+    // GOGC 触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
     if (should_start) gc_start_async();
+    // 分配者 assist：标记期按分配量分摊标记工作（§5.2）。
+    if (assisting) gc_assist(size);
     return payload;
 }
 
 void Vm::gc_mark_word(std::uint64_t w) {
     const auto h = static_cast<std::uint32_t>(w & 0xFFFF'FFFFull);
     if (h == 0) return;
-    gc_thread_->barrier.push_back(h);  // 调用方持锁（快照根 / 屏障）
+    gc_thread_->gray.push_back(h);  // 调用方持锁（快照根）
 }
 
 void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
@@ -780,6 +801,8 @@ void Vm::gc_start_async() {
             if (!o.freed && !o.pending_final) o.marked = false;
         }
         gc_thread_->barrier.clear();
+        gc_thread_->gray.clear();
+        gc_thread_->assist_active = 0;
         // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
         // 保守扫描；精确 gcmap 的差异登记在 docs/deviations.md。
         for (auto w : globals_) gc_mark_word(w);
@@ -804,25 +827,75 @@ void Vm::gc_collect() {
 
 auto Vm::gc_stats() -> GcStats {
     std::lock_guard lk(gc_thread_->mu);
-    return GcStats{gc_total_bytes_, gc_live_bytes_, gc_runs_,
+    return GcStats{gc_total_bytes_, gc_live_bytes_, gc_thread_->goal_bytes, gc_runs_,
                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
+                   gc_thread_->assist_marks,
+                   gc_thread_->assist_calls,
                    gc_thread_->phase.load(std::memory_order_relaxed)};
+}
+
+void Vm::gc_mark_handle(std::uint32_t h) {
+    auto& ts = *gc_thread_;
+    std::lock_guard lk(ts.mu);
+    const auto it = gc_index_.find(h);
+    if (it == gc_index_.end()) return;
+    auto& o = gc_objects_[it->second];
+    if (o.freed || o.pending_final || o.marked) return;
+    o.marked = true;
+    // 扫描载荷里的每个 4 字节字（保守；持锁避免与 host_alloc 的内存增长竞争）。
+    if (!memory_.in_bounds(h, o.size)) return;
+    for (std::uint32_t k = 0; k + 4 <= o.size; k += 4) {
+        const auto w = static_cast<std::uint32_t>(memory_.read(h + k, 4));
+        if (w != 0) ts.gray.push_back(w);
+    }
+}
+
+void Vm::gc_assist(std::uint32_t size) {
+    auto& ts = *gc_thread_;
+    if (ts.phase.load(std::memory_order_acquire) != 1) return;
+    ts.assist_calls += 1;
+    // 每 64 字节分配分摊 1 个对象；上限防止一次超大分配把 mutator 卡太久。
+    std::uint64_t quota = static_cast<std::uint64_t>(size) / 64 + 1;
+    if (quota > 64) quota = 64;
+    for (std::uint64_t k = 0; k < quota; ++k) {
+        std::uint32_t h = 0;
+        bool have = false;
+        {
+            std::lock_guard lk(ts.mu);
+            if (ts.phase.load(std::memory_order_relaxed) != 1) break;
+            if (ts.gray.empty()) {
+                if (ts.barrier.empty()) break;
+                ts.gray.swap(ts.barrier);
+            }
+            h = ts.gray.back();
+            ts.gray.pop_back();
+            ts.assist_active += 1;
+            ts.assist_marks += 1;
+            have = true;
+        }
+        if (have) gc_mark_handle(h);
+        {
+            std::lock_guard lk(ts.mu);
+            if (ts.assist_active > 0) ts.assist_active -= 1;
+        }
+    }
 }
 
 void Vm::gc_mark_worker() {
     auto& ts = *gc_thread_;
-    std::vector<std::uint32_t> work{};
-    {
-        std::lock_guard lk(ts.mu);
-        work.swap(ts.barrier);
-    }
-
     for (;;) {
-        if (work.empty()) {
+        std::uint32_t h = 0;
+        bool have = false;
+        bool finished = false;
+        {
             std::lock_guard lk(ts.mu);
-            if (!ts.barrier.empty()) {
-                work.swap(ts.barrier);
-            } else {
+            if (!ts.gray.empty()) {
+                h = ts.gray.back();
+                ts.gray.pop_back();
+                have = true;
+            } else if (!ts.barrier.empty()) {
+                ts.gray.swap(ts.barrier);
+            } else if (ts.assist_active == 0) {
                 // 标记结束：切到 sweep（与 mutator 的分配用同一把锁串行化）。
                 ts.phase.store(2, std::memory_order_release);
                 for (std::size_t i = 0; i < gc_objects_.size(); ++i) {
@@ -838,34 +911,23 @@ void Vm::gc_mark_worker() {
                 }
                 gc_runs_ += 1;
                 gc_alloc_since_ = 0;
+                // GOGC（§5.2）：下一轮的分配目标 = 本轮存活 × (100+GOGC)/100，下限 64 KiB。
+                auto goal = gc_live_bytes_ +
+                            gc_live_bytes_ * ts.gogc_percent / 100;
+                if (goal < 64u * 1024u) goal = 64u * 1024u;
+                ts.goal_bytes = goal;
                 ts.phase.store(0, std::memory_order_release);
-                break;
+                finished = true;
             }
+        }
+        if (finished) break;
+        if (!have) {
+            std::this_thread::yield();  // 等 assist 把活推回来
             continue;
         }
-
-        const auto h = work.back();
-        work.pop_back();
-        std::uint32_t size = 0;
-        bool first_mark = false;
-        {
-            std::lock_guard lk(ts.mu);
-            const auto it = gc_index_.find(h);
-            if (it == gc_index_.end()) continue;
-            auto& o = gc_objects_[it->second];
-            if (o.freed || o.pending_final || o.marked) continue;
-            o.marked = true;
-            size = o.size;
-            first_mark = true;
-        }
-        if (!first_mark) continue;
-        // 扫描载荷里的每个 4 字节字（保守；持锁避免与 host_alloc 的内存增长竞争）。
-        std::lock_guard lk(ts.mu);
-        if (!memory_.in_bounds(h, size)) continue;
-        for (std::uint32_t k = 0; k + 4 <= size; k += 4) {
-            const auto w = static_cast<std::uint32_t>(memory_.read(h + k, 4));
-            if (w != 0) work.push_back(w);
-        }
+        gc_mark_handle(h);
+        // 让出一次：否则 worker 可能一直抢到锁，mutator 的 assist 永远拿不到灰对象。
+        std::this_thread::yield();
     }
 
     if (ts.steps.load(std::memory_order_relaxed) != ts.mark_start_steps) {
@@ -1516,6 +1578,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     {
         std::lock_guard lk(gc_thread_->mu);
         gc_jobs_.clear();
+        gc_thread_->goal_bytes = opt.gc_goal_bytes;
     }
     finalizer_active_ = false;
     thread_globals_.clear();
@@ -1543,6 +1606,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         if (frames_.empty()) break;
         // 异步 GC 的"mutator 进度"：标记线程用它判定本轮是否与执行重叠。
         gc_thread_->steps.fetch_add(1, std::memory_order_relaxed);
+        // 标记期的安全点 assist：mutator 每个指令顺带分摊 1 个对象（§5.2）。
+        if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);
         auto& fr = frames_.back();
 
         if (fr.pc >= fr.fn->code.size()) {

@@ -115,7 +115,9 @@ main: () = {
 
 ## 2. 导入 ABI（`cupel` 模块）
 
-宿主侧与 VM 侧共享的契约，定义在 `modules/cupel.abi.cppm`：
+宿主侧与 VM 侧共享的契约，定义在 `modules/cupel.abi.cppm`。
+注意：下表是**运行时导入**；脚本语言表面不暴露 `gc::*`（§5.2），唯一调试入口是
+`runtime.debug_gc()`，GC 统计只通过 C++ `Vm::gc_stats()` 提供。
 
 | 字段 | 取值 |
 |---|---|

@@ -116,8 +116,7 @@ main: () -> int = {
         std::println("cycle up");
     }
     std::println("handles gone: cycle is unreachable");
-    gc::collect();
-    std::println("live=(gc::live_bytes())$");
+    runtime.debug_gc();       // 调试用同步回收（生产代码不依赖手动回收）
     return 0;
 }
 ```
@@ -127,13 +126,12 @@ cycle up
 handles gone: cycle is unreachable
 finalize 1
 finalize 2
-live=0
 -->
 
 三个可验证的事实：
 
 - **句柄拷贝不复制对象**：`b := a` 只是两个句柄指向同一个对象；
-- **环可回收**：`collect()` 之后 `live_bytes` 回到 0；
+- **环可回收**：`runtime.debug_gc()` 之后 finalizer 全部执行；
 - **析构是 finalizer**：`(move this)` 在回收时执行，而不是在 `}` 处。
 
 ### 4.5 finalizer 的四条约束（§22.6）
@@ -147,16 +145,12 @@ live=0
 
 所以"确定时刻释放"的资源（文件、锁、事务）**必须**用值类型持有；托管对象里只放值或句柄。
 
-### 4.6 `gc::` 表面
+### 4.6 调试入口：`runtime.debug_gc()`
 
-| 成员 | 含义 |
-|---|---|
-| `gc::collect()` | 显式触发一次标记-清除（示例与测试用；生产代码一般不必手动调用）|
-| `gc::live_bytes()` | 当前可达对象的载荷字节 |
-| `gc::total_bytes()` | 累计分配载荷字节（只增）|
-| `gc::num_collections()` | 已完成的回收次数 |
-
-分配压力也会自动触发回收（默认阈值 64 KiB），`gc::num_collections()` 可以把这件事观测出来。
+初稿 §5.2 规定**脚本侧没有手动 GC API**：回收由分配压力在后台自动触发（并发标记 +
+写屏障，脚本无感）。唯一的调试入口是 `runtime.debug_gc()`：同步跑完一轮回收，
+只用于示例/调试，不应出现在生产代码里。回收统计（存活字节、回收次数、相位、
+GOGC 目标、assist 计数）只通过 C++ 层 `Vm::gc_stats()` 提供给测试/工具，不进入语言表面。
 
 ## 5. 常见错误
 

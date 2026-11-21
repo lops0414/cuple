@@ -54,15 +54,9 @@ enum class Builtin : std::uint8_t {
     vector_push,         // v.push_back(x) -> void（容量增长 + 元素拷贝构造）
     vector_size,         // v.size() -> int
     vector_sort,         // v.sort(cmp) -> void（冒泡排序，cmp 是无捕获 lambda / 函数名）
-    // GC（§5）：托管堆的显式回收与统计。字段查询拆成独立函数而不是 stats() 返回
-    // 聚合体——导入 ABI 只有标量，聚合返回要么装箱要么加类型，收益不值这个复杂度。
-    gc_collect,     // gc::collect() -> void
-    gc_live,        // gc::live_bytes() -> int
-    gc_total,       // gc::total_bytes() -> int
-    gc_num,         // gc::num_collections() -> int
-    /// 异步 GC 的只读诊断：查询相位 / 查询"与 mutator 重叠"的轮数
-    gc_phase,           // gc::phase() -> int（0 idle / 1 marking / 2 sweeping）
-    gc_concurrent,      // gc::concurrent_cycles() -> int
+    // GC（§5）：脚本侧没有手动 GC API（§5.2）；只有调试入口 `runtime.debug_gc()`。
+    // 统计/相位只通过 C++ 层 Vm::gc_stats() 暴露给单测，不进入语言表面。
+    runtime_debug_gc,  // runtime.debug_gc() -> void
     // —— 并发（§6.2）——
     atomic_fetch_add,  // a.fetch_add(v[, mo]) -> i64（返回旧值，与 std::atomic 一致）
     atomic_load,       // a.load([mo]) -> i64
@@ -2777,12 +2771,7 @@ private:
             case Builtin::string_size: return t_i32();
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
-            case Builtin::gc_collect: return t_void();
-            case Builtin::gc_phase:
-            case Builtin::gc_concurrent: return t_i32();
-            case Builtin::gc_live:
-            case Builtin::gc_total:
-            case Builtin::gc_num: return t_i32();
+            case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_load: return t_prim(Prim::int64);
             case Builtin::thread_spawn: return t_prim(Prim::thread_);
@@ -2875,6 +2864,17 @@ private:
         // 静态形式：std::fs::File.open(path)
         if (ast_.node(lhs).kind == NodeKind::name) {
             const auto ltext = ast_.name_text(ast_.node(lhs).a);
+            if (ltext == "runtime" && ast_.name_text(mname) == "debug_gc") {
+                // §5.2 唯一调试入口：runtime.debug_gc()（脚本侧没有手动 GC API）
+                if (argc != 0) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "runtime.debug_gc() 不接受实参");
+                }
+                result_.symbols[callee] =
+                    Symbol{SymKind::builtin, static_cast<std::uint32_t>(Builtin::runtime_debug_gc)};
+                ast_.node(call).type = t_void();
+                return kInvalidTypeId;
+            }
             if (ltext == "std::fs::File" && ast_.name_text(mname) == "open") {
                 result_.symbols[callee] =
                     Symbol{SymKind::builtin, static_cast<std::uint32_t>(Builtin::file_open)};
@@ -3213,18 +3213,13 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
-            case Builtin::gc_collect:
-            case Builtin::gc_live:
-            case Builtin::gc_total:
-            case Builtin::gc_num:
-            case Builtin::gc_phase:
-            case Builtin::gc_concurrent: {
+            case Builtin::runtime_debug_gc: {
                 if (cs.size() != 1) {
                     error_at(ErrCode::sema_arity_mismatch, call,
                              std::format("'{}' 不接受实参", ast_.name_text(ast_.node(cs[0]).a)));
                 }
-                n.type = builtin_type(bi);
-                return n.type == t_void() ? kInvalidTypeId : n.type;
+                n.type = t_void();
+                return kInvalidTypeId;
             }
         }
         return kInvalidTypeId;
@@ -3236,12 +3231,7 @@ private:
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
-        if (name == "gc::collect") return Builtin::gc_collect;
-        if (name == "gc::phase") return Builtin::gc_phase;
-        if (name == "gc::concurrent_cycles") return Builtin::gc_concurrent;
-        if (name == "gc::live_bytes") return Builtin::gc_live;
-        if (name == "gc::total_bytes") return Builtin::gc_total;
-        if (name == "gc::num_collections") return Builtin::gc_num;
+        if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;
         if (name == "thread::spawn") return Builtin::thread_spawn;
         if (name == "std::after") return Builtin::timer_after;
         if (name == "check") return Builtin::check_assert;

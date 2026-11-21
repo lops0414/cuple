@@ -75,10 +75,9 @@
 - [x] 循环引用回收（2 节点环 + 300 环/9000 节点高压）
 - [x] 高压写入屏障测试（标记期持续挂链，2 万节点遍历完整）
 - [x] 高压吞吐冒烟（1 万节点链 + 2 万垃圾，30s 宽松上限）
-- [x] 只读诊断 `gc::phase()` / `gc::concurrent_cycles()`
-- [x] C++ 层 `Vm::gc_stats()` 只读访问器（F1 改造后单测用它，不再依赖脚本 API）
-- [ ] **F1** 脚本侧 GC API 与 §5.2「无手动 API」冲突（`gc::collect`/`live_bytes`/…，见 FAIL）
-- [ ] **F2** 触发公式：初稿是 `上次存活 × GOGC(100%)`；当前固定 64 KiB 累计分配阈值
+- [x] C++ 层 `Vm::gc_stats()` 只读访问器（存活/总量/轮数/相位/GOGC 目标/assist 计数）
+- [x] **F1** 脚本侧 GC API 已删除；唯一调试入口 `runtime.debug_gc()`（统计走 C++ `gc_stats()`）
+- [x] **F2** GOGC 触发（`goal = max(64 KiB, live×2)`）+ 分配者/安全点 assist
 - [ ] **F3** 根/对象体仍是保守扫描；初稿要求 `cupel.gcmap` 精确栈图
 - [ ] GC assist（分配者分摊标记）
 - [ ] TLAB 分配与 per-P 屏障缓冲
@@ -182,8 +181,6 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F1 | §5.2 脚本侧无手动 GC API，只有 `runtime.debug_gc()` | 暴露 `gc::collect/live_bytes/total_bytes/num_collections/phase/concurrent_cycles` | `modules/cupel.sema.cppm`、`examples/07` | 改为 `runtime.debug_gc()` 或获用户豁免 |
-| F2 | §5.2 触发：`上次存活 × GOGC(100%)` + assist | 固定 64 KiB 累计分配阈值 | `modules/cupel.interp.cppm` `gc_alloc` | 实现 GOGC 公式与 assist |
 | F3 | §5.3/§5.4 精确 `cupel.gcmap` 扫栈 | 保守扫描（任意 32 位等于句柄即保留） | `docs/internals/gc.md` §4.3 | 接精确 gcmap |
 | F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |

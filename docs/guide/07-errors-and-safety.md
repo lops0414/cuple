@@ -104,7 +104,7 @@ after catch, program continues
 
 `catch` 按**书写顺序**匹配第一个类型可转换的分支，最后可以用 `catch(_)` 兜底。
 展开经过的每一层作用域都会按 LIFO 跑完析构（见
-[11 章](11-ownership-and-raii.md) 与 [`examples/03_exceptions.cp2`](../../examples/03_exceptions.cp2)），
+[11 章](11-ownership-and-raii.md) 与 [`examples/03_exceptions.cc2`](../../examples/03_exceptions.cc2)），
 所以异常不会让 RAII 漏掉一次销毁。
 
 > `rethrow()` 是**函数**而不是语法（cppfront 禁止裸 `throw;`）。它保留原始异常对象与
@@ -225,5 +225,5 @@ peek: () -> i32 = {
 - 错误码全集：[../reference/errors.md](../reference/errors.md)
 - 异常细节（展开、析构、零成本）：[12-exceptions.md](12-exceptions.md)
 - RAII 与"为什么销毁是确定的"：[11-ownership-and-raii.md](11-ownership-and-raii.md)
-- 示例：[`examples/03_exceptions.cp2`](../../examples/03_exceptions.cp2)
+- 示例：[`examples/03_exceptions.cc2`](../../examples/03_exceptions.cc2)
 - 相关设计章节：§10（错误模型）、§23.4（异常载荷）、§23.5（expected）

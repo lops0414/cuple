@@ -48,16 +48,16 @@ main: () -> int = {
 
 | 想做什么 | 命令 | 运行器实际做了什么 |
 |---|---|---|
-| 跑一遍 | `cupel x.cp2` | 编译 → 校验 → 装载 → 调 `_start` |
-| 只验语法/语义 | `cupel --check x.cp2` | 停在校验之后，**不装载不执行** |
-| 看程序规模 | `cupel --stats x.cp2` | 执行完再打一行统计到 stderr |
-| 看字节码 | `cupel --dump-wasm x.cp2` | 把模块反汇编成 wat 打到 stderr |
-| 防死循环 | `cupel --max-steps=N x.cp2` | 把指令预算从默认的 2 亿改成 `N` |
+| 跑一遍 | `cupel x.cc2` | 编译 → 校验 → 装载 → 调 `_start` |
+| 只验语法/语义 | `cupel --check x.cc2` | 停在校验之后，**不装载不执行** |
+| 看程序规模 | `cupel --stats x.cc2` | 执行完再打一行统计到 stderr |
+| 看字节码 | `cupel --dump-wasm x.cc2` | 把模块反汇编成 wat 打到 stderr |
+| 防死循环 | `cupel --max-steps=N x.cc2` | 把指令预算从默认的 2 亿改成 `N` |
 
 `-h` / `--help` 打印的就是下面这份帮助（走 stdout，方便 `cupel -h | less`）：
 
 ```text
-用法：cupel <脚本.cp2> [选项]      有参数 → 直跑脚本（§24.1）
+用法：cupel <脚本.cc2> [选项]      有参数 → 直跑脚本（§24.1）
       cupel                      无参数 → REPL（v0.2 交付）
 
 选项：
@@ -80,7 +80,7 @@ main: () -> int = {
 所以管道用法不需要任何过滤：
 
 ```bash
-$ cupel examples/01_hello.cp2 --stats > out.txt
+$ cupel examples/01_hello.cc2 --stats > out.txt
 [cupel] 指令 20，调用栈峰值 1，操作数栈峰值 2，内存 65536 字节
 $ cat out.txt
 hello, world
@@ -106,15 +106,15 @@ sum = 7
 真实输出（`Tests/cli/` 下两个门禁用例）：
 
 ```bash
-$ cupel syntax_error.cp2
-syntax_error.cp2:3:5: E_SYN_0101 期望 ';'，实际是 'return'
+$ cupel syntax_error.cc2
+syntax_error.cc2:3:5: E_SYN_0101 期望 ';'，实际是 'return'
       return 0
       ^
 cupel: 编译失败（1 条诊断）
 $ echo $?
 65
 
-$ cupel runtime_error.cp2
+$ cupel runtime_error.cc2
 cupel: 运行时错误 E_RT_0401：i32.div_s 除零
 $ echo $?
 1
@@ -123,7 +123,7 @@ $ echo $?
 两者分开的价值在于脚本可以区别对待：
 
 ```bash
-for f in examples/*.cp2; do
+for f in examples/*.cc2; do
     cupel --check "$f" || { echo "语法坏了：$f"; exit 65; }
 done
 ```
@@ -133,7 +133,7 @@ done
 ### 4.4 `--max-steps`：预算按指令算，不按时间算
 
 ```bash
-$ cupel loop.cp2 --max-steps=10
+$ cupel loop.cc2 --max-steps=10
 cupel: 运行时错误 E_RT_0400：指令预算耗尽（上限 10 步）
 $ echo $?
 1
@@ -164,7 +164,7 @@ $ echo $?
 ### 4.6 `--dump-wasm`：看见前端到底把你写的代码变成了什么
 
 ```bash
-$ cupel examples/01_hello.cp2 --dump-wasm 2> hello.wat
+$ cupel examples/01_hello.cc2 --dump-wasm 2> hello.wat
 $ head -7 hello.wat
 (module
   (type $t0 (i32) -> ())
@@ -178,14 +178,14 @@ $ head -7 hello.wat
 注意三点：`print_str` 等三个内建变成了 **import**（不是内部函数）；脚本的 `main` 是导出的 `_start`
 （函数索引在 import 之后，所以是 `$3` 而不是 `$0`）；常量字符串落在数据段里、靠 `i32.const` 取地址。
 
-反汇编走 stderr，因此 `cupel x.cp2 --dump-wasm > out.txt` 仍然只留程序输出。
+反汇编走 stderr，因此 `cupel x.cc2 --dump-wasm > out.txt` 仍然只留程序输出。
 它和 `cupel-wat hello.wasm` 的区别是：这里不需要先落盘 `.wasm`。
 
 ### 4.7 REPL：v0.1 没有，而且不装样子
 
 ```bash
 $ cupel
-cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cp2>
+cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cc2>
 ...（随后打印完整帮助）
 $ echo $?
 2
@@ -200,7 +200,7 @@ REPL 要真交付，至少得先有三块地基（§24.3）：
 2. **保留线性内存**：今天的 `Vm::load` 是「一个模块一块内存」，REPL 得让多轮输入共用一块。
 3. **表达式回显**：一行只写 `1 + 2` 时该打印 `3`——这需要一条「最后一条表达式自动打印」的规则，而 cupel 目前没有。
 
-在那之前，想交互地试东西就这么做：写个十几行的小文件，反复 `cupel --check t.cp2 && cupel t.cp2`。
+在那之前，想交互地试东西就这么做：写个十几行的小文件，反复 `cupel --check t.cc2 && cupel t.cc2`。
 `--check` 快得多，语法错不必等执行。
 
 ### 4.8 两个调试开关（环境变量）
@@ -216,7 +216,7 @@ REPL 要真交付，至少得先有三块地基（§24.3）：
 
 | 报错 / 现象 | 原因 | 修法 |
 |---|---|---|
-| 什么都没输出，退出码 `2` | 忘了给脚本路径（REPL 未交付）| `cupel 你的脚本.cp2` |
+| 什么都没输出，退出码 `2` | 忘了给脚本路径（REPL 未交付）| `cupel 你的脚本.cc2` |
 | 退出码 `65`，但终端上看不见任何错误 | 诊断在 stderr，被 `2>/dev/null` 吞了 | 别吞 stderr；CI 里单独收集它 |
 | 退出码 `1`，消息是 `E_RT_0400：找不到导出项 '_start'` | 脚本没有 `main`（`--check` 能过，所以容易漏）| 补上 `main` |
 | `--check` 通过，真正跑起来却很快失败 | `--check` 只走前端，不做链接/运行期检查 | 用它筛语法，用真跑筛行为 |

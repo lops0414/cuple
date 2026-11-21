@@ -93,7 +93,7 @@ size = 6 sum = 180
    要复制内容就新建一个再逐元素 `push_back`。
 
 > `vector<std::unique_ptr<T>>`（多态容器的惯用写法）已经可用，见
-> [`examples/05_interfaces.cp2`](../../examples/05_interfaces.cp2)：元素是 4 字节句柄，
+> [`examples/05_interfaces.cc2`](../../examples/05_interfaces.cc2)：元素是 4 字节句柄，
 > 容器析构时逐个走虚析构。
 
 ### 4.2 越界是陷阱，不是异常
@@ -231,8 +231,8 @@ key 3 -> 1
 
 ## 7. 延伸阅读
 
-- 示例：[`examples/06_containers.cp2`](../../examples/06_containers.cp2)（vector + sort + 契约）、
-  [`examples/05_interfaces.cp2`](../../examples/05_interfaces.cp2)（`vector<unique_ptr<T>>`）
+- 示例：[`examples/06_containers.cc2`](../../examples/06_containers.cc2)（vector + sort + 契约）、
+  [`examples/05_interfaces.cc2`](../../examples/05_interfaces.cc2)（`vector<unique_ptr<T>>`）
 - 错误码：[../reference/errors.md](../reference/errors.md)（`E_RT_0400` 越界 / `E_SEMA_0200` 未声明）
 - 下一章：[09-concurrency.md](09-concurrency.md)
 - 相关设计章节：§8（stdlib）、§4.4.8（越界即陷阱）

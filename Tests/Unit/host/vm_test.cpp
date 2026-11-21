@@ -43,7 +43,7 @@ main: () -> int = {
     std::println("hello from embedded");
     return 7;
 }
-)", "embedded.cp2");
+)", "embedded.cc2");
     CUPEL_CHECK(r.has_value());
     CUPEL_CHECK_EQ(r->code, std::int64_t{7});  // 退出码原样透传，不截断
     CUPEL_CHECK_EQ(r->output, std::string{"hello from embedded\n"});
@@ -52,7 +52,7 @@ main: () -> int = {
 
 CUPEL_TEST(host_vm, run_source_failure_keeps_diagnostics) {
     VM vm{};
-    auto r = vm.run_source("main: () -> int = {\n    y := 1\n    return 0\n}\n", "bad.cp2");
+    auto r = vm.run_source("main: () -> int = {\n    y := 1\n    return 0\n}\n", "bad.cc2");
     CUPEL_CHECK(!r.has_value());
     CUPEL_CHECK(!vm.last_diagnostics().empty());  // 失败也要留下全量诊断，不只第一条
     CUPEL_CHECK_EQ(vm.last_diagnostics().front().code, ErrCode::syn_expected_token);
@@ -69,7 +69,7 @@ main: () -> int = {
     std::println("不该看见这行");
     return 0;
 }
-)", "never-run.cp2");
+)", "never-run.cc2");
     // compile 只给产物：没有 output 可言，也不该有任何打印
     CUPEL_CHECK(bytes.has_value());
     CUPEL_CHECK(!bytes->empty());
@@ -81,10 +81,10 @@ main: () -> int = {
 // ---------------------------------------------------------------------------
 CUPEL_TEST(host_vm, run_file_missing_is_io_error) {
     VM vm{};
-    auto r = vm.run_file("no_such_dir/no_such_script.cp2");
+    auto r = vm.run_file("no_such_dir/no_such_script.cc2");
     CUPEL_CHECK(!r.has_value());
     CUPEL_CHECK_EQ(r.error().code, ErrCode::rt_script_io);
-    CUPEL_CHECK(r.error().message.find("no_such_script.cp2") != std::string::npos);
+    CUPEL_CHECK(r.error().message.find("no_such_script.cc2") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -104,8 +104,8 @@ main: () -> int = {
 }
 )";
     VM vm{};
-    auto first = vm.run_source(std::string{kSrc}, "state.cp2");
-    auto second = vm.run_source(std::string{kSrc}, "state.cp2");
+    auto first = vm.run_source(std::string{kSrc}, "state.cc2");
+    auto second = vm.run_source(std::string{kSrc}, "state.cc2");
     CUPEL_CHECK(first.has_value());
     CUPEL_CHECK(second.has_value());
     CUPEL_CHECK_EQ(first->output, std::string{"hits=1\n"});
@@ -128,7 +128,7 @@ main: () -> int = {
     std::println("sqrt=(host_demo::sqrt(9.0))$ answer=(host_demo::answer())$");
     return 0;
 }
-)", "bind.cp2");
+)", "bind.cc2");
     CUPEL_CHECK(r.has_value());  // 没绑上会是 E_LINK_0500
     CUPEL_CHECK(r->output.find("sqrt=3") != std::string::npos);
     CUPEL_CHECK(r->output.find("answer=42") != std::string::npos);

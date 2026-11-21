@@ -280,7 +280,7 @@ catch(_)             { ... }   // 兜底：什么都接（通常只补一句日�
 
 ## 7. 延伸阅读
 
-- 示例：[`examples/03_exceptions.cp2`](../../examples/03_exceptions.cp2)（含 `rethrow()` 与展开析构计数）
+- 示例：[`examples/03_exceptions.cc2`](../../examples/03_exceptions.cc2)（含 `rethrow()` 与展开析构计数）
 - 错误通道全景：[07-errors-and-safety.md](07-errors-and-safety.md)
 - 销毁规则：[11-ownership-and-raii.md](11-ownership-and-raii.md)
 - 相关设计章节：§23（异常模型）、§23.4（wasm EH 的落地）

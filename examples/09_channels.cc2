@@ -1,0 +1,78 @@
+// ===========================================================================
+// 09_channels.cc2 —— fiber + chan + select：管道式并发
+// 特性：FEAT-FIBER-001（fiber 启动纤程）/ FEAT-CHAN-001（有界通道/收发/关闭）
+//       FEAT-CHAN-002（select 多路复用）/ FEAT-CHAN-003（range over channel）
+// 运行：cupel examples/09_channels.cc2
+// 输出：不确定顺序，以断言为准（check(...) 全过 + 退出码 0 即通过）
+// ===========================================================================
+import std;
+
+// ---------------------------------------------------------------------------
+// 阶段 1：生成 1..n 写入通道，结束时关闭 —— 让下游用 for 自然终止
+// ---------------------------------------------------------------------------
+generate: (out ch: chan<i64>, n: i64) = {
+    for 1 ..= n do (i) { ch <- i; }
+    ch.close();
+}
+
+// ---------------------------------------------------------------------------
+// 阶段 2：平方。有缓冲通道让生产/消费解耦；缓冲满时发送方 park 的是 F 而不是线程
+// ---------------------------------------------------------------------------
+squarer: (in src: chan<i64>, out dst: chan<i64>) = {
+    for src do (v) {
+        dst <- v * v;
+    }
+    dst.close();
+}
+
+// ---------------------------------------------------------------------------
+// 阶段 3：消费方。range over channel 在通道关闭且排空后自动结束
+// ---------------------------------------------------------------------------
+drain: (in ch: chan<i64>) -> i64 = {
+    sum := 0;
+    for ch do (v) { sum += v; }
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// 两个生产者竞争同一个通道 → 用 select 多路接收 + 超时兜底
+// `std::after(ms)` 返回一个"到点后发一次并关闭"的通道，是 select 的超时惯用法
+// ---------------------------------------------------------------------------
+left_src: (out ch: chan<std::string>) = {
+    for 0 ..< 3 do (i) { ch <- "left-(i)$"; }
+}
+right_src: (out ch: chan<std::string>) = {
+    for 0 ..< 3 do (i) { ch <- "right-(i)$"; }
+}
+
+merge: () -> i64 = {
+    c := chan<std::string>(8);
+    fiber left_src(c);
+    fiber right_src(c);
+
+    seen := 0;
+    read: while true {
+        select {
+            case msg <- c:                  std::println("  got (msg)$"); seen += 1;
+            case <- std::after(500):        break read;      // 500ms 内没有新消息就收工
+        }
+    }
+    return seen;
+}
+
+main: () -> int = {
+    a := chan<i64>(4);                  // 有界缓冲 4
+    b := chan<i64>(4);
+
+    fiber generate(a, 10);                 // 纤程：µs 级启动
+    fiber squarer(a, b);
+
+    s := drain(b);
+    std::println("sum of squares 1..10 = (s)$  (expect 385)");
+    check(s == 385, "平方和管道结果错误");
+
+    n := merge();
+    std::println("merged (n)$ messages  (expect 6)");
+    check(n == 6, "select 未收全两个生产者的消息");
+    return 0;
+}

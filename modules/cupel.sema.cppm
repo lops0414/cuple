@@ -1352,26 +1352,26 @@ private:
                 scopes_.pop_back();
                 return kInvalidTypeId;
             }
-            case NodeKind::go_stmt: {
-                // `go f(args);`（§6.3）：被调必须是**具名函数**（v0.3 没有函数值），
-                // 实参在进入新执行体后求值。返回类型丢弃。
+            case NodeKind::fiber_stmt: {
+                // `fiber f(args);`（§6.3，v0.14 起关键字更名）：被调必须是**具名函数**
+                // （v0.3 没有函数值），实参在进入新执行体后求值。返回类型丢弃。
                 auto cs = ast_.children(s);
                 if (cs.empty()) {
-                    error_at(ErrCode::sema_arity_mismatch, s, "go 缺少被调用的函数");
+                    error_at(ErrCode::sema_arity_mismatch, s, "fiber 缺少被调用的函数");
                     return kInvalidTypeId;
                 }
                 const auto call = cs[0];
                 const auto callee = ast_.node(call).first_child;
                 if (callee == kNoNode || ast_.node(callee).kind != NodeKind::name) {
                     error_at(ErrCode::low_unsupported, s,
-                             "go 的目标必须是具名函数调用：go f(args);"
+                             "fiber 的目标必须是具名函数调用：fiber f(args);"
                              "（函数值/闭包随 §17.2 交付）");
                     return kInvalidTypeId;
                 }
                 (void)analyze_expr(call, kInvalidTypeId);
                 if (result_.symbols[callee].kind != SymKind::func) {
                     error_at(ErrCode::sema_call_non_function, callee,
-                             "go 的目标必须是已声明的函数");
+                             "fiber 的目标必须是已声明的函数");
                 }
                 return kInvalidTypeId;
             }

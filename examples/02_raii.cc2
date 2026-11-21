@@ -1,8 +1,8 @@
 // ===========================================================================
-// 02_raii.cp2 —— 零开销 RAII：cupel 唯一的销毁机制
+// 02_raii.cc2 —— 零开销 RAII：cupel 唯一的销毁机制
 // 特性：FEAT-RAII-001（析构时机）/ FEAT-RAII-002（逆序）/ FEAT-RAII-003（栈展开）
 //       FEAT-RAII-004（作用域是唯一清理机制：没有 defer）/ FEAT-RAII-005（move 转移所有权）
-// 运行：cupel examples/02_raii.cp2
+// 运行：cupel examples/02_raii.cc2
 // 期望输出（逐字节比对，tools/docexec 门禁）：
 //   --- scope A begins ---
 //   --- scope A ends ---

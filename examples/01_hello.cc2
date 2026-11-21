@@ -1,7 +1,7 @@
 // ===========================================================================
-// 01_hello.cp2 —— 最小可运行程序
+// 01_hello.cc2 —— 最小可运行程序
 // 特性：FEAT-MAIN-001 / FEAT-STR-INTERP-001（字符串插值）/ 进程退出码
-// 运行：cupel examples/01_hello.cp2
+// 运行：cupel examples/01_hello.cc2
 // 期望输出：
 //   hello, world
 //   sum = 7

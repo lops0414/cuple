@@ -180,5 +180,5 @@ live=0
 ## 7. 延伸阅读
 
 - 设计章节：§5（GC 算法）、§22（所有权）、§4（对象头与句柄宽度）
-- 可运行示例：[`examples/02_raii.cp2`](../../examples/02_raii.cp2)、[`examples/07_managed_graph.cp2`](../../examples/07_managed_graph.cp2)
+- 可运行示例：[`examples/02_raii.cc2`](../../examples/02_raii.cc2)、[`examples/07_managed_graph.cc2`](../../examples/07_managed_graph.cc2)
 - 下一章：[12-exceptions.md](12-exceptions.md)（异常展开时的销毁顺序）

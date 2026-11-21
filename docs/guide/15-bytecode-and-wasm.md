@@ -60,7 +60,7 @@ cupel-wat hello.wasm --check          # 只解码 + 校验（合法则退出码 
 
 ### 4.2 一个真实模块的骨架
 
-下面是 `examples/01_hello.cp2`（231 字节）反汇编出来的 wat，删掉了函数体：
+下面是 `examples/01_hello.cc2`（231 字节）反汇编出来的 wat，删掉了函数体：
 
 ```text
 (module
@@ -137,7 +137,7 @@ cupel-wat hello.wasm --check          # 只解码 + 校验（合法则退出码 
 ### 4.5 异常就是 wasm 的 EH 提案
 
 `throw` / `try` / `catch` 没有"翻译成返回码"的过程，而是直接落到 wasm 异常处理指令上。
-`examples/03_exceptions.cp2` 反汇编里的关键行：
+`examples/03_exceptions.cc2` 反汇编里的关键行：
 
 ```text
   (tag $e0 (i32) -> ())                  ; 载荷是 i32 的异常类型

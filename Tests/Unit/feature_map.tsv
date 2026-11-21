@@ -188,7 +188,7 @@ FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`�
 FEAT-CHAN-003	§6.3	`close()`：残值仍可读完、读空后给零值、关闭后再发即报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-004	§6.3	`for ch do (v)`：排空到"已关闭且缓冲已空"；未关闭就想排空 = 报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-005	§6.3	`select`：按书写顺序取第一个就绪分支，支持收/发/default；都不就绪且无 default 报错	done	Tests/Unit/lang/chan_test.cpp	4
-FEAT-GO-001	§6.3	`go f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-GO-001	§6.3	`fiber f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-INT-001	§9.2	`import cpp.<mod>;` + `mod::自由函数(...)`：形状来自注册表，调用落 thunk	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-002	§9.2	宿主常量 `mod::NAME`：编译期落成立即数，运行期不产生调用	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-003	§9.3	标量封送：i32 符号位 / i64 原样 / bool 0-1 / f64 位模式，实参按形参转换	done	Tests/Unit/lang/interop_test.cpp	2

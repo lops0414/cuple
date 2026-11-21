@@ -20,7 +20,7 @@ enum class Tok : std::uint8_t {
     kw_if, kw_else, kw_while, kw_for, kw_return, kw_break, kw_continue,
     kw_true, kw_false,
     kw_class, kw_public, kw_protected, kw_private, kw_this,
-    kw_unsafe, kw_is, kw_as, kw_new, kw_delete, kw_go, kw_defer,
+    kw_unsafe, kw_is, kw_as, kw_new, kw_delete, kw_fiber, kw_defer,
     kw_in, kw_inout, kw_move, kw_out, kw_forward, kw_copy, kw_const, kw_override,
     kw_void, kw_bool,
     kw_int8, kw_int16, kw_int32, kw_int64,
@@ -194,7 +194,7 @@ auto tok_name(Tok k) noexcept -> std::string_view {
         case Tok::kw_as: return "as";
         case Tok::kw_new: return "new";
         case Tok::kw_delete: return "delete";
-        case Tok::kw_go: return "go";
+        case Tok::kw_fiber: return "fiber";
         case Tok::kw_defer: return "defer";
         case Tok::kw_in: return "in";
         case Tok::kw_inout: return "inout";
@@ -314,7 +314,7 @@ inline constexpr KeywordEntry kKeywordList[] = {
     {"private", Tok::kw_private},   {"this", Tok::kw_this},         {"unsafe", Tok::kw_unsafe},
     {"override", Tok::kw_override},
     {"is", Tok::kw_is},             {"as", Tok::kw_as},             {"new", Tok::kw_new},
-    {"delete", Tok::kw_delete},     {"go", Tok::kw_go},             {"defer", Tok::kw_defer},
+    {"delete", Tok::kw_delete},     {"fiber", Tok::kw_fiber},       {"defer", Tok::kw_defer},
     {"in", Tok::kw_in},             {"inout", Tok::kw_inout},       {"move", Tok::kw_move},
     {"out", Tok::kw_out},           {"forward", Tok::kw_forward},   {"copy", Tok::kw_copy},
     {"const", Tok::kw_const},       {"void", Tok::kw_void},         {"bool", Tok::kw_bool},

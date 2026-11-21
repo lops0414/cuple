@@ -54,7 +54,7 @@ enum class NodeKind : std::uint8_t {
     chan_new,       // `chan<T>(cap)`：b = 元素类型，child0 = 容量表达式
     chan_send,      // `ch <- v`：child0 = 通道，child1 = 值
     chan_recv,      // `<-ch`：child0 = 通道（表达式值 = 收到的元素）
-    go_stmt,        // `go f(args);`：child0 = 调用表达式（进入新执行体后立刻运行）
+    fiber_stmt,        // `fiber f(args);`：child0 = 调用表达式（进入新执行体后立刻运行）
     select_stmt,    // `select { case ... }`：children = select_case*
     select_case,    // 一个分支：a = SelectCaseKind，children = [通道, 值/绑定名, 块]
 };

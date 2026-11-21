@@ -44,7 +44,7 @@ public:
         return execute(std::move(compiled.wasm));
     }
 
-    /// 编译并运行一个 `.cp2` 文件。
+    /// 编译并运行一个 `.cc2` 文件。
     [[nodiscard]] auto run_file(const std::string& path)
         -> std::expected<RunResult, Diagnostic> {
         auto text = driver::read_file(path);

@@ -91,7 +91,7 @@ lower 产出 bytes → decode（结构合法）→ validate（类型栈合法）
 ### 3.4 执行器是 wasm 解释器，不是 AST 解释器
 
 `interp` 只认字节：`(opcode, 立即数)` 的 switch 分派 + 三个栈（值栈、局部、控制帧）。
-所以 `cupel x.cp2` 与"别处编出的同语义 wasm"在执行层没有区别——`Vm::load(bytes)` 能吃任何合法模块
+所以 `cupel x.cc2` 与"别处编出的同语义 wasm"在执行层没有区别——`Vm::load(bytes)` 能吃任何合法模块
 （前提是实现那 39 个导入）。
 
 ### 3.5 错误只有两类出口

@@ -99,7 +99,7 @@ build/tools/cupel-doccheck.exe --dir=docs --filter=13 -v
 
 ## 5. 示例语料（docexec）
 
-`examples/*.cp2` 的期望输出写在**文件头注释**里：
+`examples/*.cc2` 的期望输出写在**文件头注释**里：
 
 ```
 // 期望输出：
@@ -124,7 +124,7 @@ build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需�
 
 | 用例 | 期望 |
 |---|---|
-| `cupel ok.cp2` | 0，且 stdout 只有 `cli ok\n` |
+| `cupel ok.cc2` | 0，且 stdout 只有 `cli ok\n` |
 | `--stats` | 0，stdout 仍只有程序输出 |
 | `--check` | 0，stdout 为空 |
 | 语法错 | 65，stderr 有 `E_SYN_` |

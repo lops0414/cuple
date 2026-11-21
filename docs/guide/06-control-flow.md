@@ -313,7 +313,7 @@ clip(-5) = 0
 
 ## 7. 延伸阅读
 
-- 示例：[`examples/06_containers.cp2`](../../examples/06_containers.cp2)（契约 + ranges 循环 + 无捕获 lambda）
+- 示例：[`examples/06_containers.cc2`](../../examples/06_containers.cc2)（契约 + ranges 循环 + 无捕获 lambda）
 - 下一章：[07-errors-and-safety.md](07-errors-and-safety.md)（四种错误通道与 trap 的边界）
 - 相关：[05-classes-and-objects.md](05-classes-and-objects.md)（`@interface` 的多态分派）、
   [09-concurrency.md](09-concurrency.md)（`for ch do` 与 `select`）

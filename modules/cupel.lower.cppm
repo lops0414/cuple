@@ -501,8 +501,8 @@ private:
                     needed_[static_cast<std::size_t>(rt)] = true;
                 }
             }
-            if (ast_.node(c).kind == NodeKind::go_stmt) {
-                // `go f(args);`：与 thread::spawn 走同一对 begin/end（§6.3）
+            if (ast_.node(c).kind == NodeKind::fiber_stmt) {
+                // `fiber f(args);`：与 thread::spawn 走同一对 begin/end（§6.3）
                 needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
                 needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
             }
@@ -735,7 +735,7 @@ private:
             } else if (cn.kind == NodeKind::for_range) {
                 out.push_back(ValType::i32);  // 容器地址 / 范围终点
                 out.push_back(ValType::i32);  // 元素下标
-            } else if (cn.kind == NodeKind::go_stmt) {
+            } else if (cn.kind == NodeKind::fiber_stmt) {
                 out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
             } else if (cn.kind == NodeKind::select_stmt) {
                 // 每个非 default 分支 1 个 i32：该分支的通道句柄（只求值一次）
@@ -2536,15 +2536,15 @@ private:
             }
             case NodeKind::while_stmt: return lower_while(s);
             case NodeKind::for_range: return lower_for_range(s);
-            case NodeKind::go_stmt: {
-                // `go f(args);`（§6.3）：v0.3 的执行体是确定性顺序调度（§15.4），
+            case NodeKind::fiber_stmt: {
+                // `fiber f(args);`（§6.3）：v0.3 的执行体是确定性顺序调度（§15.4），
                 // 与 thread::spawn 完全同构：进入新执行体 → 调用 → 恢复旧执行体。
                 auto cs = ast_.children(s);
                 if (cs.empty()) return false;
                 const auto tok = scratch_local(ValType::i32);
                 if (tok == kNoSlot) {
                     error(ErrCode::low_unsupported, s,
-                          "内部错误：go 需要 1 个临时局部，预扫描没算够");
+                          "内部错误：fiber 需要 1 个临时局部，预扫描没算够");
                     return false;
                 }
                 cb_->call(rt_index(abi::Rt::thread_begin));

@@ -1,5 +1,5 @@
-// 通道与 go（§6.3 / FEAT-CHAN-001..006）。
-// v0.3 的执行体是确定性顺序调度（§15.4）：`go f(args)` 在调用点跑完，通道只有
+// 通道与 fiber（§6.3 / FEAT-CHAN-001..006）。
+// v0.3 的执行体是确定性顺序调度（§15.4）：`fiber f(args)` 在调用点跑完，通道只有
 // 带缓冲形态，"需要挂起"的形态一律是运行时错误（消息里写明原因）。
 // 因此这里的断言覆盖：容量/长度、收发顺序、close 语义、for-ch 排空、select 分支
 // 选择顺序与 default、以及五类边界的**失败方式**（不静默）。抢占式交错随 §6.6。
@@ -288,14 +288,14 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"sent\ngot=42\n"});
 }
 
-// FEAT-CHAN-006：go 启动执行体（顺序执行体：返回点上已跑完）。
+// FEAT-CHAN-006：fiber 启动执行体（顺序执行体：返回点上已跑完）。
 CUPEL_TEST(chan, go_runs_body_at_call_site) {
     auto r = run_source(R"(
 import std;
 worker: (n: i64) = { std::println("worker (n)$"); }
 main: () -> int = {
     std::println("before");
-    go worker(3);
+    fiber worker(3);
     std::println("after");
     return 0;
 }

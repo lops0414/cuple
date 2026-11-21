@@ -101,7 +101,7 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | `gc_count` | `gc::num_collections()` | 已完成回收次数 | 是否真的在回收 |
 | `gc_collect` | `gc::collect()` | 立刻回收一次 | 让断言可复现（不等阈值）|
 
-示例 `07_managed_graph.cp2` 就是这么断言的：显式 `gc::collect()` 之后看 `live` 与 `runs` 的变化，
+示例 `07_managed_graph.cc2` 就是这么断言的：显式 `gc::collect()` 之后看 `live` 与 `runs` 的变化，
 而不是"内存归零"——保守扫描会留一些灰区，判据必须是"次数增加且 live 不再增长"。
 
 ## 6. 与其他机制的接缝
@@ -128,5 +128,5 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 - 对象头位布局全集：`modules/cupel.rt.object.cppm`
 - 堆分配器：`modules/cupel.rt.heap.cppm`（Slab / bump / quarantine / poison 协议）
 - 用户视角的销毁规则：[指南 11](../guide/11-ownership-and-raii.md)
-- 示例：`examples/07_managed_graph.cp2`（环状图 + 断言）
+- 示例：`examples/07_managed_graph.cc2`（环状图 + 断言）
 - 设计章节：§5（内存模型）、§22（RAII 与 GC 的边界）

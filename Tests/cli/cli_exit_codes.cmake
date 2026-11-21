@@ -69,24 +69,24 @@ function(cli_expect name want_code)
 endfunction()
 
 # ① 正常跑：退出码 0，stdout 就是程序输出本身
-cli_expect("run ok.cp2" 0 STDOUT "cli ok\n" CMD ok.cp2)
+cli_expect("run ok.cc2" 0 STDOUT "cli ok\n" CMD ok.cc2)
 # ② --stats：统计走 stderr，stdout 仍然只有程序输出（管道才不用过滤）
-cli_expect("run --stats" 0 STDOUT "cli ok\n" STDERR_HAS "[cupel]" CMD ok.cp2 --stats)
+cli_expect("run --stats" 0 STDOUT "cli ok\n" STDERR_HAS "[cupel]" CMD ok.cc2 --stats)
 # ③ --check：只检查不执行 → stdout 必须为空（去掉尾换行后是空串）
-cli_expect("--check" 0 STDOUT "" STDERR_HAS "wasm" CMD --check ok.cp2)
+cli_expect("--check" 0 STDOUT "" STDERR_HAS "wasm" CMD --check ok.cc2)
 # ④ 语法错：编译期诊断 = 65
-cli_expect("语法错" 65 STDERR_HAS "E_SYN_" CMD syntax_error.cp2)
+cli_expect("语法错" 65 STDERR_HAS "E_SYN_" CMD syntax_error.cc2)
 # ⑤ 运行时 trap：= 1（不是 65——编译是过的）
-cli_expect("运行时 trap" 1 STDERR_HAS "E_RT_0401" CMD runtime_error.cp2)
+cli_expect("运行时 trap" 1 STDERR_HAS "E_RT_0401" CMD runtime_error.cc2)
 # ⑥ 指令预算耗尽：= 1，且带上错误码（--max-steps 的作用必须看得见）
-cli_expect("--max-steps=1" 1 STDERR_HAS "E_RT_0400" CMD ok.cp2 --max-steps=1)
+cli_expect("--max-steps=1" 1 STDERR_HAS "E_RT_0400" CMD ok.cc2 --max-steps=1)
 # ⑦ 无参数：REPL 未交付 → 2，且**立刻返回**（不静默等 stdin，否则管道用法会挂住）
 cli_expect("无参数" 2 STDERR_HAS "REPL" CMD)
 # ⑧ 用法错误：垃圾数字不再抛异常，走 2
-cli_expect("--max-steps=abc" 2 STDERR_HAS "--max-steps" CMD ok.cp2 --max-steps=abc)
-cli_expect("--max-steps=0" 2 STDERR_HAS "--max-steps" CMD ok.cp2 --max-steps=0)
-cli_expect("未知选项" 2 STDERR_HAS "--nope" CMD ok.cp2 --nope)
-cli_expect("两个脚本路径" 2 STDERR_HAS "ok.cp2" CMD ok.cp2 ok.cp2)
+cli_expect("--max-steps=abc" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=abc)
+cli_expect("--max-steps=0" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=0)
+cli_expect("未知选项" 2 STDERR_HAS "--nope" CMD ok.cc2 --nope)
+cli_expect("两个脚本路径" 2 STDERR_HAS "ok.cc2" CMD ok.cc2 ok.cc2)
 
 if(failures GREATER 0)
     message(FATAL_ERROR "CLI 契约：${checks} 项里 ${failures} 项不符")

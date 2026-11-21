@@ -28,7 +28,7 @@
 
 | 章 | 文件 | 内容 | 对应设计章节 | 状态 |
 |---|---|---|---|---|
-| 01 | [01-install-and-run.md](guide/01-install-and-run.md) | 安装、构建、`cupel x.cp2`、REPL 十分钟、第一个程序 | §17 §24 | ✅ 已交付（v0.1）|
+| 01 | [01-install-and-run.md](guide/01-install-and-run.md) | 安装、构建、`cupel x.cc2`、REPL 十分钟、第一个程序 | §17 §24 | ✅ 已交付（v0.1）|
 | 02 | [02-basic-syntax.md](guide/02-basic-syntax.md) | cpp2 语法基础：`:=`、类型右置、表达式导向、模块 import | §2.1 §2.2 | ✅ 已交付（v0.1）|
 | 03 | [03-types-and-values.md](guide/03-types-and-values.md) | 内建类型、字面量、string、内存布局与 C++ 的对齐关系 | §2.3 §4 | ✅ 已交付（v0.1）|
 | 04 | [04-functions-and-parameters.md](guide/04-functions-and-parameters.md) | `in/inout/move/out/forward`、函数值、lambda、重载 | §2.1 §2.2 | ✅ 已交付（v0.1）|
@@ -36,7 +36,7 @@
 | 06 | [06-control-flow.md](guide/06-control-flow.md) | if/while/for、`is`/`as`、表达式化控制流、契约 `pre/post` | §2.1 §12 | ✅ 已交付（v0.2；`is` 未交付，见 4.6）|
 | 07 | [07-errors-and-safety.md](guide/07-errors-and-safety.md) | 四通道错误模型、`expected`、trap 不可捕获、`unsafe` 块边界 | §10 §23.5 | ✅ 已交付（v0.2；`unsafe` 降级未交付，见 4.5）|
 | 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/string 子集、std 模块、字符串插值、未交付清单 | §8 | ✅ 已交付（v0.4；map/set/optional 未交付，见 4.4）|
-| **09** | [09-concurrency.md](guide/09-concurrency.md) | `go` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|
+| **09** | [09-concurrency.md](guide/09-concurrency.md) | `fiber` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|
 | **10** | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册函数与常量、`register_into`、标量封送、`E_LINK_0500`、v1 边界 | **§9** | ✅ 已交付（v0.4，标量路径）|
 | **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`@managed`/GC 边界、finalizer 约束、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
 | **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | ✅ 已交付（v0.2）|

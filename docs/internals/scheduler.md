@@ -4,17 +4,17 @@
 
 ## 1. 一句话现状
 
-**语言表面完整，调度器还没上**：`go` / `thread` / `mutex` / `condition_variable` / `atomic` /
+**语言表面完整，调度器还没上**：`fiber` / `thread` / `mutex` / `condition_variable` / `atomic` /
 `chan<T>` / `select` 的**语法与语义判定**都能用，但执行体（execution body）是
-**确定性顺序调度**——`go` 在调用点就地跑完，`join` 是 no-op，无法挂起。
+**确定性顺序调度**——`fiber` 在调用点就地跑完，`join` 是 no-op，无法挂起。
 
 这不是"没实现"，是一种**有意的中间态**：先把"哪些行为合法、哪些必须报错"钉死，
 调度器（抢占 / G-M-P / futex 唤醒）后续替换，脚本一行都不用改。
 
-## 2. `go` 的真实展开
+## 2. `fiber` 的真实展开
 
 ```cpp2
-go worker(i);
+fiber worker(i);
 ```
 
 ```text
@@ -117,7 +117,7 @@ select {
 | 通道传递托管引用 | 只传 8 字节标量 | 需要写屏障与跨执行体根集合 |
 | `thread::spawn` / `join` 的真实并行 | 顺序执行 | 需要线程池与内存模型落地 |
 
-替换调度器时，**语言表面不变**：`go` / `chan` / `select` / `mutex` / `cv` 的写法与语义判定都已经是最终形态，
+替换调度器时，**语言表面不变**：`fiber` / `chan` / `select` / `mutex` / `cv` 的写法与语义判定都已经是最终形态，
 变的只是"什么时候真的切走"。
 
 ## 8. 相关文档

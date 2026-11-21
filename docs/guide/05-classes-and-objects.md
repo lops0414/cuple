@@ -160,7 +160,7 @@ after scope:  ctor = 2 dtor = 2
 
 > 手写**拷贝**逻辑时，cpp2 的 memberwise 规则要求 body 以「成员 = 成员的序列」开头，
 > 编译器据此判定"这是逐成员拷贝"而不是手工赋值。见
-> [`examples/04_value_types.cp2`](../../examples/04_value_types.cp2) 里的四个 `operator=`。
+> [`examples/04_value_types.cc2`](../../examples/04_value_types.cc2) 里的四个 `operator=`。
 
 ### 4.3 `@value`：让编译器把那几个特殊函数写出来
 
@@ -288,8 +288,8 @@ via base ptr: square
 
 ## 7. 延伸阅读
 
-- 示例：[`examples/04_value_types.cp2`](../../examples/04_value_types.cp2)（`@value` 与四种 `operator=`）、
-  [`examples/05_interfaces.cp2`](../../examples/05_interfaces.cp2)（`@interface` + `unique_ptr` + 虚析构计数）
+- 示例：[`examples/04_value_types.cc2`](../../examples/04_value_types.cc2)（`@value` 与四种 `operator=`）、
+  [`examples/05_interfaces.cc2`](../../examples/05_interfaces.cc2)（`@interface` + `unique_ptr` + 虚析构计数）
 - 下一章：[06-control-flow.md](06-control-flow.md)（`if`/`while`/`for` 的落点与 `pre`/`post` 契约）
 - 必读：[11-ownership-and-raii.md](11-ownership-and-raii.md)（为什么销毁是确定的）
 - 相关设计章节：§2.1（语法）、§4（对象模型）、§22（RAII）

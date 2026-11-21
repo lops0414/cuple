@@ -27,7 +27,7 @@ module import export                       (* export 保留未用 *)
 if else while for return break continue
 true false
 class public protected private this
-unsafe is as new delete go defer
+unsafe is as new delete fiber defer
 in inout move out forward copy const override
 void bool
 i8 i16 i32 i64 u8 u16 u32 u64
@@ -115,7 +115,7 @@ stmt        = block
             | while_stmt | for_stmt | if_stmt [ ';' ]
             | 'return' [ expression ] ';'
             | 'break' ';' | 'continue' ';'
-            | unsafe_block | go_stmt | select_stmt
+            | unsafe_block | fiber_stmt | select_stmt
             | throw_stmt | try_stmt
             | declaration
             | expression ';' ;                       (* 块尾最后一个表达式可省 ';' → 块的值 *)
@@ -125,7 +125,7 @@ for_stmt    = 'for' expression 'do' '(' name ')' block ;
 if_stmt     = 'if' expression block [ 'else' ( if_stmt | block ) ] ;
 
 unsafe_block = 'unsafe' block ;
-go_stmt      = 'go' call ';' ;
+fiber_stmt      = 'fiber' call ';' ;
 ```
 
 - `for` 的范围既可以是整数区间 `0 ..< n` / `0 ..= n`（后者含终点），

@@ -2,7 +2,7 @@
 //
 // 与 cupel-doccheck（§20.3 文档示例）同源，但抽取规则不同：
 //   · 文档示例读 ```cpp2 run 代码块 + 紧邻的 <!-- output: -->；
-//   · 示例语料读 .cp2 文件**头注释里的「期望输出」**，并额外比对"退出码"这一行。
+//   · 示例语料读 .cc2 文件**头注释里的「期望输出」**，并额外比对"退出码"这一行。
 //
 // 头注释约定：
 //   // 期望输出：                ← 标记行（也接受"输出："）
@@ -217,7 +217,7 @@ auto main(int argc, char** argv) -> int {
 
     std::vector<std::filesystem::path> files{};
     for (const auto& e : std::filesystem::directory_iterator{dir}) {
-        if (!e.is_regular_file() || e.path().extension() != ".cp2") continue;
+        if (!e.is_regular_file() || e.path().extension() != ".cc2") continue;
         const auto name = e.path().filename().string();
         if (!only.empty()) {
             bool matched = false;
@@ -308,6 +308,6 @@ auto main(int argc, char** argv) -> int {
         ++failed;
     }
 
-    std::println("示例门禁：通过 {}，失败 {}（共 {} 个 .cp2）", passed, failed, files.size());
+    std::println("示例门禁：通过 {}，失败 {}（共 {} 个 .cc2）", passed, failed, files.size());
     return failed == 0 ? 0 : 1;
 }

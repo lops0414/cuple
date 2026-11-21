@@ -94,7 +94,7 @@ import cupel;    // cupel::VM / cupel::Diagnostic / cupel::interop
 失败时返回值里只有**第一条**诊断（够打日志、够决定退出码）；要看全部，读 `vm.last_diagnostics()`：
 
 ```cpp
-auto r = vm.run_source(src, "user.cp2");
+auto r = vm.run_source(src, "user.cc2");
 if (!r) {
     for (const auto& d : vm.last_diagnostics()) {
         std::println("{}", d.format());   // "E_SYN_0101: 期望 ';'，实际是 'return' (3:5)"
@@ -146,7 +146,7 @@ target_link_libraries(my_app PRIVATE cupel_umbrella)
 
 - `cupel::VM` 持有 `registry_` 与 `last_diagnostics_`，**不是线程安全的**：别让两个线程共用一个实例。
 - 多线程的正确形态是**每线程一个 `VM` 实例**（各自注册、各自绑定），它们之间没有任何全局解释器状态。
-- 脚本里的 `go` / `thread` 是**解释器内部**的执行体调度（v0.3 是确定性顺序调度，见 [09](09-concurrency.md) §4.6），
+- 脚本里的 `fiber` / `thread` 是**解释器内部**的执行体调度（v0.3 是确定性顺序调度，见 [09](09-concurrency.md) §4.6），
   与宿主自己的 `std::thread` 是两层东西；宿主不需要"attach 线程"这种操作。
 - 想要宿主 → 脚本回调（事件、迭代器）？v1 **不支持**，随 §9.6 的 handle 路径交付。
 

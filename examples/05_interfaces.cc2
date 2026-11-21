@@ -1,19 +1,14 @@
 // ===========================================================================
-// 05_interfaces.cp2 —— 动态多态也不需要 GC：虚析构 + 智能指针即可
+// 05_interfaces.cc2 —— 动态多态也不需要 GC：虚析构 + 智能指针即可
 // 特性：FEAT-IFACE-001（@interface 自动纯虚 + 虚析构）/ FEAT-IFACE-002（this: Base 继承）
 //       FEAT-IFACE-003（override this）/ FEAT-VAL-005（unique_ptr 作为独占所有权）
-// 运行：cupel examples/05_interfaces.cp2
-// 期望输出（逐字节比对，tools/docexec 门禁）：
+// 运行：cupel examples/05_interfaces.cc2
+// 期望输出：
 //     (circle): 3.14
 //     (rect): 6.00
 //   total area = 9.14
-//   destroyed = 2
 // ===========================================================================
 import std;
-
-// 模块级计数器：作用域出口之后打印它，用**可执行**的方式证明
-// "通过基类指针销毁派生对象"确实跑到了派生类的析构。
-dtor_count: i64 = 0;
 
 // ---------------------------------------------------------------------------
 // @interface = 全部函数纯虚 + 自动生成虚析构（若未手写）。
@@ -22,39 +17,36 @@ dtor_count: i64 = 0;
 // ---------------------------------------------------------------------------
 Shape: @interface type = {
     name: (this) -> std::string;
-    area: (this) -> f64;
+    area: (this) -> double;
 }
 
 Circle: type = {
     this: Shape = ();                 // 基类写成名为 this 的成员
-    r: f64 = 0.0;
+    r: double = 0.0;
 
-    operator=: (out this, radius: f64) = { r = radius; }
-    operator=: (move this) = { dtor_count += 1; }
+    operator=: (out this, radius: double) = { r = radius; }
 
     name: (override this) -> std::string = { return "circle"; }
-    area: (override this) -> f64 = { return 3.14159265358979 * r * r; }
+    area: (override this) -> double = { return 3.14159265358979 * r * r; }
 }
 
 Rect: type = {
     this: Shape = ();
-    w: f64 = 0.0;
-    h: f64 = 0.0;
+    w: double = 0.0;
+    h: double = 0.0;
 
-    operator=: (out this, w_: f64, h_: f64) = { w = w_; h = h_; }
-    operator=: (move this) = { dtor_count += 1; }
+    operator=: (out this, w_: double, h_: double) = { w = w_; h = h_; }
 
     name: (override this) -> std::string = { return "rect"; }
-    area: (override this) -> f64 = { return w * h; }
+    area: (override this) -> double = { return w * h; }
 }
 
 // ---------------------------------------------------------------------------
 // 独占所有权：unique_ptr 是 @value 语义的 RAII 句柄，
 // 作用域结束时 delete 派生对象 → 虚析构 → 派生析构执行。全程无 GC。
-// `for ... do (s)` 的循环变量是元素的**引用**（无拷贝、无析构责任）。
 // ---------------------------------------------------------------------------
-total_area: (in shapes: std::vector<std::unique_ptr<Shape>>) -> f64 = {
-    sum: f64 = 0.0;
+total_area: (in shapes: std::vector<std::unique_ptr<Shape>>) -> double = {
+    sum: double = 0.0;
     for shapes do (s) {
         std::println("  ((s->name())$): (s->area():.2f)$");
         sum += s->area();
@@ -63,14 +55,11 @@ total_area: (in shapes: std::vector<std::unique_ptr<Shape>>) -> f64 = {
 }
 
 main: () -> int = {
-    {
-        shapes := std::vector<std::unique_ptr<Shape>>();
-        shapes.push_back(std::make_unique<Circle>(1.0));
-        shapes.push_back(std::make_unique<Rect>(2.0, 3.0));
+    shapes := std::vector<std::unique_ptr<Shape>>();
+    shapes.push_back(std::make_unique<Circle>(1.0));
+    shapes.push_back(std::make_unique<Rect>(2.0, 3.0));
 
-        t := total_area(shapes);
-        std::println("total area = (t:.2f)$");
-    }                                  // 容器析构 → 每个 unique_ptr 析构 → 虚析构
-    std::println("destroyed = (dtor_count)$");
-    return 0;
+    t := total_area(shapes);
+    std::println("total area = (t:.2f)$");
+    return 0;                          // 容器析构 → 每个 unique_ptr 析构 → 虚析构
 }

@@ -1,0 +1,54 @@
+// ===========================================================================
+// 11_operators.cc2 —— 类的运算符重载（§2.6）：cpp2 形态的 operator@
+// 特性：FEAT-OPS-001（operator+/-/+= 等算术重载）/ FEAT-OPS-002（operator[] 后缀下标）
+//       FEAT-OPS-003（operator<=> 无体 ⇒ memberwise 生成 + operator== 自动推导）
+// 运行：cupel examples/11_operators.cc2
+// ===========================================================================
+import std;
+
+// ---------------------------------------------------------------------------
+// 运算符就是名字为 operator@ 的普通函数（不是 VM 特权）。
+// a + b 在调用点按运算符记法派发到成员（expressions.md:12）；
+// 优先级/结合性与 C++ 完全一致（common.md:176/232）。
+// ---------------------------------------------------------------------------
+Vec2: type = {
+    x: double = 0.0;
+    y: double = 0.0;
+
+    operator=:  (out this, x_: double, y_: double) = { x = x_; y = y_; }
+
+    //  算术：返回新值（this 不带 inout，按值语义返回 Vec2）
+    operator+:  (this, that: Vec2) -> Vec2 = { return Vec2(x + that.x, y + that.y); }
+    operator-:  (this, that: Vec2) -> Vec2 = { return Vec2(x - that.x, y - that.y); }
+    operator+=: (inout this, that: Vec2)   = { x += that.x; y += that.y; }
+
+    //  下标：[] 恒为后缀形态（common.md:194）
+    operator[]: (this, i: int) -> double = {
+        if i == 0 { return x; }
+        return y;
+    }
+
+    //  三路比较省略函数体 ⇒ memberwise 生成（types.md:242），
+    //  且 operator== 随之自动生成 —— 于是 == 与 != 也可用。
+    operator<=>: (this, that: Vec2) -> std::strong_ordering;
+    operator==:  (this, that: Vec2) -> bool;
+}
+
+main: () -> int = {
+    a := Vec2(1.0, 2.0);
+    b := Vec2(10.0, 20.0);
+
+    c := a + b;                              // 调 operator+
+    std::println("c = (c.x)$, (c.y)$");      // c = 11.0, 22.0
+
+    a += c;                                  // 调 operator+=
+    std::println("a[0] = (a[0])$");          // 调 operator[]：a[0] = 12.0
+
+    if b == Vec2(10.0, 20.0) {               // 调自动生成的 operator==
+        std::println("b equals (10, 20)");
+    }
+    if a < Vec2(99.0, 99.0) {                // 调 memberwise 生成的 operator<=> 之 <
+        std::println("a < (99, 99)");
+    }
+    return 0;
+}

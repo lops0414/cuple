@@ -374,8 +374,8 @@ private:
     auto parse_unsafe_block() -> coro::Task<NodeId>;
     auto parse_while() -> coro::Task<NodeId>;
     auto parse_for() -> coro::Task<NodeId>;
-    /// `go f(args);`（§6.3）
-    auto parse_go() -> coro::Task<NodeId>;
+    /// `fiber f(args);`（§6.3）
+    auto parse_fiber() -> coro::Task<NodeId>;
     /// cpp2 无捕获 lambda：`:(...) -> T = { ... }`（intro 是 `:` 或兼容形态的 `[]`）
     auto parse_lambda(const Token& intro) -> coro::Task<NodeId>;
     /// `select { case ... }`（§6.3）
@@ -950,9 +950,9 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
 
     if (check(Tok::kw_unsafe)) co_return co_await parse_unsafe_block();
 
-    // `go f(args);`（§6.3）：只有语句形态，没有"go 表达式"——一个执行体的启动
-    // 不产生可用的值（Go 也一样）。`go` 已在关键字表里（§2.4.6 表 1 第 1 条）。
-    if (check(Tok::kw_go)) co_return co_await parse_go();
+    // `fiber f(args);`（§6.3）：只有语句形态，没有"fiber 表达式"——一个执行体的启动
+    // 不产生可用的值。`fiber` 已在关键字表里（§2.4.6 表 1 第 1 条）。
+    if (check(Tok::kw_fiber)) co_return co_await parse_fiber();
 
     // `select { case ... }`：上下文关键字（`select` 后必须紧跟 `{`），不占关键字名额。
     if (check(Tok::identifier) && kind(1) == Tok::l_brace && ts_.text_of(peek()) == "select") {
@@ -1108,19 +1108,19 @@ auto Parser::parse_for() -> coro::Task<NodeId> {
     co_return node;
 }
 
-auto Parser::parse_go() -> coro::Task<NodeId> {
+auto Parser::parse_fiber() -> coro::Task<NodeId> {
     DepthGuard g{this};
-    const auto t = take();  // go
-    // `go` 后面必须是**调用表达式**（`f(args)` 或 `o.m(args)`）：一个执行体要跑什么
+    const auto t = take();  // fiber
+    // `fiber` 后面必须是**调用表达式**（`f(args)` 或 `o.m(args)`）：一个执行体要跑什么
     // 必须是可判定的，写成任意表达式会让"求值时机"变得不可解释。
     auto call = co_await parse_expression(kPrefixBp);
     if (call == kNoNode) co_return kNoNode;
     if (ast_->node(call).kind != NodeKind::call) {
         report(ErrCode::syn_unexpected_token, t,
-               "go 后面必须是调用表达式：go f(args);");
+               "fiber 后面必须是调用表达式：fiber f(args);");
         co_return kNoNode;
     }
-    auto node = ast_->make(NodeKind::go_stmt, span_of(t));
+    auto node = ast_->make(NodeKind::fiber_stmt, span_of(t));
     ast_->add_child(node, call);
     if (!expect(Tok::semicolon)) co_return kNoNode;
     co_return node;

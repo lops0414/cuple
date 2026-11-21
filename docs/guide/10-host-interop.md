@@ -68,7 +68,7 @@ struct host_demo {
 脚本侧就变成了两个 token 的差别（`import` + `前缀::`）：
 
 ```cpp2
-// examples/10_interop.cp2（脚本侧）
+// examples/10_interop.cc2（脚本侧）
 import std;
 import cpp.host_demo;
 
@@ -80,7 +80,7 @@ main: () -> int = {
 }
 ```
 
-真正能跑起来的完整版本在 [`examples/10_interop.cp2`](../../examples/10_interop.cp2)，
+真正能跑起来的完整版本在 [`examples/10_interop.cc2`](../../examples/10_interop.cc2)，
 由 [`examples/host/host_demo.cpp`](../../examples/host/host_demo.cpp) 提供注册表；
 `ctest -R cupel_host_demo` 会把它跑一遍。
 
@@ -222,5 +222,5 @@ half = 2048
 
 - 语言参考：[../reference/builtins.md](../reference/builtins.md)（宿主导入与 `cpp.<mod>` 前缀规则）
 - 错误码：[../reference/errors.md](../reference/errors.md)（`E_LINK_0500` 与 `E_SEMA_02xx`）
-- 示例：[`examples/10_interop.cp2`](../../examples/10_interop.cp2) + [`examples/host/host_demo.cpp`](../../examples/host/host_demo.cpp)
+- 示例：[`examples/10_interop.cc2`](../../examples/10_interop.cc2) + [`examples/host/host_demo.cpp`](../../examples/host/host_demo.cpp)
 - 相关设计章节：§9（互操作）、§22（RAII 与 handle 生命期）、§23（异常边界）

@@ -1,4 +1,4 @@
-// cupel-golden —— 快照工具（§18.5）：把 Tests/Golden 下的 .cpp2 编译成
+// cupel-golden —— 快照工具（§18.5）：把 Tests/Golden 下的 .cc2 编译成
 // token / AST / wat 三类文本快照并与 .txt 期望值逐字节比对。
 // 用法：cupel-golden [--update] [--filter=<子串>] [--dir=<目录>]
 //   --update    重写期望文件（review diff 后再提交）
@@ -116,13 +116,13 @@ int main(int argc, char** argv) {
     std::vector<std::filesystem::path> cases{};
     for (const auto& e : std::filesystem::recursive_directory_iterator{dir}) {
         if (!e.is_regular_file()) continue;
-        if (e.path().extension() != ".cpp2") continue;
+        if (e.path().extension() != ".cc2") continue;
         if (!filter.empty() && e.path().string().find(filter) == std::string::npos) continue;
         cases.push_back(e.path());
     }
     std::ranges::sort(cases);
     if (cases.empty()) {
-        std::println("cupel-golden: 在 '{}' 下没有找到 .cpp2 用例", dir.string());
+        std::println("cupel-golden: 在 '{}' 下没有找到 .cc2 用例", dir.string());
         return 0;
     }
 

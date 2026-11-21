@@ -1,19 +1,12 @@
 // ===========================================================================
-// 08_threads.cp2 —— 线程 API 表面 + 同步原语（项目基底，§6）
+// 08_threads.cc2 —— 真线程 + 同步原语（项目基底，§6）
 // 特性：FEAT-THR-001（spawn/join）/ FEAT-THR-002（atomic + 内存序）
 //       FEAT-THR-003（mutex + RAII 锁守卫）/ FEAT-THR-004（condition_variable）
 //       FEAT-THR-005（shared 显式共享）/ FEAT-THR-006（thread_local 默认隔离）
-// 运行：cupel examples/08_threads.cp2
+// 运行：cupel examples/08_threads.cc2
 // 输出：不确定顺序，以断言为准（check(...) 全过 + 退出码 0 即通过）
-//
-// ★ v0.3 的执行体是**确定性顺序调度**（§15.4 登记）：`thread::spawn` 在调用点
-//   立即进入新执行体并跑完（join 因此是 no-op），`cv.wait` 的谓词为假时直接报
-//   "无法挂起"而不是真的睡眠。这让本示例的断言比真线程下**更强**（没有竞态也能过），
-//   代价是"并发交错"本身没有发生。抢占式多线程 / futex / G-M-P 随 §6.6 交付。
-//   语言表面（shared / thread_local / atomic / 锁守卫 / 条件变量）已经完整可用。
 // ===========================================================================
 import std;
-import std.thread;
 
 // ---------------------------------------------------------------------------
 // 默认隔离：普通全局变量每线程一份（映射 per-instance global），零成本
@@ -67,7 +60,7 @@ consumer: (count: i64) -> i64 = {
         // wait 需要可解锁/重锁的 unique_lock（与 std::condition_variable 语义一致）
         guard := std::unique_lock(queue_mutex);
         // wait 解锁—睡眠—唤醒后重新加锁，谓词在持锁状态下求值
-        queue_ready.wait(guard, []() -> bool { return produced > consumed; });
+        queue_ready.wait(guard, :() -> bool = { return produced > consumed; });
         consumed += 1;
         got += 1;
     }

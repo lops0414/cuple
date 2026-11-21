@@ -2,7 +2,7 @@
 // 用法：cupel <src.cpp2> [--check] [--stats] [--max-steps=N] [--dump-wasm]
 //
 // 输出流约定（§24.2）：stdout 只放**脚本自己的输出**；工具的一切输出
-// （诊断、反汇编、统计、错误提示）走 stderr。这样 `cupel x.cp2 > out.txt`
+// （诊断、反汇编、统计、错误提示）走 stderr。这样 `cupel x.cc2 > out.txt`
 // 拿到的永远是干净的程序输出，管道用法不需要任何过滤。
 import std;
 import cupel.core;
@@ -24,7 +24,7 @@ struct Options {
 void usage(std::ostream& os) {
     std::println(os, "cupel —— Cupel 运行器 v0.1.0（编译 + 内置 VM 执行）");
     std::println(os, "");
-    std::println(os, "用法：cupel <脚本.cp2> [选项]      有参数 → 直跑脚本（§24.1）");
+    std::println(os, "用法：cupel <脚本.cc2> [选项]      有参数 → 直跑脚本（§24.1）");
     std::println(os, "      cupel                      无参数 → REPL（v0.2 交付）");
     std::println(os, "");
     std::println(os, "选项：");
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     if (opt.input.empty()) {
         // §24.1 的 REPL 形态在 v0.2 交付（§24.3 需要会话模块 + 保留线性内存）；
         // v0.1 明确告知而不是"静默等 stdin"，否则管道用法会挂住。
-        std::println(std::cerr, "cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cp2>");
+        std::println(std::cerr, "cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cc2>");
         usage(std::cerr);
         return 2;
     }
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
 
     if (opt.dump_wasm) {
         // 落 stderr：stdout 留给脚本自己的输出，这样
-        // `cupel x.cp2 --dump-wasm > out.txt` 拿到的仍然只有程序输出。
+        // `cupel x.cc2 --dump-wasm > out.txt` 拿到的仍然只有程序输出。
         if (auto decoded = cupel::wasm::decode(compiled.wasm)) {
             std::println(std::cerr, "{}", cupel::wasm::disassemble(*decoded));
         }

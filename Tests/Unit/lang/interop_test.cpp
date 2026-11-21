@@ -15,6 +15,10 @@ import cupel.abi;
 import cupel.test;
 #include "framework.hpp"
 
+#ifdef _WIN32
+extern "C" int _putenv(const char*);
+#endif
+
 using namespace cupel;
 
 namespace {
@@ -56,6 +60,7 @@ void host_fire(std::string msg) {
 // 脚本对象 root（§9.6）：宿主用 gc::root<script_ref> 保活。
 std::optional<cupel::gc::root<cupel::script_ref>> g_obj_root{};
 void host_root_obj(cupel::script_ref r) { g_obj_root.emplace(r); }
+void host_drop_root() { g_obj_root.reset(); }
 bool g_throw_enabled = true;
 void host_throw() {
     if (g_throw_enabled) throw std::runtime_error("host boom");
@@ -86,6 +91,7 @@ struct test_host {
         m.function<&host_set_cb>("set_cb");
         m.function<&host_fire>("fire");
         m.function<&host_root_obj>("root_obj");
+        m.function<&host_drop_root>("drop_root");
         m.function<&host_rooted_live>("rooted_live");
         m.function<&host_throw>("throwing");
         m.constant("MAX_BUFFER", 4096);
@@ -501,4 +507,48 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(!r.ran);
     CUPEL_CHECK(r.output.find("after") == std::string::npos);
+}
+// FEAT-GC-STRESS-002：宿主 root 固定对象在 GC stress 下保活，释放后确实死亡。
+CUPEL_TEST(interop, host_root_pin_needed_under_stress) {
+#ifdef _WIN32
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const bool had = std::getenv("CUPEL_GC_STRESS") != nullptr;
+#ifdef _WIN32
+#pragma warning(pop)
+    _putenv("CUPEL_GC_STRESS=1");
+#else
+    setenv("CUPEL_GC_STRESS", "1", 1);
+#endif
+    auto r = run_source(R"(
+import std;
+
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+
+main: () -> int = {
+    {
+        n := Node(7);
+        host_demo::root_obj(n);
+    }
+    runtime.debug_gc();
+    std::println("pinned=(host_demo::rooted_live())$");
+    host_demo::drop_root();
+    runtime.debug_gc();
+    std::println("released=(host_demo::rooted_live())$");
+    return 0;
+}
+)");
+#ifdef _WIN32
+    _putenv(had ? "CUPEL_GC_STRESS=1" : "CUPEL_GC_STRESS=");
+#else
+    if (had) setenv("CUPEL_GC_STRESS", "1", 1);
+    else unsetenv("CUPEL_GC_STRESS");
+#endif
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"pinned=true\nreleased=false\n"});
 }

@@ -635,3 +635,42 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.runs > 0u);
     CUPEL_CHECK_EQ(r.output, std::string{"chain ok\n"});
 }
+// FEAT-GC-STRESS-003：函数返回的 @managed 对象逃逸到调用者，stress 下仍存活。
+CUPEL_TEST(gc, escaped_return_survives_stress) {
+#ifdef _WIN32
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const bool had = std::getenv("CUPEL_GC_STRESS") != nullptr;
+#ifdef _WIN32
+#pragma warning(pop)
+    _putenv("CUPEL_GC_STRESS=1");
+#else
+    setenv("CUPEL_GC_STRESS", "1", 1);
+#endif
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+}
+make: () -> Node = {
+    n := Node();
+    n.id = 9;
+    return n;
+}
+main: () -> int = {
+    n := make();
+    runtime.debug_gc();
+    std::println("id=(n.id)$");
+    return 0;
+}
+)");
+#ifdef _WIN32
+    _putenv(had ? "CUPEL_GC_STRESS=1" : "CUPEL_GC_STRESS=");
+#else
+    if (had) setenv("CUPEL_GC_STRESS", "1", 1);
+    else unsetenv("CUPEL_GC_STRESS");
+#endif
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"id=9\n"});
+}

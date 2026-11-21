@@ -88,7 +88,7 @@
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）
-- [ ] pinned/escape 反证测试
+- [x] pinned/escape 反证测试（宿主 root 释放后死亡 + 返回值逃逸 stress 存活）
 
 ## 5. 并发（§6）
 

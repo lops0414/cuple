@@ -443,3 +443,40 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"12 8 9 10\n"});
 }
+// FEAT-SCHED-004：16 个 thread 的 worker 池压力（本地队列 + 偷取路径）。
+CUPEL_TEST(thread, many_threads_work_stealing_stress) {
+    auto r = run_source(R"(
+import std;
+shared total: std::atomic<i64> = 0;
+worker: (n: i64) = {
+    for 0 ..< n do (_) { total.fetch_add(1); }
+}
+main: () -> int = {
+    t1 := thread::spawn(worker, 2000);
+    t2 := thread::spawn(worker, 2000);
+    t3 := thread::spawn(worker, 2000);
+    t4 := thread::spawn(worker, 2000);
+    t5 := thread::spawn(worker, 2000);
+    t6 := thread::spawn(worker, 2000);
+    t7 := thread::spawn(worker, 2000);
+    t8 := thread::spawn(worker, 2000);
+    t9 := thread::spawn(worker, 2000);
+    t10 := thread::spawn(worker, 2000);
+    t11 := thread::spawn(worker, 2000);
+    t12 := thread::spawn(worker, 2000);
+    t13 := thread::spawn(worker, 2000);
+    t14 := thread::spawn(worker, 2000);
+    t15 := thread::spawn(worker, 2000);
+    t16 := thread::spawn(worker, 2000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    t9.join(); t10.join(); t11.join(); t12.join();
+    t13.join(); t14.join(); t15.join(); t16.join();
+    std::println("total=(total.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"total=32000\n"});
+}

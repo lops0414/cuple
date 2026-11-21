@@ -389,6 +389,12 @@ struct GcFieldDesc {
     std::uint8_t depth{};  ///< kind==2 时的嵌套层数
 };
 
+/// 每个函数的句柄局部槽列表（gcmap 的局部根位图）。
+struct GcFuncLocals {
+    std::uint32_t func_index{};
+    std::vector<std::uint32_t> slots{};
+};
+
 struct WasmModule {
     std::vector<FuncType> types{};
     std::vector<Import> imports{};
@@ -411,6 +417,7 @@ struct WasmModule {
     /// gcmap 的全局根位图：present 时只扫描列表里的全局句柄槽。
     bool gc_global_map{false};
     std::vector<std::uint32_t> gc_global_handles{};
+    std::vector<GcFuncLocals> gc_func_locals{};
 
     /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
     [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {

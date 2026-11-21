@@ -821,7 +821,37 @@ void Vm::gc_start_async() {
         } else {
             for (auto w : globals_) gc_mark_word(w);
         }
-        for (auto w : locals_) gc_mark_word(w);
+        // 帧局部：有 gcmap 的函数只扫句柄局部槽；没有元数据的函数保守扫整段。
+        if (!module_.gc_func_locals.empty()) {
+            const auto imported = module_.imported_func_count();
+            for (std::size_t fi = 0; fi < frames_.size(); ++fi) {
+                const auto& fr = frames_[fi];
+                const auto start = fr.local_base;
+                const auto end = fi + 1 < frames_.size() ? frames_[fi + 1].local_base
+                                                          : static_cast<std::uint32_t>(locals_.size());
+                const auto func_index =
+                    static_cast<std::uint32_t>(fr.fn - module_.funcs.data()) + imported;
+                const wasm::GcFuncLocals* loc = nullptr;
+                for (const auto& e : module_.gc_func_locals) {
+                    if (e.func_index == func_index) {
+                        loc = &e;
+                        break;
+                    }
+                }
+                if (loc != nullptr) {
+                    for (auto slot : loc->slots) {
+                        const auto idx = start + slot;
+                        if (idx < end && idx < locals_.size()) gc_mark_word(locals_[idx]);
+                    }
+                } else {
+                    for (auto i = start; i < end && i < locals_.size(); ++i) {
+                        gc_mark_word(locals_[i]);
+                    }
+                }
+            }
+        } else {
+            for (auto w : locals_) gc_mark_word(w);
+        }
         for (auto w : stack_) gc_mark_word(w);
         for (const auto& e : exns_) gc_mark_word(e.payload);
         gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);

@@ -456,6 +456,18 @@ private:
         }
         put32(static_cast<std::uint32_t>(gh.size()));
         for (auto idx : gh) put32(idx);
+        // 函数局部句柄槽表：按 func_index 排序，保证产物字节稳定（golden）。
+        std::vector<std::uint32_t> fn_indices{};
+        fn_indices.reserve(handle_locals_by_func_.size());
+        for (const auto& [fi, slots] : handle_locals_by_func_) fn_indices.push_back(fi);
+        std::sort(fn_indices.begin(), fn_indices.end());
+        put32(static_cast<std::uint32_t>(fn_indices.size()));
+        for (auto fi : fn_indices) {
+            const auto& slots = handle_locals_by_func_.at(fi);
+            put32(fi);
+            put32(static_cast<std::uint32_t>(slots.size()));
+            for (auto s : slots) put32(s);
+        }
         return out;
     }
 
@@ -862,6 +874,16 @@ private:
     std::uint32_t fp_local_{kNoSlot};
     std::uint32_t extra_locals_{0};
     std::vector<ValType> extra_local_types_{};  // 与 next_local 的分配一一对应
+    /// 本函数里存 GC 句柄的局部槽（gcmap 的局部根位图）。
+    std::vector<std::uint32_t> cur_handle_locals_{};
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> handle_locals_by_func_{};
+    void note_handle_local(std::uint32_t slot) {
+        if (slot == kNoSlot) return;
+        for (auto s : cur_handle_locals_) {
+            if (s == slot) return;
+        }
+        cur_handle_locals_.push_back(slot);
+    }
     std::uint32_t cur_this_slot_{kNoSlot};
     /// 本函数若是 sret（按值返回用户类型），这里是隐藏形参（目的地址）的槽号。
     std::uint32_t sret_slot_{kNoSlot};
@@ -1868,6 +1890,11 @@ private:
             } else if (n.kind == NodeKind::decl) {
                 if (needs_object_slot(n.b) || is_managed(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                } else if (ast_.type(n.b).prim == Prim::optional_) {
+                    const auto args = ast_.type_args_at(ast_.type(n.b).args);
+                    if (args.size() == 1 && is_managed(args[0])) {
+                        note_handle_local(sema_.symbols[c].index);
+                    }
                 }
             } else if (n.kind == NodeKind::catch_clause) {
                 // `catch(e: T)`：用户类型载荷要拷回本帧，需要一个对象槽
@@ -1891,6 +1918,7 @@ private:
         o.from_param = from_param;
         const auto prim = ast_.type(type).prim;
         o.is_vector = prim == Prim::vector_;
+        if (is_managed(type)) note_handle_local(ptr_slot);
         o.is_ptr_object = prim == Prim::unique_ptr_;
         o.is_managed = prim == Prim::user && is_managed(type);
         o.is_host = prim != Prim::user && prim != Prim::pair_ && !o.is_vector &&
@@ -1939,6 +1967,7 @@ private:
         frame_size_ = 0;
         extra_locals_ = 0;
         extra_local_types_.clear();
+        cur_handle_locals_.clear();
         cur_this_slot_ = kNoSlot;
 
         // this 槽（隐式接收者，永远是第一个参数）
@@ -1948,6 +1977,21 @@ private:
                 cur_this_slot_ = sema_.symbols[c].index;
                 break;
             }
+        }
+        if (cur_this_slot_ != kNoSlot && info.owner_type != sema::kNoType &&
+            is_managed(info.owner_type)) {
+            note_handle_local(cur_this_slot_);
+        }
+        // 角色型参数：@managed / optional<@managed> 的实参槽里是 GC 句柄。
+        for (auto c : ast_.children(info.decl)) {
+            if (ast_.node(c).kind != NodeKind::param) continue;
+            const auto pt = ast_.node(c).b;
+            bool handle = is_managed(pt);
+            if (!handle && ast_.type(pt).prim == Prim::optional_) {
+                const auto args = ast_.type_args_at(ast_.type(pt).args);
+                handle = args.size() == 1 && is_managed(args[0]);
+            }
+            if (handle) note_handle_local(sema_.symbols[c].index);
         }
 
         // 函数体：最后一个 block 子节点（`= unsafe { ... }` 直接取内层块：
@@ -2103,6 +2147,7 @@ private:
         cur_this_slot_ = kNoSlot;
         sret_slot_ = kNoSlot;
         mb_.define_func(index, std::move(locals), std::move(cb).take());
+        handle_locals_by_func_[index] = cur_handle_locals_;
     }
 
     /// 对象存储落在阴影栈上：先把整块清零（成员默认值与"未写字段"的前提）。

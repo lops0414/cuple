@@ -1223,6 +1223,16 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     for (std::uint32_t i = 0; i < ng && sub.ok(); ++i) {
                         mod.gc_global_handles.push_back(sub.u32());
                     }
+                    const auto nfn = sub.u32();
+                    for (std::uint32_t i = 0; i < nfn && sub.ok(); ++i) {
+                        GcFuncLocals fl{};
+                        fl.func_index = sub.u32();
+                        const auto ns = sub.u32();
+                        for (std::uint32_t k = 0; k < ns && sub.ok(); ++k) {
+                            fl.slots.push_back(sub.u32());
+                        }
+                        mod.gc_func_locals.push_back(std::move(fl));
+                    }
                 }
                 break;
             }

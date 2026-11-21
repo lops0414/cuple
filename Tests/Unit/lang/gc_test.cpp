@@ -532,3 +532,27 @@ main: () -> int = {
     if (!m) return;
     CUPEL_CHECK(m->gc_global_map);
 }
+// gcmap 函数局部位图：@managed 局部槽必须登记为句柄根。
+CUPEL_TEST(gc, gcmap_function_local_roots_are_emitted) {
+    auto c = driver::compile_text(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    n := Node(1);
+    runtime.debug_gc();
+    return 0;
+}
+)",
+                                  "<gcmap-locals>");
+    CUPEL_CHECK(c.ok());
+    auto m = wasm::decode(c.wasm);
+    CUPEL_CHECK(static_cast<bool>(m));
+    if (!m) return;
+    bool saw_slot{false};
+    for (const auto& fl : m->gc_func_locals) {
+        if (!fl.slots.empty()) saw_slot = true;
+    }
+    CUPEL_CHECK(saw_slot);
+}

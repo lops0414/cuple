@@ -3173,7 +3173,7 @@ private:
             case Builtin::atomic_notify_all: return {0, 0};
             case Builtin::atomic_exchange: return {1, 1};
             case Builtin::atomic_cas: return {2, 2};
-            case Builtin::string_find: return {1, 1};
+            case Builtin::string_find: return {1, 2};
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
             case Builtin::set_erase: return {1, 1};

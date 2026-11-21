@@ -1753,3 +1753,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"cdef bcd\n"});
 }
+// FEAT-STD-052：string.find(needle, start)。
+CUPEL_TEST(container, string_find_from) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "abab".find("ab");
+    b := "abab".find("ab", 1);
+    c := "abab".find("z", 0);
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"0 2 -1\n"});
+}

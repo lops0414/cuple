@@ -170,10 +170,11 @@ enum class Rt : std::uint8_t {
     map_values = 108,        // (i32 map, i32 kind) -> i32 vector header addr
     vector_swap = 109,       // (i32 hdr_a, i32 hdr_b) -> ()
     vector_assign = 110,     // (i32 vec, i32 n, i64 value, i32 esize) -> ()
+    str_find_from = 111,     // (i32 s, i32 needle, i32 start) -> i64
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_assign) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_find_from) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -300,6 +301,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::map_values: return "map_values";
         case Rt::vector_swap: return "vector_swap";
         case Rt::vector_assign: return "vector_assign";
+        case Rt::str_find_from: return "str_find_from";
     }
     return "?";
 }
@@ -409,6 +411,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::map_values: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::vector_swap: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::vector_assign: return cupel::wasm::FuncType{{V::i32, V::i32, V::i64, V::i32}, {}};
+        case Rt::str_find_from: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i64}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

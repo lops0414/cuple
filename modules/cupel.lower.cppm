@@ -962,6 +962,7 @@ private:
                             break;
                         case sema::Builtin::string_find:
                             needed_[static_cast<std::size_t>(abi::Rt::str_find)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_find_from)] = true;
                             break;
                         case sema::Builtin::string_rfind:
                             needed_[static_cast<std::size_t>(abi::Rt::str_rfind)] = true;
@@ -6195,8 +6196,15 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                cb_->call(rt_index(bi == sema::Builtin::string_find ? abi::Rt::str_find
-                                                                   : abi::Rt::str_rfind));
+                if (bi == sema::Builtin::string_find && cs.size() > 2) {
+                    const auto got = lower_expr(cs[2], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::str_find_from));
+                } else {
+                    cb_->call(rt_index(bi == sema::Builtin::string_find
+                                           ? abi::Rt::str_find
+                                           : abi::Rt::str_rfind));
+                }
                 return ValType::i64;
             }
             case sema::Builtin::string_substr: {

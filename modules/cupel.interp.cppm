@@ -540,11 +540,17 @@ private:
 
     void worker_loop(unsigned me) {
         while (true) {
-            wake_.acquire();
-            if (stop_.load(std::memory_order_acquire) && empty()) return;
+            // stop 后不再依赖 wake token：直接排空队列，空则退出。
+            // 否则析构只释放 N 个 token，部分 worker 会在 acquire 上永久阻塞。
+            if (!stop_.load(std::memory_order_acquire)) {
+                wake_.acquire();
+            }
             auto fn = pop_local(me);
             if (!fn) fn = steal(me);
-            if (!fn) continue;
+            if (!fn) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                continue;
+            }
             (*fn)();
             done_.fetch_add(1, std::memory_order_acq_rel);
             idle_.release();

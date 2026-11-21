@@ -188,7 +188,7 @@ FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`�
 FEAT-CHAN-003	§6.3	`close()`：残值仍可读完、读空后给零值、关闭后再发即报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-004	§6.3	`for ch do (v)`：排空到"已关闭且缓冲已空"；未关闭就想排空 = 报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-005	§6.3	`select`：按书写顺序取第一个就绪分支，支持收/发/default；都不就绪且无 default 报错	done	Tests/Unit/lang/chan_test.cpp	4
-FEAT-GO-001	§6.3	`fiber f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-FIBER-001	§6.3	`fiber f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-INT-001	§9.2	`import cpp.<mod>;` + `mod::自由函数(...)`：形状来自注册表，调用落 thunk	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-002	§9.2	宿主常量 `mod::NAME`：编译期落成立即数，运行期不产生调用	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-003	§9.3	标量封送：i32 符号位 / i64 原样 / bool 0-1 / f64 位模式，实参按形参转换	done	Tests/Unit/lang/interop_test.cpp	2
@@ -223,6 +223,9 @@ FEAT-LOOP-004	§2.1	闭区间 `for 1 ..= 3` 含终点（降级把排他上界加
 FEAT-LOOP-005	§2.1	标签循环 `outer: while/for` + `break outer;` / `continue outer;`：跳到指定循环的出口/自增落点；未知名标签编译期报错	done	Tests/Unit/lang/loop_test.cpp	3
 SYN-CTRL-006	§2.1	标签循环与带标签 break 的语法形态（标签名记录在循环/break 节点上）	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-CHAN-007	§6.3	select 的 case 体可省略花括号：语句列表到下一个 `case`/`}` 为止（Go 风格）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-CHAN-008	§6.3	字符串句柄作为通道元素（4 字节句柄，槽按 8 字节承载，收发零扩展/截断）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-STR-INTERP-003	§8	字符串插值作为值：运行期按段拼接，整数段走 str_from_i64（浮点/布尔待 §8 fmt 运行时）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-TIME-001	§6.3	`std::after(ms)`：定时通道，select 就绪检查睡到截止点后触发一次	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-OPS-001	§2.6	`operator+` / `operator+=` 是普通成员函数，`a + b` / `a += b` 在调用点派发（sret 返回值按用户类型布局）	done	Tests/Unit/lang/operator_test.cpp	1
 FEAT-OPS-002	§2.6	`operator[]` 后缀下标：`a[i]` 调用成员函数，返回类型由声明决定	done	Tests/Unit/lang/operator_test.cpp	1
 FEAT-OPS-003	§2.6	`operator<=>` / `operator==` 省略函数体 ⇒ memberwise 字典序生成（当前直接映射到成员逐个比较）	done	Tests/Unit/lang/operator_test.cpp	1

@@ -197,6 +197,7 @@ private:
         bool close{false};
         bool len{false};
         bool cap{false};
+        bool timer{false};     // std::after(ms)
     };
 
     void scan_chan_uses(NodeId id, ChanUses& u) const {
@@ -217,6 +218,7 @@ private:
                         case sema::Builtin::chan_close: u.close = true; break;
                         case sema::Builtin::chan_len: u.len = true; break;
                         case sema::Builtin::chan_cap: u.cap = true; break;
+                        case sema::Builtin::timer_after: u.timer = true; break;
                         default: break;
                     }
                 }
@@ -237,6 +239,7 @@ private:
         if (u.close) need(abi::Rt::chan_close);
         if (u.len) need(abi::Rt::chan_len);
         if (u.cap) need(abi::Rt::chan_cap);
+        if (u.timer) need(abi::Rt::timer_after);
         if (u.range) {
             // `for ch do (v)`：先看"关没关空"，非空就收
             need(abi::Rt::chan_done);
@@ -330,6 +333,13 @@ private:
         // 下标越界的陷阱也带一句消息（§4.4.8），同样要 print_str
         if (uses_kind(ast_.root(), NodeKind::index)) {
             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+        }
+        // 字符串插值作为**值**使用（非 print 的格式串）：逐段拼接 + 整数转串。
+        // 多登记两个导入无害（未用到的 import 不影响语义），换来"不漏导入"。
+        if (uses_kind(ast_.root(), NodeKind::interp_string)) {
+            needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
         // 通道（§6.3）：再晚也必须在这里定下来，理由同上（funcidx 空间不可变）
         prescan_chan_imports();
@@ -750,6 +760,10 @@ private:
                 out.push_back(ValType::i32);  // 容器头地址
                 out.push_back(ValType::i32);  // 下标
                 out.push_back(ValType::i32);  // 元素地址（赋值用）
+            } else if (cn.kind == NodeKind::interp_string) {
+                // 插值作为值：acc（已拼接的串）+ tmp（下一段）
+                out.push_back(ValType::i32);
+                out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::vector_init) {
                 // 表达式位置的容器字面量（`g.push_back(std::vector<i64>{1, 2})`）：
                 // 12 字节头得先落在帧内，再交给调用方——需要一个地址槽。
@@ -3240,12 +3254,57 @@ private:
                 return ValType::i32;
             }
             case NodeKind::interp_string: {
-                // v0.1 不做运行期字符串拼接（需要动态内存与 GC）：插值只作为
-                // print/println 的格式串存在，别处出现就给可移植的错误。
-                error(ErrCode::low_unsupported, e,
-                      "字符串插值在 v0.1 只能作为 std::print/println 的格式串实参");
-                emit_default(want);
-                return want;
+                // 插值作为**值**（不是 print 的格式串）：逐段转成字符串句柄再拼接。
+                // 当前支持字符串段与整数段；浮点/布尔要等 fmt 运行时（§8）。
+                auto cs = ast_.children(e);
+                const auto acc = scratch_local(ValType::i32);
+                const auto tmp = scratch_local(ValType::i32);
+                if (acc == kNoSlot || tmp == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：字符串插值需要 2 个临时局部，预扫描没算够");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                bool have = false;
+                for (auto c : cs) {
+                    const auto& cn = ast_.node(c);
+                    if (cn.kind == NodeKind::string_lit) {
+                        (void)lower_expr(c, ValType::i32);
+                    } else {
+                        const auto t = ast_.type(cn.type);
+                        if (t.prim == Prim::string_) {
+                            (void)lower_expr(c, ValType::i32);
+                        } else if (t.prim == Prim::int64 || t.prim == Prim::uint64 ||
+                                   t.prim == Prim::int32 || t.prim == Prim::uint32 ||
+                                   t.prim == Prim::int16 || t.prim == Prim::uint16 ||
+                                   t.prim == Prim::int8 || t.prim == Prim::uint8) {
+                            const auto got = lower_expr(c, ValType::i64);
+                            coerce(*cb_, got, ValType::i64);
+                            cb_->call(rt_index(abi::Rt::str_from_i64));
+                        } else {
+                            error(ErrCode::low_unsupported, c,
+                                  "字符串插值的值目前只支持字符串与整数（浮点/布尔随 §8 交付）");
+                            emit_default(ValType::i32);
+                        }
+                    }
+                    if (!have) {
+                        cb_->local_set(acc);
+                        have = true;
+                    } else {
+                        cb_->local_set(tmp);
+                        cb_->local_get(acc);
+                        cb_->local_get(tmp);
+                        cb_->call(rt_index(abi::Rt::str_concat));
+                        cb_->local_set(acc);
+                    }
+                }
+                if (!have) {
+                    // 空插值串：没有任何段（理论上不会出现），给个空串句柄
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                cb_->local_get(acc);
+                return ValType::i32;
             }
             case NodeKind::name: {
                 if (ast_.name_text(n.a).starts_with("std::memory_order::")) {
@@ -4260,6 +4319,17 @@ private:
                     cb_->op(WOp::drop);
                 }
                 return ValType::empty;  // 顺序执行体：任务已经在 spawn 点跑完
+            }
+            case sema::Builtin::timer_after: {
+                // `std::after(ms)`：毫秒数求值后交给运行时建一个定时通道
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::timer_after));
+                return ValType::i32;
             }
             case sema::Builtin::chan_close:
             case sema::Builtin::chan_len:

@@ -319,12 +319,12 @@ main: () -> int = {
     CUPEL_CHECK(r.message_contains("容量必须 > 0"));
 }
 
-// 元素类型必须是整数/布尔：句柄与聚合还没有单值承载方式，编译期就说清楚。
-CUPEL_TEST(chan, element_type_must_be_scalar) {
+// 元素类型必须是整数/布尔/字符串句柄：聚合元素还没有逐元素搬运方式，编译期就说清楚。
+CUPEL_TEST(chan, aggregate_element_type_is_rejected) {
     auto r = run_source(R"(
 import std;
 main: () -> int = {
-    ch := chan<std::string>(2);
+    ch := chan<std::vector<i64>>(2);
     return 0;
 }
 )");
@@ -366,4 +366,59 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"got 7\n"});
+}
+
+// §6.3：字符串是 4 字节句柄，通道元素允许句柄类型（槽仍按 8 字节承载，
+// 收发时做零扩展/截断）。示例 09 的 `chan<std::string>` 就靠这条。
+CUPEL_TEST(chan, string_handle_elements_roundtrip) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    ch := chan<std::string>(2);
+    ch <- "left";
+    ch <- "right";
+    a := <-ch;
+    b := <-ch;
+    std::println("(a)$ +(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"left +right\n"});
+}
+
+// 字符串插值作为**值**（不是 print 格式串）：运行期拼接 + 整数转串。
+CUPEL_TEST(chan, interp_string_as_value) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    i: i64 = 3;
+    s := "item-(i)$!";
+    n := "n=(i * 2)$";
+    std::println("(s)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"item-3! n=6\n"});
+}
+
+// `std::after(ms)`：定时通道；select 的就绪检查会睡到截止点（顺序执行体下的等待）。
+CUPEL_TEST(chan, timer_channel_fires_once) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    t := std::after(1);
+    select {
+        case <- t:  std::println("timeout");
+        case default: std::println("immediate");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"timeout\n"});
 }

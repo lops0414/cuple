@@ -109,17 +109,17 @@ CUPEL_TEST(e2e, interp_string_prints_expression_values) {
     CUPEL_CHECK_EQ(r.output, std::string{"hello, world\nsum = 7\n"});
 }
 
-CUPEL_TEST(e2e, interp_string_used_outside_print_is_rejected) {
-    // v0.1 没有运行期字符串拼接：插值只能当 print/println 的格式串
+CUPEL_TEST(e2e, interp_string_used_as_value) {
+    // 运行期拼接：整数段走 str_from_i64，其余段按字符串直接拼（§8）
     auto r = run_source(
+        "import std;\n"
         "main: () = {\n"
         "    x := 1;\n"
         "    s := \"v=(x)$\";\n"
+        "    std::println(\"(s)$\");\n"
         "}\n");
-    CUPEL_CHECK(!r.compiled);
-    bool found = false;
-    for (const auto& d : r.diagnostics) found = found || d.code == ErrCode::low_unsupported;
-    CUPEL_CHECK(found);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=1\n"});
 }
 
 CUPEL_TEST(e2e, arithmetic_expression_folds_at_runtime) {

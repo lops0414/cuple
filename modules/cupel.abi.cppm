@@ -74,10 +74,15 @@ enum class Rt : std::uint8_t {
     chan_writable = 37,  // (i32 h) -> i32
     /// 已关闭且缓冲已空：`for ch do (v)` 的收尾条件。
     chan_done = 38,      // (i32 h) -> i32
+    /// `std::after(ms)`：创建一个到点后可接收一次的定时通道（select 超时惯用法）。
+    /// 顺序执行体下"等待"表现为就绪检查时睡到截止点（见 §15.4 的诚实边界）。
+    timer_after = 39,    // (i32 ms) -> i32 handle
+    /// 整数字符串化（字符串插值 `(x)$` 的非 print 上下文）：分配新串。
+    str_from_i64 = 40,   // (i64 v) -> i32 新串头部
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::chan_done) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_from_i64) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -132,6 +137,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::chan_ready: return "chan_ready";
         case Rt::chan_writable: return "chan_writable";
         case Rt::chan_done: return "chan_done";
+        case Rt::timer_after: return "timer_after";
+        case Rt::str_from_i64: return "str_from_i64";
     }
     return "?";
 }
@@ -168,6 +175,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::chan_ready:
         case Rt::chan_writable:
         case Rt::chan_done: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::timer_after: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::str_from_i64: return cupel::wasm::FuncType{{V::i64}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

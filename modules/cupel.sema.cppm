@@ -73,6 +73,8 @@ enum class Builtin : std::uint8_t {
     chan_close,        // ch.close() -> void（关闭后仍可把残值读完）
     chan_len,          // ch.len() -> int
     chan_cap,          // ch.cap() -> int
+    /// `std::after(ms)`：到点后可接收一次的定时通道（select 超时惯用法）。
+    timer_after,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -1547,13 +1549,15 @@ private:
         auto& n = ast_.node(e);
         switch (n.kind) {
             case NodeKind::chan_new: {
-                // `chan<T>(cap)`（§6.3）：元素限定为整数/布尔（v0.3 边界见 §15.4）。
+                // `chan<T>(cap)`（§6.3）：元素是 4/8 字节标量或 4 字节句柄（string/通道）。
+                // 聚合元素仍需要逐元素构造/析构，随 §6.3 完整通道交付。
                 const auto elem = n.b;
                 const auto ep = ast_.type(elem);
-                if (elem != kInvalidTypeId && !is_integer(ep) && ep.prim != Prim::bool_) {
+                if (elem != kInvalidTypeId && !is_integer(ep) && ep.prim != Prim::bool_ &&
+                    ep.prim != Prim::string_ && ep.prim != Prim::chan_) {
                     error_at(ErrCode::low_unsupported, e,
-                             std::format("chan<T> 的元素类型必须是整数或 bool，实际 {}"
-                                         "（句柄/聚合元素随 §6.3 完整通道交付）",
+                             std::format("chan<T> 的元素类型必须是整数/bool/字符串句柄，实际 {}"
+                                         "（聚合元素随 §6.3 完整通道交付）",
                                          tname(elem)));
                 }
                 auto cs = ast_.children(e);
@@ -2757,6 +2761,24 @@ private:
                 }
                 return kInvalidTypeId;
             }
+            case Builtin::timer_after: {
+                // `std::after(ms)`（select 超时）：结果是 chan<i64>，到点后可接收一次。
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::after 需要 1 个毫秒实参");
+                    return kInvalidTypeId;
+                }
+                const auto t = analyze_expr(cs[1], t_i32());
+                if (t != kInvalidTypeId && !is_integer(ast_.type(t))) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             std::format("std::after 的毫秒数必须是整数，实际 {}", tname(t)));
+                }
+                TypeRef r{};
+                r.prim = Prim::chan_;
+                r.args = ast_.add_type_args(std::vector<TypeId>{t_prim(Prim::int64)});
+                n.type = ast_.add_type(r);
+                return n.type;
+            }
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_load:
             case Builtin::atomic_store:
@@ -2797,6 +2819,7 @@ private:
         if (name == "gc::total_bytes") return Builtin::gc_total;
         if (name == "gc::num_collections") return Builtin::gc_num;
         if (name == "thread::spawn") return Builtin::thread_spawn;
+        if (name == "std::after") return Builtin::timer_after;
         if (name == "check") return Builtin::check_assert;
         return std::nullopt;
     }

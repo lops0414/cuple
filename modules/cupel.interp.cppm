@@ -209,8 +209,23 @@ private:
         std::size_t cap{};
         std::deque<std::int64_t> buf{};
         bool closed{};
+        /// 定时通道（`std::after(ms)`）：到点后第一次接收返回 0 并自动关闭。
+        bool timer{};
+        std::int64_t deadline_ms{};
     };
     std::vector<ChanObj> chans_{};
+    [[nodiscard]] static auto now_ms() -> std::int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    /// 阻塞到定时通道的截止点（顺序执行体下"等待"就是睡在就绪检查里，§15.4）。
+    static void wait_timer(const ChanObj& c) {
+        const auto now = now_ms();
+        if (now < c.deadline_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(c.deadline_ms - now));
+        }
+    }
     /// 宿主注册表（§9）：为空 = 这个 VM 不认识任何宿主模块。
     const abi::HostSchema* host_schema_{nullptr};
     abi::HostInvoker host_invoker_{};
@@ -785,12 +800,14 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
+                          abi::Rt::str_from_i64,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
-                          abi::Rt::chan_ready, abi::Rt::chan_writable, abi::Rt::chan_done}) {
+                          abi::Rt::chan_ready, abi::Rt::chan_writable, abi::Rt::chan_done,
+                          abi::Rt::timer_after}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -937,6 +954,21 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 push(static_cast<std::uint64_t>(out));
                 return std::nullopt;
             }
+            case abi::Rt::str_from_i64: {
+                const auto v = as_i64(pop());
+                char tmp[24]{};
+                const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
+                const auto n = static_cast<std::uint32_t>(r.ptr - tmp);
+                const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+                if (trap_) return trap_;
+                store_mem(dst, 0, abi::kStringLenBytes, n);
+                if (trap_) return trap_;
+                auto buf = memory_.bytes();
+                std::memcpy(buf.data() + dst + abi::kStringLenBytes, tmp, n);
+                buf[dst + abi::kStringLenBytes + n] = 0;
+                push(dst);
+                return std::nullopt;
+            }
             case abi::Rt::mutex_new: {
                 mutexes_.push_back(std::make_unique<std::mutex>());
                 push(static_cast<std::uint64_t>(mutexes_.size()));
@@ -1011,6 +1043,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return failure(ErrCode::rt_trap, SourcePos{},
                                    "向已关闭的通道发送（§6.3：关闭是单向的）");
                 }
+                if (c->timer) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "std::after 返回的是只读定时通道，不能发送");
+                }
                 if (c->buf.size() >= c->cap) {
                     return failure(ErrCode::rt_trap, SourcePos{},
                                    std::format("通道已满（cap={}）且没有接收方："
@@ -1030,6 +1066,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (!c->buf.empty()) {
                     push(static_cast<std::uint64_t>(c->buf.front()));
                     c->buf.pop_front();
+                    return std::nullopt;
+                }
+                if (c->timer) {
+                    wait_timer(*c);
+                    c->closed = true;
+                    push(0);  // 定时器到点：一次接收，零值，随后即关闭
                     return std::nullopt;
                 }
                 if (c->closed) {
@@ -1055,18 +1097,38 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::chan_ready: {
-                const auto* c = chan_of(as_u32(pop()));
+                const auto h = as_u32(pop());
+                auto* c = chan_of(h);
+                if (c != nullptr && c->timer) {
+                    wait_timer(*c);
+                    push(1u);
+                    return std::nullopt;
+                }
                 push((c != nullptr && (!c->buf.empty() || c->closed)) ? 1u : 0u);
                 return std::nullopt;
             }
             case abi::Rt::chan_writable: {
                 const auto* c = chan_of(as_u32(pop()));
-                push((c != nullptr && !c->closed && c->buf.size() < c->cap) ? 1u : 0u);
+                push((c != nullptr && !c->timer && !c->closed && c->buf.size() < c->cap) ? 1u : 0u);
                 return std::nullopt;
             }
             case abi::Rt::chan_done: {
                 const auto* c = chan_of(as_u32(pop()));
+                if (c != nullptr && c->timer) {
+                    push((c->closed || now_ms() >= c->deadline_ms) ? 1u : 0u);
+                    return std::nullopt;
+                }
                 push((c != nullptr && c->closed && c->buf.empty()) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::timer_after: {
+                const auto ms = as_i32(pop());
+                chans_.push_back(ChanObj{});
+                auto& c = chans_.back();
+                c.cap = 1;
+                c.timer = true;
+                c.deadline_ms = now_ms() + (ms > 0 ? ms : 0);
+                push(chans_.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
         }

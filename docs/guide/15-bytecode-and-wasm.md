@@ -113,7 +113,7 @@ cupel-wat hello.wasm --check          # 只解码 + 校验（合法则退出码 
 | 内存 | `alloc` / `mem_copy` | 8 字节对齐；不足时自动 `memory.grow` |
 | 文件 | `file_open` / `file_write` / `file_close` / `file_is_open` | 句柄是不透明 `i32` |
 | GC | `gc_alloc` / `gc_collect` / `gc_live_bytes` / `gc_total_bytes` / `gc_count` | `@managed` 对象的唯一分配来源（§5）|
-| 并发 | `thread_begin` / `thread_end` / `mutex_*` / `cv_*` | v0.3 是确定性顺序调度（[09](09-concurrency.md)）|
+| 并发 | `thread_begin` / `thread_end` / `mutex_*` / `cv_*` / `fiber_new` / `select_wait` / `fiber_join` | fiber 协作调度；thread 跑在 `min(hardware,4)` worker（[09](09-concurrency.md)）|
 | 通道 | `chan_new` / `chan_send` / `chan_recv` / `chan_close` / `chan_len` / `chan_cap` / `chan_ready` / `chan_writable` / `chan_done` | 元素槽定宽 8 字节 |
 | 宿主 | `cpp.<mod>::*` | 由 `register_into` 注册（[10](10-host-interop.md)）|
 

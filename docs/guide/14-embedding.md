@@ -146,9 +146,13 @@ target_link_libraries(my_app PRIVATE cupel_umbrella)
 
 - `cupel::VM` 持有 `registry_` 与 `last_diagnostics_`，**不是线程安全的**：别让两个线程共用一个实例。
 - 多线程的正确形态是**每线程一个 `VM` 实例**（各自注册、各自绑定），它们之间没有任何全局解释器状态。
-- 脚本里的 `fiber` / `thread` 是**解释器内部**的执行体调度（v0.3 是确定性顺序调度，见 [09](09-concurrency.md) §4.6），
-  与宿主自己的 `std::thread` 是两层东西；宿主不需要"attach 线程"这种操作。
-- 想要宿主 → 脚本回调（事件、迭代器）？v1 **不支持**，随 §9.6 的 handle 路径交付。
+- 脚本里的 `fiber` / `thread` 是**解释器内部**的执行体调度：fiber 是协作式
+  `ExecCtx`（量子切换 + chan/select 让出），`thread::spawn` 投递到
+  `min(hardware,4)` 个 worker（共享 `SharedState`，支持 join/chan/cv），
+  GC 在需要时停止世界（见 [09](09-concurrency.md)、[scheduler.md](../internals/scheduler.md)）。
+  宿主自己的 `std::thread` 是另一层；worker 不要求宿主 attach。
+- 宿主 → 脚本回调已支持 `std::function<...>` + 字符串编组（示例 10 的
+  `set_logger/run_with_logging`）；`script_ref` + `gc::root<script_ref>` 提供宿主持有对象。
 
 ### 4.8 崩溃兜底：`cupel::fatal::install()`
 

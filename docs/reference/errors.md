@@ -79,7 +79,7 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 
 | 码 | 枚举 | 含义 | 典型触发 |
 |---|---|---|---|
-| `E_LOW_0300` | `low_unsupported` | 该构造在 v0.1 子集中尚未实现 | `for`、`is`/`as`、`defer`、`class`、`inout/out/forward/copy`、只声明不定义的函数、块当右值 |
+| `E_LOW_0300` | `low_unsupported` | 该构造在 v0.1 子集中尚未实现 | `new`/`delete`、带捕获闭包、部分 stdlib/CLI 形态 |
 
 > `E_LOW_0300` 是**故意的**门：v0.1 选择了"明确的子集"而不是"半成品语义"。
 > 每条 `E_LOW_0300` 的 message 都必须给出替代写法或里程碑（§2.4.4 健壮性要求）。

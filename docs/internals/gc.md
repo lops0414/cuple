@@ -140,7 +140,7 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | 异常 | 活动异常载荷是根（`exns_`），展开中途的东西不会被回收 |
 | 通道 | 通道元素是 8 字节标量槽，不持有托管引用（所以通道发对象引用需要句柄，§6.6 待定）|
 | 宿主互操作 | `cpp.<mod>` 函数拿到的是标量，不持有句柄；`alloc` 得到的是线性内存偏移，不是托管对象 |
-| 线程 | v0.3 是确定性顺序调度（[scheduler.md](scheduler.md)）；GC 是唯一额外线程：后台标记/清扫与解释器并行，靠 SATB 屏障与一把递归锁同步 |
+| 线程 | fiber 为协作式 `ExecCtx`；`thread::spawn` 跑在 `min(hardware,4)` worker 上；GC 在无 worker 时异步标记/清扫，worker 活跃时延迟到静止点或由主执行体发起停止世界（[scheduler.md](scheduler.md)）|
 
 ## 7. 已知限制（照实写）
 

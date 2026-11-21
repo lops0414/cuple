@@ -83,7 +83,8 @@ v=42 s=1
 | 循环 | `while c { }` + `break` / `continue` | v0.1 |
 | 函数声明 | `f: (a: int) -> int = { ... }` | v0.1 |
 | `unsafe` 块 | `unsafe { ... }` | v0.1（见第 07 章限制）|
-| `for` / `is` / `as` / `defer` | — | 未实现，写出来会报 `E_LOW_0300` |
+| `is` / `as` | `x is T` / `x as T` | v0.19：`as` 标量转换；`is` 静态+运行时向下判断 |
+| `defer` | — | **按初稿不提供**（cppfront 无此语法）；写出来报 `E_LOW_0300` |
 
 ### 4.4 注释与空白
 

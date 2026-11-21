@@ -172,5 +172,5 @@ build/bench/tools/cupel-bench new.cpp2 --iterations=9
 - `tools/cupel-bench.cpp`（测量口径的实现在这里，只有 130 行）
 - `--stats` 四个字段的含义：[13](13-repl-and-cli.md) §4.5
 - 字节码与线性内存：[15](15-bytecode-and-wasm.md)
-- 并发程序的测量注意点：[09](09-concurrency.md)（v0.3 是确定性顺序调度，别把它当"多线程加速"来测）
+- 并发程序的测量注意点：[09](09-concurrency.md)（fiber 是协作调度，thread 才跨 worker 并行；别把 fiber 当多线程加速来测）
 - 相关设计章节：§19（性能）、§21.9（插桩与基准必须分离）

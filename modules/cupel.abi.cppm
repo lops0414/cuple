@@ -104,13 +104,17 @@ enum class Rt : std::uint8_t {
     /// 句柄标记（F3 动态栈位图）：把 i32 值原样返回，但让解释器把结果标为"可能是句柄"。
     gc_tag_handle = 53,  // (i32 v) -> i32
     /// 创建协作式执行体（§6.3）：args 缓冲区里是 nargs 个 8 字节槽。
-    fiber_new = 54,  // (i32 args, i32 func, i32 nargs) -> i32 token
+    fiber_new = 54,  // (i32 args, i32 func, i32 nargs, i32 is_thread) -> i32 token
     /// select 等待：cases 缓冲每项 8 字节 [chan:i32, kind:i32(0=recv,1=send)]。
     select_wait = 55,  // (i32 cases, i32 n) -> i32
+    /// join：等待 token 对应执行体结束（协作式让出）。
+    fiber_join = 56,  // (i32 token) -> i32
+    /// 原子 RMW（协作调度下必须单条指令完成，避免 get/set 之间被切换）。
+    atomic_rmw = 57,  // (i32 global_index, i64 delta) -> i64 old
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::select_wait) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::atomic_rmw) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -182,6 +186,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_tag_handle: return "gc_tag_handle";
         case Rt::fiber_new: return "fiber_new";
         case Rt::select_wait: return "select_wait";
+        case Rt::fiber_join: return "fiber_join";
+        case Rt::atomic_rmw: return "atomic_rmw";
     }
     return "?";
 }
@@ -234,8 +240,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::vector_clone:
             return cupel::wasm::FuncType{{V::i32, V::i32, V::i32, V::i32, V::i32}, {}};
         case Rt::gc_tag_handle: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
-        case Rt::fiber_new: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
+        case Rt::fiber_new: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32, V::i32}, {V::i32}};
         case Rt::select_wait: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::fiber_join: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::atomic_rmw: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

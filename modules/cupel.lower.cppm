@@ -765,8 +765,14 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_collect)] = true;
                             break;
                         case sema::Builtin::thread_spawn:
-                            needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
-                            needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::fiber_new)] = true;
+                            break;
+                        case sema::Builtin::thread_join:
+                            needed_[static_cast<std::size_t>(abi::Rt::fiber_join)] = true;
+                            break;
+                        case sema::Builtin::atomic_fetch_add:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
                         case sema::Builtin::cv_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_wait)] = true;
@@ -3044,6 +3050,7 @@ private:
                 cb_->local_get(buf);
                 cb_->i32_const(static_cast<std::int32_t>(fit->second));
                 cb_->i32_const(static_cast<std::int32_t>(nargs));
+                cb_->i32_const(0);  // fiber（非 thread）
                 cb_->call(rt_index(abi::Rt::fiber_new));
                 cb_->op(WOp::drop);
                 return false;
@@ -5018,47 +5025,58 @@ private:
         -> ValType {
         switch (bi) {
             case sema::Builtin::thread_spawn: {
-                // `thread::spawn(f, args...)`：v0.3 的执行体是确定性顺序调度（§15.4），
-                // 所以这里是"进入新执行体 → 立即调用 f → 恢复旧执行体"。
-                // 非 shared 全局在 begin/end 之间被保存并重置（FEAT-THR-006 的可观测语义）。
-                const auto tok = scratch_local(ValType::i32);
-                if (tok == kNoSlot) {
+                // `thread::spawn(f, args...)`：创建 thread 型执行体（独立全局视图）。
+                if (cs.size() < 2) {
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto fsym = sema_.symbols[cs[1]];
+                auto fit = fsym.kind == sema::SymKind::func ? func_index_.find(fsym.index)
+                                                            : func_index_.end();
+                if (fit == func_index_.end()) {
+                    error(ErrCode::low_unsupported, cs[1],
+                          "thread::spawn 的目标函数没有函数体（索引缺失）");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto& ft = func_types_[fsym.index];
+                const auto nargs = static_cast<std::uint32_t>(ft.params.size());
+                const auto buf = scratch_local(ValType::i32);
+                if (buf == kNoSlot) {
                     error(ErrCode::low_unsupported, e,
                           "内部错误：thread::spawn 需要 1 个临时局部，预扫描没算够");
                     emit_default(ValType::i32);
                     return ValType::i32;
                 }
-                cb_->call(rt_index(abi::Rt::thread_begin));
-                cb_->local_set(tok);
-                if (cs.size() >= 2) {
-                    const auto fsym = sema_.symbols[cs[1]];
-                    auto fit = fsym.kind == sema::SymKind::func ? func_index_.find(fsym.index)
-                                                                : func_index_.end();
-                    if (fit == func_index_.end()) {
-                        error(ErrCode::low_unsupported, cs[1],
-                              "thread::spawn 的目标函数没有函数体（索引缺失）");
-                    } else {
-                        const auto& ft = func_types_[fsym.index];
-                        for (std::size_t i = 0; i < ft.params.size(); ++i) {
-                            const auto arg = (i + 2 < cs.size()) ? cs[i + 2] : kNoNode;
-                            const auto got = lower_expr(arg, ft.params[i]);
-                            coerce(*cb_, got, ft.params[i]);
-                        }
-                        cb_->call(fit->second);
+                cb_->i32_const(static_cast<std::int32_t>(nargs * 8u));
+                cb_->call(rt_index(abi::Rt::alloc));
+                cb_->local_set(buf);
+                for (std::uint32_t i = 0; i < nargs; ++i) {
+                    const auto arg = (i + 2 < cs.size()) ? cs[i + 2] : kNoNode;
+                    cb_->local_get(buf);
+                    const auto got = lower_expr(arg, ft.params[i]);
+                    coerce(*cb_, got, ft.params[i]);
+                    if (ft.params[i] == ValType::i32) {
+                        cb_->op(WOp::i64_extend_i32_u);
                     }
+                    cb_->load(WOp::i64_store, 3, i * 8u);
                 }
-                cb_->local_get(tok);
-                cb_->call(rt_index(abi::Rt::thread_end));
-                cb_->i32_const(1);  // 线程句柄：join 消费它（顺序执行体下 join 是 no-op）
+                cb_->local_get(buf);
+                cb_->i32_const(static_cast<std::int32_t>(fit->second));
+                cb_->i32_const(static_cast<std::int32_t>(nargs));
+                cb_->i32_const(1);  // thread：独立全局视图
+                cb_->call(rt_index(abi::Rt::fiber_new));
                 return ValType::i32;
             }
             case sema::Builtin::thread_join: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
-                    (void)lower_expr(cal.first_child, ValType::i32);
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::fiber_join));
                     cb_->op(WOp::drop);
                 }
-                return ValType::empty;  // 顺序执行体：任务已经在 spawn 点跑完
+                return ValType::empty;
             }
             case sema::Builtin::timer_after: {
                 // `std::after(ms)`：毫秒数求值后交给运行时建一个定时通道
@@ -5113,14 +5131,11 @@ private:
                     cb_->global_set(gi);
                     return ValType::empty;
                 }
-                // fetch_add：返回**旧值**（与 std::atomic 一致），
-                // 两个 global.get 就是"读一次旧值 + 读一次参与加法"。
-                cb_->global_get(gi);
-                cb_->global_get(gi);
+                // fetch_add：单条运行时指令完成读改写（协作调度下不能在 get/set 之间被切换）。
+                cb_->i32_const(static_cast<std::int32_t>(gi));
                 const auto got = lower_expr(arg, ValType::i64);
                 coerce(*cb_, got, ValType::i64);
-                cb_->op(WOp::i64_add);
-                cb_->global_set(gi);
+                cb_->call(rt_index(abi::Rt::atomic_rmw));
                 return ValType::i64;
             }
             case sema::Builtin::cv_wait: {

@@ -91,12 +91,14 @@
 ## 5. 并发（§6）
 
 - [x] `fiber f(args)`：协作式执行体 + 量子切换 + chan/select 让出
-- [ ] `thread::spawn` + `join` 的真 OS 线程（当前仍为调用点顺序执行体）
+- [x] `thread::spawn` + `join`：thread 型执行体（独立全局视图、join 让出等待）
+- [ ] 真 OS 并行：worker 线程池 + futex + 抢占式安全点
 - [x] `chan<T>` 带缓冲、`send/recv/close/len/cap`、`for ch do`、`select`、`std::after`
 - [x] `std::atomic<i64>`（fetch_add/load/store）、`std::mutex`、`scoped_lock`/`unique_lock`、条件变量 API 表面
 - [x] `shared` 全局与线程局部快照（嵌套 spawn）
 - [x] **F4-a** 协作式 fiber 调度：每 fiber 一份 `ExecCtx`、1000 指令量子、chan 满/空与 select 让出
-- [ ] **F4-b** 真 M:N：worker 线程池 + futex wait/notify + `thread::spawn/join` + 抢占式安全点
+- [x] **F4-b1** `thread::spawn/join` 协作式线程执行体 + shared/thread-local 全局语义
+- [ ] **F4-b2** 真 M:N：worker 线程池 + futex wait/notify + 抢占式安全点
 - [ ] futex 原语（`memory.atomic.wait/notify`）与阻塞唤醒
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
 - [ ] 无缓冲通道的挂起语义（当前必须容量 > 0）
@@ -189,5 +191,5 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | `fiber` 已是协作式调度；`thread::spawn/join` 仍顺序执行，无 futex/worker 池 | `docs/deviations.md` | 实现 worker 池 + futex + 抢占；fiber 部分已清零 |
+| F4 | §6 真 M:N 线程/调度器 | fiber 与 `thread::spawn/join` 均已协作式调度（独立全局视图）；仍单 OS 线程，无 futex/worker 池/抢占 | `docs/deviations.md` | 实现 worker 池 + futex + 抢占；协作调度部分已清零 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |

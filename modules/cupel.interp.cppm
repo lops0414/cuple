@@ -220,8 +220,15 @@ private:
     struct FiberState {
         ExecCtx ctx{};
         bool done{false};
+        bool is_thread{false};
+        std::vector<std::uint64_t> globals{};
+        std::uint32_t waiting_on{0};
     };
     std::vector<FiberState> fibers_{};
+    /// 非 thread 执行体（main/fiber）共享的全局视图。
+    std::vector<std::uint64_t> base_globals_{};
+    /// `shared` 全局的共享单元（所有执行体读写同一格；§6.3）。
+    std::vector<std::uint64_t> shared_values_{};
     std::uint32_t current_fiber_{0};
     std::uint32_t quantum_{1000};
     std::uint32_t quantum_left_{1000};
@@ -230,8 +237,8 @@ private:
     void save_current_fiber();
     auto switch_to_runnable() -> bool;
     [[nodiscard]] auto has_other_runnable() const -> bool;
-    auto fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs)
-        -> std::uint32_t;
+    auto fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs,
+                      bool is_thread) -> std::uint32_t;
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -645,47 +652,89 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
 
 void Vm::save_current_fiber() {
     if (current_fiber_ < fibers_.size()) {
+        if (fibers_[current_fiber_].is_thread) {
+            fibers_[current_fiber_].globals = globals_;
+        } else {
+            base_globals_ = globals_;
+        }
         fibers_[current_fiber_].ctx = std::move(ctx_);
     }
 }
 
 auto Vm::switch_to_runnable() -> bool {
     const bool was_done = ctx_.frames.empty() || ctx_.trap.has_value();
-    save_current_fiber();
-    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = was_done;
+    if (was_done) {
+        // 当前执行体已结束：先落盘并标记 done，等待它的 join 才能被唤醒。
+        save_current_fiber();
+        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = true;
+    }
+    // 先找目标；找不到且当前未结束时绝不能动 ctx_（否则调用方持有的 fr 引用会悬垂）。
+    std::size_t target = fibers_.size();
     for (std::size_t k = 1; k < fibers_.size(); ++k) {
         const auto idx = (current_fiber_ + k) % fibers_.size();
         if (idx == current_fiber_) continue;
-        if (fibers_[idx].done || fibers_[idx].ctx.frames.empty()) continue;
-        current_fiber_ = static_cast<std::uint32_t>(idx);
-        ctx_ = std::move(fibers_[idx].ctx);
-        fibers_[idx].ctx = ExecCtx{};
-        quantum_left_ = quantum_;
-        return true;
+        const auto& f = fibers_[idx];
+        if (f.done || f.ctx.frames.empty()) continue;
+        if (f.waiting_on != 0) {
+            const auto t = f.waiting_on - 1;
+            if (t < fibers_.size() && !fibers_[t].done) continue;
+        }
+        target = idx;
+        break;
     }
-    return false;
+    if (target >= fibers_.size()) return false;
+
+    if (!was_done) {
+        save_current_fiber();
+        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = false;
+    }
+    auto& f = fibers_[target];
+    if (f.waiting_on != 0) f.waiting_on = 0;
+    current_fiber_ = static_cast<std::uint32_t>(target);
+    ctx_ = std::move(f.ctx);
+    f.ctx = ExecCtx{};
+    if (f.is_thread) {
+        globals_ = std::move(f.globals);
+    } else {
+        globals_ = base_globals_;
+    }
+    quantum_left_ = quantum_;
+    return true;
 }
 
 auto Vm::has_other_runnable() const -> bool {
     for (std::size_t i = 0; i < fibers_.size(); ++i) {
         if (i == current_fiber_) continue;
-        if (!fibers_[i].done && !fibers_[i].ctx.frames.empty()) return true;
+        const auto& f = fibers_[i];
+        if (f.done || f.ctx.frames.empty()) continue;
+        if (f.waiting_on != 0) {
+            const auto t = f.waiting_on - 1;
+            if (t < fibers_.size() && !fibers_[t].done) continue;
+        }
+        return true;
     }
     return false;
 }
 
-auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs)
-    -> std::uint32_t {
+auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs,
+                      bool is_thread) -> std::uint32_t {
     const auto imported = module_.imported_func_count();
     const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
     if (func < imported || func >= total) return 0;
     const auto& callee = module_.funcs[func - imported];
     FiberState f{};
+    f.is_thread = is_thread;
+    if (is_thread) {
+        f.globals = globals_;
+        for (std::size_t i = 0; i < f.globals.size(); ++i) {
+            if (i < shared_global_.size() && shared_global_[i]) continue;
+            if (i < module_.globals.size()) f.globals[i] = module_.globals[i].init;
+        }
+    }
     f.ctx.locals.assign(callee.total_locals(), 0);
     f.ctx.local_tags.assign(callee.total_locals(), 0);
     for (std::uint32_t i = 0; i < nargs && i < callee.type.params.size(); ++i) {
         f.ctx.locals[i] = load_mem(args, i * 8u, 8);
-        f.ctx.local_tags[i] = 0;
     }
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
     fibers_.push_back(std::move(f));
@@ -977,6 +1026,8 @@ void Vm::gc_start_async() {
         }
         // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
         for (auto h : gc_roots_) gc_mark_word(h);
+        // shared 全局与普通全局都是根。
+        for (auto w : shared_values_) gc_mark_word(w);
         // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
         for (std::size_t i = 0; i < ctx_.stack.size() && i < ctx_.stack_tags.size(); ++i) {
             if (ctx_.stack_tags[i] != 0) gc_mark_word(ctx_.stack[i]);
@@ -1314,7 +1365,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1458,10 +1509,28 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::fiber_new: {
+                const auto is_thread = as_u32(pop());
                 const auto nargs = as_u32(pop());
                 const auto func = as_u32(pop());
                 const auto buf = as_u32(pop());
-                push(fiber_create(buf, func, nargs));
+                push(fiber_create(buf, func, nargs, is_thread != 0));
+                return std::nullopt;
+            }
+            case abi::Rt::fiber_join: {
+                const auto token = as_u32(pop());
+                const auto idx = token == 0 ? 0xFFFF'FFFFu : token - 1u;
+                if (idx >= fibers_.size() || fibers_[idx].done) {
+                    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].waiting_on = 0;
+                    push(0);
+                    return std::nullopt;
+                }
+                if (!has_other_runnable()) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "join 等待的执行体永远不会结束（没有其它可运行执行体）");
+                }
+                if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].waiting_on = token;
+                push(static_cast<std::uint64_t>(token));
+                ctx_.yield_requested = true;
                 return std::nullopt;
             }
             case abi::Rt::select_wait: {
@@ -1508,6 +1577,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return std::nullopt;
                 }
                 push(1);
+                return std::nullopt;
+            }
+            case abi::Rt::atomic_rmw: {
+                const auto delta = static_cast<std::int64_t>(pop());
+                const auto gi = as_u32(pop());
+                std::uint64_t old = 0;
+                if (gi < shared_global_.size() && shared_global_[gi]) {
+                    old = shared_values_[gi];
+                    shared_values_[gi] = old + static_cast<std::uint64_t>(delta);
+                } else if (gi < globals_.size()) {
+                    old = globals_[gi];
+                    globals_[gi] = old + static_cast<std::uint64_t>(delta);
+                }
+                push(old);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {
@@ -1670,7 +1753,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::mutex_lock: {
-                if (auto* m = mutex_for(as_u32(pop())); m != nullptr) m->lock();
+                const auto h = as_u32(pop());
+                if (auto* m = mutex_for(h); m != nullptr) {
+                    if (!m->try_lock()) {
+                        if (has_other_runnable()) {
+                            push(static_cast<std::uint64_t>(h));
+                            ctx_.yield_requested = true;
+                            return std::nullopt;
+                        }
+                        m->lock();  // 没有其它执行体可让：只能阻塞等待
+                    }
+                }
                 return std::nullopt;
             }
             case abi::Rt::mutex_unlock: {
@@ -1967,6 +2060,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     main_finished_ = false;
     main_result_ = 0;
     quantum_left_ = quantum_;
+    base_globals_ = globals_;
+    shared_values_ = globals_;
 
     auto trap_now = [this](ErrCode code, std::string msg) {
         ctx_.trap = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};
@@ -2301,6 +2396,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     break;
                 }
                 if (ins.op == wasm::Op::global_get) {
+                    const bool shared = ins.a < shared_global_.size() && shared_global_[ins.a];
                     bool handle = false;
                     for (auto gi : module_.gc_global_handles) {
                         if (gi == ins.a) {
@@ -2308,9 +2404,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                             break;
                         }
                     }
-                    push(globals_[ins.a], handle);
+                    const auto v = shared ? shared_values_[ins.a] : globals_[ins.a];
+                    push(v, handle);
                 } else {
-                    globals_[ins.a] = pop();
+                    const auto v = pop();
+                    if (ins.a < shared_global_.size() && shared_global_[ins.a]) {
+                        shared_values_[ins.a] = v;
+                    } else {
+                        globals_[ins.a] = v;
+                    }
                 }
                 ++fr.pc;
                 break;

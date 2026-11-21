@@ -19,7 +19,8 @@
 > **当前执行体：协作式 fiber 调度器（单线程）**：
 > `fiber` 创建独立 `ExecCtx`，按 1000 指令量子在可运行 fiber 间切换；`chan` 满/空、
 > `select` 无就绪分支时让出，恢复后重试（`select` 只有定时分支时睡到截止点）。
-> `thread::spawn` 仍是**调用点顺序执行体**，`join` 是 no-op；无缓冲通道（cap=0）仍拒绝。
+> `thread::spawn` 创建 thread 型执行体（非 shared 全局独立、shared 全局共享），`join` 让出等待；
+> 仍是**单 OS 线程的协作调度**，无缓冲通道（cap=0）仍拒绝。
 > 抢占式 M:N worker、futex wait/notify 随 §6.5/§6.6 交付，**语言表面不变**。
 
 ## 3. 可运行示例

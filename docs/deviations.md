@@ -8,7 +8,7 @@
 |---|---|---|---|---|
 | 2026-11-21 | modules/cupel.interp.cppm | §5.1/§5.3 | GC 控制面仍用 `std::recursive_mutex`（对象表/free 表/内存增长同临界区；临界区内会 host_alloc） | 按 AGENTS 0.1 登记为性能边界；TODO 迁移项：拆成 atomic/semaphore，临界区最小化 |
 | 2026-11-21 | examples/10_interop.cc2、host/host_demo.cpp | §9.3/§9.6 | 宿主类型 handle + generation / `__release` / 作用域自动 release / `std::string` 编组 / 回调 / `script_ref` + `gc::root` 已落地；仅剩**带捕获闭包**与宿主侧对象成员调用 API | 回调支持无捕获 lambda/函数名；F8 清零 |
-| 2026-11-21 | modules/cupel.interp.cppm | §6.1/§6.6 | `fiber` 已实现协作式调度（ExecCtx/量子/chan/select 让出）；`thread::spawn/join` 仍是顺序执行体，无 futex/worker 池 | F4 剩余部分随 worker/futex 交付；语言表面不变 |
+| 2026-11-21 | modules/cupel.interp.cppm | §6.1/§6.6 | `fiber` 与 `thread::spawn/join` 均实现协作式调度（ExecCtx/量子/chan/select/mutex/join 让出；thread 型有独立全局视图）；仍单 OS 线程，无 futex/worker 池/抢占 | F4 剩余部分随 worker/futex 交付；语言表面不变 |
 | 2026-11-21 | modules/cupel.syntax.parser.cppm | §12.1 | 只有 AST 慢速路径；"Parser 单遍直发、不物化 AST"与优化器（§26）尚未实现 | v0.2.5/v0.16 里程碑交付；当前所有功能走同一慢速路径 |
 | 2026-11-21 | tools/cupel.cpp | §24 | REPL 未交付：无参数时明确报"v0.2 交付"并以码 2 退出 | v0.2 里程碑交付；CLI 契约测试已锁退出码 |
 | 2026-11-21 | modules/cupel.sema.cppm | §2.9 | 泛型 `-> _` 用"第一个参数的实际类型"推导；无约束/特化/偏特化 | v1 诚实边界；示例与测试只依赖该形态 |

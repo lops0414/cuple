@@ -53,7 +53,7 @@ struct Ran {
 
 }  // namespace
 
-// FEAT-THR-001：spawn 把函数跑起来，join 消费线程句柄（顺序执行体下即"已经跑完"）。
+// FEAT-THR-001：spawn 创建执行体并返回 token；join 等待它结束（协作式调度）。
 CUPEL_TEST(thread, spawn_runs_function_and_join) {
     auto r = run_source(R"(
 import std;
@@ -68,7 +68,7 @@ main: () -> int = {
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"worker 7\nafter spawn\nafter join\n"});
+    CUPEL_CHECK_EQ(r.output, std::string{"after spawn\nworker 7\nafter join\n"});
 }
 
 // FEAT-THR-002：atomic<i64> 的 fetch_add 返回旧值，load 读到累计值。

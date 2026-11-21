@@ -52,6 +52,7 @@ enum class Builtin : std::uint8_t {
     string_compare,
     string_replace_last,
     string_find_last_of,
+    string_find_first_of,
     string_find,   // s.find(needle) -> i64（-1 = 不存在）
     string_substr, // s.substr(start,len) -> string
     string_starts_with,  // s.starts_with(prefix) -> bool
@@ -3071,6 +3072,7 @@ private:
                 if (name == "compare") return Builtin::string_compare;
                 if (name == "replace_last") return Builtin::string_replace_last;
                 if (name == "find_last_of") return Builtin::string_find_last_of;
+                if (name == "find_first_of") return Builtin::string_find_first_of;
                 if (name == "find") return Builtin::string_find;
                 if (name == "substr") return Builtin::string_substr;
                 if (name == "starts_with") return Builtin::string_starts_with;
@@ -3214,6 +3216,7 @@ private:
             case Builtin::string_compare: return {1, 1};
             case Builtin::string_replace_last: return {2, 2};
             case Builtin::string_find_last_of: return {1, 1};
+            case Builtin::string_find_first_of: return {1, 1};
             case Builtin::vector_first: return {0, 0};
             case Builtin::vector_last: return {0, 0};
             case Builtin::vector_index_of: return {1, 1};
@@ -3270,6 +3273,7 @@ private:
             case Builtin::string_compare: return t_prim(Prim::int64);
             case Builtin::string_replace_last: return t_prim(Prim::string_);
             case Builtin::string_find_last_of: return t_prim(Prim::int64);
+            case Builtin::string_find_first_of: return t_prim(Prim::int64);
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
             case Builtin::string_starts_with:

@@ -2254,3 +2254,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"5 -1\n"});
 }
+// FEAT-STD-082：string.find_first_of(chars)。
+CUPEL_TEST(container, string_find_first_of) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "abcabc".find_first_of("bc");
+    b := "abc".find_first_of("z");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 -1\n"});
+}

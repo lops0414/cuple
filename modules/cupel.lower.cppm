@@ -1034,6 +1034,9 @@ private:
                         case sema::Builtin::string_find_last_of:
                             needed_[static_cast<std::size_t>(abi::Rt::str_find_last_of)] = true;
                             break;
+                        case sema::Builtin::string_find_first_of:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_find_first_of)] = true;
+                            break;
                         case sema::Builtin::string_compare:
                             needed_[static_cast<std::size_t>(abi::Rt::str_compare)] = true;
                             break;
@@ -6653,6 +6656,23 @@ private:
                     cb_->i32_const(0);
                 }
                 cb_->call(rt_index(abi::Rt::str_compare));
+                return ValType::i64;
+            }
+            case sema::Builtin::string_find_first_of: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::str_find_first_of));
                 return ValType::i64;
             }
             case sema::Builtin::string_find_last_of: {

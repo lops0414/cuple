@@ -418,6 +418,8 @@ struct WasmModule {
     bool gc_global_map{false};
     std::vector<std::uint32_t> gc_global_handles{};
     std::vector<GcFuncLocals> gc_func_locals{};
+    /// `cupel.names`：函数索引 → 脚本函数名（panic 回溯符号化用）。
+    std::vector<std::string> func_names{};
 
     /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
     [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {

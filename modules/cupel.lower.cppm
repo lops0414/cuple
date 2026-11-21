@@ -263,6 +263,37 @@ public:
             mb_.add_custom_section("cupel.threads", std::move(payload));
         }
 
+        // 5.6) `cupel.names`：函数索引 → 名字，供运行期 panic 回溯符号化。
+        {
+            std::vector<std::uint8_t> payload;
+            const auto put32 = [&payload](std::uint32_t v) {
+                do {
+                    auto b = static_cast<std::uint8_t>(v & 0x7F);
+                    v >>= 7;
+                    if (v != 0) b |= 0x80;
+                    payload.push_back(b);
+                } while (v != 0);
+            };
+            std::vector<std::pair<std::uint32_t, std::string>> named{};
+            for (const auto& fi : sema_.funcs) {
+                const auto& fd = ast_.node(fi.decl);
+                if (fd.kind != NodeKind::func_decl) continue;
+                auto nm = std::string{ast_.name_text(fd.a)};
+                if (nm.empty()) continue;
+                const auto fit = func_index_.find(fi.decl);
+                if (fit == func_index_.end()) continue;
+                named.emplace_back(fit->second, std::move(nm));
+            }
+            std::ranges::sort(named, {}, &std::pair<std::uint32_t, std::string>::first);
+            put32(static_cast<std::uint32_t>(named.size()));
+            for (const auto& [idx, nm] : named) {
+                put32(idx);
+                put32(static_cast<std::uint32_t>(nm.size()));
+                for (char ch : nm) payload.push_back(static_cast<std::uint8_t>(ch));
+            }
+            mb_.add_custom_section("cupel.names", std::move(payload));
+        }
+
         result_.wasm = mb_.finish();
         result_.diagnostics = std::move(diags_);
         result_.opt_folds = fold_count_;

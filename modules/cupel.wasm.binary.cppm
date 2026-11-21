@@ -1233,6 +1233,15 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         }
                         mod.gc_func_locals.push_back(std::move(fl));
                     }
+                } else if (cname == "cupel.names" && sub.ok()) {
+                    const auto n = sub.u32();
+                    for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                        const auto idx = sub.u32();
+                        const auto nm = sub.name();
+                        if (!sub.ok()) break;
+                        if (mod.func_names.size() <= idx) mod.func_names.resize(idx + 1);
+                        mod.func_names[idx] = std::string{nm};
+                    }
                 }
                 break;
             }

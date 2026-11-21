@@ -1884,7 +1884,13 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         if (fn == nullptr) continue;
                         const auto idx = static_cast<std::size_t>(fn - base);
                         if (idx < module_.funcs.size()) {
-                            msg += std::format("\n  at func#{}", idx);
+                            const auto abs = idx + module_.imported_func_count();
+                            if (abs < module_.func_names.size() &&
+                                !module_.func_names[abs].empty()) {
+                                msg += std::format("\n  at {}", module_.func_names[abs]);
+                            } else {
+                                msg += std::format("\n  at func#{}", idx);
+                            }
                         }
                     }
                 }

@@ -689,5 +689,6 @@ main: () -> int = { boom(); return 0; }
     CUPEL_CHECK(!r.diagnostics.empty());
     if (r.diagnostics.empty()) return;
     const auto& msg = r.diagnostics.front().message;
-    CUPEL_CHECK(msg.find("func#") != std::string::npos);
+    CUPEL_CHECK(msg.find("at boom") != std::string::npos);
+    CUPEL_CHECK(msg.find("at main") != std::string::npos);
 }

@@ -1959,3 +1959,17 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"abc\n"});
 }
+// FEAT-STD-064：std::format 的 {:g} 通用浮点说明符。
+CUPEL_TEST(container, std_format_general_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:g} {:g}", 1234.5, 0.0001);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1234.5 0.0001\n"});
+}

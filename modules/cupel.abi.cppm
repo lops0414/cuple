@@ -182,10 +182,11 @@ enum class Rt : std::uint8_t {
     str_from_i64_hex_prefix = 120, // (i64 v) -> i32
     str_from_f64_sci = 121,  // (f64 v) -> i32
     set_values = 122,        // (i32 set) -> i32 vector header addr
+    str_from_f64_general = 123, // (f64 v) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::set_values) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_from_f64_general) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -324,6 +325,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_from_i64_hex_prefix: return "str_from_i64_hex_prefix";
         case Rt::str_from_f64_sci: return "str_from_f64_sci";
         case Rt::set_values: return "set_values";
+        case Rt::str_from_f64_general: return "str_from_f64_general";
     }
     return "?";
 }
@@ -445,6 +447,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_from_i64_hex_prefix: return cupel::wasm::FuncType{{V::i64}, {V::i32}};
         case Rt::str_from_f64_sci: return cupel::wasm::FuncType{{V::f64}, {V::i32}};
         case Rt::set_values: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::str_from_f64_general: return cupel::wasm::FuncType{{V::f64}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

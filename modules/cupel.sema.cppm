@@ -152,6 +152,7 @@ enum class Builtin : std::uint8_t {
     fs_stem,
     fs_absolute,
     fs_is_file,
+    fs_relative,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -3254,6 +3255,7 @@ private:
             case Builtin::fs_stem: return {1, 1};
             case Builtin::fs_absolute: return {1, 1};
             case Builtin::fs_is_file: return {1, 1};
+            case Builtin::fs_relative: return {2, 2};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3417,6 +3419,7 @@ private:
             case Builtin::fs_stem: return t_prim(Prim::string_);
             case Builtin::fs_absolute: return t_prim(Prim::string_);
             case Builtin::fs_is_file: return t_bool();
+            case Builtin::fs_relative: return t_prim(Prim::string_);
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -3990,6 +3993,16 @@ private:
                 (void)analyze_expr(cs[1], t_prim(Prim::string_));
                 return t_vector_of(t_prim(Prim::string_));
             }
+            case Builtin::fs_relative: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_relative 需要 path + base 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                (void)analyze_expr(cs[2], t_prim(Prim::string_));
+                return t_prim(Prim::string_);
+            }
             case Builtin::fs_is_file: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4169,6 +4182,7 @@ private:
         if (name == "std::fs_stem") return Builtin::fs_stem;
         if (name == "std::fs_absolute") return Builtin::fs_absolute;
         if (name == "std::fs_is_file") return Builtin::fs_is_file;
+        if (name == "std::fs_relative") return Builtin::fs_relative;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

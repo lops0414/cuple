@@ -2890,3 +2890,31 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-113：std::fs_relative(path, base)。
+CUPEL_TEST(container, fs_relative) {
+    const auto root = std::filesystem::temp_directory_path() / "cupel_fs_rel_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "a", ec);
+    {
+        std::ofstream f{root / "a" / "b.txt", std::ios::binary};
+        f << "x";
+    }
+    const auto path = root / "a" / "b.txt";
+    const auto base = root / "a";
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    p := std::fs_relative("{}", "{}");
+    std::println("(p)$");
+    return 0;
+}}
+)",
+                           path.generic_string(), base.generic_string());
+    auto r = run_source(src);
+    const auto expected = std::filesystem::relative(path, base, ec).string() + "\n";
+    std::filesystem::remove_all(root, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

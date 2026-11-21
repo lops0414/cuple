@@ -2022,3 +2022,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=5 2 0\nm=1 1\n"});
 }
+// FEAT-STD-068：std::format 组合宽度+精度（{:>8.2f} / {:<8.1f}）。
+CUPEL_TEST(container, std_format_width_precision) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("[{:>8.2f}]", 3.14159);
+    b := std::format("[{:<8.1f}]", 2.5);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[    3.14] [2.5     ]\n"});
+}

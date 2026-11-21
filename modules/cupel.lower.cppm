@@ -6038,9 +6038,32 @@ private:
                                 spec_pad = digits;
                             }
                         }
+                        bool spec_combined = false;
+                        {
+                            const auto dot = spec.find('.');
+                            if (dot != std::string_view::npos && !spec.empty() &&
+                                spec.back() == 'f' && dot > 0) {
+                                std::size_t k = 0;
+                                if (spec.size() >= 2 &&
+                                    (spec[1] == '<' || spec[1] == '>' || spec[1] == '^')) {
+                                    k = 2;
+                                } else if (spec.front() == '<' || spec.front() == '>' ||
+                                           spec.front() == '^') {
+                                    k = 1;
+                                }
+                                bool ok = k < dot;
+                                for (std::size_t q = k; q < dot && ok; ++q) {
+                                    if (spec[q] < '0' || spec[q] > '9') ok = false;
+                                }
+                                for (std::size_t q = dot + 1; q + 1 < spec.size() && ok; ++q) {
+                                    if (spec[q] < '0' || spec[q] > '9') ok = false;
+                                }
+                                spec_combined = ok;
+                            }
+                        }
                         if (!spec.empty() && !spec_x && !spec_b && !spec_sci && !spec_general &&
-                            !spec_fixed && !spec_hex_prefix && !spec_o && !spec_d &&
-                            !spec_sign && !spec_f && !spec_pad) {
+                            !spec_fixed && !spec_combined && !spec_hex_prefix && !spec_o &&
+                            !spec_d && !spec_sign && !spec_f && !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
                                   "std::format：目前只支持 {}、{:d}、{:x}、{:b}、{:o}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
@@ -6089,7 +6112,53 @@ private:
                     const auto arg = cs[i + 2];
                     const auto t = ast_.type(ast_.node(arg).type);
                     const auto& sp = specs[i];
-                    if (sp == "x") {
+                    bool combined = false;
+                    int cw = 0;
+                    int ca = 1;
+                    int cp = 0;
+                    {
+                        const auto dot = sp.find('.');
+                        if (dot != std::string_view::npos && !sp.empty() && sp.back() == 'f' &&
+                            dot > 0) {
+                            std::size_t k = 0;
+                            if (sp.size() >= 2 &&
+                                (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+                                k = 2;
+                            } else if (sp.front() == '<' || sp.front() == '>' ||
+                                       sp.front() == '^') {
+                                k = 1;
+                            }
+                            bool ok = k < dot;
+                            for (std::size_t q = k; q < dot && ok; ++q) {
+                                if (sp[q] >= '0' && sp[q] <= '9') {
+                                    cw = cw * 10 + (sp[q] - '0');
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            for (std::size_t q = dot + 1; q + 1 < sp.size() && ok; ++q) {
+                                if (sp[q] >= '0' && sp[q] <= '9') {
+                                    cp = cp * 10 + (sp[q] - '0');
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if (k > 0) {
+                                const char a = sp[k - 1];
+                                ca = a == '<' ? 0 : (a == '^' ? 2 : 1);
+                            }
+                            combined = ok && cw > 0;
+                        }
+                    }
+                    if (combined) {
+                        const auto got = lower_expr(arg, ValType::f64);
+                        coerce(*cb_, got, ValType::f64);
+                        cb_->i32_const(cp);
+                        cb_->call(rt_index(abi::Rt::str_from_f64_prec));
+                        cb_->i32_const(cw);
+                        cb_->i32_const(ca);
+                        cb_->call(rt_index(abi::Rt::str_pad));
+                    } else if (sp == "x") {
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
                         cb_->call(rt_index(abi::Rt::str_from_i64_hex));
@@ -6166,7 +6235,7 @@ private:
                     int pad_width = 0;
                     int pad_align = 1;
                     char pad_fill = ' ';
-                    if (!sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
+                    if (!combined && !sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
                         sp != "o" && sp.front() != '.') {
                         std::size_t k = 0;
                         if (sp.size() >= 2 &&

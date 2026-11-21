@@ -169,7 +169,7 @@
 - [ ] 迭代器/views/ranges 管道等其余算法
 - [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename` / `fs_copy_file`
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
-- [x] `std::env_get(name)` / `std::env_set(name,value)`
+- [x] `std::env_get` / `std::env_set` / `std::process_id`
 - [ ] 网络/进程其余 stdlib 映射
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）

@@ -2688,3 +2688,17 @@ main: () -> int = {{
     CUPEL_CHECK(c.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true world\n"});
 }
+// FEAT-STD-101：std::process_id()。
+CUPEL_TEST(container, process_id) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    pid := std::process_id();
+    std::println("ok=(pid > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

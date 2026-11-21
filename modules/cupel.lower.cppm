@@ -378,6 +378,7 @@ private:
         bool fs_copy_file{false};
         bool env_get{false};
         bool env_set{false};
+        bool process_id{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -432,6 +433,7 @@ private:
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
                     case sema::Builtin::env_set: u.env_set = true; break;
+                    case sema::Builtin::process_id: u.process_id = true; break;
                     default: break;
                 }
             }
@@ -489,6 +491,7 @@ private:
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
         if (u.env_set) need(abi::Rt::env_set);
+        if (u.process_id) need(abi::Rt::process_id);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7972,6 +7975,10 @@ private:
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
                 return ValType::i32;
+            }
+            case sema::Builtin::process_id: {
+                cb_->call(rt_index(abi::Rt::process_id));
+                return ValType::i64;
             }
             case sema::Builtin::env_set: {
                 for (std::size_t i = 1; i <= 2; ++i) {

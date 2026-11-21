@@ -52,7 +52,10 @@ import_decl = 'import' dotted_name ';' ;
 dotted_name = name { ( '.' | '::' ) name } ;        (* std / std.thread / cpp.host_demo *)
 
 declaration = [ 'shared' ] decl_name decl_tail ;
-decl_name   = name | 'operator' '=' ;              (* operator= 覆盖构造/析构/赋值 *)
+decl_name   = name | 'operator' op_symbol ;         (* 运算符重载，§2.6 *)
+op_symbol   = '+' | '-' | '*' | '/' | '%' | '==' | '!=' | '<' | '<=' | '>' | '>='
+            | '<=>' | '+=' | '-=' | '*=' | '/=' | '%=' | '&' | '|' | '^' | '~' | '!'
+            | '&&' | '||' | '<<' | '>>' | '=' | '[]' ;  (* 与 operator 无空白相邻 *)
 
 decl_tail   = ':=' expression ';'                                        (* 类型推导 *)
             | ':' annotations 'type' type_body                           (* 类型声明 *)
@@ -165,6 +168,8 @@ Pratt 解析，下表就是 `binding_power()` 里的真实数字（越大越紧�
 - `x as T`（显式转换，只有数值/字符串之间的合法组合）；
 - `ch <- v`（发送，方向由 sema 判）；
 - `T{ ... }` / `T{}`（花括号初始化：逐成员 `T{ .f = v }` 或容器初值表 `T{ a, b }`）；
+- `a + b` / `a += b` / `a[i]` 在**用户类型**上按运算符记法派发到成员 `operator@`（§2.6）；
+  `operator<=>` / `operator==` 省略函数体时按成员逐个字典序生成；
 - `:(params) -> T = { ... }`（cpp2 lambda：无捕获列表；`[]` 形态保留给旧脚本）。
 
 ```

@@ -61,6 +61,7 @@ cupel_add_unit_test(cupel_unit_lang
     lang/chan_test.cpp
     lang/interop_test.cpp
     lang/loop_test.cpp
+    lang/operator_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_host

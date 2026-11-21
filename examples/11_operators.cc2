@@ -3,6 +3,11 @@
 // 特性：FEAT-OPS-001（operator+/-/+= 等算术重载）/ FEAT-OPS-002（operator[] 后缀下标）
 //       FEAT-OPS-003（operator<=> 无体 ⇒ memberwise 生成 + operator== 自动推导）
 // 运行：cupel examples/11_operators.cc2
+// 期望输出：
+//   c = 11, 22
+//   a[0] = 12
+//   b equals (10, 20)
+//   a < (99, 99)
 // ===========================================================================
 import std;
 

@@ -223,3 +223,8 @@ FEAT-LOOP-004	§2.1	闭区间 `for 1 ..= 3` 含终点（降级把排他上界加
 FEAT-LOOP-005	§2.1	标签循环 `outer: while/for` + `break outer;` / `continue outer;`：跳到指定循环的出口/自增落点；未知名标签编译期报错	done	Tests/Unit/lang/loop_test.cpp	3
 SYN-CTRL-006	§2.1	标签循环与带标签 break 的语法形态（标签名记录在循环/break 节点上）	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-CHAN-007	§6.3	select 的 case 体可省略花括号：语句列表到下一个 `case`/`}` 为止（Go 风格）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-OPS-001	§2.6	`operator+` / `operator+=` 是普通成员函数，`a + b` / `a += b` 在调用点派发（sret 返回值按用户类型布局）	done	Tests/Unit/lang/operator_test.cpp	1
+FEAT-OPS-002	§2.6	`operator[]` 后缀下标：`a[i]` 调用成员函数，返回类型由声明决定	done	Tests/Unit/lang/operator_test.cpp	1
+FEAT-OPS-003	§2.6	`operator<=>` / `operator==` 省略函数体 ⇒ memberwise 字典序生成（当前直接映射到成员逐个比较）	done	Tests/Unit/lang/operator_test.cpp	1
+FEAT-OPS-004	§2.6	缺运算符重载的用户类型在 `+` / `[]` 处必须编译期报错，不静默按内建运算处理	done	Tests/Unit/lang/operator_test.cpp	2
+SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

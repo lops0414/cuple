@@ -1511,6 +1511,12 @@ private:
                         add_temp_slot(c, sret_type_of(sym.index));
                     }
                 }
+            } else if (n.kind == NodeKind::binary || n.kind == NodeKind::index) {
+                // 运算符重载返回用户类型时，表达式位置需要一块帧内存储接住 sret 结果
+                // （与 call 的 sret 预扫描同一条规则）。
+                if ((n.flags & kFlagOperatorCall) != 0 && ast_.type(n.type).prim == Prim::user) {
+                    add_temp_slot(c, n.type);
+                }
             } else if (n.kind == NodeKind::decl) {
                 if (needs_object_slot(n.b) || is_managed(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, false);
@@ -2138,7 +2144,8 @@ private:
             }
         } else if (init != kNoNode && ti != nullptr &&
                    (ast_.node(init).kind == NodeKind::index ||
-                    ast_.node(init).kind == NodeKind::member)) {
+                    ast_.node(init).kind == NodeKind::member ||
+                    ast_.type(ast_.node(init).type).prim == Prim::user)) {
             // `c := vs[0]` / `c := p.inner`：源表达式给的是**对象地址**（聚合在表达式里
             // 就是地址），按位复制到新对象的帧内存储。@value 是值语义，这里是拷贝构造
             // 的等价物；源对象仍归它自己，不改动。
@@ -3312,6 +3319,11 @@ private:
                 return sema::to_valtype(ast_.type(n.type));
             }
             case NodeKind::index: {
+                // `a[i]` 且 a 是用户类型：走成员 `operator[]`（§2.6）。
+                if ((n.flags & kFlagOperatorCall) != 0) {
+                    return lower_operator_call(e, n.first_child,
+                                               ast_.node(n.first_child).next_sibling, n.b, want);
+                }
                 // `xs[i]`：边界检查后按元素宽度读出。聚合元素的"值"就是它的地址——
                 // 元素块里存的是对象本体（用户类型）或 12 字节头（嵌套容器），
                 // 再 load 一次会读到首字段的低 4 字节（`vs[0].x` 曾经恒为 0）。
@@ -3479,6 +3491,10 @@ private:
         const auto& n = ast_.node(e);
         const auto lhs = n.first_child;
         const auto rhs = ast_.node(lhs).next_sibling;
+        // 用户类型的运算符重载（§2.6）：sema 已经选定 `operator@` 声明。
+        if ((n.flags & kFlagOperatorCall) != 0) {
+            return lower_operator_call(e, lhs, rhs, n.b, want);
+        }
         const auto result_type = sema::to_valtype(ast_.type(n.type));
 
         switch (n.op) {
@@ -3658,10 +3674,49 @@ private:
         }
     }
 
+    /// 用户类型的运算符重载调用（§2.6）：接收者按地址传，实参按声明类型求值；
+/// 返回用户类型时走 sret（与自由函数同一套隐藏返回地址约定）。
+    auto lower_operator_call(NodeId e, NodeId lhs, NodeId rhs, std::uint32_t decl, ValType want)
+        -> ValType {
+        auto fit = func_index_.find(decl);
+        if (fit == func_index_.end()) {
+            error(ErrCode::low_unsupported, e, "运算符函数只有声明没有函数体");
+            emit_default(want);
+            return want;
+        }
+        const auto got = lower_expr(lhs, ValType::i32);  // 接收者地址
+        coerce(*cb_, got, ValType::i32);
+        const auto params = ctor_params(decl);  // 已去掉 this
+        if (rhs != kNoNode) {
+            const auto arg_vt = params.empty()
+                                    ? ValType::i32
+                                    : sema::to_valtype(ast_.type(ast_.node(params[0]).b));
+            const auto a = lower_expr(rhs, arg_vt);
+            coerce(*cb_, a, arg_vt);
+        }
+        std::uint32_t dst = kNoSlot;
+        if (sret_funcs_.contains(decl)) {
+            const auto oi = add_temp_slot(e, sret_type_of(decl));
+            dst = obj_slots_[oi].ptr_slot;
+            cb_->local_get(dst);
+        }
+        cb_->call(fit->second);
+        if (dst != kNoSlot) {
+            cb_->local_get(dst);
+            return ValType::i32;
+        }
+        const auto ret = ast_.node(decl).b;
+        return is_void(ast_, ret) ? ValType::empty : sema::to_valtype(ast_.type(ret));
+    }
+
     auto lower_assign(NodeId e, ValType want) -> ValType {
         const auto& n = ast_.node(e);
         const auto lhs = n.first_child;
         const auto rhs = ast_.node(lhs).next_sibling;
+        // `a += b` 且 a 是用户类型：走成员 `operator+=`（§2.6）。
+        if ((n.flags & kFlagOperatorCall) != 0) {
+            return lower_operator_call(e, lhs, rhs, n.b, want);
+        }
 
         // 成员左值：`this.f = v` 与 `obj.f = v`（§2.1 成员赋值）
         const bool lhs_is_member = (ast_.node(lhs).kind == NodeKind::member) ||

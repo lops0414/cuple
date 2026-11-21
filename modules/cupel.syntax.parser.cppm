@@ -667,10 +667,53 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     const auto name_tok = take();
     auto name = ast_->intern(ts_.text_of(name_tok));
 
-    // operator= : 特殊成员函数（构造/析构/赋值都是它，§2.1）
-    if (ts_.text_of(name_tok) == "operator" && check(Tok::eq)) {
-        take();
-        name = ast_->intern("operator=");
+    // 运算符重载：`operator+` / `operator[]` … 与 cppfront 一致，词法层要求
+    // `operator` 与符号**无空白相邻**，合并成一个标识符（lex.h:768-824）。
+    // 这里在语法层做同样的事：看相邻 token，拼出 "operator@"。
+    if (ts_.text_of(name_tok) == "operator" && name_tok.off + name_tok.len == peek().off) {
+        std::string_view sym{};
+        switch (peek().kind) {
+            case Tok::plus: sym = "+"; break;
+            case Tok::minus: sym = "-"; break;
+            case Tok::star: sym = "*"; break;
+            case Tok::slash: sym = "/"; break;
+            case Tok::percent: sym = "%"; break;
+            case Tok::eq: sym = "="; break;
+            case Tok::eq_eq: sym = "=="; break;
+            case Tok::bang_eq: sym = "!="; break;
+            case Tok::lt: sym = "<"; break;
+            case Tok::lt_eq: sym = "<="; break;
+            case Tok::gt: sym = ">"; break;
+            case Tok::gt_eq: sym = ">="; break;
+            case Tok::spaceship: sym = "<=>"; break;
+            case Tok::plus_eq: sym = "+="; break;
+            case Tok::minus_eq: sym = "-="; break;
+            case Tok::star_eq: sym = "*="; break;
+            case Tok::slash_eq: sym = "/="; break;
+            case Tok::percent_eq: sym = "%="; break;
+            case Tok::amp: sym = "&"; break;
+            case Tok::pipe: sym = "|"; break;
+            case Tok::caret: sym = "^"; break;
+            case Tok::tilde: sym = "~"; break;
+            case Tok::bang: sym = "!"; break;
+            case Tok::amp_amp: sym = "&&"; break;
+            case Tok::pipe_pipe: sym = "||"; break;
+            case Tok::l_square:
+                // `operator[]`：必须是紧邻的空方括号
+                take();
+                if (!check(Tok::r_square)) {
+                    error_expected(Tok::r_square);
+                    co_return kNoNode;
+                }
+                take();
+                name = ast_->intern("operator[]");
+                break;
+            default: break;
+        }
+        if (!sym.empty()) {
+            take();
+            name = ast_->intern(std::string{"operator"} + std::string{sym});
+        }
     }
 
     // y := 42   （类型推导）

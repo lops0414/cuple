@@ -120,3 +120,22 @@ CUPEL_TEST(parse_function, cpp2_lambda_with_leading_colon) {
     }
     CUPEL_CHECK(found);
 }
+
+// §2.6：`operator+` / `operator[]` 这类声明名在词法/语法层合并成单个标识符
+// （cppfront 的 lex.h:768-824 行为；cpp2 里运算符就是普通函数名）。
+CUPEL_TEST(parse_function, operator_overload_names_are_merged) {
+    Parsed p{
+        "T: type = {\n"
+        "    operator+: (this, that: T) -> T = { return that; }\n"
+        "    operator[]: (this, i: int) -> int = { return i; }\n"
+        "    operator<=>: (this, that: T) -> std::strong_ordering;\n"
+        "}"};
+    CUPEL_CHECK(p.ok());
+    std::vector<std::string_view> names;
+    for (auto c : p.ast().children(p.item(0))) {
+        if (p.kind(c) == NodeKind::func_decl) names.push_back(p.name(c));
+    }
+    CUPEL_CHECK(std::ranges::find(names, std::string_view{"operator+"}) != names.end());
+    CUPEL_CHECK(std::ranges::find(names, std::string_view{"operator[]"}) != names.end());
+    CUPEL_CHECK(std::ranges::find(names, std::string_view{"operator<=>"}) != names.end());
+}

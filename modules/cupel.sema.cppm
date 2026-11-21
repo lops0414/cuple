@@ -1850,6 +1850,29 @@ private:
                 const auto rt = analyze_expr(r, lt);
                 const auto tl = ast_.type(lt);
                 const auto tr = ast_.type(rt);
+                // 用户类型的运算符重载（§2.6）：运算符就是名为 `operator@` 的普通成员函数，
+                // 命中即用、编译期定案。<=>/== 允许"只声明不定义"（memberwise 生成），
+                // 那种形态不在这里改写，落到下面的内建比较路径。
+                if (tl.prim == Prim::user) {
+                    const auto tidx = type_index_of(lt);
+                    if (tidx != kNoType) {
+                        const auto oname = ast_.intern(std::string{"operator"} + std::string{op_text(n.op)});
+                        auto md = find_method(tidx, oname, 1, true);
+                        if (md != kNoNode && (ast_.node(md).flags & kFlagNoBody) == 0) {
+                            auto params = param_nodes(md);
+                            if (!params.empty() &&
+                                (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                                params.erase(params.begin());
+                            }
+                            if (params.size() == 1 && assignable(ast_.node(params[0]).b, rt)) {
+                                n.b = md;
+                                n.flags |= kFlagOperatorCall;
+                                n.type = ast_.node(md).b;
+                                return n.type;
+                            }
+                        }
+                    }
+                }
                 switch (n.op) {
                     case Op::add:
                     case Op::sub:
@@ -1956,6 +1979,32 @@ private:
                              std::format("赋值类型不符：左 {} 右 {}", tname(lt), tname(rt)));
                 }
                 if (n.op != Op::assign) {
+                    if (ast_.type(lt).prim == Prim::user) {
+                        // `a += b` → 成员 `operator+=`（§2.6），与二元重载同一套查找。
+                        const auto tidx = type_index_of(lt);
+                        auto md = tidx != kNoType
+                                      ? find_method(tidx, ast_.intern(std::string{"operator"} +
+                                                                      std::string{op_text(n.op)}),
+                                                    1, true)
+                                      : kNoNode;
+                        auto params = md != kNoNode ? param_nodes(md) : std::vector<NodeId>{};
+                        if (!params.empty() &&
+                            (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                            params.erase(params.begin());
+                        }
+                        if (md != kNoNode && params.size() == 1 &&
+                            assignable(ast_.node(params[0]).b, rt)) {
+                            n.b = md;
+                            n.flags |= kFlagOperatorCall;
+                            n.type = lt;
+                            return lt;
+                        }
+                        error_at(ErrCode::sema_type_mismatch, e,
+                                 std::format("类型 '{}' 没有可用的 operator{}",
+                                             tname(t_user(tidx)), op_text(n.op)));
+                        n.type = lt;
+                        return lt;
+                    }
                     if (!is_numeric(ast_.type(lt))) {
                         error_at(ErrCode::sema_type_mismatch, e, "复合赋值需要数值目标");
                     }
@@ -2186,6 +2235,28 @@ private:
                 }
                 if (lt == kInvalidTypeId) return kInvalidTypeId;
                 const auto r = ast_.type(lt);
+                if (r.prim == Prim::user) {
+                    // `a[i]` → 成员 `operator[]`（§2.6），返回类型由声明决定。
+                    const auto tidx = type_index_of(lt);
+                    auto md = tidx != kNoType
+                                  ? find_method(tidx, ast_.intern("operator[]"), 1, true)
+                                  : kNoNode;
+                    auto params = md != kNoNode ? param_nodes(md) : std::vector<NodeId>{};
+                    if (!params.empty() &&
+                        (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                        params.erase(params.begin());
+                    }
+                    if (md != kNoNode && params.size() == 1 &&
+                        assignable(ast_.node(params[0]).b, it)) {
+                        n.b = md;
+                        n.flags |= kFlagOperatorCall;
+                        n.type = ast_.node(md).b;
+                        return n.type;
+                    }
+                    error_at(ErrCode::sema_type_mismatch, e,
+                             std::format("类型 '{}' 没有可用的 operator[]", tname(lt)));
+                    return kInvalidTypeId;
+                }
                 if (r.prim != Prim::vector_) {
                     error_at(ErrCode::sema_type_mismatch, cs[0],
                              std::format("下标访问的目标必须是 std::vector，实际 {}", tname(lt)));
@@ -2737,6 +2808,17 @@ private:
             case Op::mul: return "*";
             case Op::div: return "/";
             case Op::mod: return "%";
+            case Op::add_assign: return "+=";
+            case Op::sub_assign: return "-=";
+            case Op::mul_assign: return "*=";
+            case Op::div_assign: return "/=";
+            case Op::mod_assign: return "%=";
+            case Op::eq: return "==";
+            case Op::ne: return "!=";
+            case Op::lt: return "<";
+            case Op::le: return "<=";
+            case Op::gt: return ">";
+            case Op::ge: return ">=";
             default: return "?";
         }
     }

@@ -2851,3 +2851,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"b\n"});
 }
+// FEAT-STD-111：std::fs_absolute(path)。
+CUPEL_TEST(container, fs_absolute) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_absolute(".");
+    std::println("(p)$");
+    return 0;
+}
+)");
+    const auto expected = std::filesystem::absolute(".").string() + "\n";
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

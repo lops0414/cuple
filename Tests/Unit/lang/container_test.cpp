@@ -1453,3 +1453,30 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"1 5\n"});
 }
+// FEAT-STD-037：optional<T>.value()（空则 trap）。
+CUPEL_TEST(container, optional_value_access) {
+    auto good = run_source(R"(
+import std;
+main: () -> int = {
+    o: std::optional<i64> = 5;
+    a := o.value();
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(good.compiled);
+    CUPEL_CHECK(good.ran);
+    CUPEL_CHECK_EQ(good.output, std::string{"5\n"});
+
+    auto bad = run_source(R"(
+import std;
+main: () -> int = {
+    o: std::optional<i64> = ();
+    a := o.value();
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(bad.compiled);
+    CUPEL_CHECK(!bad.ran);
+}

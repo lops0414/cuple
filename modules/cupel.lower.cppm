@@ -927,6 +927,10 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
                             break;
+                        case sema::Builtin::optional_value:
+                            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
+                            break;
                         case sema::Builtin::file_open:
                             needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
                             break;
@@ -1205,6 +1209,9 @@ private:
                     }
                     if (cb2 == sema::Builtin::expected_value ||
                         cb2 == sema::Builtin::expected_error) {
+                        out.push_back(ValType::i32);
+                    }
+                    if (cb2 == sema::Builtin::optional_value) {
                         out.push_back(ValType::i32);
                     }
                     if (cb2 == sema::Builtin::thread_spawn) {
@@ -6302,6 +6309,51 @@ private:
                 }
                 cb_->i32_const(0);
                 cb_->op(WOp::i32_ne);
+                return ValType::i32;
+            }
+            case sema::Builtin::optional_value: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                TypeId ot = 0;
+                if (recv != kNoNode) ot = ast_.node(recv).type;
+                const auto h = scratch_local(ValType::i32);
+                if (h == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：optional.value() 需要 1 个临时局部");
+                    return ValType::i32;
+                }
+                if (recv != kNoNode) {
+                    (void)lower_expr(recv, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->local_set(h);
+                cb_->local_get(h);
+                cb_->i32_const(0);
+                cb_->op(WOp::i32_eq);
+                cb_->if_(ValType::empty);
+                push_ctrl();
+                cb_->i32_const(
+                    static_cast<std::int32_t>(intern_string("bad_optional_access: value() on empty")));
+                cb_->call(rt_index(abi::Rt::print_str));
+                cb_->i32_const(1);
+                cb_->call(rt_index(abi::Rt::trap));
+                cb_->end();
+                pop_ctrl();
+                const auto oa = ot != 0 ? ast_.type_args_at(ast_.type(ot).args)
+                                        : std::vector<TypeId>{};
+                const auto vt = oa.size() == 1 ? sema::to_valtype(ast_.type(oa[0]))
+                                               : ValType::i32;
+                if (oa.size() == 1 && is_managed(oa[0])) {
+                    cb_->local_get(h);
+                    return ValType::i32;
+                }
+                cb_->local_get(h);
+                if (vt == ValType::i64) {
+                    cb_->load(WOp::i64_load, 3, 8);
+                    return ValType::i64;
+                }
+                cb_->load(WOp::i32_load, 2, 8);
                 return ValType::i32;
             }
             case sema::Builtin::optional_value_or: {

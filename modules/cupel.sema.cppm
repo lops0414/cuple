@@ -67,7 +67,8 @@ enum class Builtin : std::uint8_t {
     expected_error,      // e.error() -> E
     expected_value_or,   // e.value_or(default) -> T
     optional_has_value,  // optional<T>.has_value() -> bool
-    optional_value_or,   // optional<T>.value_or(default) -> T
+    optional_value,     // o.value() -> T（空则 trap）
+    optional_value_or,  // o.value_or(v)   // optional<T>.value_or(default) -> T
     make_unexpected,     // std::unexpected(x) -> std::unexpected（只在 expected 上下文里被吸收）
     rethrow_ref,         // rethrow()：重抛当前 catch 的异常（§23.1：cpp2 不允许裸 throw;）
     // std::vector<T>（§8 标准库映射、§15.4）：帧内 {ptr,len,cap}，元素在宿主堆上
@@ -3103,6 +3104,7 @@ private:
             case Prim::optional_:
                 if (name == "has_value") return Builtin::optional_has_value;
                 if (name == "value_or") return Builtin::optional_value_or;
+                if (name == "value") return Builtin::optional_value;
                 return std::nullopt;
             case Prim::atomic_:
                 if (name == "fetch_add") return Builtin::atomic_fetch_add;
@@ -3157,6 +3159,7 @@ private:
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
             case Builtin::optional_value_or: return {1, 1};
+            case Builtin::optional_value: return {0, 0};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
             case Builtin::string_empty: return {0, 0};
@@ -3196,6 +3199,7 @@ private:
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
             case Builtin::expected_value_or: return kInvalidTypeId;
+            case Builtin::optional_value: return kInvalidTypeId;
             case Builtin::optional_has_value: return t_bool();
             case Builtin::optional_value_or: return kInvalidTypeId;  // 由成员类型实参给出
             case Builtin::string_size: return t_i32();
@@ -3529,7 +3533,7 @@ private:
             } else if (*bi == Builtin::expected_value_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[0];
-            } else if (*bi == Builtin::optional_value_or) {
+            } else if (*bi == Builtin::optional_value_or || *bi == Builtin::optional_value) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];
             } else if (*bi == Builtin::vector_first || *bi == Builtin::vector_last) {

@@ -372,6 +372,7 @@ private:
         bool fs_file_size{false};
         bool fs_create_directory{false};
         bool fs_remove{false};
+        bool fs_read_text{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -420,6 +421,7 @@ private:
                     case sema::Builtin::fs_file_size: u.fs_file_size = true; break;
                     case sema::Builtin::fs_create_directory: u.fs_create_directory = true; break;
                     case sema::Builtin::fs_remove: u.fs_remove = true; break;
+                    case sema::Builtin::fs_read_text: u.fs_read_text = true; break;
                     default: break;
                 }
             }
@@ -471,6 +473,7 @@ private:
         if (u.fs_file_size) need(abi::Rt::fs_file_size);
         if (u.fs_create_directory) need(abi::Rt::fs_create_directory);
         if (u.fs_remove) need(abi::Rt::fs_remove);
+        if (u.fs_read_text) need(abi::Rt::fs_read_text);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7953,6 +7956,16 @@ private:
                 cb_->call(rt_index(has_limit ? abi::Rt::str_split_limit
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_read_text: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::fs_read_text));
                 return ValType::i32;
             }
             case sema::Builtin::fs_remove: {

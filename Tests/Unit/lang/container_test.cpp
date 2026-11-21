@@ -2528,3 +2528,26 @@ main: () -> int = {{
     CUPEL_CHECK(gone);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-095：std::fs_read_text(path)。
+CUPEL_TEST(container, fs_read_text) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_read_test.txt";
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "hello";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    t := std::fs_read_text("{}");
+    std::println("(t)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"hello\n"});
+}

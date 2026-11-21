@@ -44,7 +44,7 @@ enum class Rt : std::uint8_t {
     // —— 托管堆（§5 GC：@managed 的唯一分配来源）——
     /// `@managed` 对象分配：返回载荷地址（4 字节句柄），16 字节对齐。
     /// 第二个实参是 finalizer 的 wasm 函数索引（0 = 没有 finalizer）。
-    gc_alloc = 21,        // (i32 size, i32 fin_func) -> i32 handle
+    gc_alloc = 21,        // (i32 size, i32 fin_func, i32 layout) -> i32 handle
     gc_collect = 22,      // () -> ()            显式触发一次标记-清除
     gc_live_bytes = 23,   // () -> i32           当前存活载荷字节
     gc_total_bytes = 24,  // () -> i32           累计分配载荷字节
@@ -190,7 +190,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::print_f64_fixed: return cupel::wasm::FuncType{{V::f64, V::i32}, {}};
         case Rt::print_nl: return cupel::wasm::FuncType{{}, {}};
         // GC：分配收 (size, finalizer)，查询/回收无参返回标量
-        case Rt::gc_alloc: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::gc_alloc: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
         case Rt::gc_collect: return cupel::wasm::FuncType{{}, {}};
         case Rt::gc_live_bytes:
         case Rt::gc_total_bytes:

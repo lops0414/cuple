@@ -78,7 +78,8 @@
 - [x] C++ 层 `Vm::gc_stats()` 只读访问器（存活/总量/轮数/相位/GOGC 目标/assist 计数）
 - [x] **F1** 脚本侧 GC API 已删除；唯一调试入口 `runtime.debug_gc()`（统计走 C++ `gc_stats()`）
 - [x] **F2** GOGC 触发（`goal = max(64 KiB, live×2)`）+ 分配者/安全点 assist
-- [ ] **F3** 根/对象体仍是保守扫描；初稿要求 `cupel.gcmap` 精确栈图
+- [x] `cupel.gcmap` 自定义节：对象字段位图 + vector<managed> 递归 trace（对象/容器已精确）
+- [ ] **F3** 根/操作数栈仍是保守扫描；还需局部/栈位图（局部变量与操作数栈的句柄槽）
 - [ ] GC assist（分配者分摊标记）
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] Mark termination / Sweep termination 的 STW 收尾（目标各 < 0.5ms）

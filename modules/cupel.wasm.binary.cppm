@@ -1204,6 +1204,20 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
                         mod.shared_globals.push_back(sub.u32());
                     }
+                } else if (cname == "cupel.gcmap" && sub.ok()) {
+                    const auto n = sub.u32();
+                    for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                        const auto nf = sub.u32();
+                        std::vector<GcFieldDesc> fields{};
+                        for (std::uint32_t j = 0; j < nf && sub.ok(); ++j) {
+                            GcFieldDesc f{};
+                            f.offset = sub.u32();
+                            f.kind = sub.u8();
+                            f.depth = sub.u8();
+                            fields.push_back(f);
+                        }
+                        mod.gc_layouts.push_back(std::move(fields));
+                    }
                 }
                 break;
             }

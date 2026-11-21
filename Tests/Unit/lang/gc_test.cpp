@@ -3,6 +3,7 @@
 import std;
 import cupel.core;
 import cupel.driver;
+import cupel.wasm;
 import cupel.interp;
 import cupel.test;
 #include "framework.hpp"
@@ -459,4 +460,55 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.assist_calls > 0u);
     CUPEL_CHECK(r.stats.assist_marks > 0u);
     CUPEL_CHECK(r.stats.live_bytes > 0u);
+}
+// FEAT-GC-012：`cupel.gcmap` 的对象字段/容器 trace——vector 里的托管句柄是根。
+CUPEL_TEST(gc, vector_elements_survive_collect) {
+    auto r = run_source(R"(
+import std;
+
+Node: @managed type = {
+    id: i64 = 0;
+    kids: std::vector<Node> = {};
+    operator=: (out this, i: i64) = { id = i; }
+    add: (inout this, c: Node) = { kids.push_back(c); }
+}
+
+main: () -> int = {
+    root := Node(1);
+    root.add(Node(2));
+    root.add(Node(3));
+    runtime.debug_gc();   // 子节点只存在于 vector 缓冲：必须被 trace 保活
+    std::println("kids=(root.kids.size())$ first=(root.kids[0].id)$ last=(root.kids[1].id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"kids=2 first=2 last=3\n"});
+}
+
+// gcmap 的元数据必须真的进了自定义节：@managed 类型带 vector<@managed> 字段时，
+// 解码后应看到 kind=1（vector<handle>）的字段。
+CUPEL_TEST(gc, gcmap_layout_metadata_is_emitted) {
+    auto c = driver::compile_text(R"(
+import std;
+Node: @managed type = {
+    id: i64 = 0;
+    kids: std::vector<Node> = {};
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = { return 0; }
+)",
+                                  "<gcmap>");
+    CUPEL_CHECK(c.ok());
+    auto m = wasm::decode(c.wasm);
+    CUPEL_CHECK(static_cast<bool>(m));
+    if (!m) return;
+    bool saw_vector{false};
+    for (const auto& layout : m->gc_layouts) {
+        for (const auto& f : layout) {
+            if (f.kind == 1) saw_vector = true;
+        }
+    }
+    CUPEL_CHECK(saw_vector);
 }

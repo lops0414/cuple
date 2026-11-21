@@ -122,6 +122,7 @@ private:
         std::uint32_t offset{};  ///< 载荷偏移（对脚本可见的句柄）
         std::uint32_t size{};    ///< 载荷字节
         std::uint32_t fin{};     ///< finalizer 的 wasm 函数索引（0 = 没有）
+        std::uint32_t layout{};  ///< `cupel.gcmap` 的 layout id（0 = 保守扫描）
         bool marked{};           ///< 本轮标记位
         bool pending_final{};    ///< 已判定不可达、等 finalizer 跑完再释放
         bool freed{};            ///< 已释放（块在 free 列表里）
@@ -160,7 +161,9 @@ private:
     auto host_alloc(std::uint32_t size) -> std::uint32_t;
     // —— 托管堆（§5：标记-清除，保守扫描根）——
     /// 分配一个托管对象：返回载荷句柄；`fin` 是 finalizer 的函数索引（0 = 无）。
-    auto gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t;
+    auto gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout) -> std::uint32_t;
+    /// 递归 trace 一个 vector 头指向的元素缓冲（§5.4：容器里的句柄也是根）。
+    void gc_trace_vector(std::uint32_t hdr, std::uint32_t depth, std::vector<std::uint32_t>& gray);
     /// 显式回收：启动一轮标记（异步），并**等待**它完成（`runtime.debug_gc()` 的实现）。
     void gc_collect();
     /// 启动一轮并发标记（§5.1）：立即返回，标记线程与 mutator 并行；已有周期则忽略。
@@ -715,7 +718,8 @@ Vm::~Vm() { gc_join(); }
 Vm::Vm(Vm&& other) noexcept = default;
 auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
 
-auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
+auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
+    -> std::uint32_t {
     if (size == 0) size = 4;
     size = (size + 7u) & ~7u;
     std::uint32_t payload = 0;
@@ -740,6 +744,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
             payload = gc_objects_[idx].offset;
             gc_objects_[idx].size = size;
             gc_objects_[idx].fin = fin;
+            gc_objects_[idx].layout = layout;
             // 标记/清扫期间新分配的对象一律先当黑色：本轮还没扫描它，
             // 不能让 sweep 把它当白对象回收（下一轮开始时会统一清零重标）。
             gc_objects_[idx].marked = concurrent;
@@ -753,6 +758,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
             o.offset = payload;
             o.size = size;
             o.fin = fin;
+            o.layout = layout;
             o.marked = concurrent;
             gc_objects_.push_back(o);
             idx = static_cast<std::uint32_t>(gc_objects_.size() - 1);
@@ -837,6 +843,26 @@ auto Vm::gc_stats() -> GcStats {
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
 
+void Vm::gc_trace_vector(std::uint32_t hdr, std::uint32_t depth,
+                         std::vector<std::uint32_t>& gray) {
+    if (depth == 0 || depth > 8 || !memory_.in_bounds(hdr, 12)) return;
+    const auto ptr = static_cast<std::uint32_t>(memory_.read(hdr, 4));
+    const auto len = static_cast<std::uint32_t>(memory_.read(hdr + 4, 4));
+    if (len == 0 || ptr == 0) return;
+    if (depth == 1) {
+        if (!memory_.in_bounds(ptr, len * 4u)) return;
+        for (std::uint32_t i = 0; i < len; ++i) {
+            const auto w = static_cast<std::uint32_t>(memory_.read(ptr + i * 4u, 4));
+            if (w != 0) gray.push_back(w);
+        }
+    } else {
+        if (!memory_.in_bounds(ptr, len * 12u)) return;
+        for (std::uint32_t i = 0; i < len; ++i) {
+            gc_trace_vector(ptr + i * 12u, depth - 1, gray);
+        }
+    }
+}
+
 void Vm::gc_mark_handle(std::uint32_t h) {
     auto& ts = *gc_thread_;
     std::lock_guard lk(ts.mu);
@@ -845,8 +871,22 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     auto& o = gc_objects_[it->second];
     if (o.freed || o.pending_final || o.marked) return;
     o.marked = true;
-    // 扫描载荷里的每个 4 字节字（保守；持锁避免与 host_alloc 的内存增长竞争）。
     if (!memory_.in_bounds(h, o.size)) return;
+    // 有 gcmap → 只扫描登记过的句柄字段/容器；没有 → 旧模块保守回退。
+    if (o.layout != 0 && o.layout <= module_.gc_layouts.size()) {
+        for (const auto& f : module_.gc_layouts[o.layout - 1]) {
+            if (f.kind == 0) {
+                if (f.offset + 4u > o.size) continue;
+                const auto w = static_cast<std::uint32_t>(memory_.read(h + f.offset, 4));
+                if (w != 0) ts.gray.push_back(w);
+            } else {
+                if (f.offset + 12u > o.size) continue;
+                gc_trace_vector(h + f.offset, f.kind == 1 ? 1u : f.depth, ts.gray);
+            }
+        }
+        return;
+    }
+    // 保守回退：扫描载荷里的每个 4 字节字。
     for (std::uint32_t k = 0; k + 4 <= o.size; k += 4) {
         const auto w = static_cast<std::uint32_t>(memory_.read(h + k, 4));
         if (w != 0) ts.gray.push_back(w);
@@ -1105,9 +1145,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::gc_alloc: {
+                const auto layout = as_u32(pop());
                 const auto fin = as_u32(pop());
                 const auto size = as_u32(pop());
-                push(gc_alloc(size, fin));
+                push(gc_alloc(size, fin, layout));
                 return std::nullopt;
             }
             case abi::Rt::gc_collect: {

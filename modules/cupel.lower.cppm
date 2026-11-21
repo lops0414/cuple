@@ -137,7 +137,7 @@ public:
         }
 
         // 5) 自定义节：gcmap（合法 custom section，不破坏 wasm 兼容性）
-        if (opt_.emit_gcmap) mb_.add_custom_section("cupel.gcmap", {});
+        if (opt_.emit_gcmap) mb_.add_custom_section("cupel.gcmap", build_gc_layout_payload());
 
         // 5.5) `cupel.threads`：哪些全局是 shared。VM 在 thread_begin 时只重置
         // 其余全局；这是线程隔离语义（§6.3）唯一的元数据来源。
@@ -383,6 +383,66 @@ private:
             if (needs_vector_clone(c)) return true;
         }
         return false;
+    }
+
+    /// `cupel.gcmap` 载荷：每个 sema 类型一条字段位图（layout id = 下标 + 1）。
+    /// 只登记"会被 GC 扫描的字段"：@managed 句柄、optional<@managed>、
+    /// vector<…@managed>（嵌套层数），其余字段留空。
+    [[nodiscard]] auto build_gc_layout_payload() const -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> out{};
+        const auto put32 = [&out](std::uint32_t v) {
+            do {
+                auto b = static_cast<std::uint8_t>(v & 0x7Fu);
+                v >>= 7;
+                if (v != 0) b |= 0x80u;
+                out.push_back(b);
+            } while (v != 0);
+        };
+        put32(static_cast<std::uint32_t>(sema_.types.size()));
+        for (const auto& ti : sema_.types) {
+            std::vector<wasm::GcFieldDesc> fields{};
+            if (ti.is_managed) {
+                for (const auto& m : ti.members) {
+                    const auto mp = ast_.type(m.type).prim;
+                    bool handle = false;
+                    std::uint32_t depth = 0;
+                    if (mp == Prim::user && is_managed(m.type)) {
+                        handle = true;
+                    } else if (mp == Prim::optional_) {
+                        const auto args = ast_.type_args_at(ast_.type(m.type).args);
+                        handle = args.size() == 1 && is_managed(args[0]);
+                    } else if (mp == Prim::vector_) {
+                        auto cur = vector_elem(m.type);
+                        depth = 1;
+                        while (cur != kInvalidType && ast_.type(cur).prim == Prim::vector_) {
+                            depth += 1;
+                            cur = vector_elem(cur);
+                        }
+                        if (cur != kInvalidType) {
+                            if (is_managed(cur)) {
+                                handle = true;
+                            } else if (ast_.type(cur).prim == Prim::optional_) {
+                                const auto args = ast_.type_args_at(ast_.type(cur).args);
+                                handle = args.size() == 1 && is_managed(args[0]);
+                            }
+                        }
+                    }
+                    if (!handle) continue;
+                    wasm::GcFieldDesc f{};
+                    f.offset = m.offset;
+                    f.kind = depth == 0 ? 0 : (depth == 1 ? 1 : 2);
+                    f.depth = static_cast<std::uint8_t>(depth);
+                    fields.push_back(f);
+                }
+            }
+            put32(static_cast<std::uint32_t>(fields.size()));
+            for (const auto& f : fields) {
+                put32(f.offset);
+                out.push_back(f.kind);
+                out.push_back(f.depth);
+            }
+        }
+        return out;
     }
 
     void prescan_imports() {
@@ -1077,6 +1137,12 @@ private:
             case Prim::vector_: return kVectorBytes;
             default: return 4;
         }
+    }
+
+    [[nodiscard]] auto layout_id(TypeId t) const -> std::uint32_t {
+        const auto* ti = type_info(t);
+        if (ti == nullptr || sema_.types.empty()) return 0;
+        return static_cast<std::uint32_t>(ti - sema_.types.data()) + 1u;
     }
 
     /// 容器深拷贝的参数形状（§22.11）：外层元素大小 / 嵌套层数 / 最内层标量大小。
@@ -4569,6 +4635,7 @@ private:
                 }
                 cb_->i32_const(static_cast<std::int32_t>(size));
                 cb_->i32_const(fin);
+                cb_->i32_const(static_cast<std::int32_t>(layout_id(ctor_type)));
                 cb_->call(rt_index(abi::Rt::gc_alloc));
                 cb_->local_set(slot);
                 ObjSlot cell{};

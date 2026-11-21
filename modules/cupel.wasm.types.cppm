@@ -383,6 +383,12 @@ struct ElemSegment {
 };
 
 /// 解码后的完整模块（运行期与校验器共用同一表示）。
+struct GcFieldDesc {
+    std::uint32_t offset{};
+    std::uint8_t kind{};  ///< 0 = handle；1 = vector<handle>；2 = 嵌套 vector<…handle>
+    std::uint8_t depth{};  ///< kind==2 时的嵌套层数
+};
+
 struct WasmModule {
     std::vector<FuncType> types{};
     std::vector<Import> imports{};
@@ -400,6 +406,8 @@ struct WasmModule {
     /// `cupel.threads` 自定义节：标了 `shared` 的全局索引（§6.3）。
     /// 解释器只对**不在**这张表里的全局做"进入执行体时重置 / 退出时恢复"。
     std::vector<std::uint32_t> shared_globals{};
+    /// `cupel.gcmap`：按 sema 类型下标排列的字段位图（layout id = 下标 + 1）。
+    std::vector<std::vector<GcFieldDesc>> gc_layouts{};
 
     /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
     [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {

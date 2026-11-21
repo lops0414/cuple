@@ -1495,3 +1495,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"{x} = 7 {y}\n"});
 }
+// FEAT-STD-039：vector.shrink_to_fit（容量降到 size）。
+CUPEL_TEST(container, vector_shrink_to_fit) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    a := v.capacity();
+    v.shrink_to_fit();
+    b := v.capacity();
+    n := v.size();
+    std::println("(a)$ (b)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4 2 2\n"});
+}

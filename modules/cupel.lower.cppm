@@ -1227,6 +1227,8 @@ private:
                     }
                     if (cb2 == sema::Builtin::vector_push) {
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
+                    } else if (cb2 == sema::Builtin::vector_shrink) {
+                        out.push_back(ValType::i32);
                     } else if (cb2 == sema::Builtin::vector_sort) {
                         // 冒泡排序：va / i / j / 换位地址 4 个 i32 + 换位暂存 1 个 i64
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
@@ -6646,6 +6648,23 @@ private:
                 }
                 cb_->i32_const(static_cast<std::int32_t>(esize));
                 cb_->call(rt_index(abi::Rt::vector_erase));
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_shrink: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member) return ValType::empty;
+                const auto s = scratch_local(ValType::i32);
+                if (s == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：vector.shrink_to_fit 需要 1 个临时局部");
+                    return ValType::empty;
+                }
+                (void)lower_expr(cal.first_child, ValType::i32);
+                cb_->local_set(s);
+                cb_->local_get(s);
+                cb_->local_get(s);
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                cb_->load(WOp::i32_store, 2, kVecCapOff);
                 return ValType::empty;
             }
             case sema::Builtin::vector_capacity: {

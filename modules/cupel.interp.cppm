@@ -376,6 +376,94 @@ private:
     std::unique_ptr<GcThreadState> gc_thread_{std::make_unique<GcThreadState>()};
 };
 
+/// F4-b2b：轻量 worker 池（AGENTS §0.1：atomic 队列 + counting_semaphore 唤醒，
+/// 完成用 binary_semaphore；不使用 mutex/condition_variable/future）。
+class WorkerPool {
+public:
+    explicit WorkerPool(unsigned workers = 0) {
+        if (workers == 0) {
+            workers = std::thread::hardware_concurrency();
+            if (workers == 0) workers = 1;
+        }
+        threads_.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i) {
+            threads_.emplace_back([this] { worker_loop(); });
+        }
+    }
+    WorkerPool(const WorkerPool&) = delete;
+    auto operator=(const WorkerPool&) -> WorkerPool& = delete;
+    ~WorkerPool() {
+        stop_.store(true, std::memory_order_release);
+        wake_.release(static_cast<std::ptrdiff_t>(threads_.size()));
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void submit(std::function<void()> fn) {
+        {
+            spin_lock();
+            tasks_.push_back(std::move(fn));
+            spin_unlock();
+        }
+        pending_.fetch_add(1, std::memory_order_acq_rel);
+        wake_.release();
+    }
+
+    /// 等所有已提交任务完成（单等待者语义；调度器只有一个消费者）。
+    void wait_idle() {
+        if (pending_.load(std::memory_order_acquire) == 0) return;
+        idle_.acquire();
+    }
+
+    [[nodiscard]] auto size() const noexcept -> std::size_t { return threads_.size(); }
+
+private:
+    void worker_loop() {
+        while (true) {
+            wake_.acquire();
+            if (stop_.load(std::memory_order_acquire) && empty()) return;
+            auto fn = pop();
+            if (!fn) continue;
+            (*fn)();
+            if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) idle_.release();
+        }
+    }
+
+    void spin_lock() {
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+    void spin_unlock() { flag_.clear(std::memory_order_release); }
+
+    [[nodiscard]] auto empty() -> bool {
+        spin_lock();
+        const bool e = tasks_.empty();
+        spin_unlock();
+        return e;
+    }
+    auto pop() -> std::optional<std::function<void()>> {
+        spin_lock();
+        if (tasks_.empty()) {
+            spin_unlock();
+            return std::nullopt;
+        }
+        auto fn = std::move(tasks_.front());
+        tasks_.pop_front();
+        spin_unlock();
+        return fn;
+    }
+
+    std::vector<std::thread> threads_{};
+    std::deque<std::function<void()>> tasks_{};
+    std::atomic_flag flag_{};
+    std::atomic<bool> stop_{false};
+    std::atomic<unsigned> pending_{0};
+    std::counting_semaphore<> wake_{0};
+    std::binary_semaphore idle_{0};
+};
+
 }  // namespace cupel::interp
 
 // ============================================================================

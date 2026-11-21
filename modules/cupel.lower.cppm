@@ -846,6 +846,11 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
                             break;
+                        case sema::Builtin::expected_value:
+                        case sema::Builtin::expected_error:
+                            needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
+                            break;
                         case sema::Builtin::file_open:
                             needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
                             break;
@@ -1100,6 +1105,10 @@ private:
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
                     if (cb2 == sema::Builtin::format_call) {
                         out.push_back(ValType::i32);
+                        out.push_back(ValType::i32);
+                    }
+                    if (cb2 == sema::Builtin::expected_value ||
+                        cb2 == sema::Builtin::expected_error) {
                         out.push_back(ValType::i32);
                     }
                     if (cb2 == sema::Builtin::thread_spawn) {
@@ -6152,10 +6161,8 @@ private:
                 pop_ctrl();
                 return vt;
             }
-            case sema::Builtin::expected_has_value:
-            case sema::Builtin::expected_value:
-            case sema::Builtin::expected_error: {
-                // 接收者：成员调用取 lhs（expected 句柄 i32）
+            case sema::Builtin::expected_has_value: {
+                // has_value：只读 flag
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
@@ -6166,16 +6173,51 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                if (bi == sema::Builtin::expected_has_value) {
-                    cb_->load(WOp::i32_load, 2, abi::kExpectedFlagOffset);
-                    return ValType::i32;
+                cb_->load(WOp::i32_load, 2, abi::kExpectedFlagOffset);
+                return ValType::i32;
+            }
+            case sema::Builtin::expected_value:
+            case sema::Builtin::expected_error: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto h = scratch_local(ValType::i32);
+                if (h == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：expected.value/error 需要 1 个临时局部");
+                    emit_default(ValType::empty);
+                    return ValType::empty;
                 }
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->local_set(h);
+                cb_->local_get(h);
+                cb_->load(WOp::i32_load, 2, abi::kExpectedFlagOffset);
+                cb_->i32_const(0);
+                cb_->op(bi == sema::Builtin::expected_value ? WOp::i32_eq : WOp::i32_ne);
+                cb_->if_(ValType::empty);
+                push_ctrl();
+                cb_->i32_const(static_cast<std::int32_t>(intern_string(
+                    bi == sema::Builtin::expected_value
+                        ? "bad_expected_access: value() on error"
+                        : "bad_expected_access: error() on value")));
+                cb_->call(rt_index(abi::Rt::print_str));
+                cb_->i32_const(1);
+                cb_->call(rt_index(abi::Rt::trap));
+                cb_->end();
+                pop_ctrl();
                 const auto res = ast_.type(ast_.node(e).type);
                 const auto vt = sema::to_valtype(res);
                 const auto size = (vt == ValType::i64 || vt == ValType::f64) ? 8u : 4u;
                 const auto off = (bi == sema::Builtin::expected_value)
                                      ? abi::kExpectedValueOffset
                                      : abi::kExpectedErrorOffset;
+                cb_->local_get(h);
                 cb_->load(load_op(size, res.prim), log2_align(size), off);
                 return vt;
             }

@@ -146,7 +146,7 @@ EXC-CATCH-002	§23.1	catch(_) 兜底捕获任意载荷（含字符串）	done	Te
 EXC-UNWIND-001	§23.4	展开时按 LIFO 跑完各层析构才进 catch	done	Tests/Unit/lang/exception_test.cpp	1
 EXC-RETHROW-001	§23.1	rethrow() 保留异常对象身份与载荷	done	Tests/Unit/lang/exception_test.cpp	1
 EXC-UNCAUGHT-001	§23.7	未捕获异常报运行时错误而非静默退出	done	Tests/Unit/lang/exception_test.cpp	1
-ERR-EXPECTED-001	§23.5	std::expected<T,E> 的 has_value/value/error/value_or 双通道	done	Tests/Unit/lang/exception_test.cpp	2
+ERR-EXPECTED-001	§23.5	std::expected<T,E> 的 has_value/value/error/value_or 双通道与错通道 trap	done	Tests/Unit/lang/exception_test.cpp	3
 SYN-INIT-001	§2.1	指定初始化 T{ .f = v } 按名字落位、其余取默认值	done	Tests/Unit/lang/exception_test.cpp	1
 SYN-INIT-002	§2.1	`T{}` 值初始化走零初始化 + 成员默认值	done	Tests/Unit/lang/exception_test.cpp	1
 SEM-GLOBAL-001	§6.3	模块级变量（可变 wasm global）跨函数累加	done	Tests/Unit/lang/exception_test.cpp	1

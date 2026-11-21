@@ -631,3 +631,35 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=5 b=9\n"});
 }
+// ERR-EXPECTED-001（补充）：value()/error() 用错通道时 trap。
+CUPEL_TEST(exc, expected_wrong_channel_traps) {
+    auto good = run_source(R"(
+import std;
+f: (ok: bool) -> std::expected<i64, std::string> = {
+    if ok { return 5; }
+    return std::unexpected("e");
+}
+main: () -> int = {
+    std::println("(f(true).value())$ (f(false).error())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(good.compiled);
+    CUPEL_CHECK(good.ran);
+    CUPEL_CHECK_EQ(good.output, std::string{"5 e\n"});
+
+    auto bad = run_source(R"(
+import std;
+f: (ok: bool) -> std::expected<i64, std::string> = {
+    if ok { return 5; }
+    return std::unexpected("e");
+}
+main: () -> int = {
+    a := f(false).value();
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(bad.compiled);
+    CUPEL_CHECK(!bad.ran);
+}

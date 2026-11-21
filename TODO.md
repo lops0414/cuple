@@ -153,6 +153,7 @@
 - [ ] 其余范围算法、迭代器/views、ranges 管道
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）
 - [x] `expected<T,E>.value_or(default)`
+- [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）
 - [ ] `std::error` 错误类型体系与 `expected` 其余 API
 
 ## 7. 宿主互操作（§9）

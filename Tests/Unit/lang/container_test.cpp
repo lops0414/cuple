@@ -829,3 +829,38 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false c=true n=0\n"});
 }
+
+// FEAT-IS-002：`is` 的运行时向下判断（对象 vptr vs 目标类型方法表）。
+CUPEL_TEST(container, is_operator_dynamic_downcast) {
+    auto r = run_source(R"(
+import std;
+Shape: @interface type = {
+    area: (this) -> double;
+}
+Circle: type = {
+    this: Shape = ();
+    r: double = 0.0;
+    operator=: (out this, radius: double) = { r = radius; }
+    area: (override this) -> double = { return 3.0 * r * r; }
+}
+Rect: type = {
+    this: Shape = ();
+    w: double = 0.0;
+    h: double = 0.0;
+    operator=: (out this, w_: double, h_: double) = { w = w_; h = h_; }
+    area: (override this) -> double = { return w * h; }
+}
+is_circle: (in s: Shape) -> bool = { return s is Circle; }
+main: () -> int = {
+    c := Circle(2.0);
+    r := Rect(2.0, 3.0);
+    a := is_circle(c);
+    b := is_circle(r);
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false\n"});
+}

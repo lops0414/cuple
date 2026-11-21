@@ -3848,11 +3848,40 @@ private:
             }
             case NodeKind::is_expr: {
                 auto cs = ast_.children(e);
+                if (n.a != 0) {
+                    if (!cs.empty()) {
+                        const auto got = lower_expr(cs[0], ValType::empty);
+                        if (got != ValType::empty) cb_->op(WOp::drop);
+                    }
+                    cb_->i32_const(1);
+                    return ValType::i32;
+                }
+                // 动态向下判断：对象首格是 vptr，目标类型有方法表时比较 vptr。
+                const auto tt = ast_.type(n.b);
+                std::uint32_t tidx = 0xFFFF'FFFFu;
+                if (tt.prim == Prim::user) {
+                    for (std::uint32_t i = 0; i < sema_.types.size(); ++i) {
+                        if (sema_.types[i].name == tt.pointee) {
+                            tidx = i;
+                            break;
+                        }
+                    }
+                }
+                if (!cs.empty() && tidx != 0xFFFF'FFFFu) {
+                    const auto vit = vtable_addr_.find(tidx);
+                    if (vit != vtable_addr_.end()) {
+                        (void)lower_expr(cs[0], ValType::i32);
+                        cb_->load(WOp::i32_load, 2, 0);
+                        cb_->i32_const(static_cast<std::int32_t>(vit->second));
+                        cb_->op(WOp::i32_eq);
+                        return ValType::i32;
+                    }
+                }
                 if (!cs.empty()) {
                     const auto got = lower_expr(cs[0], ValType::empty);
                     if (got != ValType::empty) cb_->op(WOp::drop);
                 }
-                cb_->i32_const(n.a != 0 ? 1 : 0);
+                cb_->i32_const(0);
                 return ValType::i32;
             }
             case NodeKind::as_expr: {

@@ -322,6 +322,7 @@ private:
             need(abi::Rt::map_val_at);
             need(abi::Rt::map_contains);
             need(abi::Rt::map_erase);
+            need(abi::Rt::map_set);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -4470,8 +4471,17 @@ private:
                 ast_.type(ast_.node(ast_.node(lhs).first_child).type).args);
             const auto vt = args.size() == 2 ? sema::to_valtype(ast_.type(args[1]))
                                              : ValType::i64;
+            if (n.op == Op::assign) {
+                (void)lower_expr(ics[0], ValType::i32);  // 表句柄
+                (void)lower_expr(ics[1], ValType::i32);  // 键字符串
+                const auto val = lower_expr(rhs, ValType::i64);
+                coerce(*cb_, val, ValType::i64);
+                cb_->call(rt_index(abi::Rt::map_set));
+                coerce(*cb_, ValType::i64, vt);
+                return vt;
+            }
             if (n.op != Op::add_assign) {
-                error(ErrCode::low_unsupported, e, "std::map 下标目前只支持 `+=`");
+                error(ErrCode::low_unsupported, e, "std::map 下标目前只支持 `=` / `+=`");
                 emit_default(vt);
                 return vt;
             }

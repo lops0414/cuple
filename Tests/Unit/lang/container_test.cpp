@@ -636,3 +636,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false size=1\n"});
 }
+// FEAT-STD-013：std::map 下标直接赋值。
+CUPEL_TEST(container, map_subscript_assignment) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] = 7;
+    m["b"] = 9;
+    m["a"] += 1;
+    a := m["a"];
+    b := m["b"];
+    n := m.size();
+    std::println("a=(a)$ b=(b)$ size=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=8 b=9 size=2\n"});
+}

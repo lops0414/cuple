@@ -138,7 +138,8 @@
 - [x] `std::set<i64>`：insert / contains / size
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`
-- [ ] 更多 map 键值类型 / 下标直接赋值（当前只支持 `+=`）
+- [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
+- [ ] 更多 map 键值类型（当前键限 string、值限标量）
 - [ ] 值类型 `std::optional<T>`（非 @managed）
 - [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）

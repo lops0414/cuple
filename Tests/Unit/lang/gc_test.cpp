@@ -271,3 +271,32 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"kids=2 first=2 last=3\n"});
 }
+
+// FEAT-GC-006：异步 GC——后台标记线程与 mutator 并行；SATB 屏障保证标记期
+// 新写入的引用不被漏标；`gc::phase`/`gc::concurrent_cycles` 给出可观测证据。
+CUPEL_TEST(gc, async_mark_overlaps_mutator) {
+    auto r = run_source(R"(
+Node: @managed type = {
+    a: i64 = 0;
+    b: i64 = 0;
+    operator=: (out this, i: i64) = { a = i; b = i; }
+}
+
+main: () -> int = {
+    // 制造 2 万个垃圾对象：分配本身会触发异步标记，后面的分配/循环与标记重叠。
+    for 0 ..< 20000 do (i) {
+        n := Node(i);
+    }
+    gc::collect_async();          // 若已有周期则忽略；否则再起一轮
+    x: i64 = 0;
+    for 0 ..< 200000 do (i) { x += i; }
+
+    gc::collect();                // 同步收口：join 当前周期，再保证回收完成
+    std::println("concurrent=(gc::concurrent_cycles() > 0)$ phase=(gc::phase())$ live=(gc::live_bytes())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"concurrent=true phase=0 live=0\n"});
+}

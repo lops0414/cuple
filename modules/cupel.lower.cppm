@@ -648,6 +648,16 @@ private:
                         case sema::Builtin::gc_num:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_count)] = true;
                             break;
+                        case sema::Builtin::gc_start_async:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_start_async)] = true;
+                            break;
+                        case sema::Builtin::gc_phase:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_phase)] = true;
+                            break;
+                        case sema::Builtin::gc_concurrent:
+                            needed_[static_cast<std::size_t>(abi::Rt::gc_concurrent_cycles)] =
+                                true;
+                            break;
                         case sema::Builtin::thread_spawn:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
@@ -4937,6 +4947,18 @@ private:
             case sema::Builtin::gc_collect: {
                 cb_->call(rt_index(abi::Rt::gc_collect));
                 return ValType::empty;
+            }
+            case sema::Builtin::gc_start_async: {
+                cb_->call(rt_index(abi::Rt::gc_start_async));
+                return ValType::empty;
+            }
+            case sema::Builtin::gc_phase: {
+                cb_->call(rt_index(abi::Rt::gc_phase));
+                return ValType::i32;
+            }
+            case sema::Builtin::gc_concurrent: {
+                cb_->call(rt_index(abi::Rt::gc_concurrent_cycles));
+                return ValType::i32;
             }
             case sema::Builtin::gc_live:
             case sema::Builtin::gc_total:

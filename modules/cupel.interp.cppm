@@ -39,8 +39,11 @@ struct RunStats {
 class Vm {
 public:
     Vm() = default;
-    Vm(Vm&&) = default;
-    auto operator=(Vm&&) -> Vm& = default;
+    Vm(Vm&& other) noexcept;
+    auto operator=(Vm&& other) noexcept -> Vm&;
+    ~Vm();
+    Vm(const Vm&) = delete;
+    auto operator=(const Vm&) -> Vm& = delete;
 
     /// 加载：解码 → 校验 → 实例化。任一步失败返回诊断，不抛异常（§10）。
     [[nodiscard]] static auto load(std::vector<std::byte> bytes) -> Result<Vm>;
@@ -144,9 +147,17 @@ private:
     // —— 托管堆（§5：标记-清除，保守扫描根）——
     /// 分配一个托管对象：返回载荷句柄；`fin` 是 finalizer 的函数索引（0 = 无）。
     auto gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t;
-    /// 显式回收：标记 → 清除；不可达且带 finalizer 的对象先排队，安全点执行。
+    /// 显式回收：启动一轮标记（异步），并**等待**它完成；测试与 `gc::collect` 的同步语义。
     void gc_collect();
-    /// 把"看起来像句柄"的 32 位值当作根标记（保守扫描，§15.4 施工差异）。
+    /// 启动一轮并发标记（§5.1）：立即返回，标记线程与 mutator 并行；已有周期则忽略。
+    void gc_start_async();
+    /// 等待当前周期结束（没有周期时立即返回）。
+    void gc_join();
+    /// 标记线程主体：SATB 屏障队列 + 标记栈，最后并发清扫。
+    void gc_mark_worker();
+    /// SATB 写屏障：把 [addr, addr+n) 覆盖前后的 4 字节字塞进屏障队列（标记期有效）。
+    void gc_barrier_range(std::uint32_t addr, std::uint32_t n);
+    /// 把"看起来像句柄"的 32 位值当作根标记（保守扫描，docs/deviations.md）。
     void gc_mark_word(std::uint64_t w);
     void gc_mark_object(std::uint32_t idx);
     /// 释放一个对象块（进入 free 列表，供后续分配复用）。
@@ -250,7 +261,18 @@ private:
     /// 堆游标（§23.5）；instantiate 时设到线性内存初始末尾。
     std::uint32_t heap_top_{};
 
-    // —— GC 状态（§5）——
+    // —— GC 状态（§5）：数据面 + 并发控制面 ——
+    /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
+    struct GcThreadState {
+        std::recursive_mutex mu{};       ///< 保护对象表 / free 表 / 屏障队列 / finalizer 队列 / 内存增长
+        std::thread worker{};            ///< 标记线程（每轮一个，join 后复位）
+        std::atomic<int> phase{0};       ///< 0 idle / 1 marking / 2 sweeping
+        std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（mu 保护）
+        std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
+        std::atomic<std::uint32_t> concurrent_cycles{0};
+        std::uint64_t mark_start_steps{};
+    };
+    std::unique_ptr<GcThreadState> gc_thread_{std::make_unique<GcThreadState>()};
     std::vector<GcObject> gc_objects_{};
     std::unordered_map<std::uint32_t, std::uint32_t> gc_index_{};  // 载荷偏移 → 对象下标
     std::vector<std::uint32_t> gc_free_{};                          // 可复用的对象下标
@@ -260,11 +282,9 @@ private:
     std::uint32_t gc_runs_{};
     std::uint64_t gc_alloc_since_{};
     std::uint32_t gc_threshold_{64 * 1024};  ///< 累计分配超过它就自动回收一次
-    bool gc_running_{};
     bool finalizer_active_{};
     std::uint32_t finalizer_offset_{};
     std::uint32_t finalizer_base_{};
-    std::vector<std::uint32_t> gc_mark_stack_{};
 };
 
 }  // namespace cupel::interp
@@ -498,7 +518,11 @@ auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, st
     -> void {
     const auto a = static_cast<std::uint64_t>(addr) + offset;
     if (!check_range(a, n)) return;
+    // SATB 写屏障（§5.1）：标记期间先记旧值、写后再记新值；非标记期零开销。
+    const bool marking = gc_thread_->phase.load(std::memory_order_acquire) == 1;
+    if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
     memory_.write(a, n, v);
+    if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
 }
 
 // ---------------------------------------------------------------------------
@@ -628,6 +652,9 @@ auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
 }
 
 auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
+    // 内存增长可能与后台标记线程的载荷扫描重叠：用 GC 锁串行化（递归锁，
+    // gc_alloc 已持锁时不会自锁）。
+    std::lock_guard lk(gc_thread_->mu);
     constexpr std::uint64_t kAlign = 8;
     const std::uint64_t begin =
         (static_cast<std::uint64_t>(heap_top_) + kAlign - 1) / kAlign * kAlign;
@@ -651,111 +678,187 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
 // 托管堆（§5）：标记-清除 + 保守根扫描 + 安全点 finalizer
 // ---------------------------------------------------------------------------
 
+// ============================================================================
+// 并发 GC（§5.1）：SATB 屏障 + 快照根 + 后台标记 + 并发清扫
+// ============================================================================
+
+Vm::~Vm() { gc_join(); }
+Vm::Vm(Vm&& other) noexcept = default;
+auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
+
 auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin) -> std::uint32_t {
     if (size == 0) size = 4;
     size = (size + 7u) & ~7u;
-    // 自动触发：上次回收之后又分配了超过阈值，就先回收一次（§5.2）。
-    // 回收发生在"分配之前"，所以新对象不会因为阈值而立刻被判定不可达。
-    if (!gc_running_ && gc_alloc_since_ + size > gc_threshold_) gc_collect();
-
-    std::uint32_t idx = 0xFFFF'FFFFu;
-    for (std::size_t k = 0; k < gc_free_.size(); ++k) {
-        const auto cand = gc_free_[k];
-        if (gc_objects_[cand].size < size) continue;
-        idx = cand;
-        gc_free_.erase(gc_free_.begin() + static_cast<std::ptrdiff_t>(k));
-        break;
-    }
-
     std::uint32_t payload = 0;
-    if (idx != 0xFFFF'FFFFu) {
-        payload = gc_objects_[idx].offset;
-        gc_objects_[idx].size = size;
-        gc_objects_[idx].fin = fin;
-        gc_objects_[idx].marked = false;
-        gc_objects_[idx].pending_final = false;
-        gc_objects_[idx].freed = false;
-    } else {
-        const auto base = host_alloc(size + abi::kGcHeaderBytes);
-        if (trap_) return 0;
-        payload = base + abi::kGcHeaderBytes;
-        GcObject o{};
-        o.offset = payload;
-        o.size = size;
-        o.fin = fin;
-        gc_objects_.push_back(o);
-        idx = static_cast<std::uint32_t>(gc_objects_.size() - 1);
-        gc_index_[payload] = idx;
+    bool should_start = false;
+    {
+        std::lock_guard lk(gc_thread_->mu);
+        const bool concurrent = gc_thread_->phase.load(std::memory_order_relaxed) != 0;
+
+        std::uint32_t idx = 0xFFFF'FFFFu;
+        for (std::size_t k = 0; k < gc_free_.size(); ++k) {
+            const auto cand = gc_free_[k];
+            if (gc_objects_[cand].size < size) continue;
+            idx = cand;
+            gc_free_.erase(gc_free_.begin() + static_cast<std::ptrdiff_t>(k));
+            break;
+        }
+
+        if (idx != 0xFFFF'FFFFu) {
+            payload = gc_objects_[idx].offset;
+            gc_objects_[idx].size = size;
+            gc_objects_[idx].fin = fin;
+            // 标记/清扫期间新分配的对象一律先当黑色：本轮还没扫描它，
+            // 不能让 sweep 把它当白对象回收（下一轮开始时会统一清零重标）。
+            gc_objects_[idx].marked = concurrent;
+            gc_objects_[idx].pending_final = false;
+            gc_objects_[idx].freed = false;
+        } else {
+            const auto base = host_alloc(size + abi::kGcHeaderBytes);
+            if (trap_) return 0;
+            payload = base + abi::kGcHeaderBytes;
+            GcObject o{};
+            o.offset = payload;
+            o.size = size;
+            o.fin = fin;
+            o.marked = concurrent;
+            gc_objects_.push_back(o);
+            idx = static_cast<std::uint32_t>(gc_objects_.size() - 1);
+            gc_index_[payload] = idx;
+        }
+
+        for (std::uint32_t k = 0; k < size; k += 4) memory_.write(payload + k, 4, 0);
+        memory_.write(payload - abi::kGcHeaderBytes, 4, size);
+        memory_.write(payload - abi::kGcHeaderBytes + 4, 4, 0);
+        memory_.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
+        memory_.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
+
+        gc_total_bytes_ += size;
+        gc_live_bytes_ += size;
+        gc_alloc_since_ += size;
+        should_start = gc_thread_->phase.load(std::memory_order_relaxed) == 0 &&
+                       gc_alloc_since_ > gc_threshold_;
     }
-
-    // 复用块必须重新归零：上一任租客的字节会把新对象变成"读到脏数据"的陷阱。
-    for (std::uint32_t k = 0; k < size; k += 4) memory_.write(payload + k, 4, 0);
-    // 对象头：size / mark / finalizer / reserved
-    memory_.write(payload - abi::kGcHeaderBytes, 4, size);
-    memory_.write(payload - abi::kGcHeaderBytes + 4, 4, 0);
-    memory_.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
-    memory_.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
-
-    gc_total_bytes_ += size;
-    gc_live_bytes_ += size;
-    gc_alloc_since_ += size;
+    // 阈值触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
+    if (should_start) gc_start_async();
     return payload;
 }
 
 void Vm::gc_mark_word(std::uint64_t w) {
     const auto h = static_cast<std::uint32_t>(w & 0xFFFF'FFFFull);
-    const auto it = gc_index_.find(h);
-    if (it == gc_index_.end()) return;
-    auto& o = gc_objects_[it->second];
-    if (o.marked || o.freed || o.pending_final) return;
-    o.marked = true;
-    gc_mark_stack_.push_back(h);
+    if (h == 0) return;
+    gc_thread_->barrier.push_back(h);  // 调用方持锁（快照根 / 屏障）
+}
+
+void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
+    if (gc_thread_->phase.load(std::memory_order_acquire) != 1) return;
+    std::lock_guard lk(gc_thread_->mu);
+    if (gc_thread_->phase.load(std::memory_order_relaxed) != 1) return;
+    // SATB：覆盖前把旧字记下来（新值由调用方在写后再次调用本函数记录）。
+    const auto base = static_cast<std::uint64_t>(addr);
+    if (!memory_.in_bounds(base, n)) return;
+    for (std::uint32_t k = 0; k + 4 <= n; k += 4) {
+        const auto w = static_cast<std::uint32_t>(memory_.read(base + k, 4));
+        if (w != 0) gc_thread_->barrier.push_back(w);
+    }
+}
+
+void Vm::gc_start_async() {
+    {
+        std::lock_guard lk(gc_thread_->mu);
+        if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
+        for (auto& o : gc_objects_) {
+            if (!o.freed && !o.pending_final) o.marked = false;
+        }
+        gc_thread_->barrier.clear();
+        // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
+        // 保守扫描；精确 gcmap 的差异登记在 docs/deviations.md。
+        for (auto w : globals_) gc_mark_word(w);
+        for (auto w : locals_) gc_mark_word(w);
+        for (auto w : stack_) gc_mark_word(w);
+        for (const auto& e : exns_) gc_mark_word(e.payload);
+        gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);
+        gc_thread_->phase.store(1, std::memory_order_release);
+    }
+    if (gc_thread_->worker.joinable()) gc_thread_->worker.join();
+    gc_thread_->worker = std::thread(&Vm::gc_mark_worker, this);
+}
+
+void Vm::gc_join() {
+    if (gc_thread_ != nullptr && gc_thread_->worker.joinable()) gc_thread_->worker.join();
 }
 
 void Vm::gc_collect() {
-    if (gc_running_) return;
-    gc_running_ = true;
-    for (auto& o : gc_objects_) {
-        if (!o.freed && !o.pending_final) o.marked = false;
+    gc_start_async();
+    gc_join();
+}
+
+void Vm::gc_mark_worker() {
+    auto& ts = *gc_thread_;
+    std::vector<std::uint32_t> work{};
+    {
+        std::lock_guard lk(ts.mu);
+        work.swap(ts.barrier);
     }
 
-    // 根集合（§5.3）：全局变量 + 所有帧的局部 + 操作数栈 + 活动异常载荷。
-    // 这是**保守**扫描：任何 32 位值只要等于某个对象载荷偏移就被当作引用。
-    // 精确 gcmap 随 §26 的 HIR 类型信息交付（docs/deviations.md 已登记该差异）。
-    gc_mark_stack_.clear();
-    for (auto w : globals_) gc_mark_word(w);
-    for (auto w : locals_) gc_mark_word(w);
-    for (auto w : stack_) gc_mark_word(w);
-    for (const auto& e : exns_) gc_mark_word(e.payload);
+    for (;;) {
+        if (work.empty()) {
+            std::lock_guard lk(ts.mu);
+            if (!ts.barrier.empty()) {
+                work.swap(ts.barrier);
+            } else {
+                // 标记结束：切到 sweep（与 mutator 的分配用同一把锁串行化）。
+                ts.phase.store(2, std::memory_order_release);
+                for (std::size_t i = 0; i < gc_objects_.size(); ++i) {
+                    auto& o = gc_objects_[i];
+                    if (o.freed || o.pending_final || o.marked) continue;
+                    if (o.fin != 0) {
+                        o.pending_final = true;
+                        gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
+                        gc_jobs_.push_back(FinalizerJob{o.fin, o.offset});
+                    } else {
+                        gc_release_block(o.offset);
+                    }
+                }
+                gc_runs_ += 1;
+                gc_alloc_since_ = 0;
+                ts.phase.store(0, std::memory_order_release);
+                break;
+            }
+            continue;
+        }
 
-    while (!gc_mark_stack_.empty()) {
-        const auto h = gc_mark_stack_.back();
-        gc_mark_stack_.pop_back();
-        const auto it = gc_index_.find(h);
-        if (it == gc_index_.end()) continue;
-        const auto& o = gc_objects_[it->second];
-        for (std::uint32_t k = 0; k + 4 <= o.size; k += 4) {
-            gc_mark_word(memory_.read(h + k, 4));
+        const auto h = work.back();
+        work.pop_back();
+        std::uint32_t size = 0;
+        bool first_mark = false;
+        {
+            std::lock_guard lk(ts.mu);
+            const auto it = gc_index_.find(h);
+            if (it == gc_index_.end()) continue;
+            auto& o = gc_objects_[it->second];
+            if (o.freed || o.pending_final || o.marked) continue;
+            o.marked = true;
+            size = o.size;
+            first_mark = true;
+        }
+        if (!first_mark) continue;
+        // 扫描载荷里的每个 4 字节字（保守；持锁避免与 host_alloc 的内存增长竞争）。
+        std::lock_guard lk(ts.mu);
+        if (!memory_.in_bounds(h, size)) continue;
+        for (std::uint32_t k = 0; k + 4 <= size; k += 4) {
+            const auto w = static_cast<std::uint32_t>(memory_.read(h + k, 4));
+            if (w != 0) work.push_back(w);
         }
     }
 
-    // 清除：不可达 → 有 finalizer 的进队列（安全点执行后释放），否则立即释放。
-    for (auto& o : gc_objects_) {
-        if (o.freed || o.pending_final || o.marked) continue;
-        if (o.fin != 0) {
-            o.pending_final = true;
-            gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
-            gc_jobs_.push_back(FinalizerJob{o.fin, o.offset});
-        } else {
-            gc_release_block(o.offset);
-        }
+    if (ts.steps.load(std::memory_order_relaxed) != ts.mark_start_steps) {
+        ts.concurrent_cycles.fetch_add(1, std::memory_order_relaxed);
     }
-    gc_runs_ += 1;
-    gc_alloc_since_ = 0;
-    gc_running_ = false;
 }
 
 void Vm::gc_release_block(std::uint32_t offset) {
+    std::lock_guard lk(gc_thread_->mu);
     const auto it = gc_index_.find(offset);
     if (it == gc_index_.end()) return;
     auto& o = gc_objects_[it->second];
@@ -776,10 +879,15 @@ void Vm::gc_safe_point() {
         finalizer_active_ = false;
         finalizer_offset_ = 0;
     }
-    if (finalizer_active_ || gc_jobs_.empty()) return;
+    if (finalizer_active_) return;
 
-    const auto job = gc_jobs_.front();
-    gc_jobs_.erase(gc_jobs_.begin());
+    FinalizerJob job{};
+    {
+        std::lock_guard lk(gc_thread_->mu);
+        if (gc_jobs_.empty()) return;
+        job = gc_jobs_.front();
+        gc_jobs_.erase(gc_jobs_.begin());
+    }
     const auto imported = module_.imported_func_count();
     const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
     if (job.fn < imported || job.fn >= total) {
@@ -847,7 +955,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::map_get, abi::Rt::map_key_at, abi::Rt::map_val_at,
                           abi::Rt::str_split_ws, abi::Rt::file_read_all, abi::Rt::str_cmp,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
-                          abi::Rt::gc_total_bytes, abi::Rt::gc_count, abi::Rt::thread_begin,
+                          abi::Rt::gc_total_bytes, abi::Rt::gc_count,
+                          abi::Rt::gc_start_async, abi::Rt::gc_phase,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -888,15 +998,31 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 gc_collect();
                 return std::nullopt;
             }
+            case abi::Rt::gc_start_async: {
+                gc_start_async();
+                return std::nullopt;
+            }
+            case abi::Rt::gc_phase: {
+                push(static_cast<std::uint64_t>(gc_thread_->phase.load(std::memory_order_relaxed)));
+                return std::nullopt;
+            }
+            case abi::Rt::gc_concurrent_cycles: {
+                push(static_cast<std::uint64_t>(
+                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed)));
+                return std::nullopt;
+            }
             case abi::Rt::gc_live_bytes: {
+                std::lock_guard lk(gc_thread_->mu);
                 push(gc_live_bytes_);
                 return std::nullopt;
             }
             case abi::Rt::gc_total_bytes: {
+                std::lock_guard lk(gc_thread_->mu);
                 push(gc_total_bytes_);
                 return std::nullopt;
             }
             case abi::Rt::gc_count: {
+                std::lock_guard lk(gc_thread_->mu);
                 push(gc_runs_);
                 return std::nullopt;
             }
@@ -951,8 +1077,13 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    std::format("mem_copy 越界：dst={} src={} n={}", dst, src, n));
                 }
                 if (n == 0) return std::nullopt;
+                // 块搬运同样要过 SATB：旧内容（被覆盖）与新内容（拷进来的句柄）都登记。
+                const bool marking =
+                    gc_thread_->phase.load(std::memory_order_acquire) == 1;
+                if (marking) gc_barrier_range(dst, n);
                 auto buf = memory_.bytes();
                 std::memmove(buf.data() + dst, buf.data() + src, n);
+                if (marking) gc_barrier_range(dst, n);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {
@@ -1367,9 +1498,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     trap_.reset();
     stats_ = {};
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
-    gc_jobs_.clear();
+    gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
+    {
+        std::lock_guard lk(gc_thread_->mu);
+        gc_jobs_.clear();
+    }
     finalizer_active_ = false;
-    gc_mark_stack_.clear();
     thread_globals_.clear();
     // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
     chans_.clear();
@@ -1393,6 +1527,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // 重入会让外层 exec 持有的 frames_ 引用失效（曾经在别处踩过同样的坑）。
         gc_safe_point();
         if (frames_.empty()) break;
+        // 异步 GC 的"mutator 进度"：标记线程用它判定本轮是否与执行重叠。
+        gc_thread_->steps.fetch_add(1, std::memory_order_relaxed);
         auto& fr = frames_.back();
 
         if (fr.pc >= fr.fn->code.size()) {

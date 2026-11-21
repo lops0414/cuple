@@ -178,6 +178,7 @@ FEAT-GC-002	§5	环可回收：标记-清除能回收互相引用的对象团，
 FEAT-GC-003	§22.6	托管对象的析构降级为 finalizer：时机在回收时、只对不可达对象、安全点执行	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-004	§5	gc::collect / live_bytes / total_bytes / num_collections 统计；分配压力自动触发	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-005	§8	`std::optional<T>`（T 限 @managed，4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-006	§5.1	异步 GC：SATB 写屏障 + 快照根 + 后台标记/清扫（与 mutator 并行）；gc::collect_async / phase / concurrent_cycles 可观测	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-THR-001	§6	`thread::spawn(f, args...)` + `t.join()`：确定性顺序执行体（v0.3 边界，§15.4）	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1

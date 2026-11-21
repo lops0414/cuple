@@ -2145,3 +2145,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=2 a b,c\nm=2 b\n"});
 }
+// FEAT-STD-075：vector<string>.insert 中间插入。
+CUPEL_TEST(container, vector_string_insert) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<std::string>();
+    v.push_back("a");
+    v.push_back("c");
+    v.insert(1, "b");
+    std::println("n=(v.size())$ (v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=3 a b c\n"});
+}

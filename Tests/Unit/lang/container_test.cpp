@@ -1844,3 +1844,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"101 0\n"});
 }
+// FEAT-STD-058：std::format 的 {:o} 八进制说明符。
+CUPEL_TEST(container, std_format_octal_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:o} {:o}", 8, 0);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"10 0\n"});
+}

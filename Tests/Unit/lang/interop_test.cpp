@@ -45,6 +45,13 @@ long long host_alive() { return Tracked::alive; }
 long long host_echo_len(std::string s) { return static_cast<long long>(s.size()); }
 std::string host_greet(std::string s) { return "hi " + s; }
 
+// 宿主→脚本回调（§9.5）：宿主保存 std::function，由宿主函数触发。
+std::function<void(std::string)> g_cb{};
+void host_set_cb(std::function<void(std::string)> cb) { g_cb = std::move(cb); }
+void host_fire(std::string msg) {
+    if (g_cb) g_cb(std::move(msg));
+}
+
 /// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
 struct test_host {
     static void register_into(interop::HostRegistry& reg) {
@@ -63,6 +70,8 @@ struct test_host {
         m.function<&host_alive>("alive");
         m.function<&host_echo_len>("echo_len");
         m.function<&host_greet>("greet");
+        m.function<&host_set_cb>("set_cb");
+        m.function<&host_fire>("fire");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -419,4 +428,21 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"len=5 greet=hi cupel\n"});
+}
+// FEAT-INT-010：宿主→脚本回调（std::function<void(std::string)>）。
+CUPEL_TEST(interop, host_calls_script_callback) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    host_demo::set_cb(:(msg: std::string) = {
+        std::println("cb=(msg)$");
+    });
+    host_demo::fire("ok");
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"cb=ok\nafter\n"});
 }

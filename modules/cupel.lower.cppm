@@ -599,7 +599,8 @@ private:
         switch (sc) {
             case abi::Scalar::i32:
             case abi::Scalar::boolean:
-            case abi::Scalar::string: return V::i32;
+            case abi::Scalar::string:
+            case abi::Scalar::callback: return V::i32;
             case abi::Scalar::i64: return V::i64;
             case abi::Scalar::f64: return V::f64;
         }
@@ -4712,6 +4713,22 @@ private:
             for (std::size_t i = first_arg; i < hs->params.size(); ++i) {
                 const auto arg_index = member_call ? i : i + 1;
                 const auto arg = (arg_index < cs.size()) ? cs[arg_index] : kNoNode;
+                if (hs->params[i] == abi::Scalar::callback) {
+                    // 宿主回调：把脚本函数索引作为 i32 传过去（VM 侧投递队列）。
+                    std::uint32_t fi = 0;
+                    if (arg != kNoNode && ast_.node(arg).kind == NodeKind::name) {
+                        const auto sym2 = sema_.symbols[arg];
+                        if (sym2.kind == sema::SymKind::func) {
+                            // SymKind::func 的 index 是函数声明的 NodeId。
+                            const auto decl = sym2.index;
+                            if (auto f = func_index_.find(decl); f != func_index_.end()) {
+                                fi = f->second;
+                            }
+                        }
+                    }
+                    cb_->i32_const(static_cast<std::int32_t>(fi));
+                    continue;
+                }
                 const auto want_vt = scalar_valtype(hs->params[i]);
                 const auto got = lower_expr(arg, want_vt);
                 coerce(*cb_, got, want_vt);

@@ -1,7 +1,7 @@
 // ===========================================================================
 // 10_interop.cc2 —— 脚本调用宿主注册的类型与函数（§9 Facade）
 // 特性：FEAT-INT-001（宿主函数调用）/ FEAT-INT-002（宿主类型构造 + 方法）
-//       FEAT-INT-003（宿主常量）
+//       FEAT-INT-003（宿主常量）/ FEAT-INT-010（宿主→脚本回调）
 // 运行（宿主侧）：./build/examples/host_demo examples/10_interop.cc2
 // 运行（无宿主，纯 VM）：cupel examples/10_interop.cc2
 //   → 缺失 import 时报 E_LINK_0001，并在诊断中列出该模块要求的全部注册项
@@ -10,8 +10,8 @@
 //   Point(3,4).norm() = 5.000000
 //   after p.x = 6, norm = 7.211103
 //   host MAX_BUFFER = 4096
+//     [script logger] interop ok
 //   done
-// ★ 宿主→脚本回调（set_logger）需要一等的脚本函数值，下一阶段交付。
 // ===========================================================================
 import std;
 import cpp.host_demo;              // 宿主用 §9.2 Facade（host_module）注册的模块，见 host/host_demo.cpp
@@ -31,7 +31,11 @@ main: () -> int = {
     std::println("host MAX_BUFFER = (host_demo::MAX_BUFFER)$");
 
     // --- 4) 宿主持有脚本回调：把脚本函数交给 C++ 侧调用（反向调用）---
-    //     回调参数必须是 Sendable；跨线程调用时宿主需 ThreadGuard attach
+    host_demo::set_logger(:(msg: std::string) = {
+        std::println("  [script logger] (msg)$");
+    });
+    host_demo::run_with_logging("interop ok");
+
     std::println("done");
     return 0;
 }

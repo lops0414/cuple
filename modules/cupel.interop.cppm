@@ -70,6 +70,12 @@ struct scalar_map<std::string> {
     static constexpr bool supported = true;
     static constexpr abi::Scalar value = abi::Scalar::string;
 };
+/// 宿主→脚本回调形参：std::function<void(标量/字符串...)>（§9.5）。
+template <class R, class... A>
+struct scalar_map<std::function<R(A...)>> {
+    static constexpr bool supported = std::is_void_v<R>;
+    static constexpr abi::Scalar value = abi::Scalar::callback;
+};
 
 template <class T>
 inline constexpr bool supported_v = scalar_map<std::remove_cvref_t<T>>::supported;
@@ -138,6 +144,38 @@ template <class T>
     }
 }
 
+template <class>
+inline constexpr bool is_std_function_v = false;
+template <class R, class... A>
+inline constexpr bool is_std_function_v<std::function<R(A...)>> = true;
+
+/// 回调实参 → 位模式（字符串在脚本内存里分配）。
+template <class T>
+[[nodiscard]] auto callback_arg_bits(T&& v) -> std::uint64_t {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (std::is_same_v<U, std::string> || std::is_same_v<U, std::string_view>) {
+        if (abi::tls_host_ctx != nullptr && abi::tls_host_ctx->alloc_string) {
+            return abi::tls_host_ctx->alloc_string(std::string_view{v});
+        }
+        return 0;
+    } else {
+        return to_bits<U>(std::forward<T>(v));
+    }
+}
+
+/// 把脚本函数索引包装成宿主侧 std::function：调用时投递到 VM 回调队列。
+template <class Fn>
+[[nodiscard]] auto make_host_callback(std::uint32_t func_index) -> Fn {
+    return Fn{[func_index](auto&&... args) {
+        std::vector<std::uint64_t> bits{};
+        bits.reserve(sizeof...(args));
+        (bits.push_back(callback_arg_bits(std::forward<decltype(args)>(args))), ...);
+        if (abi::tls_host_ctx != nullptr && abi::tls_host_ctx->post_callback) {
+            abi::tls_host_ctx->post_callback(func_index, bits);
+        }
+    }};
+}
+
 }  // namespace detail
 
 /// 实参转换：std::string 走 VM 线程局部的字符串上下文，其余走位模式。
@@ -148,6 +186,9 @@ template <class T>
             return abi::tls_host_ctx->read_string(static_cast<std::uint32_t>(w));
         }
         return {};
+    } else if constexpr (detail::is_std_function_v<std::remove_cvref_t<T>>) {
+        using Fn = std::remove_cvref_t<T>;
+        return detail::make_host_callback<Fn>(static_cast<std::uint32_t>(w));
     } else {
         return detail::from_bits<T>(w);
     }

@@ -188,6 +188,15 @@ private:
                            std::uint32_t nesting, std::uint32_t scalar_size, int depth) -> bool;
     /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
     void gc_safe_point();
+    /// 宿主→脚本回调队列（§9.5）：宿主 thunk 投递，解释器在安全点执行。
+    struct PendingCallback {
+        std::uint32_t func{};
+        std::vector<std::uint64_t> args{};
+    };
+    std::vector<PendingCallback> pending_callbacks_{};
+    /// 当前回调根帧的 local_base（kNoSlot = 没有回调在跑）。
+    std::uint32_t host_callback_base_{kNoCallback};
+    void start_host_callback();
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -288,6 +297,7 @@ private:
     std::vector<Frame> frames_{};
     std::vector<Handler> handlers_{};
     static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
+    static constexpr std::uint32_t kNoCallback = 0xFFFF'FFFFu;
     std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
     std::vector<ExnObject> exns_{};
     std::optional<Diagnostic> trap_{};
@@ -590,7 +600,13 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     locals_.resize(top.local_base);
     local_tags_.resize(top.local_base);
     ctrls_.resize(top.ctrl_base);
+    const bool cb_root = host_callback_base_ != kNoCallback &&
+                         top.local_base == host_callback_base_;
     frames_.pop_back();
+    if (cb_root) {
+        host_callback_base_ = kNoCallback;  // 回调返回值丢弃，继续外层脚本
+        return false;
+    }
 
     if (frames_.empty()) {
         result = rv;
@@ -598,6 +614,25 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     }
     if (arity != 0) push(rv, rv_tag != 0);
     return false;
+}
+
+void Vm::start_host_callback() {
+    if (pending_callbacks_.empty()) return;
+    auto cb = std::move(pending_callbacks_.front());
+    pending_callbacks_.erase(pending_callbacks_.begin());
+    const auto imported = module_.imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    if (cb.func < imported || cb.func >= total) return;
+    const auto& callee = module_.funcs[cb.func - imported];
+    const auto local_base = static_cast<std::uint32_t>(locals_.size());
+    const auto stack_base = static_cast<std::uint32_t>(stack_.size());
+    locals_.resize(local_base + callee.total_locals(), 0);
+    local_tags_.resize(local_base + callee.total_locals(), 0);
+    const auto n = std::min<std::size_t>(cb.args.size(), callee.type.params.size());
+    for (std::size_t k = 0; k < n; ++k) locals_[local_base + k] = cb.args[k];
+    frames_.push_back(
+        Frame{&callee, 0, local_base, static_cast<std::uint32_t>(ctrls_.size()), stack_base});
+    host_callback_base_ = local_base;
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,6 +1193,13 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::string{v};
             };
             ctx.alloc_string = [this](std::string_view s) { return alloc_string(s); };
+            ctx.post_callback = [this](std::uint32_t func,
+                                       std::span<const std::uint64_t> a) {
+                PendingCallback cb{};
+                cb.func = func;
+                cb.args.assign(a.begin(), a.end());
+                pending_callbacks_.push_back(std::move(cb));
+            };
             auto* prev = abi::tls_host_ctx;
             abi::tls_host_ctx = &ctx;
             const auto out = host_invoker_(mod, imp.name, args);
@@ -1750,6 +1792,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         gc_thread_->goal_bytes = opt.gc_goal_bytes;
     }
     finalizer_active_ = false;
+    host_callback_base_ = kNoCallback;
+    pending_callbacks_.clear();
     thread_globals_.clear();
     // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
     chans_.clear();
@@ -1774,6 +1818,9 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // 重入会让外层 exec 持有的 frames_ 引用失效（曾经在别处踩过同样的坑）。
         gc_safe_point();
         if (frames_.empty()) break;
+        if (host_callback_base_ == kNoCallback && !pending_callbacks_.empty()) {
+            start_host_callback();
+        }
         // 异步 GC 的"mutator 进度"：标记线程用它判定本轮是否与执行重叠。
         gc_thread_->steps.fetch_add(1, std::memory_order_relaxed);
         // 标记期的安全点 assist：mutator 每个指令顺带分摊 1 个对象（§5.2）。

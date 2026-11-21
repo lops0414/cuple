@@ -21,6 +21,11 @@ struct Point {
     }
 };
 
+// 宿主→脚本回调：宿主保存 std::function，由宿主函数触发；VM 在安全点执行脚本回调。
+inline std::function<void(std::string)> g_logger = [](std::string) {};
+inline void host_set_logger(std::function<void(std::string)> cb) { g_logger = std::move(cb); }
+inline void host_run_logging(std::string msg) { g_logger(std::move(msg)); }
+
 // ---------------------------------------------------------------------------
 // 类型式模块注册（Facade 形态 A）：lambda 参数必须写具体类型 cupel::Module&，
 // 不能 auto& —— 依赖类型的 m.function<...> 会把 < 解析成小于号。
@@ -36,6 +41,10 @@ inline constexpr auto kRegisterHost = [](cupel::Module& m) {
         .method<&Point::norm>("norm");
 
     m.global<int>("MAX_BUFFER", 4096);
+
+    // 宿主→脚本回调（std::function<void(std::string)>）
+    m.function<&host_set_logger>("set_logger");
+    m.function<&host_run_logging>("run_with_logging");
 };
 using host_demo = cupel::host_module<cupel::FixedString{"host_demo"}, kRegisterHost>;
 

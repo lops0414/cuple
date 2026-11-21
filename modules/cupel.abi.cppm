@@ -260,7 +260,7 @@ inline constexpr std::uint32_t kStringLenBytes = 4;
 // ————————————————————————————————————————————————————————————————————————
 
 /// 宿主与脚本之间唯一的标量公约（§9.3 的 inline 路径只走这几类）。
-enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string };
+enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback };
 
 [[nodiscard]] constexpr auto scalar_name(Scalar s) noexcept -> std::string_view {
     switch (s) {
@@ -269,6 +269,7 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string };
         case Scalar::f64: return "f64";
         case Scalar::boolean: return "bool";
         case Scalar::string: return "string";
+        case Scalar::callback: return "callback";
     }
     return "?";
 }
@@ -278,6 +279,7 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string };
         case Scalar::i32:
         case Scalar::boolean:
         case Scalar::string: return 4;
+        case Scalar::callback: return 4;
         case Scalar::i64:
         case Scalar::f64: return 8;
     }
@@ -370,6 +372,9 @@ struct HostContext {
     std::function<std::string(std::uint32_t)> read_string{};
     /// 在脚本线性内存里构造字符串，返回头偏移（宿主返回值/回调实参用）。
     std::function<std::uint32_t(std::string_view)> alloc_string{};
+    /// 宿主 → 脚本回调：把 (函数索引, 位模式实参) 投递到 VM 的回调队列，
+    /// 由解释器在安全点执行（避免宿主 thunk 重入解释器）。
+    std::function<void(std::uint32_t, std::span<const std::uint64_t>)> post_callback{};
 };
 
 /// VM 在调用宿主 thunk 期间设置的线程局部上下文（thunk 不暴露参数，保持 ABI 简单）。

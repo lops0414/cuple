@@ -331,6 +331,7 @@ private:
             case abi::Scalar::f64: return t_prim(Prim::float64);
             case abi::Scalar::boolean: return t_bool();
             case abi::Scalar::string: return t_prim(Prim::string_);
+            case abi::Scalar::callback: return t_i32();
         }
         return kInvalidTypeId;
     }
@@ -359,8 +360,24 @@ private:
                                  hs.params.size(), argc));
         }
         for (std::size_t i = 1; i < cs.size(); ++i) {
-            const auto want = (i - 1 < hs.params.size()) ? scalar_type(hs.params[i - 1])
-                                                         : kInvalidTypeId;
+            const auto kind = (i - 1 < hs.params.size()) ? hs.params[i - 1]
+                                                          : abi::Scalar::i32;
+            if (kind == abi::Scalar::callback) {
+                // 宿主→脚本回调形参：实参必须是无捕获 lambda / 函数名。
+                const auto arg = cs[i];
+                if (ast_.node(arg).kind != NodeKind::name) {
+                    error_at(ErrCode::sema_type_mismatch, arg,
+                             "宿主回调实参必须是无捕获 lambda 或函数名");
+                    continue;
+                }
+                (void)analyze_expr(arg, kInvalidTypeId);
+                if (result_.symbols[arg].kind != SymKind::func) {
+                    error_at(ErrCode::sema_type_mismatch, arg,
+                             "宿主回调实参必须是已声明的函数（v0.3 只支持无捕获 lambda）");
+                }
+                continue;
+            }
+            const auto want = (i - 1 < hs.params.size()) ? scalar_type(kind) : kInvalidTypeId;
             const auto got = analyze_expr(cs[i], want);
             if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
                 error_at(ErrCode::sema_type_mismatch, cs[i],

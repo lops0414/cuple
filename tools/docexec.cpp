@@ -151,6 +151,10 @@ struct Point {
     [[nodiscard]] double norm() const { return std::sqrt(x * x + y * y); }
 };
 
+std::function<void(std::string)> g_logger = [](std::string) {};
+void host_set_logger(std::function<void(std::string)> cb) { g_logger = std::move(cb); }
+void host_run_logging(std::string msg) { g_logger(std::move(msg)); }
+
 struct host_demo {
     static void register_into(cupel::interop::HostRegistry& reg) {
         cupel::interop::ModuleBuilder m{reg, "host_demo"};
@@ -164,6 +168,8 @@ struct host_demo {
             .field<&Point::y>("y")
             .constructor<double, double>()
             .method<&Point::norm>("norm");
+        m.function<&host_set_logger>("set_logger");
+        m.function<&host_run_logging>("run_with_logging");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }

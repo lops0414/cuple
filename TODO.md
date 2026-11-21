@@ -234,6 +234,7 @@
 - [x] `docs/internals/testing.md` 与实现同步（610 用例/45 文件/压力套件）
 - [x] `docs/internals/modules.md` 与工具约束同步（bench 最小 Win32 声明）
 - [x] `docs/internals/architecture.md` 数字/优化器描述同步（612 用例/371 特性/22 CTest）
+- [x] `docs/internals/performance.md` 补线程扩展观测（1 vs 8 线程）
 - [ ] 其余章节的文档与实现同步审计
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
 - [ ] 压力/互操作/并发示例语料扩展

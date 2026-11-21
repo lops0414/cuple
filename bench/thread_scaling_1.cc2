@@ -1,0 +1,15 @@
+// 基准：单线程原子累加（线程扩展比的基线）。
+import std;
+
+shared total: std::atomic<i64> = 0;
+
+worker: (n: i64) = {
+    for 0 ..< n do (_) { total.fetch_add(1); }
+}
+
+main: () -> int = {
+    t1 := thread::spawn(worker, 800000);
+    t1.join();
+    std::println("total = (total.load())$");
+    return 0;
+}

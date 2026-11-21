@@ -1,0 +1,23 @@
+// 基准：8 线程原子累加（与 thread_scaling_1 同总工作量）。
+import std;
+
+shared total: std::atomic<i64> = 0;
+
+worker: (n: i64) = {
+    for 0 ..< n do (_) { total.fetch_add(1); }
+}
+
+main: () -> int = {
+    t1 := thread::spawn(worker, 100000);
+    t2 := thread::spawn(worker, 100000);
+    t3 := thread::spawn(worker, 100000);
+    t4 := thread::spawn(worker, 100000);
+    t5 := thread::spawn(worker, 100000);
+    t6 := thread::spawn(worker, 100000);
+    t7 := thread::spawn(worker, 100000);
+    t8 := thread::spawn(worker, 100000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    std::println("total = (total.load())$");
+    return 0;
+}

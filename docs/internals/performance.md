@@ -15,3 +15,17 @@
 - `gc_stress` 每约 17.7 万条指令触发 1 轮 GC；`binary_trees` 每约 31.1 万条指令 1 轮。
 - `gc_live_bytes` 是进程结束时仍未回收的堆字节；后续可在脚本末尾显式 `runtime.debug_gc()` 观察回收后归零。
 - 复现：`build/tools/cupel-bench.exe bench/<name>.cc2 --iterations=3 --json`。
+
+## 线程扩展观测（2026-11）
+
+同一总工作量（800,000 次 `atomic.fetch_add`）下：
+
+| 版本 | run_ns（中位） |
+|---|---:|
+| 1 个 thread（`thread_scaling_1`）| 5,893,385,800 |
+| 8 个 thread（`thread_scaling_8`）| 10,687,721,500 |
+
+8 线程反而更慢：当前 `WorkerPool` 上限为 min(hardware,4)，且每个 thread 任务在
+解释器侧有独立的帧/栈切换与共享原子争用；§6.10 的“8 核 ≥ 6.5×”目标**未达成**，
+这是 F4-b2e 仍为 FAIL 的直接证据之一。worker 数上限、任务粒度与抢占式安全点
+需要一起调整，不能只把线程数调大。

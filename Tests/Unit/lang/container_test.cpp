@@ -1190,3 +1190,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 3 3\n"});
 }
+// FEAT-FORWARD-001：v0.20 省略参数类型的 `(x)` = forward（按实参实例化）。
+CUPEL_TEST(container, forward_parameter) {
+    auto r = run_source(R"(
+import std;
+id: (x) -> _ = { return x; }
+any_of: (x) = { std::println("[(x)$]"); }
+main: () -> int = {
+    a := id(5);
+    b := id("s");
+    any_of(7);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[7]\n5 s\n"});
+}

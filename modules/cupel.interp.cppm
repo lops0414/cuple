@@ -305,6 +305,9 @@ private:
         /// 定时通道（`std::after(ms)`）：到点后第一次接收返回 0 并自动关闭。
         bool timer{};
         std::int64_t deadline_ms{};
+        /// 跨 worker 的阻塞唤醒（元素就绪 / 空位就绪）。
+        std::shared_ptr<std::counting_semaphore<1000000>> data_sem{};
+        std::shared_ptr<std::counting_semaphore<1000000>> space_sem{};
     };
 
     /// 多个执行体/worker 共享的状态（F4-b2a）：线性内存、堆、宿主同步表、通道表。
@@ -315,7 +318,13 @@ private:
         /// 全局资源（§6.2）：带 0x40000000 标记的句柄按全局下标懒创建。
         std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes{};
         std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
-        std::vector<ChanObj> chans{};
+        std::deque<ChanObj> chans{};
+        /// 通道表操作锁（deque 的引用稳定；临界区只做 buf 进出）。
+        std::atomic_flag chan_lock{};
+        void lock_chan() {
+            while (chan_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        void unlock_chan() { chan_lock.clear(std::memory_order_release); }
         /// F4-b2c：thread 型执行体任务（池任务完成时 release）。
         struct ThreadTask {
             std::binary_semaphore done{0};
@@ -332,6 +341,8 @@ private:
         void unlock_mem() { mem_lock.clear(std::memory_order_release); }
         /// 当前有任务的 worker 数（GC 在 >0 时暂缓自动回收，b2d 换停止世界）。
         std::atomic<int> workers_active{0};
+        /// 已提交但尚未完成的 thread 任务数（含排队中，用于跨线程通道阻塞）。
+        std::atomic<int> threads_pending{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::binary_semaphore>> cv_sems{};
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
@@ -882,9 +893,11 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         }
         const auto fidx = func;
         const auto token = kThreadTokenBit | static_cast<std::uint32_t>(shared_->thread_tasks.size());
+        shared_->threads_pending.fetch_add(1, std::memory_order_acq_rel);
         if (t_on_worker) {
             // 嵌套 spawn：没有空闲 worker 可等，直接在独立 Vm 上同步跑完。
             (void)worker->invoke(fidx, argv);
+            shared_->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
             task->done.release();
             return token;
         }
@@ -897,6 +910,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
                 (void)worker->invoke(fidx, argv);
                 shared->workers_active.fetch_sub(1, std::memory_order_acq_rel);
+                shared->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
                 t_on_worker = prev;
                 task->done.release();
             });
@@ -1175,7 +1189,7 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
 
 void Vm::gc_start_async() {
     // b2d 之前：worker 活跃时不做并发回收（根集尚未在所有 Vm 间同步）。
-    if (shared_->workers_active.load(std::memory_order_acquire) > 0) return;
+    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) return;
     {
         std::lock_guard lk(gc_thread_->mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
@@ -2025,74 +2039,109 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    "无缓冲收发需要能挂起的调度器（§15.4）");
                 }
                 shared_->chans.push_back(ChanObj{});
-                shared_->chans.back().cap = static_cast<std::size_t>(cap);
+                auto& cnew = shared_->chans.back();
+                cnew.data_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
+                cnew.space_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
+                cnew.cap = static_cast<std::size_t>(cap);
                 push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
             case abi::Rt::chan_send: {
                 const auto v = as_i64(pop());
                 const auto h = as_u32(pop());
-                auto* c = chan_of(h);
-                if (c == nullptr) {
-                    return failure(ErrCode::rt_trap, SourcePos{},
-                                   std::format("无效的通道句柄 {}", h));
-                }
-                if (c->closed) {
-                    return failure(ErrCode::rt_trap, SourcePos{},
-                                   "向已关闭的通道发送（§6.3：关闭是单向的）");
-                }
-                if (c->timer) {
-                    return failure(ErrCode::rt_trap, SourcePos{},
-                                   "std::after 返回的是只读定时通道，不能发送");
-                }
-                if (c->buf.size() >= c->cap) {
+                while (true) {
+                    shared_->lock_chan();
+                    auto* c = chan_of(h);
+                    if (c == nullptr) {
+                        shared_->unlock_chan();
+                        return failure(ErrCode::rt_trap, SourcePos{},
+                                       std::format("无效的通道句柄 {}", h));
+                    }
+                    if (c->closed) {
+                        shared_->unlock_chan();
+                        return failure(ErrCode::rt_trap, SourcePos{},
+                                       "向已关闭的通道发送（§6.3：关闭是单向的）");
+                    }
+                    if (c->timer) {
+                        shared_->unlock_chan();
+                        return failure(ErrCode::rt_trap, SourcePos{},
+                                       "std::after 返回的是只读定时通道，不能发送");
+                    }
+                    if (c->buf.size() < c->cap) {
+                        c->buf.push_back(v);
+                        shared_->unlock_chan();
+                        c->data_sem->release();
+                        return std::nullopt;
+                    }
+                    shared_->unlock_chan();
                     if (has_other_runnable()) {
                         push(h);
                         push(static_cast<std::uint64_t>(v));
                         ctx_.yield_requested = true;
                         return std::nullopt;
                     }
+                    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                        c->space_sem->acquire();
+                        continue;
+                    }
                     return failure(ErrCode::rt_trap, SourcePos{},
                                    std::format("通道已满（cap={}）且没有可运行执行体："
                                                "无法挂起发送方（§6.3）",
                                                c->cap));
                 }
-                c->buf.push_back(v);
-                return std::nullopt;
             }
             case abi::Rt::chan_recv: {
                 const auto h = as_u32(pop());
-                auto* c = chan_of(h);
-                if (c == nullptr) {
+                while (true) {
+                    shared_->lock_chan();
+                    auto* c = chan_of(h);
+                    if (c == nullptr) {
+                        shared_->unlock_chan();
+                        return failure(ErrCode::rt_trap, SourcePos{},
+                                       std::format("无效的通道句柄 {}", h));
+                    }
+                    if (!c->buf.empty()) {
+                        const auto v = static_cast<std::uint64_t>(c->buf.front());
+                        c->buf.pop_front();
+                        shared_->unlock_chan();
+                        c->space_sem->release();
+                        push(v);
+                        return std::nullopt;
+                    }
+                    if (c->closed) {
+                        shared_->unlock_chan();
+                        push(0);
+                        return std::nullopt;
+                    }
+                    shared_->unlock_chan();
+                    if (c->timer) {
+                        wait_timer(*c);
+                        c->closed = true;
+                        push(0);
+                        return std::nullopt;
+                    }
+                    if (has_other_runnable()) {
+                        push(static_cast<std::uint64_t>(h));
+                        ctx_.yield_requested = true;
+                        return std::nullopt;
+                    }
+                    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                        c->data_sem->acquire();
+                        continue;
+                    }
                     return failure(ErrCode::rt_trap, SourcePos{},
-                                   std::format("无效的通道句柄 {}", h));
+                                   "通道为空且未关闭：v0.3 无法挂起接收方"
+                                   "（生产者是否忘了 ch.close()？§15.4）");
                 }
-                if (!c->buf.empty()) {
-                    push(static_cast<std::uint64_t>(c->buf.front()));
-                    c->buf.pop_front();
-                    return std::nullopt;
-                }
-                if (c->timer) {
-                    wait_timer(*c);
-                    c->closed = true;
-                    push(0);  // 定时器到点：一次接收，零值，随后即关闭
-                    return std::nullopt;
-                }
-                if (c->closed) {
-                    push(0);
-                    return std::nullopt;
-                }
-                if (has_other_runnable()) {
-                    push(static_cast<std::uint64_t>(h));
-                    ctx_.yield_requested = true;
-                    return std::nullopt;
-                }
-                return failure(ErrCode::rt_trap, SourcePos{},
-                               "通道为空且未关闭：v0.3 无法挂起接收方"
-                               "（生产者是否忘了 ch.close()？§15.4）");
             }
             case abi::Rt::chan_close: {
-                if (auto* c = chan_of(as_u32(pop())); c != nullptr) c->closed = true;
+                const auto h = as_u32(pop());
+                shared_->lock_chan();
+                if (auto* c = chan_of(h); c != nullptr) {
+                    c->closed = true;
+                    c->data_sem->release(1024);  // 唤醒所有等待者（closed 后收零值）
+                }
+                shared_->unlock_chan();
                 return std::nullopt;
             }
             case abi::Rt::chan_len: {
@@ -2134,6 +2183,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto ms = as_i32(pop());
                 shared_->chans.push_back(ChanObj{});
                 auto& c = shared_->chans.back();
+                c.data_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
+                c.space_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
                 c.cap = 1;
                 c.timer = true;
                 c.deadline_ms = now_ms() + (ms > 0 ? ms : 0);
@@ -2254,7 +2305,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.pending_callbacks.clear();
     ctx_.thread_globals.clear();
     // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
-    shared_->chans.clear();
+    // 通道表属于 SharedState，不随某个执行体的 run 清空（worker 共享）。
 
     const auto& entry_fn = module_.funcs[entry - imported];
     ctx_.locals.assign(entry_fn.total_locals(), 0);

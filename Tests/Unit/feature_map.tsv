@@ -199,6 +199,7 @@ FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`�
 FEAT-CHAN-003	§6.3	`close()`：残值仍可读完、读空后给零值、关闭后再发即报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-004	§6.3	`for ch do (v)`：排空到"已关闭且缓冲已空"；未关闭就想排空 = 报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-005	§6.3	`select`：按书写顺序取第一个就绪分支，支持收/发/default；都不就绪且无 default 报错	done	Tests/Unit/lang/chan_test.cpp	4
+FEAT-CHAN-009	§6.3	跨 worker 通道阻塞：deque 通道表 + 自旋锁 + data/space counting_semaphore；生产者线程与主线程收发	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-FIBER-001	§6.3	`fiber f(args)` 创建协作式执行体（ExecCtx + 1000 指令量子）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-FIBER-002	§6.3	协作调度：通道满/空让出并在恢复后重试；select 无就绪时等待其它 fiber/定时器	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-INT-001	§9.2	`import cpp.<mod>;` + `mod::自由函数(...)`：形状来自注册表，调用落 thunk	done	Tests/Unit/lang/interop_test.cpp	2

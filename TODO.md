@@ -106,7 +106,8 @@
 - [x] **F4-b2b2c** `thread::spawn/join` 投递到 WorkerPool（fork Vm + binary_semaphore 完成；当前池大小 1）
 - [x] **F4-b2b2d1** 2 worker 真并行：shared 单元 atomic_ref、输出自旋锁、worker 活跃时暂缓 GC
 - [x] **F4-b2d2** 池开到 min(hardware,4)；堆分配加轻量锁；shared 单元 atomic_ref；输出自旋锁
-- [ ] **F4-b2d3** 并发完整性：通道/cv 跨线程阻塞、停止世界 GC、TSan/压测
+- [x] **F4-b2d3a** 通道跨 worker：deque 通道表 + 自旋锁 + data/space 信号量
+- [ ] **F4-b2d3b** cv 跨线程谓词等待、停止世界 GC、TSan/压测
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试

@@ -253,3 +253,26 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }
+
+// FEAT-CHAN-009：跨 worker 线程的通道阻塞（生产者线程 / 主线程消费者）。
+CUPEL_TEST(thread, channel_across_threads) {
+    auto r = run_source(R"(
+import std;
+producer: (in ch: chan<i64>) = {
+    for 1 ..= 3 do (i) { ch <- i; }
+    ch.close();
+}
+main: () -> int = {
+    c := chan<i64>(1);
+    t := thread::spawn(producer, c);
+    sum := 0;
+    for c do (v) { sum += v; }
+    t.join();
+    std::println("sum=(sum)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"sum=6\n"});
+}

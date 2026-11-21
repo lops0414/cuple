@@ -3141,6 +3141,7 @@ private:
                 if (name == "ends_with") return Builtin::string_ends_with;
                 if (name == "contains") return Builtin::string_contains;
                 if (name == "replace") return Builtin::string_replace;
+                if (name == "replace_all") return Builtin::string_replace;
                 if (name == "append") return Builtin::string_append;
                 if (name == "trim") return Builtin::string_trim;
                 if (name == "to_upper") return Builtin::string_upper;

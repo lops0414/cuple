@@ -3415,3 +3415,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-136：std::string::replace_all(old, new)。
+CUPEL_TEST(container, string_replace_all) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "a-b-a";
+    std::println("(s.replace_all(\"-\", \"+\"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a+b+a\n"});
+}

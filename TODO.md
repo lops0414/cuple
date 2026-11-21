@@ -197,6 +197,7 @@
 - [x] `std::env_names()`
 - [x] `std::env_remove(name)`
 - [x] `std::env_has(name)`
+- [x] `std::string::replace_all(old, new)`
 - [x] `std::optional<T>::reset()`
 - [x] `std::optional<T>::emplace(v)`
 - [x] `std::expected<T,E>::emplace(v)`

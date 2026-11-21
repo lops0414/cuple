@@ -1,8 +1,10 @@
 (module
-  (type $t0 (i32) -> i32)
-  (type $t1 () -> i32)
+  (type $t0 (i32,i32,i32) -> ())
+  (type $t1 (i32) -> i32)
+  (type $t2 () -> i32)
+  (import "cupel" "mem_copy" (func $0 (i32,i32,i32) -> ()))
   (memory 1 17)
-  (func $0 (type $t0) (local i32)
+  (func $1 (type $t1) (local i32)
     i32.const 0
     local_set $1
     block (result ())
@@ -36,7 +38,7 @@
     i32.const 0
   end
   )
-  (func $1 (type $t1) (local i32)
+  (func $2 (type $t2) (local i32)
     i32.const 1
     i32.const 2
     i32.lt_s
@@ -47,13 +49,13 @@
     end
     local_set $0
     i32.const 5
-    call $0
+    call $1
     local_get $0
     i32.add
     return
     i32.const 0
   end
   )
-  (export "_start" (func 1))
-  (export "main" (func 1))
+  (export "_start" (func 2))
+  (export "main" (func 2))
 )

@@ -6,6 +6,7 @@
 
 | 日期 | 参照文件 | 章节/行 | 偏差描述 | 决策 |
 |---|---|---|---|---|
+| 2026-11-21 | modules/cupel.lower.cppm | §2.1 | v0.20 默认 copy 参数用 mem_copy 按字节复制到被调帧，不调用用户 `operator=` 拷贝构造，也不在退出时析构该副本；含 vector/unique_ptr/string 资源成员的副本会浅拷贝 | 简单值类型语义正确；资源成员需要逐成员拷贝构造/析构，列入 TODO |
 | 2026-11-21 | modules/cupel.interp.cppm | §8 | 值类型 optional<i64> 用宿主堆 16 字节 {flag,value} 装箱；装箱不参与 GC/finalizer，重复赋值会留下旧箱 | 语义正确（不可变载荷），后续可改为 GC 分配或复用槽 |
 | 2026-11-21 | modules/cupel.lower.cppm | §2.4 | `is` 已支持静态（同型/接口向上）与运行时向下（对象 vptr 对比目标类型方法表）；只对带方法表的类型有效，纯标量走静态判定 | vptr 对比是当前对象模型的等价实现；wasm GC 落地后可换成 ref.test |
 | 2026-11-21 | modules/cupel.interp.cppm | §5.1/§5.3 | GC 控制面仍用 `std::recursive_mutex`（对象表/free 表/内存增长同临界区；临界区内会 host_alloc） | 按 AGENTS 0.1 登记为性能边界；TODO 迁移项：拆成 atomic/semaphore，临界区最小化 |

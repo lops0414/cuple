@@ -50,7 +50,7 @@ CUPEL_TEST(parse_function, parameter_modifiers_are_preserved) {
     }
     CUPEL_CHECK_EQ(passes.size(), std::size_t{4});
     if (passes.size() == 4) {
-        CUPEL_CHECK(passes[0] == syntax::Pass::in);
+        CUPEL_CHECK(passes[0] == syntax::Pass::copy);  // v0.20：无修饰符默认 copy
         CUPEL_CHECK(passes[1] == syntax::Pass::inout);
         CUPEL_CHECK(passes[2] == syntax::Pass::move_);
         CUPEL_CHECK(passes[3] == syntax::Pass::out);

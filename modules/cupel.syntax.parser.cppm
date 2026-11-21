@@ -557,7 +557,7 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
     for (;;) {
         if (check(Tok::r_paren)) break;
         const auto start_tok = peek();
-        Pass pass = Pass::in;
+        Pass pass = Pass::copy;
         bool override_this = false;
         switch (kind()) {
             case Tok::kw_in: pass = Pass::in; take(); break;

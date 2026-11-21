@@ -548,6 +548,15 @@ private:
         if (need_optional) {
             needed_[static_cast<std::size_t>(abi::Rt::optional_new)] = true;
         }
+        // copy 参数在序言里按字节复制实参对象。
+        for (const auto& info : sema_.funcs) {
+            for (auto c : ast_.children(info.decl)) {
+                if (ast_.node(c).kind != NodeKind::param) continue;
+                if (ast_.node(c).pass == Pass::copy) {
+                    needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
+                }
+            }
+        }
         // vector.index_of / contains 需要运行时扫描导入。
         std::function<void(NodeId)> scan_vec = [&](NodeId id) {
             if (id == kNoNode) return;
@@ -1007,6 +1016,8 @@ private:
         /// 保守扫描看到槽里残留的旧句柄，会把已经不可达的对象当成活的（§5.3）。
         bool is_managed{false};
         bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
+        bool copy_param{false};             // copy 参数：序言把实参对象复制到本帧
+        std::uint32_t copy_src_slot{kNoSlot};  // copy 参数进入时的源地址（参数局部槽）
     };
 
     std::vector<ObjSlot> obj_slots_{};
@@ -2016,7 +2027,16 @@ private:
             if (n.kind == NodeKind::param) {
                 // `move f: T` 把所有权接过来：返回时必须销毁。
                 // `this` 不是所有权转移（对象属于调用者），绝不能在这里销毁。
-                if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::move_ &&
+                if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::copy &&
+                    ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
+                    add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
+                                   /*from_param=*/false);
+                    if (auto it = obj_of_decl_.find(c); it != obj_of_decl_.end()) {
+                        auto& o = obj_slots_[it->second];
+                        o.copy_param = true;
+                        o.copy_src_slot = sema_.symbols[c].index;
+                    }
+                } else if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::move_ &&
                     ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                    /*from_param=*/true);
@@ -2191,6 +2211,15 @@ private:
             if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                /*from_param=*/true);
+            } else if (n.pass == Pass::copy && ast_.type(n.b).prim == Prim::user &&
+                       !is_managed(n.b)) {
+                add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
+                               /*from_param=*/false);
+                if (auto it = obj_of_decl_.find(c); it != obj_of_decl_.end()) {
+                    auto& o = obj_slots_[it->second];
+                    o.copy_param = true;
+                    o.copy_src_slot = sema_.symbols[c].index;
+                }
             } else if (n.pass == Pass::inout && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                 // inout 只借用地址：不拥有对象，天然不析构（live_init=false）
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
@@ -2237,6 +2266,15 @@ private:
             cb.global_set(0);
             for (const auto& o : obj_slots_) {
                 if (o.ptr_slot == kNoSlot || o.is_host || o.from_param || o.is_managed) continue;
+                if (o.copy_param && o.copy_src_slot != kNoSlot) {
+                    // dst, src, size
+                    cb.local_get(fp_local_);
+                    cb.i32_const(static_cast<std::int32_t>(o.offset));
+                    cb.op(WOp::i32_add);
+                    cb.local_get(o.copy_src_slot);
+                    cb.i32_const(static_cast<std::int32_t>(type_size(o.type)));
+                    cb.call(rt_index(abi::Rt::mem_copy));
+                }
                 cb.local_get(fp_local_);
                 cb.i32_const(static_cast<std::int32_t>(o.offset));
                 cb.op(WOp::i32_add);
@@ -2256,7 +2294,7 @@ private:
         host_scopes_.emplace_back();
         // move 形参属于最外层作用域：函数返回（或提前 return / 展开）时都要析构。
         for (std::uint32_t i = 0; i < obj_slots_.size(); ++i) {
-            if (obj_slots_[i].from_param) scopes_[0].push_back(i);
+            if (obj_slots_[i].from_param || obj_slots_[i].copy_param) scopes_[0].push_back(i);
         }
         // sret 函数的 wasm 返回值是 void：对象是通过隐藏形参（目的地址）交回去的
         const bool want_value = !is_void(ast_, info.return_type) && !info.has_sret;

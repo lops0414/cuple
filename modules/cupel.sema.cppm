@@ -1228,8 +1228,7 @@ private:
                              "forward 参数在 v0.1 子集中尚未实现（用 in 替代）");
                     break;
                 case Pass::copy:
-                    error_at(ErrCode::low_unsupported, c,
-                             "copy 参数在 v0.1 子集中尚未实现（用 in 替代）");
+                    // 标量/字符串天然按值；用户类型在 lower 序言按字节复制到本帧。
                     break;
             }
             declare(ast_.node(c).a, ptype, true, c);

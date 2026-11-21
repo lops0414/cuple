@@ -1208,3 +1208,24 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[7]\n5 s\n"});
 }
+// FEAT-COPY-001：v0.20 无修饰符默认 copy；显式 inout 才写穿。
+CUPEL_TEST(container, default_parameter_copy) {
+    auto r = run_source(R"(
+import std;
+Counter: type = { n: i64 = 0; }
+mut: (c: Counter) = { c.n = 99; }
+mut_ref: (inout c: Counter) = { c.n = 77; }
+main: () -> int = {
+    c := Counter();
+    mut(c);
+    a := c.n;
+    mut_ref(c);
+    b := c.n;
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=0 b=77\n"});
+}

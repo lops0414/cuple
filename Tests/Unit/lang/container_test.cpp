@@ -1703,3 +1703,22 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"x=0\n"});
 }
+// FEAT-STD-049：vector.swap（交换 12 字节头）。
+CUPEL_TEST(container, vector_swap) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::vector<i64>();
+    a.push_back(1);
+    b := std::vector<i64>();
+    b.push_back(9);
+    b.push_back(8);
+    a.swap(b);
+    std::println("a=(a.size())$ b=(b.size())$ a0=(a[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=2 b=1 a0=9\n"});
+}

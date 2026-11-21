@@ -656,6 +656,8 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_erase)] = true;
                     } else if (bi == sema::Builtin::vector_reverse) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_reverse)] = true;
+                    } else if (bi == sema::Builtin::vector_swap) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_swap)] = true;
                     }
                 }
             }
@@ -6781,6 +6783,19 @@ private:
                 }
                 cb_->i32_const(static_cast<std::int32_t>(esize));
                 cb_->call(rt_index(abi::Rt::vector_erase));
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_swap: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member) return ValType::empty;
+                (void)lower_expr(cal.first_child, ValType::i32);
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::vector_swap));
                 return ValType::empty;
             }
             case sema::Builtin::vector_reverse: {

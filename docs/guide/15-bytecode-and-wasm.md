@@ -218,4 +218,4 @@ cupel 的模块里不会出现 `table` / `elem` / `call_indirect`——因为没
 - 内建导入签名：[`../reference/builtins.md`](../reference/builtins.md) §2
 - 异常落地细节：[12-exceptions.md](12-exceptions.md)、[`../reference/errors.md`](../reference/errors.md) §7
 - 产物与工具：`cupelc --emit=tokens|ast|wat`、`cupel-wat --check`、Golden 快照 `Tests/Golden/`
-- 相关设计章节：§3（字节码）、§7（wasm 落地）、§15.4（与设计稿的偏差登记）
+- 相关设计章节：§3（字节码）、§7（wasm 落地）；偏差登记：[docs/deviations.md](../deviations.md)

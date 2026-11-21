@@ -721,7 +721,7 @@ void Vm::gc_collect() {
 
     // 根集合（§5.3）：全局变量 + 所有帧的局部 + 操作数栈 + 活动异常载荷。
     // 这是**保守**扫描：任何 32 位值只要等于某个对象载荷偏移就被当作引用。
-    // 精确 gcmap 随 §26 的 HIR 类型信息交付（§15.4 已登记该差异）。
+    // 精确 gcmap 随 §26 的 HIR 类型信息交付（docs/deviations.md 已登记该差异）。
     gc_mark_stack_.clear();
     for (auto w : globals_) gc_mark_word(w);
     for (auto w : locals_) gc_mark_word(w);

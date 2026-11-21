@@ -38,7 +38,7 @@ call $thread_end        ; 按令牌恢复非 shared 全局
 | 脚本写法 | 落到哪个导入 | 实际行为 |
 |---|---|---|
 | `m.lock()` / `m.unlock()` | `mutex_lock` / `mutex_unlock` | 句柄 → `std::mutex`（懒创建）；顺序调度下不会阻塞，但**语义是真的** |
-| `std::atomic<i64>` | 普通读写 | 顺序调度下不需要原子指令；`std::memory_order::*` 被接受但**原样忽略**（登记在 §15.4）|
+| `std::atomic<i64>` | 普通读写 | 顺序调度下不需要原子指令；`std::memory_order::*` 被接受但**原样忽略**（登记在 [docs/deviations.md](../deviations.md)）|
 | `cv.wait(pred)` | `cv_wait` | 谓词为假 → **trap**："没有其它可运行线程，无法挂起" |
 | `cv.notify_one/all()` | `cv_notify` | no-op（没有等待者）|
 
@@ -125,4 +125,4 @@ select {
 - 用户视角：[指南 09 · 并发](../guide/09-concurrency.md)
 - 通道导入签名：[../reference/builtins.md](../reference/builtins.md) §2
 - 托管对象与根集合：[gc.md](gc.md)
-- 设计章节：§6（并发模型）、§6.6（调度器）、§15.4（差异登记）
+- 设计章节：§6（并发模型）、§6.6（调度器）；偏差登记：[docs/deviations.md](../deviations.md)

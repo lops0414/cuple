@@ -180,7 +180,7 @@ VM 在读取前用 `LinearMemory::in_bounds` 校验 `h + 4 + len + 1`，失败�
 - 若放进 `interp`，编译器就要依赖执行器。
 
 `cupel.abi` 只依赖 `cupel.core` 与 `cupel.wasm:types`（用 `FuncType` 描述签名），
-因此不构成依赖环（登记见设计稿 §15.4 与 `tools/ci/check_deps.py`）。
+因此不构成依赖环（登记见 [docs/deviations.md](../deviations.md) 与 `tools/ci/check_deps.py`）。
 
 ### 2.4 宿主导入（`cpp.<mod>` 模块族）
 

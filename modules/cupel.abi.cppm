@@ -49,7 +49,7 @@ enum class Rt : std::uint8_t {
     gc_live_bytes = 23,   // () -> i32           当前存活载荷字节
     gc_total_bytes = 24,  // () -> i32           累计分配载荷字节
     gc_count = 25,        // () -> i32           已完成的回收次数
-    // —— 并发（§6.2）：v0.3 的执行体是确定性顺序调度，见 §15.4 登记 ——
+    // —— 并发（§6.2）：v0.3 的执行体是确定性顺序调度，见 docs/deviations.md 登记 ——
     /// 进入一个新执行体：保存非 shared 全局的值、重置为初值；返回恢复令牌。
     thread_begin = 26,   // () -> i32
     /// 离开执行体：按令牌恢复非 shared 全局。
@@ -75,7 +75,7 @@ enum class Rt : std::uint8_t {
     /// 已关闭且缓冲已空：`for ch do (v)` 的收尾条件。
     chan_done = 38,      // (i32 h) -> i32
     /// `std::after(ms)`：创建一个到点后可接收一次的定时通道（select 超时惯用法）。
-    /// 顺序执行体下"等待"表现为就绪检查时睡到截止点（见 §15.4 的诚实边界）。
+    /// 顺序执行体下"等待"表现为就绪检查时睡到截止点（见 docs/deviations.md 的诚实边界）。
     timer_after = 39,    // (i32 ms) -> i32 handle
     /// 整数字符串化（字符串插值 `(x)$` 的非 print 上下文）：分配新串。
     str_from_i64 = 40,   // (i64 v) -> i32 新串头部

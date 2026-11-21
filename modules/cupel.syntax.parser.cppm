@@ -80,7 +80,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
         case Tok::arrow: return {kPostfixBp, kPostfixBp};
         // `<-`：唯一新增的中缀运算符（§2.4.6-D）。落在"赋值之上、`||`（10）之下"，
         // 左结合。草案写的是"低于赋值、高于比较"，但那样 `x := <-ch` 的前缀形态
-        // 与 `ch <- v` 会共用同一个绑定力区间，反而更难解释；落地口径记在 §15.4。
+        // 与 `ch <- v` 会共用同一个绑定力区间，反而更难解释；落地口径记在 docs/deviations.md。
         case Tok::l_arrow: return {kAssignBp + 1, kAssignBp + 2};
         default: return kNoBinding;
     }

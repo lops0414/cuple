@@ -35,7 +35,7 @@ CUPEL_TEST(sema_scope, shadowing_in_inner_block_is_allowed) {
     CUPEL_CHECK(a.ok());
 }
 
-// v0.1 的传参语义只有 in / move 两种（§2.1 传参表；§15.4 差异登记）。
+// v0.1 的传参语义只有 in / move 两种（§2.1 传参表；docs/deviations.md）。
 // inout / out / forward / copy 必须编译期明确拒绝：静默接受会让调用点拿到
 // "调用成功但值没写回"的坏程序，比编译失败难查得多。
 CUPEL_TEST(sema_scope, unimplemented_pass_modes_are_rejected) {

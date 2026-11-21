@@ -16,7 +16,7 @@
 - 需要知道的 C++ 背景：`std::thread`、`std::atomic`、`std::mutex` + `lock_guard`/`unique_lock`、
   `std::condition_variable`、C++ 内存模型（顺序一致 vs `relaxed`）。
 
-> **v0.3 的执行体是确定性顺序调度**（差异登记见设计稿 §15.4）：
+> **v0.3 的执行体是确定性顺序调度**（差异登记见 [docs/deviations.md](../deviations.md)）：
 > `thread::spawn` 与 `fiber` 都在**调用点**进入新执行体并当场跑完，`join` 因此是 no-op；
 > 需要"挂起"的形态（无缓冲通道收发、满/空时的等待、谓词为假的条件变量等待）
 > 一律是**运行时错误**，错误消息里写明原因。
@@ -194,7 +194,7 @@ nothing ready
 `default` 写在第几行都不影响语义——它只在**所有**分支都不就绪时才跑。
 
 超时用 `std::after(ms)`：它返回一个到点才可接收的定时通道，写成一个分支即可
-（示例 09 的 `merge`）。顺序执行体下"等待"表现为就绪检查睡到截止点（§15.4 的诚实边界），
+（示例 09 的 `merge`）。顺序执行体下"等待"表现为就绪检查睡到截止点（[docs/deviations.md](../deviations.md) 的诚实边界），
 接入 F-M-P 调度器后同一段代码不需要改。
 
 ### 4.5 条件变量：等待必须有谓词
@@ -264,11 +264,11 @@ ready = 1
 | 条件变量等待 | `cv.wait(lk, pred)` 可无谓词 | 谓词**必填** | 无谓词版本等价于"忘记处理虚假唤醒"，语言层直接不给 |
 | 通道 | 无（`std::queue` + 锁自己拼）| `chan<T>` 是一等同步原语，`select` 多路复用 | 通道表达的是"同步点"，用锁+队列拼出来的版本没有这句话 |
 | 收发语法 | — | `ch <- v`（发）/ `<-ch`（收） | 比 `ch.send(v)` 更能表达阻塞语义（§2.4.6 表 1 第 3 条）|
-| 并发单元交错 | 由 OS 调度决定 | **当前版本确定顺序**（§15.4），语言表面不变 | 先把语言表面交付并可测，执行体后续替换 |
+| 并发单元交错 | 由 OS 调度决定 | **当前版本确定顺序**（[docs/deviations.md](../deviations.md)），语言表面不变 | 先把语言表面交付并可测，执行体后续替换 |
 
 ## 7. 延伸阅读
 
 - 语言参考：[../reference/builtins.md](../reference/builtins.md)（`chan_*` 导入 ABI、`cupel` 模块契约）
-- 差异登记：设计稿 §15.4（确定性执行体、通道落地形态、`<-` 绑定力、`select` 语义）
+- 差异登记：[docs/deviations.md](../deviations.md)（确定性执行体、通道落地形态、`<-` 绑定力、`select` 语义）
 - 设计章节：§6.2（同步原语）、§6.3（共享与隔离）、§6.4（字节码映射）、§6.5（futex）、§6.6（G-M-P 调度器）
 - 示例语料：[`examples/08_threads.cc2`](../../examples/08_threads.cc2)、[`examples/09_channels.cc2`](../../examples/09_channels.cc2)

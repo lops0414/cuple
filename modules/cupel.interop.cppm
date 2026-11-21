@@ -477,7 +477,7 @@ inline auto HostRegistry::invoker() const -> abi::HostInvoker {
 // 宏在模块接口单元的 TU 里有效，import 方看不到，宿主必须 `#include` 一个头文件才行，
 // 而那违背 §9.2「宿主侧唯一入口，禁止 #include 本项目头」。所以 v1 用上面这个
 // 两行模板代替宏——`m.register_module<host_demo>()` 的调用形态与设计稿完全一致。
-// 差异已登记在 draft §15.4。
+// 差异已登记在 docs/deviations.md。
 // ————————————————————————————————————————————————————————————————————————
 
 }  // namespace cupel::interop

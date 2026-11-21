@@ -14,7 +14,7 @@
 
 ## 现在的状态
 
-v0.4 的未交付项都登记在 `feature_map.tsv`（`status = pending` / `partial`）与设计稿 §15.4 的差异表里，
+v0.4 的未交付项都登记在 `feature_map.tsv`（`status = pending` / `partial`）与 `docs/deviations.md` 的差异表里，
 本目录暂时为空——**这是刻意的**：先把"哪些写法现在会失败"写进可执行文档
 （[指南](../guide/) + [语法参考](../reference/grammar.md) §8），比先写一堆没实现的提案更有用。
 

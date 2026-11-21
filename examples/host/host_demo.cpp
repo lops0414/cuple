@@ -4,7 +4,7 @@
 // 说明：本文件演示"宿主把自由函数与常量注册给脚本用"的完整形态；
 //       所有注册项在编译期生成 extern "C" thunk，调用期零反射。
 //
-// ★ v1 的边界（draft §15.4 已登记）：
+// ★ v1 的边界（docs/deviations.md 已登记）：
 //   自由函数 + 常量 + 标量参数（bool / int / long long / double）。
 //   宿主类型（class/struct 实例）、枚举、属性、宿主 → 脚本回调
 //   随 §9.3 / §9.6 的 handle 路径交付。

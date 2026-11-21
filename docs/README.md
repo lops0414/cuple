@@ -67,6 +67,8 @@
    并与紧邻的 `<!-- output: ... -->` 期望输出比对；写伪代码一律不合格。
 4. **不得描述未实现特性**：章节引用的 `feature_id` 必须在 `feature_map.tsv` 中为 `done`。
 5. 中文正文 + 英文术语首现对照（如"写屏障（write barrier）"）；每章顶部标注"适用版本"。
+6. **初稿只由用户修订**：`draft/Cupel设计初稿.md` 不接受 agent 直接编辑；施工偏差一律写
+   [`deviations.md`](deviations.md)（见仓库根 `AGENTS.md`）。
 
 ## 五、构建文档站点（可选）
 

@@ -158,7 +158,7 @@ n=41 m=42
 
 > **为什么宁可直接报错，而不是"暂时当 `in` 用"？**
 > 因为 `inout` 一旦被静默接受，写 `bump(n)` 之后 `n` 不变，程序会呈现为
-> "调用成功、结果悄悄丢失"。这类缺陷比编译失败难查一个数量级（见 §15.4 差异登记）。
+> "调用成功、结果悄悄丢失"。这类缺陷比编译失败难查一个数量级（见 [docs/deviations.md](../deviations.md)）。
 
 被拒绝时的诊断长这样：
 
@@ -249,4 +249,4 @@ main: () -> int = {
 - 类型与字面量：[03-types-and-values.md](03-types-and-values.md)
 - 控制流：[06-control-flow.md](06-control-flow.md)
 - 错误与安全：[07-errors-and-safety.md](07-errors-and-safety.md)
-- 传参语义偏差登记：设计稿 §15.4
+- 传参语义偏差登记：[docs/deviations.md](../deviations.md)

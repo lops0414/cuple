@@ -1096,7 +1096,7 @@ private:
             }
             check_declared_type(ptype, c);
             ++current_func_->param_count;
-            // v0.1 只实现 in / move 两种传参语义（§2.1 传参表；§15.4 差异登记）。
+            // v0.1 只实现 in / move 两种传参语义（§2.1 传参表；docs/deviations.md）。
             // inout / out 的"写回"在标准 wasm 1.0 里没有低成本实现（需要多值返回或
             // 局部变量内存化），静默接受只会让调用点拿到"调用成功、值没写回"的坏程序。
             switch (ast_.node(c).pass) {
@@ -2036,7 +2036,7 @@ private:
             case NodeKind::name: {
                 const auto name = n.a;
                 // `std::memory_order::relaxed` 等（§6.2）：v0.3 的执行体是单线程确定性调度，
-                // 内存序参数被接受并原样忽略（语义登记在 §15.4）。值是 i32 常量。
+                // 内存序参数被接受并原样忽略（语义登记在 docs/deviations.md）。值是 i32 常量。
                 if (ast_.name_text(name).starts_with("std::memory_order::")) {
                     n.type = t_i32();
                     return n.type;

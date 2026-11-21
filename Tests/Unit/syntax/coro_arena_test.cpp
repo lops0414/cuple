@@ -1,5 +1,5 @@
 // 协程前端基础设施：分段 arena / 对称转移 Task / Generator（§2.4.6-B、§21.5）。
-// :coro 通过 cupel.syntax 伞模块可达（理由见 modules/cupel.syntax.cppm 与 draft §15.4）。
+// :coro 通过 cupel.syntax 伞模块可达（理由见 modules/cupel.syntax.cppm 与 docs/deviations.md）。
 import std;
 import cupel.core;
 import cupel.syntax;

@@ -926,7 +926,7 @@ private:
 
     // —— std::expected<T, E>（§23.5）：语义是「一个 bool + 一个联合体」，
     // 落地成宿主堆上的 24 字节箱子，脚本侧只传 i32 句柄。箱子不回收（GC 域交付前一直存活），
-    // 已记入设计稿 §15.4 的施工差异。
+    // 已记入 docs/deviations.md。
 
     /// 把 expr 按类型 t 写进「栈顶地址 + offset」处。
     void emit_store_as(TypeId t, std::uint32_t offset, NodeId expr) {
@@ -4311,7 +4311,7 @@ private:
             coerce(*cb_, got, t);
             cb_->load(store_op(size, prim), log2_align(size), offset);
         } else {
-            // 复合赋值：地址算两次（左值表达式在 v0.1 里无副作用，见 §15.4）
+            // 复合赋值：地址算两次（左值表达式在 v0.1 里无副作用，见 docs/deviations.md）
             push_addr();
             push_addr();
             cb_->load(load_op(size, prim), log2_align(size), offset);

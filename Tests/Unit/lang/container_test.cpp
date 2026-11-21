@@ -1276,3 +1276,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"x=3.5 b=true c=7\n"});
 }
+// FEAT-STD-032：vector.insert(index,value) / vector.erase(index)。
+CUPEL_TEST(container, vector_insert_erase) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(10);
+    v.push_back(20);
+    v.push_back(30);
+    v.insert(1, 15);
+    a := v.size();
+    v.erase(2);
+    b := v.size();
+    x := v[0];
+    y := v[1];
+    z := v[2];
+    std::println("(a)$ (b)$ (x)$ (y)$ (z)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4 3 10 15 30\n"});
+}

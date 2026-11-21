@@ -1740,7 +1740,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2337,6 +2337,57 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 store_mem(hdr, 0, 4, buf);
                 store_mem(hdr, 8, 4, newcap);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_insert: {
+                const auto esize = as_u32(pop());
+                const auto value = pop();
+                const auto index = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) return std::nullopt;
+                auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
+                auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                auto cap = static_cast<std::uint32_t>(load_mem(hdr, 8, 4));
+                if (index > len) return std::nullopt;
+                if (len == cap) {
+                    const auto ncap = std::max<std::uint32_t>(4, cap == 0 ? 4 : cap * 2);
+                    const auto nd = host_alloc(ncap * esize);
+                    if (ctx_.trap) return ctx_.trap;
+                    for (std::uint32_t i = 0; i < len * esize; ++i) {
+                        store_mem(nd + i, 0, 1, load_mem(data, i, 1));
+                    }
+                    data = nd;
+                    cap = ncap;
+                    store_mem(hdr, 0, 4, data);
+                    store_mem(hdr, 8, 4, cap);
+                }
+                for (std::uint32_t i = len; i > index; --i) {
+                    for (std::uint32_t b = 0; b < esize; ++b) {
+                        store_mem(data + i * esize + b, 0, 1,
+                                  load_mem(data + (i - 1) * esize + b, 0, 1));
+                    }
+                }
+                for (std::uint32_t b = 0; b < esize && b < 8; ++b) {
+                    store_mem(data + index * esize + b, 0, 1, value >> (b * 8));
+                }
+                store_mem(hdr, 4, 4, len + 1);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_erase: {
+                const auto esize = as_u32(pop());
+                const auto index = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) return std::nullopt;
+                const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
+                const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                if (index >= len) return std::nullopt;
+                for (std::uint32_t i = index; i + 1 < len; ++i) {
+                    for (std::uint32_t b = 0; b < esize; ++b) {
+                        store_mem(data + i * esize + b, 0, 1,
+                                  load_mem(data + (i + 1) * esize + b, 0, 1));
+                    }
+                }
+                store_mem(hdr, 4, 4, len - 1);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {

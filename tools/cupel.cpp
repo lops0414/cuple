@@ -19,12 +19,13 @@ struct Options {
     bool dump_wasm{false};
     bool check_only{false};
     cupel::interp::RunOptions run{};
+    std::vector<std::string> script_args{};
 };
 
 void usage(std::ostream& os) {
     std::println(os, "cupel —— Cupel 运行器 v0.1.0（编译 + 内置 VM 执行）");
     std::println(os, "");
-    std::println(os, "用法：cupel <脚本.cc2> [选项]      有参数 → 直跑脚本（§24.1）");
+    std::println(os, "用法：cupel <脚本.cc2> [脚本参数...] [选项]   有参数 → 直跑脚本（§24.1）");
     std::println(os, "      cupel                      无参数 → REPL（v0.2 交付）");
     std::println(os, "");
     std::println(os, "选项：");
@@ -76,13 +77,12 @@ int main(int argc, char** argv) {
             continue;
         }
         if (!a.empty() && a.front() != '-') {
-            // 只接受一个脚本路径：多给的静默覆盖是最难查的一类"跑错了文件"。
-            if (!opt.input.empty()) {
-                std::println(std::cerr, "cupel: 一次只能跑一个脚本（已给 '{}'，又来 '{}'）",
-                             opt.input, a);
-                return 2;
+            if (opt.input.empty()) {
+                opt.input = std::string{a};
+            } else {
+                // 脚本路径之后的非选项参数 = 脚本 argv（main(args) 读取）。
+                opt.script_args.emplace_back(a);
             }
-            opt.input = std::string{a};
             continue;
         }
         std::println(std::cerr, "cupel: 未知选项 '{}'（-h 查看帮助）", a);
@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    vm->set_argv(opt.script_args);
     auto rc = vm->run("_start", opt.run);
     // 脚本输出在 VM 里被捕获，这里一次性转发（保证 stdout 顺序确定）。
     std::print("{}", vm->output());

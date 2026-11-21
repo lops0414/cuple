@@ -1,0 +1,6 @@
+import std;
+main: (args: std::vector<std::string>) -> int = {
+    std::println("argc=(args.size())$");
+    for args do (a) { std::println("[(a)$]"); }
+    return 0;
+}

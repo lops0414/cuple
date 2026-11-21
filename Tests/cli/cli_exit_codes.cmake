@@ -86,7 +86,8 @@ cli_expect("无参数" 2 STDERR_HAS "REPL" CMD)
 cli_expect("--max-steps=abc" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=abc)
 cli_expect("--max-steps=0" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=0)
 cli_expect("未知选项" 2 STDERR_HAS "--nope" CMD ok.cc2 --nope)
-cli_expect("两个脚本路径" 2 STDERR_HAS "ok.cc2" CMD ok.cc2 ok.cc2)
+# ⑨ main(args)：脚本路径之后的非选项参数注入 argv
+cli_expect("main(args)" 0 STDOUT "argc=2\n[one]\n[two]\n" CMD argv.cc2 one two)
 
 if(failures GREATER 0)
     message(FATAL_ERROR "CLI 契约：${checks} 项里 ${failures} 项不符")

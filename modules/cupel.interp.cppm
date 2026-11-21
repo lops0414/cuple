@@ -69,6 +69,11 @@ public:
     /// 捕获的 stdout 内容（CLI 负责转发到真实 stdout）。
     [[nodiscard]] auto output() const noexcept -> std::string_view { return shared_->output; }
     void clear_output() { shared_->output.clear(); }
+    /// 设置脚本 `main(args)` 的命令行参数（argv 不含程序名）。
+    void set_argv(std::vector<std::string> args) {
+        argv_ = std::move(args);
+        argv_header_ = 0;
+    }
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
@@ -293,6 +298,9 @@ private:
     std::vector<std::map<std::string, std::int64_t>> maps_{};
     /// 宿主侧有序集合（std::set<i64> 的句柄是 1 起的下标）。
     std::vector<std::set<std::int64_t>> sets_{};
+    /// 命令行参数（main(args) 用）。
+    std::vector<std::string> argv_{};
+    std::uint32_t argv_header_{0};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     // —— 宿主互操作（§9）——
 
@@ -659,6 +667,8 @@ auto Vm::fork_for_thread() const -> Vm {
     vm.host_schema_ = host_schema_;
     vm.host_invoker_ = host_invoker_;
     vm.globals_ = globals_;
+    vm.argv_ = argv_;
+    vm.argv_header_ = 0;
     for (std::size_t i = 0; i < vm.globals_.size(); ++i) {
         if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
         if (i < module_.globals.size()) vm.globals_[i] = module_.globals[i].init;
@@ -1689,7 +1699,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::argv_vector, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2132,6 +2142,32 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 maps_[h - 1][std::string{k}] = v;
                 push(static_cast<std::uint64_t>(v));
+                return std::nullopt;
+            }
+            case abi::Rt::argv_vector: {
+                if (argv_header_ != 0) {
+                    push(argv_header_);
+                    return std::nullopt;
+                }
+                std::vector<std::uint32_t> handles{};
+                handles.reserve(argv_.size());
+                for (const auto& s : argv_) {
+                    handles.push_back(alloc_string(s));
+                    if (ctx_.trap) return ctx_.trap;
+                }
+                const auto n = static_cast<std::uint32_t>(handles.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    store_mem(buf + k * 4, 0, 4, handles[k]);
+                }
+                const auto hdr = host_alloc(12);
+                if (ctx_.trap) return ctx_.trap;
+                store_mem(hdr, 0, 4, buf);
+                store_mem(hdr, 4, 4, n);
+                store_mem(hdr, 8, 4, n);
+                argv_header_ = hdr;
+                push(hdr);
                 return std::nullopt;
             }
             case abi::Rt::map_clear: {

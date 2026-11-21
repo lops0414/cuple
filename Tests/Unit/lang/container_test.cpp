@@ -864,3 +864,24 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false\n"});
 }
+// FEAT-CLI-ARGV-001：main(args) 注入命令行参数。
+CUPEL_TEST(container, main_receives_argv) {
+    auto c = driver::compile_text(R"(
+import std;
+main: (args: std::vector<std::string>) -> int = {
+    std::println("n=(args.size())$");
+    for args do (a) { std::println("[(a)$]"); }
+    return 0;
+}
+)",
+                                  "<argv>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(c.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    vm->set_argv({"one", "two"});
+    auto rc = vm->run();
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"n=2\n[one]\n[two]\n"});
+}

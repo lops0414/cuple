@@ -256,6 +256,7 @@ FEAT-STD-018	§8	string.insert(pos,text) / erase(pos,len)	done	Tests/Unit/lang/c
 FEAT-STD-019	§8	string.split(sep) -> vector<string>（保留空段）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-020	§8	vector.first / vector.last（读首/末元素）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-021	§8	std::map empty / clear	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-006	§2.1	cpp2 lambda 前缀冒号形态 `:(...) -> T = { ... }`（无捕获列表；`[]` 保留兼容）	done	Tests/Unit/syntax/parse_function_test.cpp	1

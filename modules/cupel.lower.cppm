@@ -131,7 +131,25 @@ public:
 
         // 4) 导出 main（_start 是脚本入口；同时保留 main 便于宿主按名调用）
         if (auto it = main_index(); it) {
-            mb_.add_export("_start", cupel::wasm::ExternKind::func, *it);
+            auto start_index = *it;
+            // main(args)：生成 `_start` 包装器，把 argv_vector 的 12 字节头作为实参。
+            for (const auto& info : sema_.funcs) {
+                if (ast_.name_text(ast_.node(info.decl).a) != "main") continue;
+                if (info.param_count == 0) continue;
+                const auto mit = func_types_.find(info.decl);
+                if (mit == func_types_.end()) break;
+                const auto& mft = mit->second;
+                const auto idx = mb_.declare_func(
+                    cupel::wasm::FuncType{{}, mft.results});
+                CodeBuilder wcb{};
+                wcb.call(rt_index(abi::Rt::argv_vector));
+                wcb.call(*it);
+                wcb.end();
+                mb_.define_func(idx, {}, std::move(wcb).take());
+                start_index = idx;
+                break;
+            }
+            mb_.add_export("_start", cupel::wasm::ExternKind::func, start_index);
             mb_.add_export("main", cupel::wasm::ExternKind::func, *it);
             result_.has_start = true;
         }
@@ -500,6 +518,13 @@ private:
 
     void prescan_imports() {
         needed_.fill(false);
+        // main(args) 需要在函数声明前登记 argv 导入。
+        for (const auto& info : sema_.funcs) {
+            if (ast_.name_text(ast_.node(info.decl).a) != "main") continue;
+            if (info.param_count > 0) {
+                needed_[static_cast<std::size_t>(abi::Rt::argv_vector)] = true;
+            }
+        }
         walk_calls(ast_.root());
         // 返回 expected 的函数要在出口装箱（§23.5），箱子来自宿主堆
         for (const auto& info : sema_.funcs) {

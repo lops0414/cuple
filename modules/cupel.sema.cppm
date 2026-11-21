@@ -1110,8 +1110,16 @@ private:
                          "main 的返回类型必须是 int（或 void）");
             }
             for (auto c : ast_.children(decl)) {
-                if (ast_.node(c).kind == NodeKind::param) {
-                    error_at(ErrCode::sema_bad_main, c, "main 不应带参数");
+                if (ast_.node(c).kind != NodeKind::param) continue;
+                const auto pt = ast_.node(c).b;
+                const auto t = ast_.type(pt);
+                const auto args = ast_.type_args_at(t.args);
+                const bool argv_param =
+                    t.prim == Prim::vector_ && args.size() == 1 &&
+                    ast_.type(args[0]).prim == Prim::string_;
+                if (!argv_param) {
+                    error_at(ErrCode::sema_bad_main, c,
+                             "main 唯一允许的参数是 std::vector<std::string>（argv）");
                 }
             }
         }

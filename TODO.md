@@ -190,7 +190,7 @@
 - [x] `cupel run file.cc2`、`--emit=wasm|wat|ast`、退出码
 - [x] `cupel-docexec` / `cupel-doccheck` / bench 冒烟工具
 - [ ] **F9** REPL（无参数时的交互模式；当前明确报未交付并退出 2）
-- [ ] `main(args)` argv 注入
+- [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [ ] `cupelc` 模块编译/链接、缓存、`--opt` 档位
 - [ ] `wasm-tools validate` 集成与产物签名/校验
 

@@ -123,6 +123,7 @@ enum class Builtin : std::uint8_t {
     set_size,
     set_erase,
     set_clear,
+    set_values,
     /// `string.split_whitespace()`：按空白切分成 `std::vector<std::string>`
     str_split_ws,
     /// `File.read_all()`
@@ -3118,6 +3119,7 @@ private:
                 if (name == "contains") return Builtin::set_contains;
                 if (name == "erase") return Builtin::set_erase;
                 if (name == "clear") return Builtin::set_clear;
+                if (name == "values") return Builtin::set_values;
                 if (name == "size" || name == "length") return Builtin::set_size;
                 return std::nullopt;
             case Prim::expected_:
@@ -3186,6 +3188,7 @@ private:
             case Builtin::set_contains: return {1, 1};
             case Builtin::set_erase: return {1, 1};
             case Builtin::set_clear: return {0, 0};
+            case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
@@ -3305,6 +3308,7 @@ private:
             case Builtin::set_contains: return t_bool();
             case Builtin::set_erase: return t_void();
             case Builtin::set_clear: return t_void();
+            case Builtin::set_values: return kInvalidTypeId;
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::vector_resize:
             case Builtin::vector_pop:
@@ -3598,6 +3602,11 @@ private:
             } else if (*bi == Builtin::map_get_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[1];
+            } else if (*bi == Builtin::set_values) {
+                TypeRef vr{};
+                vr.prim = Prim::vector_;
+                vr.args = ast_.add_type_args(std::vector<TypeId>{t_prim(Prim::int64)});
+                t = ast_.add_type(vr);
             } else if (*bi == Builtin::map_keys) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) {

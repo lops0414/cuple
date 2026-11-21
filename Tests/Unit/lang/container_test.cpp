@@ -1916,3 +1916,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1.234500e+03\n"});
 }
+// FEAT-STD-063：set.values() -> vector<i64>（升序快照）。
+CUPEL_TEST(container, set_values_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::set<i64>();
+    s.insert(3);
+    s.insert(1);
+    s.insert(2);
+    v := s.values();
+    std::println("n=(v.size())$ (v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=3 1 2 3\n"});
+}

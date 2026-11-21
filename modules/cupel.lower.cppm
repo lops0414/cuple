@@ -434,6 +434,7 @@ private:
             need(abi::Rt::set_value_at);
             need(abi::Rt::set_erase);
             need(abi::Rt::set_clear);
+            need(abi::Rt::set_values);
             need(abi::Rt::set_clone);
         }
         if (u.split) {
@@ -2933,7 +2934,9 @@ private:
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::map_keys ||
                         static_cast<sema::Builtin>(sym.index) ==
-                            sema::Builtin::map_values)) {
+                            sema::Builtin::map_values ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::set_values)) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -7367,6 +7370,17 @@ private:
                 }
                 cb_->call(rt_index(abi::Rt::set_erase));
                 return ValType::empty;
+            }
+            case sema::Builtin::set_values: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_values));
+                return ValType::i32;
             }
             case sema::Builtin::set_clear: {
                 const auto& cal = ast_.node(cs[0]);

@@ -99,6 +99,7 @@
 - [x] **F4-a** 协作式 fiber 调度：每 fiber 一份 `ExecCtx`、1000 指令量子、chan 满/空与 select 让出
 - [x] **F4-b1** `thread::spawn/join` 协作式线程执行体 + shared/thread-local 全局语义
 - [x] **F4-b2a** `SharedState`：线性内存/堆/通道/宿主互斥/cv 表收拢（worker 私有 `Vm` 的共享底座）
+- [x] **F4-b2b1** GC 数据面（对象表/索引/自由表/finalizer/统计/root 集）迁入 `SharedState`
 - [ ] **F4-b2b** worker 池：atomic 就绪队列 + `counting_semaphore` 唤醒 + `binary_semaphore` 完成
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化

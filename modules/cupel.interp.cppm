@@ -312,6 +312,16 @@ private:
         std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes{};
         std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
         std::vector<ChanObj> chans{};
+        // GC 数据面（§5）：对象表/索引/自由表/finalizer 队列/统计/root 集。
+        std::vector<GcObject> gc_objects{};
+        std::unordered_map<std::uint32_t, std::uint32_t> gc_index{};
+        std::vector<std::uint32_t> gc_free{};
+        std::vector<FinalizerJob> gc_jobs{};
+        std::uint64_t gc_total_bytes{};
+        std::uint64_t gc_live_bytes{};
+        std::uint32_t gc_runs{};
+        std::uint64_t gc_alloc_since{};
+        std::unordered_set<std::uint32_t> gc_roots{};
     };
     std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
     [[nodiscard]] static auto now_ms() -> std::int64_t {
@@ -364,16 +374,6 @@ private:
         std::uint32_t gogc_percent{100};
     };
     std::unique_ptr<GcThreadState> gc_thread_{std::make_unique<GcThreadState>()};
-    std::vector<GcObject> gc_objects_{};
-    std::unordered_map<std::uint32_t, std::uint32_t> gc_index_{};  // 载荷偏移 → 对象下标
-    std::vector<std::uint32_t> gc_free_{};                          // 可复用的对象下标
-    std::vector<FinalizerJob> gc_jobs_{};                           // 待执行的 finalizer
-    std::uint64_t gc_total_bytes_{};
-    std::uint64_t gc_live_bytes_{};
-    std::uint32_t gc_runs_{};
-    std::uint64_t gc_alloc_since_{};
-    /// 宿主 root 集（§9.6）：宿主持有的 managed 句柄，标记时作为强根。
-    std::unordered_set<std::uint32_t> gc_roots_{};
 };
 
 }  // namespace cupel::interp
@@ -909,24 +909,24 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
         assisting = phase == 1;
 
         std::uint32_t idx = 0xFFFF'FFFFu;
-        for (std::size_t k = 0; k < gc_free_.size(); ++k) {
-            const auto cand = gc_free_[k];
-            if (gc_objects_[cand].size < size) continue;
+        for (std::size_t k = 0; k < shared_->gc_free.size(); ++k) {
+            const auto cand = shared_->gc_free[k];
+            if (shared_->gc_objects[cand].size < size) continue;
             idx = cand;
-            gc_free_.erase(gc_free_.begin() + static_cast<std::ptrdiff_t>(k));
+            shared_->gc_free.erase(shared_->gc_free.begin() + static_cast<std::ptrdiff_t>(k));
             break;
         }
 
         if (idx != 0xFFFF'FFFFu) {
-            payload = gc_objects_[idx].offset;
-            gc_objects_[idx].size = size;
-            gc_objects_[idx].fin = fin;
-            gc_objects_[idx].layout = layout;
+            payload = shared_->gc_objects[idx].offset;
+            shared_->gc_objects[idx].size = size;
+            shared_->gc_objects[idx].fin = fin;
+            shared_->gc_objects[idx].layout = layout;
             // 标记/清扫期间新分配的对象一律先当黑色：本轮还没扫描它，
             // 不能让 sweep 把它当白对象回收（下一轮开始时会统一清零重标）。
-            gc_objects_[idx].marked = concurrent;
-            gc_objects_[idx].pending_final = false;
-            gc_objects_[idx].freed = false;
+            shared_->gc_objects[idx].marked = concurrent;
+            shared_->gc_objects[idx].pending_final = false;
+            shared_->gc_objects[idx].freed = false;
         } else {
             const auto base = host_alloc(size + abi::kGcHeaderBytes);
             if (ctx_.trap) return 0;
@@ -937,9 +937,9 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             o.fin = fin;
             o.layout = layout;
             o.marked = concurrent;
-            gc_objects_.push_back(o);
-            idx = static_cast<std::uint32_t>(gc_objects_.size() - 1);
-            gc_index_[payload] = idx;
+            shared_->gc_objects.push_back(o);
+            idx = static_cast<std::uint32_t>(shared_->gc_objects.size() - 1);
+            shared_->gc_index[payload] = idx;
         }
 
         for (std::uint32_t k = 0; k < size; k += 4) shared_->memory.write(payload + k, 4, 0);
@@ -948,10 +948,10 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
         shared_->memory.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
         shared_->memory.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
 
-        gc_total_bytes_ += size;
-        gc_live_bytes_ += size;
-        gc_alloc_since_ += size;
-        should_start = !concurrent && gc_alloc_since_ >= gc_thread_->goal_bytes;
+        shared_->gc_total_bytes += size;
+        shared_->gc_live_bytes += size;
+        shared_->gc_alloc_since += size;
+        should_start = !concurrent && shared_->gc_alloc_since >= gc_thread_->goal_bytes;
     }
     // GOGC 触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
     if (should_start) gc_start_async();
@@ -983,7 +983,7 @@ void Vm::gc_start_async() {
     {
         std::lock_guard lk(gc_thread_->mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
-        for (auto& o : gc_objects_) {
+        for (auto& o : shared_->gc_objects) {
             if (!o.freed && !o.pending_final) o.marked = false;
         }
         gc_thread_->barrier.clear();
@@ -1030,7 +1030,7 @@ void Vm::gc_start_async() {
             for (auto w : ctx_.locals) gc_mark_word(w);
         }
         // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
-        for (auto h : gc_roots_) gc_mark_word(h);
+        for (auto h : shared_->gc_roots) gc_mark_word(h);
         // shared 全局与普通全局都是根。
         for (auto w : shared_values_) gc_mark_word(w);
         // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
@@ -1056,7 +1056,7 @@ void Vm::gc_collect() {
 
 auto Vm::gc_stats() -> GcStats {
     std::lock_guard lk(gc_thread_->mu);
-    return GcStats{gc_total_bytes_, gc_live_bytes_, gc_thread_->goal_bytes, gc_runs_,
+    return GcStats{shared_->gc_total_bytes, shared_->gc_live_bytes, gc_thread_->goal_bytes, shared_->gc_runs,
                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
                    gc_thread_->assist_marks,
                    gc_thread_->assist_calls,
@@ -1086,9 +1086,9 @@ void Vm::gc_trace_vector(std::uint32_t hdr, std::uint32_t depth,
 void Vm::gc_mark_handle(std::uint32_t h) {
     auto& ts = *gc_thread_;
     std::lock_guard lk(ts.mu);
-    const auto it = gc_index_.find(h);
-    if (it == gc_index_.end()) return;
-    auto& o = gc_objects_[it->second];
+    const auto it = shared_->gc_index.find(h);
+    if (it == shared_->gc_index.end()) return;
+    auto& o = shared_->gc_objects[it->second];
     if (o.freed || o.pending_final || o.marked) return;
     o.marked = true;
     if (!shared_->memory.in_bounds(h, o.size)) return;
@@ -1161,22 +1161,22 @@ void Vm::gc_mark_worker() {
             } else if (ts.assist_active == 0) {
                 // 标记结束：切到 sweep（与 mutator 的分配用同一把锁串行化）。
                 ts.phase.store(2, std::memory_order_release);
-                for (std::size_t i = 0; i < gc_objects_.size(); ++i) {
-                    auto& o = gc_objects_[i];
+                for (std::size_t i = 0; i < shared_->gc_objects.size(); ++i) {
+                    auto& o = shared_->gc_objects[i];
                     if (o.freed || o.pending_final || o.marked) continue;
                     if (o.fin != 0) {
                         o.pending_final = true;
-                        gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
-                        gc_jobs_.push_back(FinalizerJob{o.fin, o.offset});
+                        shared_->gc_live_bytes = shared_->gc_live_bytes > o.size ? shared_->gc_live_bytes - o.size : 0;
+                        shared_->gc_jobs.push_back(FinalizerJob{o.fin, o.offset});
                     } else {
                         gc_release_block(o.offset);
                     }
                 }
-                gc_runs_ += 1;
-                gc_alloc_since_ = 0;
+                shared_->gc_runs += 1;
+                shared_->gc_alloc_since = 0;
                 // GOGC（§5.2）：下一轮的分配目标 = 本轮存活 × (100+GOGC)/100，下限 64 KiB。
-                auto goal = gc_live_bytes_ +
-                            gc_live_bytes_ * ts.gogc_percent / 100;
+                auto goal = shared_->gc_live_bytes +
+                            shared_->gc_live_bytes * ts.gogc_percent / 100;
                 if (goal < 64u * 1024u) goal = 64u * 1024u;
                 ts.goal_bytes = goal;
                 ts.phase.store(0, std::memory_order_release);
@@ -1235,17 +1235,17 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
 
 void Vm::gc_release_block(std::uint32_t offset) {
     std::lock_guard lk(gc_thread_->mu);
-    const auto it = gc_index_.find(offset);
-    if (it == gc_index_.end()) return;
-    auto& o = gc_objects_[it->second];
+    const auto it = shared_->gc_index.find(offset);
+    if (it == shared_->gc_index.end()) return;
+    auto& o = shared_->gc_objects[it->second];
     if (o.freed) return;
     if (o.marked || !o.pending_final) {
-        gc_live_bytes_ = gc_live_bytes_ > o.size ? gc_live_bytes_ - o.size : 0;
+        shared_->gc_live_bytes = shared_->gc_live_bytes > o.size ? shared_->gc_live_bytes - o.size : 0;
     }
     o.freed = true;
     o.pending_final = false;
     o.marked = false;
-    gc_free_.push_back(it->second);
+    shared_->gc_free.push_back(it->second);
 }
 
 void Vm::gc_safe_point() {
@@ -1260,9 +1260,9 @@ void Vm::gc_safe_point() {
     FinalizerJob job{};
     {
         std::lock_guard lk(gc_thread_->mu);
-        if (gc_jobs_.empty()) return;
-        job = gc_jobs_.front();
-        gc_jobs_.erase(gc_jobs_.begin());
+        if (shared_->gc_jobs.empty()) return;
+        job = shared_->gc_jobs.front();
+        shared_->gc_jobs.erase(shared_->gc_jobs.begin());
     }
     const auto imported = module_.imported_func_count();
     const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
@@ -1336,16 +1336,16 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             };
             ctx.root_handle = [this](std::uint32_t h) {
                 std::lock_guard lk(gc_thread_->mu);
-                gc_roots_.insert(h);
+                shared_->gc_roots.insert(h);
             };
             ctx.unroot_handle = [this](std::uint32_t h) {
                 std::lock_guard lk(gc_thread_->mu);
-                gc_roots_.erase(h);
+                shared_->gc_roots.erase(h);
             };
             ctx.is_live = [this](std::uint32_t h) {
                 std::lock_guard lk(gc_thread_->mu);
-                const auto it = gc_index_.find(h);
-                return it != gc_index_.end() && !gc_objects_[it->second].freed;
+                const auto it = shared_->gc_index.find(h);
+                return it != shared_->gc_index.end() && !shared_->gc_objects[it->second].freed;
             };
             auto* prev = abi::tls_host_ctx;
             abi::tls_host_ctx = &ctx;
@@ -1423,17 +1423,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::gc_live_bytes: {
                 std::lock_guard lk(gc_thread_->mu);
-                push(gc_live_bytes_);
+                push(shared_->gc_live_bytes);
                 return std::nullopt;
             }
             case abi::Rt::gc_total_bytes: {
                 std::lock_guard lk(gc_thread_->mu);
-                push(gc_total_bytes_);
+                push(shared_->gc_total_bytes);
                 return std::nullopt;
             }
             case abi::Rt::gc_count: {
                 std::lock_guard lk(gc_thread_->mu);
-                push(gc_runs_);
+                push(shared_->gc_runs);
                 return std::nullopt;
             }
             case abi::Rt::print_bool: {
@@ -2041,7 +2041,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
     {
         std::lock_guard lk(gc_thread_->mu);
-        gc_jobs_.clear();
+        shared_->gc_jobs.clear();
         gc_thread_->goal_bytes = opt.gc_goal_bytes;
     }
     ctx_.finalizer_active = false;

@@ -721,3 +721,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=false v=1 b=true w=7\n"});
 }
+// FEAT-STD-017：string.to_upper / to_lower（ASCII）。
+CUPEL_TEST(container, string_to_upper_lower) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "Hello, Cupel!";
+    a := s.to_upper();
+    b := s.to_lower();
+    std::println("(a)$");
+    std::println("(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"HELLO, CUPEL!\nhello, cupel!\n"});
+}

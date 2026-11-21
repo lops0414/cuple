@@ -311,6 +311,7 @@ FEAT-STD-066	§8	string.compare(other) -> i64（字典序符号）	done	Tests/Un
 FEAT-STD-067	§8	vector.resize 放大零填充 / 截断	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-068	§8	std::format 组合宽度+精度（`{:>8.2f}` / `{:<8.1f}`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-069	§8	vector<std::string> 的 push_back 与带比较器 sort	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-070	§8	vector<i32> 默认升序（4 字节元素换位路径）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

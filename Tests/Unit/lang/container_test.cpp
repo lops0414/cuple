@@ -2055,3 +2055,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a b\n"});
 }
+// FEAT-STD-070：vector<i32> 默认升序（4 字节元素换位路径）。
+CUPEL_TEST(container, vector_i32_sort) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i32>();
+    v.push_back(3);
+    v.push_back(1);
+    v.push_back(2);
+    v.sort();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2 3\n"});
+}

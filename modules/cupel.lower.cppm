@@ -560,6 +560,8 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_index_of)] = true;
                     } else if (bi == sema::Builtin::vector_contains) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_contains)] = true;
+                    } else if (bi == sema::Builtin::vector_reserve) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_reserve)] = true;
                     }
                 }
             }
@@ -6001,6 +6003,37 @@ private:
                                   static_cast<Prim>(eref.prim)),
                           log2_align(esize), 0);
                 return vt;
+            }
+            case sema::Builtin::vector_capacity: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(WOp::i32_load, 2, 8);
+                return ValType::i32;
+            }
+            case sema::Builtin::vector_reserve: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member) {
+                    return ValType::empty;
+                }
+                const auto lt = ast_.type(ast_.node(cal.first_child).type);
+                const auto args = ast_.type_args_at(lt.args);
+                const auto elem = args.empty() ? TypeId{0} : args[0];
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
+                (void)lower_expr(cal.first_child, ValType::i32);
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->call(rt_index(abi::Rt::vector_reserve));
+                return ValType::empty;
             }
             case sema::Builtin::vector_index_of:
             case sema::Builtin::vector_contains: {

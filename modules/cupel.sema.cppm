@@ -114,6 +114,8 @@ enum class Builtin : std::uint8_t {
     vector_last,
     vector_index_of,
     vector_contains,
+    vector_capacity,
+    vector_reserve,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -2856,6 +2858,8 @@ private:
                 if (name == "last" || name == "back") return Builtin::vector_last;
                 if (name == "index_of") return Builtin::vector_index_of;
                 if (name == "contains") return Builtin::vector_contains;
+                if (name == "capacity") return Builtin::vector_capacity;
+                if (name == "reserve") return Builtin::vector_reserve;
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
@@ -2928,6 +2932,8 @@ private:
             case Builtin::vector_last: return {0, 0};
             case Builtin::vector_index_of: return {1, 1};
             case Builtin::vector_contains: return {1, 1};
+            case Builtin::vector_capacity: return {0, 0};
+            case Builtin::vector_reserve: return {1, 1};
             case Builtin::map_contains: return {1, 1};
             case Builtin::map_erase: return {1, 1};
             case Builtin::map_clear: return {0, 0};
@@ -2976,6 +2982,8 @@ private:
             case Builtin::vector_last: return kInvalidTypeId;
             case Builtin::vector_index_of: return t_prim(Prim::int64);
             case Builtin::vector_contains: return t_bool();
+            case Builtin::vector_capacity: return t_i32();
+            case Builtin::vector_reserve: return t_void();
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:

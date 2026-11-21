@@ -148,10 +148,11 @@ enum class Rt : std::uint8_t {
     set_clone = 86,       // (i32 set) -> i32 cloned set
     vector_index_of = 87, // (i32 vec, i64 value, i32 esize) -> i64 index/-1
     vector_contains = 88, // (i32 vec, i64 value, i32 esize) -> i32
+    vector_reserve = 89,  // (i32 vec_hdr, i32 new_cap, i32 esize) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_contains) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_reserve) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -256,6 +257,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::set_clone: return "set_clone";
         case Rt::vector_index_of: return "vector_index_of";
         case Rt::vector_contains: return "vector_contains";
+        case Rt::vector_reserve: return "vector_reserve";
     }
     return "?";
 }
@@ -343,6 +345,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::set_clone: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::vector_index_of: return cupel::wasm::FuncType{{V::i32, V::i64, V::i32}, {V::i64}};
         case Rt::vector_contains: return cupel::wasm::FuncType{{V::i32, V::i64, V::i32}, {V::i32}};
+        case Rt::vector_reserve: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

@@ -976,3 +976,25 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=true c=-1 d=false\n"});
 }
+// FEAT-STD-026：vector.capacity / vector.reserve。
+CUPEL_TEST(container, vector_capacity_and_reserve) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(10);
+    v.push_back(20);
+    a := v.capacity();
+    v.reserve(16);
+    b := v.capacity();
+    c := v.size();
+    x := v[0];
+    y := v[1];
+    std::println("a=(a)$ b=(b)$ c=(c)$ x=(x)$ y=(y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=4 b=16 c=2 x=10 y=20\n"});
+}

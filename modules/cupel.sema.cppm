@@ -107,6 +107,8 @@ enum class Builtin : std::uint8_t {
     vector_pop,
     vector_clear,
     vector_empty,
+    vector_first,
+    vector_last,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -2833,6 +2835,8 @@ private:
                 if (name == "pop_back") return Builtin::vector_pop;
                 if (name == "clear") return Builtin::vector_clear;
                 if (name == "empty") return Builtin::vector_empty;
+                if (name == "first" || name == "front") return Builtin::vector_first;
+                if (name == "last" || name == "back") return Builtin::vector_last;
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
@@ -2897,6 +2901,8 @@ private:
             case Builtin::optional_value_or: return {1, 1};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
+            case Builtin::vector_first: return {0, 0};
+            case Builtin::vector_last: return {0, 0};
             case Builtin::map_contains: return {1, 1};
             case Builtin::map_erase: return {1, 1};
             case Builtin::string_substr: return {2, 2};
@@ -2938,6 +2944,8 @@ private:
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_clear: return t_void();
             case Builtin::vector_empty: return t_bool();
+            case Builtin::vector_first: return kInvalidTypeId;
+            case Builtin::vector_last: return kInvalidTypeId;
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
@@ -3231,6 +3239,9 @@ private:
                     t = (*bi == Builtin::expected_value) ? args[0] : args[1];
                 }
             } else if (*bi == Builtin::optional_value_or) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 1) t = args[0];
+            } else if (*bi == Builtin::vector_first || *bi == Builtin::vector_last) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];
             } else {

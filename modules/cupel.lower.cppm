@@ -5700,6 +5700,35 @@ private:
                 cb_->load(load_op(size, res.prim), log2_align(size), off);
                 return vt;
             }
+            case sema::Builtin::vector_first:
+            case sema::Builtin::vector_last: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member) {
+                    cb_->i32_const(0);
+                    return ValType::i32;
+                }
+                const auto lt = ast_.type(ast_.node(cal.first_child).type);
+                const auto args = ast_.type_args_at(lt.args);
+                const auto elem = args.empty() ? TypeId{0} : args[0];
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
+                const auto& eref = ast_.type(elem);
+                const auto vt = sema::to_valtype(eref);
+                (void)lower_expr(cal.first_child, ValType::i32);
+                cb_->load(WOp::i32_load, 2, 0);  // data ptr
+                if (bi == sema::Builtin::vector_last) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                    cb_->load(WOp::i32_load, 2, kVecLenOff);
+                    cb_->i32_const(1);
+                    cb_->op(WOp::i32_sub);
+                    cb_->i32_const(static_cast<std::int32_t>(esize));
+                    cb_->op(WOp::i32_mul);
+                    cb_->op(WOp::i32_add);
+                }
+                cb_->load(load_op(static_cast<std::uint32_t>(esize),
+                                  static_cast<Prim>(eref.prim)),
+                          log2_align(esize), 0);
+                return vt;
+            }
             case sema::Builtin::vector_clear: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {

@@ -825,3 +825,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false c=true\n"});
 }
+// FEAT-STD-020：vector.first / vector.last。
+CUPEL_TEST(container, vector_first_and_last) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(10);
+    v.push_back(20);
+    v.push_back(30);
+    a := v.first();
+    b := v.last();
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=10 b=30\n"});
+}

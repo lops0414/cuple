@@ -127,7 +127,7 @@
 
 - [x] `std::println/print`、`std::sqrt`、字符串插值运行时拼接、`str_from_i64`
 - [x] 字符串：size / 内容比较 / `split_ws` / `to_i64` / 文件读写基础
-- [x] `std::vector<T>`：push_back/size/下标/for/嵌套容器/resize/pop_back/sort/clear/empty
+- [x] `std::vector<T>`：push_back/size/下标/for/嵌套容器/resize/pop_back/sort/clear/empty/first/last
 - [x] `std::pair`、`std::map<std::string, i64>`（add/get/key_at/val_at/迭代）
 - [x] `std::optional<T>`（仅 @managed）、`std::expected<T,E>`、`std::unexpected`
 - [x] `std::unique_ptr`、`chan<T>`、`thread`、`std::atomic`、`std::mutex`、`std::condition_variable`、`std::after`

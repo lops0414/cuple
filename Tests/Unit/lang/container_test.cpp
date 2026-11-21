@@ -1562,3 +1562,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"3 2 1\n"});
 }
+// FEAT-STD-043：string.rfind。
+CUPEL_TEST(container, string_rfind) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "abab".rfind("ab");
+    b := "abc".rfind("z");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 -1\n"});
+}

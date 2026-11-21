@@ -957,6 +957,9 @@ private:
                         case sema::Builtin::string_find:
                             needed_[static_cast<std::size_t>(abi::Rt::str_find)] = true;
                             break;
+                        case sema::Builtin::string_rfind:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_rfind)] = true;
+                            break;
                         case sema::Builtin::string_substr:
                             needed_[static_cast<std::size_t>(abi::Rt::str_substr)] = true;
                             break;
@@ -6102,7 +6105,8 @@ private:
                 cb_->call(rt_index(abi::Rt::file_open));
                 return ValType::i32;
             }
-            case sema::Builtin::string_find: {
+            case sema::Builtin::string_find:
+            case sema::Builtin::string_rfind: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
@@ -6116,7 +6120,8 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                cb_->call(rt_index(abi::Rt::str_find));
+                cb_->call(rt_index(bi == sema::Builtin::string_find ? abi::Rt::str_find
+                                                                   : abi::Rt::str_rfind));
                 return ValType::i64;
             }
             case sema::Builtin::string_substr: {

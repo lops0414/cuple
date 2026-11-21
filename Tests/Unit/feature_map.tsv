@@ -190,6 +190,7 @@ FEAT-SCHED-001	§6.5	worker 池：atomic 自旋队列 + counting_semaphore 唤�
 FEAT-SCHED-002	§6.5	fork_for_thread：私有 Vm 共享 SharedState，shared 全局跨 fork 可见	done	Tests/Unit/lang/worker_pool_test.cpp	1
 FEAT-SCHED-003	§6	worker 池本地双端队列 + work stealing（空闲 worker 从别人前端偷任务）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-SCHED-004	§6	16 线程 worker 池压力（本地队列 + work stealing 无死锁）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-SCHED-005	§6	WorkerPool.wait_idle 可重复使用（两批任务 + 空等待）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-001	§6	`thread::spawn(f, args...)` 创建 thread 型执行体；`t.join()` 让出等待	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1

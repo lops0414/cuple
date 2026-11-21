@@ -480,3 +480,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"total=32000\n"});
 }
+// FEAT-SCHED-005：WorkerPool.wait_idle 可重复使用（两批任务 + 空等待）。
+CUPEL_TEST(thread, worker_pool_wait_idle_reusable) {
+    cupel::interp::WorkerPool pool{4};
+    std::atomic<int> count{0};
+    pool.wait_idle();  // 空等待不应阻塞
+    for (int i = 0; i < 50; ++i) {
+        pool.submit([&count] { count.fetch_add(1, std::memory_order_relaxed); });
+    }
+    pool.wait_idle();
+    CUPEL_CHECK_EQ(count.load(std::memory_order_relaxed), 50);
+    for (int i = 0; i < 50; ++i) {
+        pool.submit([&count] { count.fetch_add(1, std::memory_order_relaxed); });
+    }
+    pool.wait_idle();
+    CUPEL_CHECK_EQ(count.load(std::memory_order_relaxed), 100);
+    pool.wait_idle();  // 再次空等待
+}

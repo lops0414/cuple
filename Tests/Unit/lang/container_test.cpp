@@ -2576,3 +2576,31 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(content, std::string{"hello"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-097：std::fs_rename(from, to)。
+CUPEL_TEST(container, fs_rename) {
+    const auto from = std::filesystem::temp_directory_path() / "cupel_fs_rename_a.txt";
+    const auto to = std::filesystem::temp_directory_path() / "cupel_fs_rename_b.txt";
+    std::error_code ec{};
+    {
+        std::ofstream f{from, std::ios::binary};
+        f << "x";
+    }
+    std::filesystem::remove(to, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_rename("{}", "{}");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           from.generic_string(), to.generic_string());
+    auto r = run_source(src);
+    const bool moved = std::filesystem::exists(to, ec) && !std::filesystem::exists(from, ec);
+    std::filesystem::remove(to, ec);
+    std::filesystem::remove(from, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(moved);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

@@ -144,6 +144,7 @@ enum class Builtin : std::uint8_t {
     fs_remove,
     fs_read_text,
     fs_write_text,
+    fs_rename,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3223,6 +3224,7 @@ private:
             case Builtin::fs_remove: return {1, 1};
             case Builtin::fs_read_text: return {1, 1};
             case Builtin::fs_write_text: return {2, 2};
+            case Builtin::fs_rename: return {2, 2};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
@@ -3370,6 +3372,7 @@ private:
             case Builtin::fs_remove: return t_bool();
             case Builtin::fs_read_text: return t_prim(Prim::string_);
             case Builtin::fs_write_text: return t_bool();
+            case Builtin::fs_rename: return t_bool();
             case Builtin::vector_resize:
             case Builtin::vector_pop:
             case Builtin::str_split_ws:
@@ -3864,6 +3867,16 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
+            case Builtin::fs_rename: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_rename 需要 from + to 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                (void)analyze_expr(cs[2], t_prim(Prim::string_));
+                return t_bool();
+            }
             case Builtin::fs_write_text: {
                 if (cs.size() != 3) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -3961,6 +3974,7 @@ private:
         if (name == "std::fs_remove") return Builtin::fs_remove;
         if (name == "std::fs_read_text") return Builtin::fs_read_text;
         if (name == "std::fs_write_text") return Builtin::fs_write_text;
+        if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

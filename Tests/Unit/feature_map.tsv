@@ -345,6 +345,7 @@ FEAT-STD-093	§8	std::fs_create_directory(path)	done	Tests/Unit/lang/container_t
 FEAT-STD-094	§8	std::fs_remove(path)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-095	§8	std::fs_read_text(path)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-096	§8	std::fs_write_text(path, text)	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-097	§8	std::fs_rename(from, to)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

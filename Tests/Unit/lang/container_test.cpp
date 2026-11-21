@@ -3340,3 +3340,31 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(content, std::string{"ab"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-132：std::fs_write_lines(path, vector<string>)。
+CUPEL_TEST(container, fs_write_lines) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_wlines_test.txt";
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    v := std::vector<std::string>();
+    v.push_back("a");
+    v.push_back("b");
+    ok := std::fs_write_lines("{}", v);
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::string content{};
+    if (std::ifstream f{path, std::ios::binary}) {
+        content.assign(std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{});
+    }
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(content, std::string{"a\nb"});
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

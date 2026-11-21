@@ -150,6 +150,7 @@ enum class Builtin : std::uint8_t {
     fs_read_dir,
     fs_read_lines,
     fs_append_text,
+    fs_write_lines,
     fs_join,
     fs_parent,
     fs_filename,
@@ -3271,6 +3272,7 @@ private:
             case Builtin::fs_read_dir: return {1, 1};
             case Builtin::fs_read_lines: return {1, 1};
             case Builtin::fs_append_text: return {2, 2};
+            case Builtin::fs_write_lines: return {2, 2};
             case Builtin::fs_join: return {2, 2};
             case Builtin::fs_parent: return {1, 1};
             case Builtin::fs_filename: return {1, 1};
@@ -3456,6 +3458,7 @@ private:
             case Builtin::fs_read_dir: return t_vector_of(t_prim(Prim::string_));
             case Builtin::fs_read_lines: return t_vector_of(t_prim(Prim::string_));
             case Builtin::fs_append_text: return t_bool();
+            case Builtin::fs_write_lines: return t_bool();
             case Builtin::fs_join: return t_prim(Prim::string_);
             case Builtin::fs_parent: return t_prim(Prim::string_);
             case Builtin::fs_filename: return t_prim(Prim::string_);
@@ -4041,6 +4044,16 @@ private:
                 (void)analyze_expr(cs[2], t_prim(Prim::string_));
                 return t_bool();
             }
+            case Builtin::fs_write_lines: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_write_lines 需要 路径 + vector<string> 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                (void)analyze_expr(cs[2], t_vector_of(t_prim(Prim::string_)));
+                return t_bool();
+            }
             case Builtin::fs_append_text: {
                 if (cs.size() != 3) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4371,6 +4384,7 @@ private:
         if (name == "std::fs_read_dir") return Builtin::fs_read_dir;
         if (name == "std::fs_read_lines") return Builtin::fs_read_lines;
         if (name == "std::fs_append_text") return Builtin::fs_append_text;
+        if (name == "std::fs_write_lines") return Builtin::fs_write_lines;
         if (name == "std::fs_join") return Builtin::fs_join;
         if (name == "std::fs_parent") return Builtin::fs_parent;
         if (name == "std::fs_filename") return Builtin::fs_filename;

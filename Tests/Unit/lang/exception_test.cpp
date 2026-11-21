@@ -677,3 +677,17 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(!r.ran);
 }
+// FEAT-ERR-BT-001：panic/trap 的逻辑回溯（帧索引）。
+CUPEL_TEST(exc, panic_backtrace_frames) {
+    auto r = run_source(R"(
+import std;
+boom: () = { panic("boom"); }
+main: () -> int = { boom(); return 0; }
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(!r.diagnostics.empty());
+    if (r.diagnostics.empty()) return;
+    const auto& msg = r.diagnostics.front().message;
+    CUPEL_CHECK(msg.find("func#") != std::string::npos);
+}

@@ -1870,8 +1870,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::trap: {
                 const auto code = as_i32(pop());
-                return failure(ErrCode::rt_trap, SourcePos{},
-                               std::format("脚本调用 trap({})", code));
+                auto msg = std::format("脚本调用 trap({})", code);
+                // 逻辑回溯：函数索引栈（符号名需 name section，暂未接入）。
+                if (!module_.funcs.empty()) {
+                    const auto* base = module_.funcs.data();
+                    for (std::size_t i = ctx_.frames.size(); i-- > 0;) {
+                        const auto* fn = ctx_.frames[i].fn;
+                        if (fn == nullptr) continue;
+                        const auto idx = static_cast<std::size_t>(fn - base);
+                        if (idx < module_.funcs.size()) {
+                            msg += std::format("\n  at func#{}", idx);
+                        }
+                    }
+                }
+                return failure(ErrCode::rt_trap, SourcePos{}, std::move(msg));
             }
             case abi::Rt::file_open: {
                 push(host_file_open(as_u32(pop())));

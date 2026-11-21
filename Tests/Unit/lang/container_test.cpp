@@ -1987,3 +1987,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"3.141590\n"});
 }
+// FEAT-STD-066：string.compare（-1/0/1 语义，来自 string_view::compare 符号）。
+CUPEL_TEST(container, string_compare) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "a".compare("b");
+    b := "b".compare("a");
+    c := "x".compare("x");
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"-1 1 0\n"});
+}

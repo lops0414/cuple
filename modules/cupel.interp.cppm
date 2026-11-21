@@ -1744,7 +1744,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_compare, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1921,6 +1921,16 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 std::string_view p{};
                 if (!str_view(hdr, s) || !str_view(sub, p)) return ctx_.trap;
                 push(s.find(p) != std::string_view::npos ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_compare: {
+                const auto b = as_u32(pop());
+                const auto a = as_u32(pop());
+                std::string_view x{};
+                std::string_view y{};
+                if (!str_view(a, x) || !str_view(b, y)) return ctx_.trap;
+                const auto c = x.compare(y);
+                push(static_cast<std::uint64_t>(static_cast<std::int64_t>(c)));
                 return std::nullopt;
             }
             case abi::Rt::str_replace_first: {

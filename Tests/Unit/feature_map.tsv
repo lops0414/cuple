@@ -307,6 +307,7 @@ FEAT-STD-062	§8	std::format 的 `{:e}` 科学计数法说明符	done	Tests/Unit
 FEAT-STD-063	§8	set.values() -> vector<i64>（升序快照）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-064	§8	std::format 的 `{:g}` 通用浮点说明符	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-065	§8	std::format 的 `{:f}` 定点说明符（默认 6 位）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-066	§8	string.compare(other) -> i64（字典序符号）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

@@ -866,6 +866,9 @@ private:
                         case sema::Builtin::string_size:
                             needed_[static_cast<std::size_t>(abi::Rt::str_size)] = true;
                             break;
+                        case sema::Builtin::string_repeat:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_repeat)] = true;
+                            break;
                         case sema::Builtin::string_find:
                             needed_[static_cast<std::size_t>(abi::Rt::str_find)] = true;
                             break;
@@ -5895,6 +5898,26 @@ private:
                 }
                 cb_->call(rt_index(bi == sema::Builtin::string_upper ? abi::Rt::str_upper
                                                                      : abi::Rt::str_lower));
+                return ValType::i32;
+            }
+            case sema::Builtin::string_repeat: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::str_repeat));
                 return ValType::i32;
             }
             case sema::Builtin::string_empty: {

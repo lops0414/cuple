@@ -139,7 +139,7 @@
 - [x] `std::string::trim` / `append`
 - [x] `std::string::to_upper` / `to_lower`（ASCII）
 - [x] `std::string::insert` / `erase` / `split(sep)`
-- [x] `std::string::empty`
+- [x] `std::string::empty` / `repeat(n)`
 - [ ] `std::string` 其余成员（其余查找/替换形态）
 - [x] `std::set<i64>`：insert / contains / size / erase / clear
 - [x] `for s do (v)` 的 std::set 有序迭代

@@ -1300,3 +1300,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"4 3 10 15 30\n"});
 }
+// FEAT-STD-033：string.repeat(n)。
+CUPEL_TEST(container, string_repeat) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "ab".repeat(3);
+    b := "x".repeat(0);
+    std::println("(a)$ [(b)$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ababab []\n"});
+}

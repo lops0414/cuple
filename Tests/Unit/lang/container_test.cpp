@@ -2457,3 +2457,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-092：std::fs_file_size(path)（成功=字节数，失败=-1）。
+CUPEL_TEST(container, fs_file_size) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_size_test.txt";
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "abcde";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    a := std::fs_file_size("{}");
+    b := std::fs_file_size("__cupel_definitely_missing__");
+    std::println("(a)$ (b)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 -1\n"});
+}

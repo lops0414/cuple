@@ -407,6 +407,7 @@ private:
         bool fs_write_text{false};
         bool fs_read_dir{false};
         bool fs_read_lines{false};
+        bool fs_append_text{false};
         bool fs_join{false};
         bool fs_parent{false};
         bool fs_filename{false};
@@ -488,6 +489,7 @@ private:
                     case sema::Builtin::fs_write_text: u.fs_write_text = true; break;
                     case sema::Builtin::fs_read_dir: u.fs_read_dir = true; break;
                     case sema::Builtin::fs_read_lines: u.fs_read_lines = true; break;
+                    case sema::Builtin::fs_append_text: u.fs_append_text = true; break;
                     case sema::Builtin::fs_join: u.fs_join = true; break;
                     case sema::Builtin::fs_parent: u.fs_parent = true; break;
                     case sema::Builtin::fs_filename: u.fs_filename = true; break;
@@ -572,6 +574,7 @@ private:
         if (u.fs_write_text) need(abi::Rt::fs_write_text);
         if (u.fs_read_dir) need(abi::Rt::fs_read_dir);
         if (u.fs_read_lines) need(abi::Rt::fs_read_lines);
+        if (u.fs_append_text) need(abi::Rt::fs_append_text);
         if (u.fs_join) need(abi::Rt::fs_join);
         if (u.fs_parent) need(abi::Rt::fs_parent);
         if (u.fs_filename) need(abi::Rt::fs_filename);
@@ -8212,6 +8215,18 @@ private:
                     }
                 }
                 cb_->call(rt_index(abi::Rt::fs_copy_file));
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_append_text: {
+                for (std::size_t i = 1; i <= 2; ++i) {
+                    if (i < cs.size()) {
+                        const auto got = lower_expr(cs[i], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                }
+                cb_->call(rt_index(abi::Rt::fs_append_text));
                 return ValType::i32;
             }
             case sema::Builtin::fs_read_lines: {

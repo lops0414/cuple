@@ -192,6 +192,7 @@
 - [x] `std::fs_set_current_path(path)`
 - [x] `std::net_hostname()`（网络映射第一项）
 - [x] `std::fs_read_lines(path)`
+- [x] `std::fs_append_text(path, text)`
 - [x] `std::optional<T>::reset()`
 - [x] `std::optional<T>::emplace(v)`
 - [x] `std::expected<T,E>::emplace(v)`

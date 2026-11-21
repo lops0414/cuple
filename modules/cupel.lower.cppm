@@ -422,6 +422,7 @@ private:
         bool fs_hard_link{false};
         bool fs_resize_file{false};
         bool fs_last_write_ms{false};
+        bool fs_is_symlink{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -497,6 +498,7 @@ private:
                     case sema::Builtin::fs_hard_link: u.fs_hard_link = true; break;
                     case sema::Builtin::fs_resize_file: u.fs_resize_file = true; break;
                     case sema::Builtin::fs_last_write_ms: u.fs_last_write_ms = true; break;
+                    case sema::Builtin::fs_is_symlink: u.fs_is_symlink = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -575,6 +577,7 @@ private:
         if (u.fs_hard_link) need(abi::Rt::fs_hard_link);
         if (u.fs_resize_file) need(abi::Rt::fs_resize_file);
         if (u.fs_last_write_ms) need(abi::Rt::fs_last_write_ms);
+        if (u.fs_is_symlink) need(abi::Rt::fs_is_symlink);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -8138,6 +8141,16 @@ private:
                 cb_->local_get(addr);
                 cb_->call(rt_index(abi::Rt::fs_read_dir));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_is_symlink: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::fs_is_symlink));
                 return ValType::i32;
             }
             case sema::Builtin::fs_last_write_ms: {

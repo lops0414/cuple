@@ -3446,3 +3446,49 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-OPT-008：--opt 与未优化的差分冒烟（同源码输出必须一致）。
+CUPEL_TEST(container, opt_differential_smoke) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    sum := 0;
+    i := 0;
+    while i < 100 {
+        sum += i * 2 + 0;
+        i += 1;
+    }
+    if sum > 0 {
+        std::println("sum=(sum)$");
+    } else {
+        std::println("neg");
+    }
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    v.push_back(3);
+    v.push_back(4);
+    std::println("n=(v.size())$ last=(v[3])$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<diff-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<diff-opt>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    auto a = interp::Vm::load(plain.wasm);
+    auto b = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(a.has_value());
+    CUPEL_CHECK(b.has_value());
+    if (!a || !b) return;
+    auto ra = a->run("_start");
+    auto rb = b->run("_start");
+    CUPEL_CHECK(ra.has_value());
+    CUPEL_CHECK(rb.has_value());
+    if (!ra || !rb) return;
+    CUPEL_CHECK_EQ(*ra, *rb);
+    CUPEL_CHECK_EQ(std::string{a->output()}, std::string{b->output()});
+    CUPEL_CHECK_EQ(std::string{a->output()}, std::string{"sum=9900\nn=4 last=4\n"});
+}

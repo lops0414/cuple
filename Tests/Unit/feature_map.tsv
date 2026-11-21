@@ -185,6 +185,7 @@ FEAT-GC-009	§19.2	GC 高压吞吐冒烟：1 万节点链 + 2 万垃圾在 30s �
 FEAT-GC-010	§5.2	GOGC 触发公式：goal = max(64 KiB, 上轮存活 × 2)，每轮结束后重算	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-011	§5.2	GC assist：标记期分配者/安全点分摊标记工作（assist_marks/assist_calls 可观测）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-012	§5.4	cupel.gcmap 自定义节：@managed 对象字段位图 + vector<managed> 递归 trace；vector 里的子对象在 GC 后仍存活	done	Tests/Unit/lang/gc_test.cpp	4
+FEAT-GC-013	§5.3	操作数栈根：动态句柄标记（alloc/local/global/call/句柄 load/分支）+ 载入值不保守扫描；栈上句柄在 GC 后存活	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-THR-001	§6	`thread::spawn(f, args...)` + `t.join()`：确定性顺序执行体（v0.3 边界，§15.4）	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1

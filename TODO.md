@@ -79,7 +79,7 @@
 - [x] **F1** 脚本侧 GC API 已删除；唯一调试入口 `runtime.debug_gc()`（统计走 C++ `gc_stats()`）
 - [x] **F2** GOGC 触发（`goal = max(64 KiB, live×2)`）+ 分配者/安全点 assist
 - [x] `cupel.gcmap` 自定义节：对象字段位图 + vector<managed> 递归 trace（对象/容器已精确）
-- [ ] **F3** 全局/帧局部已精确；**操作数栈仍是保守扫描**（还需栈位图）
+- [x] **F3** 根集合精确：对象/容器/全局/局部 + 操作数栈动态句柄标记（栈位图不再保守）
 - [ ] GC assist（分配者分摊标记）
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] Mark termination / Sweep termination 的 STW 收尾（目标各 < 0.5ms）
@@ -182,7 +182,6 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F3 | §5.3/§5.4 精确 `cupel.gcmap` 扫栈 | 保守扫描（任意 32 位等于句柄即保留） | `docs/internals/gc.md` §4.3 | 接精确 gcmap |
 | F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |
 | F6 | §9.2 宿主侧 `CUPEL_HOST_MODULE` 宏唯一入口 | `struct X { register_into }` 形态 | `modules/cupel.interop.cppm` 注释 | 模块化下实现等价宏/头 |

@@ -206,10 +206,14 @@ private:
     auto store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, std::uint64_t v)
         -> void;
 
-    auto push(std::uint64_t v) { stack_.push_back(v); }
+    auto push(std::uint64_t v, bool handle = false) {
+        stack_.push_back(v);
+        stack_tags_.push_back(handle ? std::uint8_t{1} : std::uint8_t{0});
+    }
     [[nodiscard]] auto pop() -> std::uint64_t {
         const auto v = stack_.back();
         stack_.pop_back();
+        stack_tags_.pop_back();
         return v;
     }
 
@@ -274,7 +278,12 @@ private:
         return &chans_[handle - 1];
     }
     std::vector<bool> shared_global_{};
-    std::vector<std::uint64_t> stack_{};    std::vector<std::uint64_t> locals_{};
+    std::vector<std::uint64_t> stack_{};
+    /// 与 stack_ 平行的"可能是 GC 句柄"标记（F3 操作数栈根位图）。
+    std::vector<std::uint8_t> stack_tags_{};
+    std::vector<std::uint64_t> locals_{};
+    /// 与 locals_ 平行的句柄标记（参数/局部）。
+    std::vector<std::uint8_t> local_tags_{};
     std::vector<CtrlFrame> ctrls_{};
     std::vector<Frame> frames_{};
     std::vector<Handler> handlers_{};
@@ -571,12 +580,15 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
         return true;
     }
     const auto rv = arity != 0 ? stack_.back() : std::uint64_t{0};
+    const auto rv_tag = arity != 0 ? stack_tags_.back() : std::uint8_t{0};
     // 本帧的 try_table 保护随帧一起消失（正常 return 不触发 handler）
     while (!handlers_.empty() && handlers_.back().frame_index + 1 == frames_.size()) {
         handlers_.pop_back();
     }
     stack_.resize(top.stack_base);
+    stack_tags_.resize(top.stack_base);
     locals_.resize(top.local_base);
+    local_tags_.resize(top.local_base);
     ctrls_.resize(top.ctrl_base);
     frames_.pop_back();
 
@@ -584,7 +596,7 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
         result = rv;
         return true;
     }
-    if (arity != 0) stack_.push_back(rv);
+    if (arity != 0) push(rv, rv_tag != 0);
     return false;
 }
 
@@ -852,7 +864,10 @@ void Vm::gc_start_async() {
         } else {
             for (auto w : locals_) gc_mark_word(w);
         }
-        for (auto w : stack_) gc_mark_word(w);
+        // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
+        for (std::size_t i = 0; i < stack_.size() && i < stack_tags_.size(); ++i) {
+            if (stack_tags_[i] != 0) gc_mark_word(stack_[i]);
+        }
         for (const auto& e : exns_) gc_mark_word(e.payload);
         gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);
         gc_thread_->phase.store(1, std::memory_order_release);
@@ -1090,7 +1105,11 @@ void Vm::gc_safe_point() {
     const auto local_base = static_cast<std::uint32_t>(locals_.size());
     const auto stack_base = static_cast<std::uint32_t>(stack_.size());
     locals_.resize(local_base + callee.total_locals(), 0);
-    if (!locals_.empty() && callee.total_locals() > 0) locals_[local_base] = job.handle;
+    local_tags_.resize(local_base + callee.total_locals(), 0);
+    if (!locals_.empty() && callee.total_locals() > 0) {
+        locals_[local_base] = job.handle;
+        local_tags_[local_base] = 1;
+    }
     finalizer_base_ = static_cast<std::uint32_t>(frames_.size());
     frames_.push_back(
         Frame{&callee, 0, local_base, static_cast<std::uint32_t>(ctrls_.size()), stack_base});
@@ -1149,7 +1168,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1184,7 +1203,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto layout = as_u32(pop());
                 const auto fin = as_u32(pop());
                 const auto size = as_u32(pop());
-                push(gc_alloc(size, fin, layout));
+                push(gc_alloc(size, fin, layout), true);
                 return std::nullopt;
             }
             case abi::Rt::gc_collect: {
@@ -1285,6 +1304,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return failure(ErrCode::rt_oob, SourcePos{},
                                    std::format("vector_clone 失败：dst={} src={}", dst, src));
                 }
+                return std::nullopt;
+            }
+            case abi::Rt::gc_tag_handle: {
+                const auto v = pop();
+                push(v, true);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {
@@ -1651,8 +1675,10 @@ auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_
         // 跨帧回退：异常穿过的帧的局部、标签、操作数栈全部丢弃。
         frames_.resize(h.frame_index + 1);
         locals_.resize(h.local_size);
+        local_tags_.resize(h.local_size);
         ctrls_.resize(h.ctrl_depth);
         stack_.resize(h.stack_size);
+        stack_tags_.resize(h.stack_size);
 
         if (hit->label_depth >= ctrls_.size()) {
             trap_ = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
@@ -1664,14 +1690,15 @@ auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_
         const auto jump = ctrls_[idx].info->jump_pc;
 
         stack_.resize(height);
+        stack_tags_.resize(height);
         switch (hit->kind) {
-            case wasm::CatchClause::Kind::catch_: stack_.push_back(payload); break;
+            case wasm::CatchClause::Kind::catch_: push(payload, true); break;
             case wasm::CatchClause::Kind::catch_ref:
-                stack_.push_back(payload);
-                stack_.push_back(exn_ref);
+                push(payload, true);
+                push(exn_ref, false);
                 break;
             case wasm::CatchClause::Kind::catch_all: break;
-            case wasm::CatchClause::Kind::catch_all_ref: stack_.push_back(exn_ref); break;
+            case wasm::CatchClause::Kind::catch_all_ref: push(exn_ref, false); break;
         }
         ctrls_.resize(idx);
         frames_.back().pc = jump;
@@ -1693,7 +1720,9 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     const auto imported = module_.imported_func_count();
 
     stack_.clear();
+    stack_tags_.clear();
     locals_.clear();
+    local_tags_.clear();
     ctrls_.clear();
     frames_.clear();
     handlers_.clear();
@@ -1714,6 +1743,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
 
     const auto& entry_fn = module_.funcs[entry - imported];
     locals_.assign(entry_fn.total_locals(), 0);
+    local_tags_.assign(entry_fn.total_locals(), 0);
     for (std::size_t i = 0; i < args.size() && i < locals_.size(); ++i) locals_[i] = args[i];
     frames_.push_back(Frame{&entry_fn, 0, 0, 0, 0});
     stats_.max_frames = 1;
@@ -1778,15 +1808,18 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             const auto is_loop = ctrls_[idx].info->kind == wasm::CtrlInfo::Kind::loop;
 
             auto saved = std::uint64_t{0};
+            auto saved_tag = std::uint8_t{0};
             if (arity != 0) {
                 if (stack_.size() <= height) {
                     trap_now(ErrCode::rt_trap, "br 目标是带返回值结构，但操作数栈为空");
                     return;
                 }
                 saved = stack_.back();
+                saved_tag = stack_tags_.back();
             }
             stack_.resize(height);
-            if (arity != 0) stack_.push_back(saved);
+            stack_tags_.resize(height);
+            if (arity != 0) push(saved, saved_tag != 0);
 
             ctrls_.resize(is_loop ? static_cast<std::size_t>(idx) + 1
                                   : static_cast<std::size_t>(idx));
@@ -1919,10 +1952,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto ctrl_base = static_cast<std::uint32_t>(ctrls_.size());
 
                 locals_.resize(local_base + callee.total_locals(), 0);
+                local_tags_.resize(local_base + callee.total_locals(), 0);
                 for (std::size_t k = 0; k < nparams; ++k) {
                     locals_[local_base + k] = stack_[stack_base + k];
+                    local_tags_[local_base + k] = stack_tags_[stack_base + k];
                 }
                 stack_.resize(stack_base);
+                stack_tags_.resize(stack_base);
 
                 frames_.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
                 stats_.max_frames =
@@ -1982,10 +2018,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto stack_base = static_cast<std::uint32_t>(stack_.size() - nparams);
                 const auto ctrl_base = static_cast<std::uint32_t>(ctrls_.size());
                 locals_.resize(local_base + callee.total_locals(), 0);
+                local_tags_.resize(local_base + callee.total_locals(), 0);
                 for (std::size_t k = 0; k < nparams; ++k) {
                     locals_[local_base + k] = stack_[stack_base + k];
+                    local_tags_[local_base + k] = stack_tags_[stack_base + k];
                 }
                 stack_.resize(stack_base);
+                stack_tags_.resize(stack_base);
                 frames_.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
                 stats_.max_frames =
                     std::max(stats_.max_frames, static_cast<std::uint32_t>(frames_.size()));
@@ -2002,11 +2041,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     break;
                 }
                 if (ins.op == wasm::Op::local_get) {
-                    push(locals_[idx]);
+                    push(locals_[idx], local_tags_[idx] != 0);
                 } else {
+                    const auto tag = stack_tags_.back();
                     const auto v = pop();
                     locals_[idx] = v;
-                    if (ins.op == wasm::Op::local_tee) push(v);
+                    local_tags_[idx] = tag;
+                    if (ins.op == wasm::Op::local_tee) push(v, tag != 0);
                 }
                 ++fr.pc;
                 break;
@@ -2018,7 +2059,14 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     break;
                 }
                 if (ins.op == wasm::Op::global_get) {
-                    push(globals_[ins.a]);
+                    bool handle = false;
+                    for (auto gi : module_.gc_global_handles) {
+                        if (gi == ins.a) {
+                            handle = true;
+                            break;
+                        }
+                    }
+                    push(globals_[ins.a], handle);
                 } else {
                     globals_[ins.a] = pop();
                 }
@@ -2200,9 +2248,11 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
 
             case wasm::Op::select: {
                 const auto cond = pop_u32();
+                const auto tb = stack_tags_.back();
                 const auto b = pop();
+                const auto ta = stack_tags_.back();
                 const auto a = pop();
-                push(cond != 0 ? a : b);
+                push(cond != 0 ? a : b, (cond != 0 ? ta : tb) != 0);
                 ++fr.pc;
                 break;
             }

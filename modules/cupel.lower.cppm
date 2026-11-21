@@ -504,6 +504,8 @@ private:
         for (const auto& ti : sema_.types) {
             if (!ti.is_managed) continue;
             needed_[static_cast<std::size_t>(abi::Rt::gc_alloc)] = true;
+            // 句柄字段/元素 load 后要打标（动态栈位图）。
+            needed_[static_cast<std::size_t>(abi::Rt::gc_tag_handle)] = true;
             break;
         }
         // 契约违反走 print_str + unreachable（§2.1：默认"可恢复"的完整形态随
@@ -1822,6 +1824,15 @@ private:
         const auto* ti = type_info(t);
         return ti != nullptr && ti->is_managed;
     }
+    /// 4 字节槽是否是 GC 句柄：@managed 或 optional<@managed>。
+    [[nodiscard]] auto is_gc_handle_type(TypeId t) const -> bool {
+        if (is_managed(t)) return true;
+        if (ast_.type(t).prim != Prim::optional_) return false;
+        const auto args = ast_.type_args_at(ast_.type(t).args);
+        return args.size() == 1 && is_managed(args[0]);
+    }
+    /// 给栈顶 i32 打"句柄"标记（F3 动态栈位图）。
+    void emit_handle_tag() { cb_->call(rt_index(abi::Rt::gc_tag_handle)); }
 
     /// 预扫描：为对象变量（用户类型）与锁守卫分配帧偏移与生命周期标志。
     /// 声明是否需要一个"对象槽"（帧内存储 + 生命周期标志 + 出口析构）。
@@ -3787,6 +3798,7 @@ private:
                         return ValType::i32;
                     }
                     emit_load_field(prim, mem.size, mem.offset);
+                    if (is_gc_handle_type(mem.type)) emit_handle_tag();
                     return sema::to_valtype(ast_.type(mem.type));
                 }
                 if (sym.kind == sema::SymKind::host) {
@@ -3853,6 +3865,7 @@ private:
                 if (is_addr_elem(elem)) return ValType::i32;
                 const auto esize = vector_elem_size(elem);
                 cb_->load(load_op(esize, ast_.type(elem).prim), log2_align(esize), 0);
+                if (is_gc_handle_type(elem)) emit_handle_tag();
                 return sema::to_valtype(ast_.type(elem));
             }
             case NodeKind::member: {
@@ -3909,6 +3922,7 @@ private:
                     return ValType::i32;
                 }
                 emit_load_field(mprim, mem.size, mem.offset);
+                if (is_gc_handle_type(mem.type)) emit_handle_tag();
                 return sema::to_valtype(ast_.type(mem.type));
             }
             case NodeKind::unary: return lower_unary(e, want);

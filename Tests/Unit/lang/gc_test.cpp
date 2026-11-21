@@ -556,3 +556,34 @@ main: () -> int = {
     }
     CUPEL_CHECK(saw_slot);
 }
+// FEAT-GC-013：只存在于操作数栈上的句柄也必须是根。
+// `sink(Node(7), churn())`：Node(7) 的句柄留在调用者操作数栈上，
+// churn() 分配大量垃圾触发自动 GC；sink 仍必须读到 7。
+CUPEL_TEST(gc, stack_handle_survives_collect) {
+    auto r = run_source(R"(
+import std;
+
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+
+sink: (a: Node, b: i64) = {
+    std::println("a=(a.id)$");
+}
+
+churn: () -> i64 = {
+    for 0 ..< 20000 do (i) { n := Node(i); }
+    return 0;
+}
+
+main: () -> int = {
+    sink(Node(7), churn());
+    runtime.debug_gc();
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=7\n"});
+}

@@ -2737,3 +2737,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-104：std::time_unix_ms() 墙钟毫秒。
+CUPEL_TEST(container, time_unix_ms) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    t := std::time_unix_ms();
+    std::println("ok=(t > 1600000000000)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

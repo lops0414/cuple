@@ -173,6 +173,7 @@
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`
 - [x] `std::time_now_ms`
+- [x] `std::time_unix_ms`
 - [ ] 网络/进程其余 stdlib 映射
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）

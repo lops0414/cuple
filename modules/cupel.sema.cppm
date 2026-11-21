@@ -151,6 +151,7 @@ enum class Builtin : std::uint8_t {
     process_id,
     process_sleep_ms,
     time_now_ms,
+    time_unix_ms,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3237,6 +3238,7 @@ private:
             case Builtin::process_id: return {0, 0};
             case Builtin::process_sleep_ms: return {1, 1};
             case Builtin::time_now_ms: return {0, 0};
+            case Builtin::time_unix_ms: return {0, 0};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
@@ -3391,6 +3393,7 @@ private:
             case Builtin::process_id: return t_prim(Prim::int64);
             case Builtin::process_sleep_ms: return t_void();
             case Builtin::time_now_ms: return t_prim(Prim::int64);
+            case Builtin::time_unix_ms: return t_prim(Prim::int64);
             case Builtin::vector_resize:
             case Builtin::vector_pop:
             case Builtin::str_split_ws:
@@ -3885,6 +3888,14 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
+            case Builtin::time_unix_ms: {
+                if (cs.size() != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::time_unix_ms 不接受实参");
+                    return kInvalidTypeId;
+                }
+                return t_prim(Prim::int64);
+            }
             case Builtin::time_now_ms: {
                 if (cs.size() != 1) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4053,6 +4064,7 @@ private:
         if (name == "std::process_id") return Builtin::process_id;
         if (name == "std::process_sleep_ms") return Builtin::process_sleep_ms;
         if (name == "std::time_now_ms") return Builtin::time_now_ms;
+        if (name == "std::time_unix_ms") return Builtin::time_unix_ms;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

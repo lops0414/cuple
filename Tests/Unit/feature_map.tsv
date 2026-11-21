@@ -259,6 +259,7 @@ FEAT-STD-021	§8	std::map empty / clear	done	Tests/Unit/lang/container_test.cpp	
 FEAT-STD-022	§8	值类型 optional<i64>：16 字节 {flag,value} 装箱，has_value/value_or，赋值装箱	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-023	§8	值类型 optional<std::string>：装箱/赋值/has_value/value_or	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-024	§22.11	map/set 拷贝 = 整体深拷贝（声明初始化与赋值都克隆宿主表）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-025	§8	vector.index_of(value) -> i64 / vector.contains(value) -> bool（线性扫描）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

@@ -1699,7 +1699,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::set_clone, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2220,6 +2220,44 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 std::string_view k{};
                 if (!str_view(key, k)) return ctx_.trap;
                 if (h != 0 && h <= maps_.size()) maps_[h - 1].erase(std::string{k});
+                return std::nullopt;
+            }
+            case abi::Rt::vector_index_of: {
+                const auto esize = as_u32(pop());
+                const auto value = pop();
+                const auto hdr = as_u32(pop());
+                if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) {
+                    push(static_cast<std::uint64_t>(-1));
+                    return std::nullopt;
+                }
+                const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
+                const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                for (std::uint32_t i = 0; i < len; ++i) {
+                    if (load_mem(data, i * esize, static_cast<int>(esize)) == value) {
+                        push(i);
+                        return std::nullopt;
+                    }
+                }
+                push(static_cast<std::uint64_t>(-1));
+                return std::nullopt;
+            }
+            case abi::Rt::vector_contains: {
+                const auto esize = as_u32(pop());
+                const auto value = pop();
+                const auto hdr = as_u32(pop());
+                if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) {
+                    push(0);
+                    return std::nullopt;
+                }
+                const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
+                const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                for (std::uint32_t i = 0; i < len; ++i) {
+                    if (load_mem(data, i * esize, static_cast<int>(esize)) == value) {
+                        push(1);
+                        return std::nullopt;
+                    }
+                }
+                push(0);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {

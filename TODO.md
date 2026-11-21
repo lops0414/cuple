@@ -145,7 +145,8 @@
 - [ ] 更多 map 键值类型（当前键限 string、值限标量）
 - [x] `optional<@managed>` 的 has_value / value_or
 - [x] 值类型 `std::optional<i64>` / `optional<std::string>`（装箱 flag/value）
-- [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道
+- [x] `vector.index_of` / `vector.contains`（线性扫描）
+- [ ] 其余范围算法、迭代器/views、ranges 管道
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）
 - [x] `expected<T,E>.value_or(default)`
 - [ ] `std::error` 错误类型体系与 `expected` 其余 API

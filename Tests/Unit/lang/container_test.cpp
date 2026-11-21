@@ -956,3 +956,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 9 7 1 2\n"});
 }
+// FEAT-STD-025：vector.index_of / vector.contains。
+CUPEL_TEST(container, vector_index_of_and_contains) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(10);
+    v.push_back(20);
+    a := v.index_of(20);
+    b := v.contains(10);
+    c := v.index_of(99);
+    d := v.contains(99);
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=true c=-1 d=false\n"});
+}

@@ -137,7 +137,8 @@
 - [x] `std::format` 的 `{:d}` / `{:x}` / `{:b}` / `{:o}` / `{:.Nf}` 说明符
 - [x] `std::format` 宽度/对齐（`{:N}` / `{:<N}` / `{:>N}` / `{:^N}`）
 - [x] `std::format` 填充字符（`{:0>5}` / `{:*^7}`）
-- [ ] `std::format` 其余说明符（符号/进制前缀等）
+- [x] `std::format` 符号说明符 `{:+}`
+- [ ] `std::format` 其余说明符（进制前缀等）
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`

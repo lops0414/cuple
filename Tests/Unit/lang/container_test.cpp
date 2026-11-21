@@ -1874,3 +1874,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"00042 **ab*** [x    ]\n"});
 }
+// FEAT-STD-060：std::format 的 {:+} 符号说明符。
+CUPEL_TEST(container, std_format_sign_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:+} {:+} {:+d}", 5, -7, 0);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"+5 -7 +0\n"});
+}

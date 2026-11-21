@@ -929,6 +929,7 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_bin)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_pad)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
@@ -5983,6 +5984,7 @@ private:
                         auto spec = fmt.substr(pos + 1, close - pos - 1);
                         if (!spec.empty() && spec.front() == ':') spec.remove_prefix(1);
                         const bool spec_x = spec == "x";
+                        const bool spec_b = spec == "b";
                         const bool spec_d = spec == "d";
                         const bool spec_f = spec.size() >= 3 && spec.front() == '.' &&
                                             spec.back() == 'f';
@@ -6002,9 +6004,9 @@ private:
                                 spec_pad = digits;
                             }
                         }
-                        if (!spec.empty() && !spec_x && !spec_d && !spec_f && !spec_pad) {
+                        if (!spec.empty() && !spec_x && !spec_b && !spec_d && !spec_f && !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
-                                  "std::format：目前只支持 {}、{:d}、{:x}、{:.Nf}、{:N}/{:!N}");
+                                  "std::format：目前只支持 {}、{:d}、{:x}、{:b}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
                             return ValType::empty;
                         }
@@ -6055,6 +6057,10 @@ private:
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
                         cb_->call(rt_index(abi::Rt::str_from_i64_hex));
+                    } else if (sp == "b") {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        cb_->call(rt_index(abi::Rt::str_from_i64_bin));
                     } else if (sp == "d") {
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);

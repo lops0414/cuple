@@ -1830,3 +1830,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"42 -7\n"});
 }
+// FEAT-STD-057：std::format 的 {:b} 二进制说明符。
+CUPEL_TEST(container, std_format_binary_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:b} {:b}", 5, 0);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"101 0\n"});
+}

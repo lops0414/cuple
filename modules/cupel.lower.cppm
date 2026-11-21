@@ -648,9 +648,6 @@ private:
                         case sema::Builtin::gc_num:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_count)] = true;
                             break;
-                        case sema::Builtin::gc_start_async:
-                            needed_[static_cast<std::size_t>(abi::Rt::gc_start_async)] = true;
-                            break;
                         case sema::Builtin::gc_phase:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_phase)] = true;
                             break;
@@ -4946,10 +4943,6 @@ private:
             }
             case sema::Builtin::gc_collect: {
                 cb_->call(rt_index(abi::Rt::gc_collect));
-                return ValType::empty;
-            }
-            case sema::Builtin::gc_start_async: {
-                cb_->call(rt_index(abi::Rt::gc_start_async));
                 return ValType::empty;
             }
             case sema::Builtin::gc_phase: {

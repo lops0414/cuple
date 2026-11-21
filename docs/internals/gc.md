@@ -37,7 +37,7 @@ cupel 有**两条**销毁路径，永远不要混淆：
 
 ```
 size 0 → 4；向上 8 字节对齐
-若 不在回收中 且 本次回收后累计分配 > 阈值(默认 64 KiB) → gc_start_async()
+若 不在回收中 且 本次回收后累计分配 > 阈值(默认 64 KiB) → gc_start_async()（内部）
    （**异步**：启动后台标记线程后立刻返回；标记期新分配对象按黑色处理）
 free list 里找第一个 size 足够的块（first-fit）→ 复用
 否则 host_alloc(size + 16) 新开一块
@@ -56,7 +56,7 @@ bump **只能回退到"最后一个仍未释放的块"之后**——quarantine�
 ### 4.1 相位与并发协议
 
 ```
-idle --(分配超阈值 / gc::collect_async)--> marking --(标记栈+屏障队列全空)--> sweeping --> idle
+idle --(分配超阈值，自动)--> marking --(标记栈+屏障队列全空)--> sweeping --> idle
 ```
 
 - **快照根（SATB）**：进入 marking 时把 `globals_ / locals_ / stack_ / exns_` 的
@@ -68,8 +68,9 @@ idle --(分配超阈值 / gc::collect_async)--> marking --(标记栈+屏障队�
   避免 sweep 把还没扫描到的新对象当白对象回收；下一轮开始时统一清零重标。
 - **并发清扫**：marking 结束后在同一后台线程里 sweep；对象表、free list、
   finalizer 队列与分配路径共用一把递归锁，分配与清扫因此互斥但不阻塞标记。
-- **同步入口**：`gc::collect()` = `gc_start_async()` + `gc_join()`，保留"立刻回收并
-  等它完成"的旧语义（示例/测试用它做可复现断言）。
+- **触发是后台无感的**：分配累计超过阈值就在分配路径里启动后台标记，脚本不需要、
+  也没有显式的"启动异步回收"API；`gc::collect()` 只是"启动 + 等它结束"的同步收口，
+  保留给测试/示例做可复现断言。
 
 ### 4.2 根集合
 
@@ -118,7 +119,6 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | `gc_total_bytes` | `gc::total_bytes()` | 累计分配字节 | 分配压力 |
 | `gc_count` | `gc::num_collections()` | 已完成回收次数 | 是否真的在回收 |
 | `gc_collect` | `gc::collect()` | 启动一轮回收并**等待完成**（同步收口）| 让断言可复现（不等阈值）|
-| `gc_start_async` | `gc::collect_async()` | 只启动后台标记，立即返回 | 主动演示/测试异步回收 |
 | `gc_phase` | `gc::phase()` | 0 idle / 1 marking / 2 sweeping | 观测相位 |
 | `gc_concurrent_cycles` | `gc::concurrent_cycles()` | 与 mutator 实际重叠的轮数 | 异步行为的可观测证据 |
 

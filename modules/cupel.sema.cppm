@@ -60,8 +60,7 @@ enum class Builtin : std::uint8_t {
     gc_live,        // gc::live_bytes() -> int
     gc_total,       // gc::total_bytes() -> int
     gc_num,         // gc::num_collections() -> int
-    /// 异步 GC（§5.1）：启动并发标记 / 查询相位 / 查询"与 mutator 重叠"的轮数
-    gc_start_async,     // gc::collect_async() -> void
+    /// 异步 GC 的只读诊断：查询相位 / 查询"与 mutator 重叠"的轮数
     gc_phase,           // gc::phase() -> int（0 idle / 1 marking / 2 sweeping）
     gc_concurrent,      // gc::concurrent_cycles() -> int
     // —— 并发（§6.2）——
@@ -2779,7 +2778,6 @@ private:
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
             case Builtin::gc_collect: return t_void();
-            case Builtin::gc_start_async: return t_void();
             case Builtin::gc_phase:
             case Builtin::gc_concurrent: return t_i32();
             case Builtin::gc_live:
@@ -3220,7 +3218,6 @@ private:
             case Builtin::gc_live:
             case Builtin::gc_total:
             case Builtin::gc_num:
-            case Builtin::gc_start_async:
             case Builtin::gc_phase:
             case Builtin::gc_concurrent: {
                 if (cs.size() != 1) {
@@ -3241,7 +3238,6 @@ private:
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "gc::collect") return Builtin::gc_collect;
-        if (name == "gc::collect_async") return Builtin::gc_start_async;
         if (name == "gc::phase") return Builtin::gc_phase;
         if (name == "gc::concurrent_cycles") return Builtin::gc_concurrent;
         if (name == "gc::live_bytes") return Builtin::gc_live;

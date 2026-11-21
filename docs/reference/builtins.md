@@ -133,8 +133,7 @@ main: () = {
 | `trap` | `(i32) -> ()` | 以给定错误码触发 trap（调试用）|
 | `gc_alloc` | `(i32,i32) -> i32` | 在托管堆上分配载荷，第二个实参是 finalizer 的函数索引（0 = 无）|
 | `gc_collect` | `() -> ()` | 启动一轮并发标记并**等待完成**（同步收口）|
-| `gc_start_async` | `() -> ()` | 只启动后台标记，立即返回（与 mutator 并行）|
-| `gc_phase` | `() -> i32` | 0 idle / 1 marking / 2 sweeping |
+| `gc_phase` | `() -> i32` | 0 idle / 1 marking / 2 sweeping（只读诊断）|
 | `gc_concurrent_cycles` | `() -> i32` | 与 mutator 实际重叠执行的回收轮数 |
 | `gc_live_bytes` | `() -> i32` | 当前可达对象的载荷字节 |
 | `gc_total_bytes` | `() -> i32` | 累计分配载荷字节 |

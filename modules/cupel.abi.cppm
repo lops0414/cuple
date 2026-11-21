@@ -93,12 +93,10 @@ enum class Rt : std::uint8_t {
     file_read_all = 48,  // (i32 file) -> i32 string
     /// 字符串三路比较（`< <= > >=`）：-1 / 0 / 1。
     str_cmp = 49,        // (i32 a, i32 b) -> i32
-    /// 异步 GC（§5.1）：启动一轮并发标记（立即返回；标记线程与解释器并行）。
-    gc_start_async = 50,       // () -> ()
-    /// 当前 GC 相位：0 idle / 1 marking / 2 sweeping。
-    gc_phase = 51,             // () -> i32
-    /// 已完成且确实与 mutator 重叠执行的回收轮数（可观测的异步证据）。
-    gc_concurrent_cycles = 52, // () -> i32
+    /// 当前 GC 相位（只读诊断）：0 idle / 1 marking / 2 sweeping。
+    gc_phase = 50,             // () -> i32
+    /// 已完成且确实与 mutator 重叠执行的回收轮数（异步行为的可观测证据）。
+    gc_concurrent_cycles = 51, // () -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
@@ -168,7 +166,6 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_split_ws: return "str_split_ws";
         case Rt::file_read_all: return "file_read_all";
         case Rt::str_cmp: return "str_cmp";
-        case Rt::gc_start_async: return "gc_start_async";
         case Rt::gc_phase: return "gc_phase";
         case Rt::gc_concurrent_cycles: return "gc_concurrent_cycles";
     }
@@ -218,7 +215,6 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_split_ws: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::file_read_all: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::str_cmp: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
-        case Rt::gc_start_async: return cupel::wasm::FuncType{{}, {}};
         case Rt::gc_phase: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::gc_concurrent_cycles: return cupel::wasm::FuncType{{}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本

@@ -956,7 +956,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::str_split_ws, abi::Rt::file_read_all, abi::Rt::str_cmp,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
-                          abi::Rt::gc_start_async, abi::Rt::gc_phase,
+                          abi::Rt::gc_phase,
                           abi::Rt::gc_concurrent_cycles, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
@@ -996,10 +996,6 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::gc_collect: {
                 gc_collect();
-                return std::nullopt;
-            }
-            case abi::Rt::gc_start_async: {
-                gc_start_async();
                 return std::nullopt;
             }
             case abi::Rt::gc_phase: {

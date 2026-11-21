@@ -2778,3 +2778,18 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=2\n"});
 }
+// FEAT-STD-106：std::fs_join(a, b)。
+CUPEL_TEST(container, fs_join) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_join("a", "b");
+    std::println("(p)$");
+    return 0;
+}
+)");
+    const auto expected = (std::filesystem::path{"a"} / "b").string() + "\n";
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

@@ -170,6 +170,7 @@
 - [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename` / `fs_copy_file`
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
 - [x] `std::fs_read_dir(path)` -> `vector<string>`
+- [x] `std::fs_join(a, b)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

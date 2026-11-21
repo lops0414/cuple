@@ -42,6 +42,10 @@ enum class Builtin : std::uint8_t {
     string_size,   // s.size() -> int
     string_find,   // s.find(needle) -> i64（-1 = 不存在）
     string_substr, // s.substr(start,len) -> string
+    string_starts_with,  // s.starts_with(prefix) -> bool
+    string_ends_with,    // s.ends_with(suffix) -> bool
+    string_contains,     // s.contains(needle) -> bool
+    string_replace,      // s.replace(from,to) -> string（替换全部）
     mutex_new,     // std::mutex() -> mutex
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
@@ -2753,6 +2757,10 @@ private:
                 if (name == "size" || name == "length") return Builtin::string_size;
                 if (name == "find") return Builtin::string_find;
                 if (name == "substr") return Builtin::string_substr;
+                if (name == "starts_with") return Builtin::string_starts_with;
+                if (name == "ends_with") return Builtin::string_ends_with;
+                if (name == "contains") return Builtin::string_contains;
+                if (name == "replace") return Builtin::string_replace;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
@@ -2808,6 +2816,10 @@ private:
             case Builtin::atomic_load: return {0, 1};
             case Builtin::string_find: return {1, 1};
             case Builtin::string_substr: return {2, 2};
+            case Builtin::string_starts_with:
+            case Builtin::string_ends_with:
+            case Builtin::string_contains: return {1, 1};
+            case Builtin::string_replace: return {2, 2};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }
@@ -2820,6 +2832,10 @@ private:
             case Builtin::string_size: return t_i32();
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
+            case Builtin::string_starts_with:
+            case Builtin::string_ends_with:
+            case Builtin::string_contains: return t_bool();
+            case Builtin::string_replace: return t_prim(Prim::string_);
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();

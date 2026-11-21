@@ -754,6 +754,18 @@ private:
                         case sema::Builtin::string_substr:
                             needed_[static_cast<std::size_t>(abi::Rt::str_substr)] = true;
                             break;
+                        case sema::Builtin::string_starts_with:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_starts_with)] = true;
+                            break;
+                        case sema::Builtin::string_ends_with:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_ends_with)] = true;
+                            break;
+                        case sema::Builtin::string_contains:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_contains)] = true;
+                            break;
+                        case sema::Builtin::string_replace:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_replace)] = true;
+                            break;
                         case sema::Builtin::mutex_new:
                             needed_[static_cast<std::size_t>(abi::Rt::mutex_new)] = true;
                             break;
@@ -5322,6 +5334,47 @@ private:
                     }
                 }
                 cb_->call(rt_index(abi::Rt::str_substr));
+                return ValType::i32;
+            }
+            case sema::Builtin::string_starts_with:
+            case sema::Builtin::string_ends_with:
+            case sema::Builtin::string_contains: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                const auto r = bi == sema::Builtin::string_starts_with ? abi::Rt::str_starts_with
+                               : bi == sema::Builtin::string_ends_with ? abi::Rt::str_ends_with
+                                                                       : abi::Rt::str_contains;
+                cb_->call(rt_index(r));
+                return ValType::i32;
+            }
+            case sema::Builtin::string_replace: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                for (std::size_t i = 1; i <= 2; ++i) {
+                    if (i < cs.size()) {
+                        const auto got = lower_expr(cs[i], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                }
+                cb_->call(rt_index(abi::Rt::str_replace));
                 return ValType::i32;
             }
             case sema::Builtin::file_write:

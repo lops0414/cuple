@@ -115,10 +115,14 @@ enum class Rt : std::uint8_t {
     str_find = 58,     // (i32 hay, i32 needle) -> i64
     /// 字符串截取：start/len 按字节，越界自动截断，返回新串头。
     str_substr = 59,   // (i32 s, i32 start, i32 len) -> i32
+    str_starts_with = 60,  // (i32 s, i32 prefix) -> i32
+    str_ends_with = 61,    // (i32 s, i32 suffix) -> i32
+    str_contains = 62,     // (i32 s, i32 needle) -> i32
+    str_replace = 63,      // (i32 s, i32 from, i32 to) -> i32 新串
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_substr) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_replace) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -194,6 +198,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::atomic_rmw: return "atomic_rmw";
         case Rt::str_find: return "str_find";
         case Rt::str_substr: return "str_substr";
+        case Rt::str_starts_with: return "str_starts_with";
+        case Rt::str_ends_with: return "str_ends_with";
+        case Rt::str_contains: return "str_contains";
+        case Rt::str_replace: return "str_replace";
     }
     return "?";
 }
@@ -252,6 +260,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::atomic_rmw: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
         case Rt::str_find: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i64}};
         case Rt::str_substr: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
+        case Rt::str_starts_with: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::str_ends_with: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::str_contains: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::str_replace: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

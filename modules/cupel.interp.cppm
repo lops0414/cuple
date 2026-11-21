@@ -1687,7 +1687,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1812,6 +1812,60 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto e = std::min<std::size_t>(b + len, s.size());
                 const std::string tmp{s.substr(b, e - b)};  // 先拷贝，alloc 可能 grow 内存
                 push(alloc_string(tmp));
+                return std::nullopt;
+            }
+            case abi::Rt::str_starts_with: {
+                const auto sub = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                std::string_view p{};
+                if (!str_view(hdr, s) || !str_view(sub, p)) return ctx_.trap;
+                push(s.starts_with(p) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_ends_with: {
+                const auto sub = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                std::string_view p{};
+                if (!str_view(hdr, s) || !str_view(sub, p)) return ctx_.trap;
+                push(s.ends_with(p) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_contains: {
+                const auto sub = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                std::string_view p{};
+                if (!str_view(hdr, s) || !str_view(sub, p)) return ctx_.trap;
+                push(s.find(p) != std::string_view::npos ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::str_replace: {
+                const auto to = as_u32(pop());
+                const auto from = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                std::string_view f{};
+                std::string_view t{};
+                if (!str_view(hdr, s) || !str_view(from, f) || !str_view(to, t)) return ctx_.trap;
+                std::string out{};
+                if (f.empty()) {
+                    out = s;
+                } else {
+                    std::size_t pos = 0;
+                    while (true) {
+                        const auto hit = s.find(f, pos);
+                        if (hit == std::string_view::npos) {
+                            out.append(s.substr(pos));
+                            break;
+                        }
+                        out.append(s.substr(pos, hit - pos));
+                        out.append(t);
+                        pos = hit + f.size();
+                    }
+                }
+                push(alloc_string(out));
                 return std::nullopt;
             }
             case abi::Rt::alloc: {

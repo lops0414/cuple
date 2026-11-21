@@ -545,3 +545,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"6 -1 hello world\n"});
 }
+// FEAT-STD-008：string.starts_with / ends_with / contains / replace。
+CUPEL_TEST(container, string_predicates_and_replace) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "hello";
+    a := s.starts_with("he");
+    b := s.ends_with("lo");
+    c := s.contains("ell");
+    d := s.replace("l", "L");
+    std::println("(a)$ (b)$ (c)$ (d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true true true heLLo\n"});
+}

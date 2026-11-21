@@ -2091,3 +2091,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 3.5\n"});
 }
+// FEAT-STD-072：vector<std::string> 无比较器默认字典序升序。
+CUPEL_TEST(container, vector_string_sort_default) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<std::string>();
+    v.push_back("b");
+    v.push_back("c");
+    v.push_back("a");
+    v.sort();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a b c\n"});
+}

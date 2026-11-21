@@ -673,6 +673,8 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_assign)] = true;
                     } else if (bi == sema::Builtin::vector_resize) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_grow)] = true;
+                    } else if (bi == sema::Builtin::vector_sort) {
+                        needed_[static_cast<std::size_t>(abi::Rt::str_compare)] = true;
                     }
                 }
             }
@@ -1967,9 +1969,9 @@ private:
         const auto eprim = ast_.type(elem).prim;
         if (cmp_expr == kNoNode) {
             // 无比较器：标量元素按升序直接比较；聚合元素必须提供比较器。
-            if (eprim == Prim::pair_ || eprim == Prim::user || eprim == Prim::string_) {
+            if (eprim == Prim::pair_ || eprim == Prim::user) {
                 error(ErrCode::low_unsupported, call,
-                      "sort 无比较器时只支持数值/布尔标量元素");
+                      "sort 无比较器时只支持数值/布尔/字符串标量元素");
                 return;
             }
         } else if (sema_.symbols[cmp_expr].kind != sema::SymKind::func) {
@@ -2078,6 +2080,10 @@ private:
         }
         if (cmp_expr != kNoNode) {
             cb_->call(cmp_fn);
+        } else if (eprim == Prim::string_) {
+            cb_->call(rt_index(abi::Rt::str_compare));
+            cb_->i64_const(0);
+            cb_->op(WOp::i64_lt_s);
         } else {
             switch (eprim) {
                 case Prim::int64: cb_->op(WOp::i64_lt_s); break;

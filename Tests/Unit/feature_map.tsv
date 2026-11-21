@@ -270,6 +270,7 @@ FEAT-CONST-001	§2.1	v0.20 类型后缀 `'`：变量声明常量，赋值编译�
 FEAT-DEFAULT-001	§2.1	v0.20 参数默认值：自由函数/成员函数缺省实参，字面量默认表达式	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-PARAMSUGAR-001	§2.1	v0.20 参数后缀糖：`T'`=in、`T&`=inout、`T&&`=move	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OVERLOAD-001	§2.1	v0.20 自由函数重载：按实参个数/类型决议，同签名重复定义报错	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-OVERLOAD-002	§2.1	v0.20 成员函数重载：跳过 this，按实参类型/默认值/歧义决议	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

@@ -2926,6 +2926,58 @@ private:
         return cands.front();
     }
 
+    /// 成员函数重载决议：跳过 this，按实参类型/默认值选唯一最佳。
+    auto choose_method_overload(NodeId call, std::uint32_t tidx, std::uint32_t name,
+                                const std::vector<NodeId>& cs) -> NodeId {
+        if (tidx == kNoType || tidx >= result_.types.size()) return kNoNode;
+        const auto argc = cs.size() - 1;
+        std::vector<TypeId> ats{};
+        ats.reserve(argc);
+        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
+        NodeId best = kNoNode;
+        NodeId fallback = kNoNode;
+        int best_score = -1;
+        bool ambiguous = false;
+        for (auto m : result_.types[tidx].methods) {
+            if (ast_.node(m).a != name) continue;
+            auto params = param_nodes(m);
+            if (!params.empty() && (ast_.node(params[0]).flags & kFlagThisParam) != 0) {
+                params.erase(params.begin());
+            }
+            if (argc > params.size()) continue;
+            bool defaults_ok = true;
+            for (std::size_t i = argc; i < params.size(); ++i) {
+                if (ast_.node(params[i]).first_child == kNoNode) defaults_ok = false;
+            }
+            if (!defaults_ok) continue;
+            if (fallback == kNoNode) fallback = m;
+            bool ok = true;
+            int score = 0;
+            for (std::size_t i = 0; i < argc; ++i) {
+                const auto pt = ast_.node(params[i]).b;
+                if (pt != kInvalidTypeId && ats[i] != kInvalidTypeId && !assignable(pt, ats[i])) {
+                    ok = false;
+                    break;
+                }
+                if (pt == ats[i]) ++score;
+            }
+            if (!ok) continue;
+            if (score > best_score) {
+                best_score = score;
+                best = m;
+                ambiguous = false;
+            } else if (score == best_score) {
+                ambiguous = true;
+            }
+        }
+        if (best != kNoNode && ambiguous) {
+            error_at(ErrCode::sema_type_mismatch, call,
+                     std::format("成员函数 '{}' 的重载决议有歧义", ast_.name_text(name)));
+        }
+        if (best != kNoNode) return best;
+        return fallback;
+    }
+
     void check_call_args(NodeId call, NodeId fn, const std::vector<NodeId>& cs, bool skip_this) {
         auto params = param_nodes(fn);
         if (skip_this && !params.empty() &&
@@ -3305,7 +3357,7 @@ private:
             return t;
         }
         if (const auto tidx = type_index_of(lt); tidx != kNoType) {
-            auto md = find_method(tidx, mname, argc, true);
+            auto md = choose_method_overload(call, tidx, mname, cs);
             if (md == kNoNode) {
                 error_at(ErrCode::sema_unknown_identifier, callee,
                          std::format("类型 '{}' 没有成员函数 '{}'", tname(t_user(tidx)),

@@ -1167,3 +1167,26 @@ main: () -> int = { return g(1); }
 )");
     CUPEL_CHECK(!dup.compiled);
 }
+// FEAT-OVERLOAD-002：v0.20 成员函数重载（跳过 this，按实参类型/默认值决议）。
+CUPEL_TEST(container, method_overloads) {
+    auto r = run_source(R"(
+import std;
+C: type = {
+    v: i64 = 1;
+    get: (this) -> i64 = { return v; }
+    get: (this, x: i64) -> i64 = { return v + x; }
+    get: (this, s: std::string) -> i64 = { return s.size(); }
+}
+main: () -> int = {
+    c := C();
+    a := c.get();
+    b := c.get(2);
+    d := c.get("abc");
+    std::println("(a)$ (b)$ (d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 3 3\n"});
+}

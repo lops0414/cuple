@@ -6,7 +6,7 @@
 
 - 用 `std::vector<T>` 做"一个变长数组"，并知道它的元素在哪、什么时候扩、越界会怎样。
 - 用 `std::string` 的 `size` / `+` / `==`，并说清"内容不可变、拼接产生新串"这条口径。
-- 分清**已交付的 stdlib 子集**与**还没交付的**（`map`/`set`/`optional`/`pair`），
+- 分清**已交付的 stdlib 子集**与**还没交付的**（`map`/`set`/`pair`；`optional` 仅支持 `@managed`），
   不照着 C++ 的记忆写。
 
 ## 2. 前置知识
@@ -170,12 +170,12 @@ t = hello, cupel
 | 数组 | `std::vector<T>`：`{...}` 初始化、`push_back`、`size`/`length`、`v[i]`、`sort(cmp)` | `pop_back` / `insert` / `erase` / `resize` / 迭代器 |
 | 字符串 | `std::string`：`size`、`+`、`==`/`!=`、`as i64` | 下标、子串、`find`、格式化说明符 |
 | 键值 | —— | `std::map` / `std::set` / `std::pair` |
-| 可选值 | —— | `std::optional`（用 `std::expected<T, E>` 的 `value` 通道暂代）|
+| 可选值 | `std::optional<T>`（**T 限 `@managed`**：4 字节句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
 | 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |
 | 数值 | `std::sqrt` | 其余数学函数 |
 
-写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`（`std::map`）或
-`E_SYN_0101`（`std::optional<i64>` 目前连泛型解析都不认）。**两者都不是"忘了 import"**。
+写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`（`std::map`）；`std::optional<i64>` 能过
+泛型解析，但会在 sema 报"只支持 @managed"。**两者都不是"忘了 import"**。
 
 ### 4.5 用 `vector` + lambda 替代 map 的临时办法
 
@@ -211,7 +211,7 @@ key 3 -> 1
 | 报错 / 现象 | 原因 | 修法 |
 |---|---|---|
 | `E_SEMA_0200`：未声明的标识符 `std::map` | `map` 未交付 | 用编号 + `vector` 替代（§4.5），或等 §8 的容器批次 |
-| `E_SYN_0101`：期望 `identifier` | 写了 `std::optional<i64>()` 这类未支持的泛型名 | 同上；`vector` 是唯一可带类型实参的容器 |
+| `E_SEMA_0201`：optional 只支持 @managed | 写了 `std::optional<i64>` | 值类型 optional 需要 flag+载荷布局，等 §8 |
 | 越界后进程直接停 | `v[i]` 越界 = trap（§4.4.8） | 先 `if i < v.size()`；或改用 `for xs do (v)` |
 | `push_back` 之后原来的元素值"变了" | 扩容把元素搬到新位置，旧地址失效 | 不要在扩容前后持有元素地址；先 `reserve` 不提供，就避免"边遍历边 push" |
 | `E_LOW_0300`：容器不能整体拷贝（v0.1） | 写了 `w := v` | 新建一个 `std::vector<T>` 再逐元素 `push_back` |
@@ -227,7 +227,7 @@ key 3 -> 1
 | 迭代器 | 有，且是泛型算法的核心 | 暂不提供，用 `for xs do (v)` 与下标 | 迭代器需要泛型 + 所有权规则，先不引入 |
 | `string` | 可变、可下标、可原地 `+=` | 目前是**不可变值**（`+` 产生新串） | 不可变串让"共享"没有生命期问题；可变形态随 §8 的引用计数批次 |
 | stdlib 范围 | 巨大 | **明确列出的子集**（上面的表） | 文档承诺必须与实现一致，否则读者按记忆写必然报错 |
-| 未交付的容器 | `map`/`set`/`optional` | 没有 | 用 `expected` 与编号 + `vector` 过渡，不假装有 |
+| 未交付的容器 | `map`/`set`/`pair`；值类型 `optional` | 没有 | 用 `expected` 与编号 + `vector` 过渡，不假装有 |
 
 ## 7. 延伸阅读
 

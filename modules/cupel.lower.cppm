@@ -912,7 +912,10 @@ private:
     /// wasm 承载宽度 —— 64 位标量 8 字节，其余 4 字节（bool 也按 4 存，元素块内部
     /// 自对齐，与成员布局的 1 字节 bool 互不相干）。
     [[nodiscard]] auto vector_elem_size(TypeId elem) const -> std::uint32_t {
-        if (const auto* eti = type_info(elem); eti != nullptr) return eti->size;
+        if (const auto* eti = type_info(elem); eti != nullptr) {
+            // @managed 元素存的是 4 字节句柄，不是对象本体（与字段/局部同宽）。
+            return eti->is_managed ? 4u : eti->size;
+        }
         switch (ast_.type(elem).prim) {
             case Prim::int64: case Prim::uint64: case Prim::float64: return 8;
             // 嵌套容器的元素是**内层容器的 12 字节头**（ptr/len/cap），
@@ -926,7 +929,11 @@ private:
     /// 与嵌套容器（12 字节头）。对它们 `xs[i]` 压地址，不再读值。
     [[nodiscard]] auto is_addr_elem(TypeId elem) const -> bool {
         const auto p = ast_.type(elem).prim;
-        return p == Prim::user || p == Prim::vector_;
+        if (p == Prim::vector_) return true;
+        if (p != Prim::user) return false;
+        // @managed 元素是 4 字节句柄（值语义），不是对象地址。
+        const auto* ti = type_info(elem);
+        return ti == nullptr || !ti->is_managed;
     }
 
     // —— std::unique_ptr<T>（§22 FEAT-VAL-005「无 GC 的多态」）——
@@ -1014,6 +1021,7 @@ private:
         const auto elem = vector_elem(vec_type);
         const bool elem_is_ptr = ast_.type(elem).prim == Prim::unique_ptr_;
         const auto* eti = type_info(elem);
+        if (eti != nullptr && eti->is_managed) return;  // 托管元素由 GC 回收，容器不持有析构
         const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         std::uint32_t elem_dtor = 0;
         if (!elem_is_ptr) {
@@ -1128,8 +1136,12 @@ private:
         // 嵌套容器元素：12 字节头（ptr/len/cap）。它既不是"可直接 store 的标量"，
         // 也不是"有拷贝构造的用户类型"——按整块搬 + 源置空（move）来处理。
         const bool elem_is_vector = (elem_prim == Prim::vector_);
-        const bool elem_is_scalar = (eti == nullptr) && !elem_is_vector &&
-                                    elem_prim != Prim::unique_ptr_ && elem_prim != Prim::user;
+        // @managed 元素是 4 字节句柄：与标量同样"就地求值 + 直接用 store"，
+        // 不走用户类型的拷贝构造/析构路径。
+        const bool elem_is_managed = (eti != nullptr && eti->is_managed);
+        const bool elem_is_scalar = !elem_is_vector && elem_prim != Prim::unique_ptr_ &&
+                                    (eti == nullptr || elem_is_managed) &&
+                                    (elem_prim != Prim::user || elem_is_managed);
         const auto elem_vt = sema::to_valtype(ast_.type(elem));
 
         const auto va = scratch_local(ValType::i32);

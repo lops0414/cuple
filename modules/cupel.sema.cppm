@@ -432,6 +432,11 @@ private:
                 if (args.size() != 1) return "chan<?>";
                 return std::format("chan<{}>", tname(args[0]));
             }
+            case Prim::optional_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::optional<?>";
+                return std::format("std::optional<{}>", tname(args[0]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -1002,7 +1007,11 @@ private:
                 if (!param_nodes(fn).empty() && param_nodes(fn)[0] != c) {
                     error_at(ErrCode::sema_type_mismatch, c, "this 必须是第一个参数");
                 }
-                const auto pt = t_ptr(t_user(current_type_));
+                // @managed 的 `this` 就是 4 字节句柄（值语义），不是指向对象的指针；
+                // 其它类型的 this 仍按地址（指针）处理。
+                const auto pt = is_managed_type(t_user(current_type_))
+                                    ? t_user(current_type_)
+                                    : t_ptr(t_user(current_type_));
                 ast_.node(c).b = pt;
                 ++current_func_->param_count;
                 declare(ast_.node(c).a, pt, true, c);
@@ -1154,6 +1163,16 @@ private:
         }
         const auto t = ast_.type(to);
         const auto f = ast_.type(from);
+        // `std::optional<T>`（v0.3：T 限 @managed）：可以吸收一个 T 的句柄，
+        // 也可以与同型 optional 互赋（同型已在上面处理）；0 = 空。
+        if (t.prim == Prim::optional_) {
+            const auto args = ast_.type_args_at(t.args);
+            if (args.size() == 1 && f.prim == Prim::user && is_managed_type(args[0])) {
+                return args[0] == from;
+            }
+            return false;
+        }
+        if (f.prim == Prim::optional_) return false;
         // `expected<T, E>` 吸收三样东西：同型句柄、T（成功值）、std::unexpected(E)（失败值）
         if (t.prim == Prim::expected_) {
             if (f.prim == Prim::unexpected_) return true;

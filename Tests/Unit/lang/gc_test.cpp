@@ -241,3 +241,33 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"runs>0: true live=0\n"});
 }
+
+// @managed 元素进 vector / optional：容器里存的是 4 字节句柄（值语义），
+// 取出后按句柄做成员访问；容器析构不持有这些元素的析构责任（GC 管）。
+CUPEL_TEST(gc, managed_elements_in_vector_and_optional) {
+    auto r = run_source(R"(
+import std;
+
+Node: @managed type = {
+    id: i64 = 0;
+    parent: std::optional<Node> = {};
+    kids: std::vector<Node> = {};
+    operator=: (out this, i: i64) = { id = i; }
+    add: (inout this, c: Node) = {
+        c.parent = this;
+        kids.push_back(c);
+    }
+}
+
+main: () -> int = {
+    root := Node(1);
+    root.add(Node(2));
+    root.add(Node(3));
+    std::println("kids=(root.kids.size())$ first=(root.kids[0].id)$ last=(root.kids[1].id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"kids=2 first=2 last=3\n"});
+}

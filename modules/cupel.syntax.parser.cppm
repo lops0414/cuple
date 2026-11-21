@@ -180,6 +180,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
     if (name == "std::vector") return Prim::vector_;
+    if (name == "std::optional") return Prim::optional_;
     if (name == "std::unique_ptr") return Prim::unique_ptr_;
     if (name == "std::expected") return Prim::expected_;
     if (name == "std::atomic") return Prim::atomic_;
@@ -194,6 +195,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
 [[nodiscard]] constexpr auto generic_arity(Prim p) noexcept -> std::size_t {
     switch (p) {
         case Prim::vector_:
+        case Prim::optional_:
         case Prim::unique_ptr_:
         case Prim::atomic_:
         case Prim::chan_: return 1;
@@ -850,8 +852,16 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     ast_->node(node).b = type;
     if (is_shared) ast_->node(node).flags |= kFlagShared;
     if (match(Tok::eq)) {
-        auto init = co_await parse_expression(0);
-        if (init != kNoNode) ast_->add_child(node, init);
+        if (check(Tok::l_brace)) {
+            // `x: T = {}`：空值初始化（cpp2 的 value-init 形态，如 `std::optional<T> = {}`）。
+            const auto lb = take();
+            if (!expect(Tok::r_brace)) co_return kNoNode;
+            auto init = ast_->make(NodeKind::default_init, span_of(lb));
+            ast_->add_child(node, init);
+        } else {
+            auto init = co_await parse_expression(0);
+            if (init != kNoNode) ast_->add_child(node, init);
+        }
     }
     if (!expect(Tok::semicolon)) co_return kNoNode;
     co_return node;
@@ -1477,6 +1487,14 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             }
             auto node = ast_->make(NodeKind::name, span_of(t));
             ast_->node(node).a = ast_->intern(name);
+            co_return node;
+        }
+        case Tok::kw_this: {
+            // `this` 作为表达式：成员函数体里表示接收者（§2.1）。
+            // 与参数表里的 `this` 同名，sema 的普通名字查找即可命中。
+            const auto t = take();
+            auto node = ast_->make(NodeKind::name, span_of(t));
+            ast_->node(node).a = ast_->intern("this");
             co_return node;
         }
         case Tok::colon: {

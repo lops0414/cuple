@@ -3,6 +3,15 @@
 // 特性：FEAT-GC-001（@managed 引用语义）/ FEAT-GC-002（环可回收）
 //       FEAT-GC-003（析构降级为 finalizer）/ FEAT-GC-004（gc::stats）
 // 运行：cupel examples/07_managed_graph.cc2
+// 期望输出：
+//   tree has 3 children; root id = 1
+//   --- tree unreachable ---
+//     [finalize] node 1
+//     [finalize] node 2
+//     [finalize] node 3
+//     [finalize] node 4
+//   gc: allocated=64 live=0 cycles=1
+//   orphan id = 99
 // ===========================================================================
 //
 // ★ 本文件是唯一使用 GC 的示例。其余所有示例（01–06、08–10）都不分配托管对象，
@@ -54,8 +63,8 @@ main: () -> int = {
 
     // --- 触发一次回收，观察 finalizer 与统计 ---
     gc::collect();
-    s := gc::stats();
-    std::println("gc: allocated=(s.allocated_bytes)$ live=(s.live_bytes)$ cycles=(s.num_gc)$");
+    // 统计走三个独立函数（§8：GC 统计不做聚合返回，避免为诊断引入结构体 ABI）
+    std::println("gc: allocated=(gc::total_bytes())$ live=(gc::live_bytes())$ cycles=(gc::num_collections())$");
 
     // --- 需要"确定时刻释放"的资源，不要靠 finalizer ---
     //     正确做法：资源仍用 RAII 值类型持有，托管对象只持有它的值副本或显式句柄。

@@ -66,7 +66,7 @@ set_tests_properties(cupel_docs PROPERTIES LABELS "docs")
 # 注意：这里刻意**不用 CACHE 变量**。用 CACHE 的话，第一次 configure 的值会被永久
 # 记住，之后把默认值改大（新增一批示例）也不会生效——表现为"示例明明加了却没跑"，
 # 而 ctest 还是全绿。默认值只有这一处事实来源，改这里就够。
-set(CUPEL_EXAMPLES "01,02,03,04,05,08,09,11")
+set(CUPEL_EXAMPLES "01,02,03,04,05,07,08,09,11")
 add_test(NAME cupel_examples
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=${CUPEL_EXAMPLES}
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

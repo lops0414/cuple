@@ -933,6 +933,7 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_oct)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_pad)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_pad_fill)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
                             break;
                         case sema::Builtin::expected_value:
@@ -5993,9 +5994,12 @@ private:
                         bool spec_pad = false;
                         {
                             std::size_t k = 0;
-                            if (!spec.empty() &&
-                                (spec.front() == '<' || spec.front() == '>' ||
-                                 spec.front() == '^')) {
+                            if (spec.size() >= 2 &&
+                                (spec[1] == '<' || spec[1] == '>' || spec[1] == '^')) {
+                                k = 2;
+                            } else if (!spec.empty() &&
+                                       (spec.front() == '<' || spec.front() == '>' ||
+                                        spec.front() == '^')) {
                                 k = 1;
                             }
                             if (k < spec.size()) {
@@ -6111,11 +6115,23 @@ private:
                     bool pad_spec = false;
                     int pad_width = 0;
                     int pad_align = 1;
-                    if (!sp.empty() && sp != "x" && sp.front() != '.') {
+                    char pad_fill = ' ';
+                    if (!sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
+                        sp != "o" && sp.front() != '.') {
                         std::size_t k = 0;
-                        if (sp.front() == '<') { pad_align = 0; k = 1; }
-                        else if (sp.front() == '>') { pad_align = 1; k = 1; }
-                        else if (sp.front() == '^') { pad_align = 2; k = 1; }
+                        if (sp.size() >= 2 &&
+                            (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+                            pad_fill = sp[0];
+                            k = 2;
+                        } else if (!sp.empty() &&
+                                   (sp.front() == '<' || sp.front() == '>' ||
+                                    sp.front() == '^')) {
+                            k = 1;
+                        }
+                        if (k > 0) {
+                            const char a = sp[k - 1];
+                            pad_align = a == '<' ? 0 : (a == '^' ? 2 : 1);
+                        }
                         for (; k < sp.size(); ++k) {
                             if (sp[k] >= '0' && sp[k] <= '9') {
                                 pad_width = pad_width * 10 + (sp[k] - '0');
@@ -6126,7 +6142,12 @@ private:
                     if (pad_spec) {
                         cb_->i32_const(pad_width);
                         cb_->i32_const(pad_align);
-                        cb_->call(rt_index(abi::Rt::str_pad));
+                        if (pad_fill != ' ') {
+                            cb_->i32_const(static_cast<std::int32_t>(pad_fill));
+                            cb_->call(rt_index(abi::Rt::str_pad_fill));
+                        } else {
+                            cb_->call(rt_index(abi::Rt::str_pad));
+                        }
                     }
                     cb_->local_set(tmp);
                     cb_->local_get(acc);

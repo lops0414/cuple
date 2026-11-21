@@ -1858,3 +1858,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"10 0\n"});
 }
+// FEAT-STD-059：std::format 填充字符（{:0>5} / {:*^7}）。
+CUPEL_TEST(container, std_format_fill_char) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:0>5}", 42);
+    b := std::format("{:*^7}", "ab");
+    c := std::format("[{:<5}]", "x");
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"00042 **ab*** [x    ]\n"});
+}

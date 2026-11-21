@@ -275,7 +275,7 @@
 - [ ] ASan/UBSan 日常 CI 零缺陷
 - [x] ASan 预设本机 21/21 零报告（修掉 `do_throw` 里 handler 引用悬垂导致的 container-overflow）
 - [ ] TSan 并发套件零报告（Linux）
-- [ ] ASan 下 `-O1`/`-O2` 报告数一致性
+- [x] ASan 下 `-O1`/`-O2` 报告数一致性（两者均 22/22、0 非预期报告）
 
 ---
 

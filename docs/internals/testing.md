@@ -66,6 +66,10 @@ build/Tests/Unit/cupel_unit_lang.exe --list                # 列出全部用例�
   宿主 root 保活/释放、返回值逃逸存活。
 - ASan 预设把 `CUPEL_GC_STRESS=1` 注入测试环境，因此 `ctest --preset asan`
   同时是 GC 压力套件。
+- ASan 优化档位一致性：`build/asan-o1` / `build/asan-o2`（Release + `/O1`/`/O2`
+  + `CUPEL_SANITIZE=address`）在 `ASAN_OPTIONS=abort_on_error=1:symbolize=1:exitcode=4`
+  下均 **22/22**，无非预期 ASan 报告；harness 的 `av_read/av_write` 是预期的
+  access-violation 用例，按 ASan 的 exitcode=4 收尾。
 
 ### 2.5 `feature_map.tsv` 是"用例的账本"
 

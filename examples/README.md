@@ -20,9 +20,9 @@
 | 文件 | 主题 | 覆盖特性 | 需要宿主 |
 |---|---|---|---|
 | `01_hello.cc2` | 最小程序、字符串插值、退出码 | FEAT-MAIN-001, FEAT-STR-INTERP-001 | 否 |
-| `02_raii.cc2` | **零开销 RAII**：析构时机 / 逆序 / 展开 / 「没有 defer」/ move | FEAT-RAII-001..005 | 否 |
-| `03_exceptions.cc2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | FEAT-EXC-001..005, FEAT-ERR-001 | 否 |
-| `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | FEAT-VAL-001..005 | 否 |
+| `02_raii.cc2` | **零开销 RAII**：析构时机 / 逆序 / 展开 / 「没有 defer」/ move | VAL-VECTOR-002, EXC-UNWIND-001..002, SEM-PASS-001 | 否 |
+| `03_exceptions.cc2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | EXC-THROW-001, EXC-CATCH-001..002, EXC-UNWIND-001, EXC-RETHROW-001, ERR-EXPECTED-001 | 否 |
+| `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | SEM-VAL-001, VAL-SRET-001, VAL-VECTOR-002 | 否 |
 | `05_interfaces.cc2` | `@interface` 虚析构 + `unique_ptr`（不用 `@managed` 的多态） | FEAT-IFACE-001..003 | 否 |
 | `06_containers.cc2` | vector/map/string、ranges 循环、`pre/post` 契约 | FEAT-STD-001..002, FEAT-CONTRACT-001 | 否 |
 | `07_managed_graph.cc2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |

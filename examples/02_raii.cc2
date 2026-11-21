@@ -1,7 +1,8 @@
 // ===========================================================================
 // 02_raii.cc2 —— 零开销 RAII：cupel 唯一的销毁机制
-// 特性：FEAT-RAII-001（析构时机）/ FEAT-RAII-002（逆序）/ FEAT-RAII-003（栈展开）
-//       FEAT-RAII-004（作用域是唯一清理机制：没有 defer）/ FEAT-RAII-005（move 转移所有权）
+// 特性：VAL-VECTOR-002（作用域结束逐元素析构）/ EXC-UNWIND-002（逆序销毁）
+//       EXC-UNWIND-001（展开时 LIFO 跑完各层析构）/ SEM-PASS-001（in/move 传参）
+//       （"没有 defer" 是语言事实，不是单独特性：见 docs/guide/11）
 // 运行：cupel examples/02_raii.cc2
 // 期望输出（逐字节比对，tools/docexec 门禁）：
 //   --- scope A begins ---

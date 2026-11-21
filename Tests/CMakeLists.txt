@@ -106,6 +106,11 @@ if(Python3_Interpreter_FOUND)
                          ${PROJECT_SOURCE_DIR})
         set_tests_properties(cupel_ci_${gate} PROPERTIES LABELS "ci" TIMEOUT 120)
     endforeach()
+    # §25.3 门禁 3：examples 头部的特性编号必须登记且 done（示例不是宣传材料）
+    add_test(NAME cupel_feature_links
+             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/gate/feature_links.py
+                     ${PROJECT_SOURCE_DIR})
+    set_tests_properties(cupel_feature_links PROPERTIES LABELS "ci" TIMEOUT 120)
 else()
     message(STATUS "cupel: 未找到 Python3，CI 静态门禁不注册进 CTest（git hook 仍会跑）")
 endif()

@@ -1,8 +1,8 @@
 // ===========================================================================
 // 03_exceptions.cc2 —— cppfront 原本的异常模型（不是 error code，也不是 Go 的 panic）
-// 特性：FEAT-EXC-001（throw 必须带括号）/ FEAT-EXC-002（catch 用 cpp2 参数语法）
-//       FEAT-EXC-003（catch(_) 兜底）/ FEAT-EXC-004（展开时析构）/ FEAT-EXC-005（rethrow()）
-//       FEAT-ERR-001（expected 用于"预期内的失败"，异常用于"意外"）
+// 特性：EXC-THROW-001（throw 必须带括号）/ EXC-CATCH-001（catch 按顺序匹配）
+//       EXC-CATCH-002（catch(_) 兜底）/ EXC-UNWIND-001（展开时析构）
+//       EXC-RETHROW-001（rethrow()）/ ERR-EXPECTED-001（expected 双通道）
 // 运行：cupel examples/03_exceptions.cc2
 // 期望输出：
 //   parse_int("42") = 42

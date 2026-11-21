@@ -6,14 +6,14 @@
 
 | 门禁 | 数量（v0.4）| 拦住什么 | 命令 |
 |---|---|---|---|
-| 单元测试 | 10 个可执行文件 / 432 个用例 / 42 个测试文件 | 语言与各域的行为 | `ctest` |
+| 单元测试 | 10 个可执行文件 / 471 个用例 / 44 个测试文件 | 语言与各域的行为 | `ctest` |
 | Golden 快照 | 1 项（token / AST / wat 三类）| 编译器**行为漂移**（产物变了）| `ctest -R golden` |
 | 文档示例 | 1 项 / 58 个 `cpp2 run` 块 | 文档腐烂（示例编不过、输出过期）| `ctest -R docs` |
-| 示例语料 | 3 项（01–09、10、host_demo）| 端到端可运行 + 输出逐字节 | `ctest -R examples` |
+| 示例语料 | 3 项（01–09/11/12 经 docexec；10 经宿主；host_demo）| 端到端可运行 + 输出逐字节 | `ctest -R examples` |
 | CLI 契约 | 1 项 / 11 个断言 | 退出码 0/1/2/65 与 `stdout` 纯净 | `ctest -R cli` |
-| 静态门禁 | 4 项（include / deps / feature_map / hygiene）| 纪律问题（见 §7）| `ctest -R ci` |
+| 静态门禁 | 5 项（include / deps / feature_map / hygiene / feature_links）| 纪律问题（见 §7）| `ctest -R "ci\|feature_links"` |
 
-合计 20 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：
+合计 21 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：
 `cupel_unit_harness`（验尸自测）与 `cupel_host_demo`（真宿主程序）。
 
 ## 2. 单元测试
@@ -145,6 +145,7 @@ build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需�
 | `check_deps.py` | 只允许 `ALLOWED` 表里的依赖边；无环；分区不对外 | 依赖图塌陷成完全图就再也拆不开 |
 | `check_feature_map.py` | 每个 `CUPEL_TEST` 都有归属、数量一致 | "有用例但没人知道它测的是哪条特性"等于没有 |
 | `check_hygiene.py` | §18.7.9 的禁止清单 | 见下 |
+| `tools/gate/feature_links.py` | 每个 `examples/*.cc2` 头部的特性编号都必须在 `feature_map.tsv` 里且为 `done`；README 清单要列出该文件 | 示例是规范：头部的特性编号回链断了，示例就退化成宣传材料 |
 
 `check_hygiene.py` 的禁止清单（命中即失败）：
 

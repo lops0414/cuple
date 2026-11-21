@@ -1,7 +1,7 @@
 // ===========================================================================
 // 04_value_types.cc2 —— 值语义：默认就在栈上，默认就没有堆
-// 特性：FEAT-VAL-001（@value 生成 4 个特殊函数 + <=>）/ FEAT-VAL-002（手写 operator=）
-//       FEAT-VAL-003（拷贝/移动计数）/ FEAT-VAL-004（按值返回无堆分配）
+// 特性：SEM-VAL-001（@value 的 <=>）/ VAL-SRET-001（按值返回走 sret）
+//       VAL-VECTOR-002（容器元素构造/析构计数）
 // 运行：cupel examples/04_value_types.cc2
 // 期望输出：
 //   len_sq(a) = 25

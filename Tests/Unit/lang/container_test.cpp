@@ -2129,3 +2129,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false 1 -1\n"});
 }
+// FEAT-STD-074：string.split(sep, limit) 最多切出 limit 段。
+CUPEL_TEST(container, string_split_limit) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := "a,b,c".split(",", 2);
+    std::println("n=(v.size())$ (v[0])$ (v[1])$");
+    w := "a,b".split(",");
+    std::println("m=(w.size())$ (w[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=2 a b,c\nm=2 b\n"});
+}

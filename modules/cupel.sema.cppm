@@ -3236,7 +3236,7 @@ private:
             case Builtin::string_lower: return {0, 0};
             case Builtin::string_insert: return {2, 2};
             case Builtin::string_erase: return {2, 2};
-            case Builtin::string_split: return {1, 1};
+            case Builtin::string_split: return {1, 2};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }

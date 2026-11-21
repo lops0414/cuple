@@ -450,6 +450,7 @@ private:
         if (u.split) {
             need(abi::Rt::str_split_ws);
             need(abi::Rt::str_split_sep);
+            need(abi::Rt::str_split_limit);
         }
         if (u.read_all) need(abi::Rt::file_read_all);
         if (u.str_cmp) need(abi::Rt::str_cmp);
@@ -7543,6 +7544,7 @@ private:
                 const auto oi = add_temp_slot(e, ast_.node(e).type);
                 const auto addr = obj_slots_[oi].ptr_slot;
                 const auto& cal = ast_.node(cs[0]);
+                bool has_limit = false;
                 if (cal.kind == NodeKind::member) {
                     (void)lower_expr(cal.first_child, ValType::i32);
                     if (cs.size() > 1) {
@@ -7550,14 +7552,19 @@ private:
                     } else {
                         cb_->i32_const(0);
                     }
+                    has_limit = cs.size() > 2;
+                    if (has_limit) (void)lower_expr(cs[2], ValType::i32);
                 } else {
                     if (cs.size() > 1) (void)lower_expr(cs[1], ValType::i32);
                     else cb_->i32_const(0);
                     if (cs.size() > 2) (void)lower_expr(cs[2], ValType::i32);
                     else cb_->i32_const(0);
+                    has_limit = cs.size() > 3;
+                    if (has_limit) (void)lower_expr(cs[3], ValType::i32);
                 }
                 cb_->local_get(addr);
-                cb_->call(rt_index(abi::Rt::str_split_sep));
+                cb_->call(rt_index(has_limit ? abi::Rt::str_split_limit
+                                             : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
                 return ValType::i32;
             }

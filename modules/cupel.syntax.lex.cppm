@@ -17,7 +17,7 @@ enum class Tok : std::uint8_t {
 
     // —— 关键字 ——
     kw_module, kw_import, kw_export,
-    kw_if, kw_else, kw_while, kw_for, kw_return, kw_break, kw_continue,
+    kw_if, kw_else, kw_elif, kw_while, kw_for, kw_return, kw_break, kw_continue,
     kw_true, kw_false,
     kw_class, kw_public, kw_protected, kw_private, kw_this,
     kw_unsafe, kw_is, kw_as, kw_new, kw_delete, kw_fiber, kw_defer,
@@ -307,7 +307,8 @@ struct KeywordEntry {
 
 inline constexpr KeywordEntry kKeywordList[] = {
     {"module", Tok::kw_module},     {"import", Tok::kw_import},     {"export", Tok::kw_export},
-    {"if", Tok::kw_if},             {"else", Tok::kw_else},         {"while", Tok::kw_while},
+    {"if", Tok::kw_if},             {"else", Tok::kw_else},         {"elif", Tok::kw_elif},
+    {"while", Tok::kw_while},
     {"for", Tok::kw_for},           {"return", Tok::kw_return},     {"break", Tok::kw_break},
     {"continue", Tok::kw_continue}, {"true", Tok::kw_true},         {"false", Tok::kw_false},
     {"class", Tok::kw_class},       {"public", Tok::kw_public},     {"protected", Tok::kw_protected},

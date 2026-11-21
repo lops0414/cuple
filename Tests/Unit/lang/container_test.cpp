@@ -998,3 +998,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=4 b=16 c=2 x=10 y=20\n"});
 }
+// FEAT-ELIF-001：elif 展开为 else if（v0.20 语法糖）。
+CUPEL_TEST(container, elif_chain) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    x := 2;
+    if x == 1 { std::println("one"); }
+    elif x == 2 { std::println("two"); }
+    else { std::println("other"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"two\n"});
+}

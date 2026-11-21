@@ -389,6 +389,7 @@ private:
     /// `select { case ... }`（§6.3）
     auto parse_select() -> coro::Task<NodeId>;
     auto parse_if() -> coro::Task<NodeId>;
+    auto parse_if_tail(NodeId node) -> coro::Task<bool>;
     auto parse_expression(int min_bp) -> coro::Task<NodeId>;
     auto parse_prefix() -> coro::Task<NodeId>;
     auto parse_if_expression() -> coro::Task<NodeId>;
@@ -1321,6 +1322,28 @@ auto Parser::parse_if() -> coro::Task<NodeId> {
     auto then_block = co_await parse_block();
     if (then_block == kNoNode) co_return kNoNode;
     ast_->add_child(node, then_block);
+    if (!co_await parse_if_tail(node)) co_return kNoNode;
+    co_return node;
+}
+
+auto Parser::parse_if_tail(NodeId node) -> coro::Task<bool> {
+    if (check(Tok::kw_elif)) {
+        const auto t = take();
+        auto nested = ast_->make(NodeKind::if_expr, span_of(t));
+        auto cond = co_await parse_expression(0);
+        if (cond == kNoNode) co_return false;
+        ast_->add_child(nested, cond);
+        if (!check(Tok::l_brace)) {
+            error_expected(Tok::l_brace);
+            co_return false;
+        }
+        auto then_block = co_await parse_block();
+        if (then_block == kNoNode) co_return false;
+        ast_->add_child(nested, then_block);
+        if (!co_await parse_if_tail(nested)) co_return false;
+        ast_->add_child(node, nested);
+        co_return true;
+    }
     if (match(Tok::kw_else)) {
         if (check(Tok::kw_if)) {
             auto nested = co_await parse_if();
@@ -1330,10 +1353,10 @@ auto Parser::parse_if() -> coro::Task<NodeId> {
             if (else_block != kNoNode) ast_->add_child(node, else_block);
         } else {
             error_expected(Tok::l_brace);
-            co_return kNoNode;
+            co_return false;
         }
     }
-    co_return node;
+    co_return true;
 }
 
 auto Parser::parse_if_expression() -> coro::Task<NodeId> { co_return co_await parse_if(); }

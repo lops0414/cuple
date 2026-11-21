@@ -226,3 +226,14 @@
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 与 `thread::spawn/join` 均已协作式调度（独立全局视图）；仍单 OS 线程，无 futex/worker 池/抢占 | `docs/deviations.md` | 实现 worker 池 + futex + 抢占；协作调度部分已清零 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
+
+## v0.20 初稿新增（2026-11-21 用户修订）
+
+- [x] `elif`：展开为 `else if`（语法糖）
+- [ ] 参数后缀糖 `(x: T')` / `(x: T&)` / `(x: T&&)` / `(x)`，默认参数传递改为 copy
+- [ ] 类型后缀 `'`：变量声明常量（赋值编译期错误）
+- [ ] 函数重载（按参数类型序列编码符号）
+- [ ] 参数默认值（`f:(x: int = init)`）
+- [ ] `?:` 三元表达式
+- [ ] pack 展开（`...`）与 `requires`/variadic
+- [ ] concept 定义与 `is` 约束

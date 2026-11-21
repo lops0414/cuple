@@ -1229,3 +1229,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=0 b=77\n"});
 }
+// FEAT-STD-029：map<string, f64> 标量值（含 get_or）。
+CUPEL_TEST(container, map_f64_values) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, f64>();
+    m["pi"] = 3.5;
+    m["e"] = 2.25;
+    a := m["pi"];
+    b := m.get_or("e", 0.0);
+    c := m.get_or("x", 9.5);
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3.5 2.25 9.5\n"});
+}

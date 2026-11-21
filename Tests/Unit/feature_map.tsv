@@ -264,6 +264,7 @@ FEAT-STD-025	§8	vector.index_of(value) -> i64 / vector.contains(value) -> bool�
 FEAT-STD-026	§8	vector.capacity / vector.reserve（扩容并保留元素）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-027	§8	string.empty() -> bool（空字面量按 0 句柄处理）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-028	§8	map.get_or(key, default) -> V	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-029	§8	map<string, f64>：值按位存 i64，读写 reinterpret，get_or 同步支持	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ELIF-001	§2.1	`elif` 语法糖：展开为 else if，不新增语义	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-TERNARY-001	§2.4	v0.20 `?:` 三元表达式（右结合，数值统一）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONST-001	§2.1	v0.20 类型后缀 `'`：变量声明常量，赋值编译期报错	done	Tests/Unit/lang/container_test.cpp	1

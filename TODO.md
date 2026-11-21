@@ -143,7 +143,8 @@
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
-- [ ] 更多 map 键值类型（当前键限 string、值限标量）
+- [x] map 标量值支持 f64（读写 reinterpret）
+- [ ] 更多 map 键类型（当前键限 string）与其他值类型
 - [x] `optional<@managed>` 的 has_value / value_or
 - [x] 值类型 `std::optional<i64>` / `optional<std::string>`（装箱 flag/value）
 - [x] `vector.index_of` / `vector.contains`（线性扫描）
@@ -205,7 +206,8 @@
 - [x] 同步关键章节：02/09/14/15/16、internals/gc、reference/builtins·errors、examples README 到当前调度/互操作状态
 - [x] 同步测试计数（22 项）与 CLI argv 用法（guide 13 / internals）
 - [ ] 文档与实现逐章同步审计（其余章节/过时数字/命令）
-- [ ] 示例语料扩展（§25 要求的压力/互操作/并发样例）
+- [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
+- [ ] 压力/互操作/并发示例语料扩展
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
 - [x] cupel-bench 输出 GC total/live/runs
 - [ ] deltablue 基准与 RSS/扩展比完整报告

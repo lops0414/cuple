@@ -4228,7 +4228,11 @@ private:
                     (void)lower_expr(n.first_child, ValType::i32);
                     (void)lower_expr(ast_.node(n.first_child).next_sibling, ValType::i32);
                     cb_->call(rt_index(abi::Rt::map_get));
-                    coerce(*cb_, ValType::i64, vt);
+                    if (vt == ValType::f64) {
+                        cb_->op(WOp::f64_reinterpret_i64);
+                    } else {
+                        coerce(*cb_, ValType::i64, vt);
+                    }
                     return vt;
                 }
                 // `xs[i]`：边界检查后按元素宽度读出。聚合元素的"值"就是它的地址——
@@ -4748,14 +4752,29 @@ private:
             if (n.op == Op::assign) {
                 (void)lower_expr(ics[0], ValType::i32);  // 表句柄
                 (void)lower_expr(ics[1], ValType::i32);  // 键字符串
-                const auto val = lower_expr(rhs, ValType::i64);
-                coerce(*cb_, val, ValType::i64);
+                if (vt == ValType::f64) {
+                    const auto got = lower_expr(rhs, ValType::f64);
+                    coerce(*cb_, got, ValType::f64);
+                    cb_->op(WOp::i64_reinterpret_f64);
+                } else {
+                    const auto val = lower_expr(rhs, ValType::i64);
+                    coerce(*cb_, val, ValType::i64);
+                }
                 cb_->call(rt_index(abi::Rt::map_set));
-                coerce(*cb_, ValType::i64, vt);
+                if (vt == ValType::f64) {
+                    cb_->op(WOp::f64_reinterpret_i64);
+                } else {
+                    coerce(*cb_, ValType::i64, vt);
+                }
                 return vt;
             }
             if (n.op != Op::add_assign) {
                 error(ErrCode::low_unsupported, e, "std::map 下标目前只支持 `=` / `+=`");
+                emit_default(vt);
+                return vt;
+            }
+            if (vt == ValType::f64) {
+                error(ErrCode::low_unsupported, e, "std::map<float> 的 `+=` 尚未实现");
                 emit_default(vt);
                 return vt;
             }
@@ -6268,6 +6287,12 @@ private:
             }
             case sema::Builtin::map_get_or: {
                 const auto& cal = ast_.node(cs[0]);
+                auto vt = ValType::i64;
+                if (cal.kind == NodeKind::member) {
+                    const auto mt = ast_.type(ast_.node(cal.first_child).type);
+                    const auto ma = ast_.type_args_at(mt.args);
+                    if (ma.size() == 2) vt = sema::to_valtype(ast_.type(ma[1]));
+                }
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
@@ -6281,12 +6306,22 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 2) {
-                    const auto d = lower_expr(cs[2], ValType::i64);
-                    coerce(*cb_, d, ValType::i64);
+                    if (vt == ValType::f64) {
+                        const auto d = lower_expr(cs[2], ValType::f64);
+                        coerce(*cb_, d, ValType::f64);
+                        cb_->op(WOp::i64_reinterpret_f64);
+                    } else {
+                        const auto d = lower_expr(cs[2], ValType::i64);
+                        coerce(*cb_, d, ValType::i64);
+                    }
                 } else {
                     cb_->i64_const(0);
                 }
                 cb_->call(rt_index(abi::Rt::map_get_or));
+                if (vt == ValType::f64) {
+                    cb_->op(WOp::f64_reinterpret_i64);
+                    return ValType::f64;
+                }
                 return ValType::i64;
             }
             case sema::Builtin::map_clear: {

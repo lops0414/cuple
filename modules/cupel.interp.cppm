@@ -500,20 +500,27 @@ public:
     void submit(std::function<void()> fn) {
         const auto n = queues_.size();
         const auto idx = static_cast<std::size_t>(next_.fetch_add(1, std::memory_order_relaxed)) % n;
+        // 先计数再入队：否则 worker 可能在 pending_++ 之前就执行并 fetch_sub，
+        // 把计数减到下溢，wait_idle 会提前返回（FEAT-SCHED-003 偶发 399/400）。
+        pending_.fetch_add(1, std::memory_order_acq_rel);
+        submitted_.fetch_add(1, std::memory_order_acq_rel);
         {
             auto& q = *queues_[idx];
             q.lock();
             q.tasks.push_back(std::move(fn));
             q.unlock();
         }
-        pending_.fetch_add(1, std::memory_order_acq_rel);
         wake_.release();
     }
 
     /// 等所有已提交任务完成（单等待者语义；调度器只有一个消费者）。
     void wait_idle() {
-        if (pending_.load(std::memory_order_acquire) == 0) return;
-        idle_.acquire();
+        // 完成计数 + 信号量：每完成一个任务释放一次，直到 done 覆盖调用时的已提交数。
+        // 不依赖 pending==0 的瞬时值，避免最后一条任务与等待者之间的竞态。
+        const auto target = submitted_.load(std::memory_order_acquire);
+        while (done_.load(std::memory_order_acquire) < target) {
+            idle_.acquire();
+        }
     }
 
     [[nodiscard]] auto size() const noexcept -> std::size_t { return threads_.size(); }
@@ -539,7 +546,9 @@ private:
             if (!fn) fn = steal(me);
             if (!fn) continue;
             (*fn)();
-            if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) idle_.release();
+            done_.fetch_add(1, std::memory_order_acq_rel);
+            idle_.release();
+            pending_.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
@@ -592,6 +601,8 @@ private:
     std::atomic<unsigned> next_{0};
     std::atomic<bool> stop_{false};
     std::atomic<unsigned> pending_{0};
+    std::atomic<unsigned> submitted_{0};
+    std::atomic<unsigned> done_{0};
     std::atomic<std::uint64_t> stolen_{0};
     std::counting_semaphore<> wake_{0};
     std::binary_semaphore idle_{0};

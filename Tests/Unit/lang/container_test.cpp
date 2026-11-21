@@ -526,3 +526,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"size=2 v0=10\n"});
 }
+
+// FEAT-STD-007：string.find / string.substr。
+CUPEL_TEST(container, string_find_and_substr) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "hello world";
+    p := s.find("world");
+    q := s.find("nope");
+    t := s.substr(0, 5);
+    u := s.substr(6, 100);
+    std::println("(p)$ (q)$ (t)$ (u)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"6 -1 hello world\n"});
+}

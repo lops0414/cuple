@@ -1687,7 +1687,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1788,6 +1788,30 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto hdr = as_u32(pop());
                 push(static_cast<std::uint64_t>(
                     load_mem(hdr, 0, abi::kStringLenBytes)));
+                return std::nullopt;
+            }
+            case abi::Rt::str_find: {
+                const auto needle = as_u32(pop());
+                const auto hay = as_u32(pop());
+                std::string_view h{};
+                std::string_view n{};
+                if (!str_view(hay, h) || !str_view(needle, n)) return ctx_.trap;
+                const auto pos = h.find(n);
+                push(pos == std::string_view::npos
+                         ? static_cast<std::uint64_t>(-1)
+                         : static_cast<std::uint64_t>(pos));
+                return std::nullopt;
+            }
+            case abi::Rt::str_substr: {
+                const auto len = as_u32(pop());
+                const auto start = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                if (!str_view(hdr, s)) return ctx_.trap;
+                const auto b = std::min<std::size_t>(start, s.size());
+                const auto e = std::min<std::size_t>(b + len, s.size());
+                const std::string tmp{s.substr(b, e - b)};  // 先拷贝，alloc 可能 grow 内存
+                push(alloc_string(tmp));
                 return std::nullopt;
             }
             case abi::Rt::alloc: {

@@ -131,7 +131,8 @@
 - [x] `std::optional<T>`（仅 @managed）、`std::expected<T,E>`、`std::unexpected`
 - [x] `std::unique_ptr`、`chan<T>`、`thread`、`std::atomic`、`std::mutex`、`std::condition_variable`、`std::after`
 - [ ] 完整 `std::format` 语法与浮点/布尔插值
-- [ ] `std::string` 常用成员（substr/find/replace/append…）
+- [x] `std::string::find` / `std::string::substr`
+- [ ] `std::string` 其余成员（replace/append/starts_with…）
 - [ ] `std::set` / 更多 map 键值类型 / 下标之外的修改形态
 - [ ] 值类型 `std::optional<T>`（非 @managed）
 - [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道

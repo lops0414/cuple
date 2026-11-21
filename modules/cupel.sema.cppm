@@ -40,6 +40,8 @@ enum class Builtin : std::uint8_t {
     file_close,    // file.close() -> void
     file_is_open,  // file.is_open() -> bool
     string_size,   // s.size() -> int
+    string_find,   // s.find(needle) -> i64（-1 = 不存在）
+    string_substr, // s.substr(start,len) -> string
     mutex_new,     // std::mutex() -> mutex
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
@@ -2749,6 +2751,8 @@ private:
                 return std::nullopt;
             case Prim::string_:
                 if (name == "size" || name == "length") return Builtin::string_size;
+                if (name == "find") return Builtin::string_find;
+                if (name == "substr") return Builtin::string_substr;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
@@ -2802,6 +2806,8 @@ private:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_load: return {0, 1};
+            case Builtin::string_find: return {1, 1};
+            case Builtin::string_substr: return {2, 2};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }
@@ -2812,6 +2818,8 @@ private:
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
             case Builtin::string_size: return t_i32();
+            case Builtin::string_find: return t_prim(Prim::int64);
+            case Builtin::string_substr: return t_prim(Prim::string_);
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();

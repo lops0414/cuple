@@ -920,6 +920,8 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
                             break;
                         case sema::Builtin::expected_value:
@@ -5866,6 +5868,7 @@ private:
                 }
                 const auto fmt = ast_.string_at(ast_.node(cs[1]).a);
                 std::vector<std::string> segs{};
+                std::vector<std::string> specs{};
                 std::string cur{};
                 std::size_t pos = 0;
                 while (pos < fmt.size()) {
@@ -5883,13 +5886,18 @@ private:
                             emit_default(ValType::i32);
                             return ValType::empty;
                         }
-                        const auto spec = fmt.substr(pos + 1, close - pos - 1);
-                        if (!spec.empty()) {
+                        auto spec = fmt.substr(pos + 1, close - pos - 1);
+                        if (!spec.empty() && spec.front() == ':') spec.remove_prefix(1);
+                        const bool spec_x = spec == "x";
+                        const bool spec_f = spec.size() >= 3 && spec.front() == '.' &&
+                                            spec.back() == 'f';
+                        if (!spec.empty() && !spec_x && !spec_f) {
                             error(ErrCode::low_unsupported, cs[1],
-                                  "std::format：格式说明符尚未实现（当前只支持 {}）");
+                                  "std::format：目前只支持 {}、{:x}、{:.Nf}");
                             emit_default(ValType::i32);
                             return ValType::empty;
                         }
+                        specs.emplace_back(spec);
                         segs.push_back(std::move(cur));
                         cur.clear();
                         pos = close + 1;
@@ -5931,7 +5939,21 @@ private:
                 for (std::size_t i = 0; i < nargs; ++i) {
                     const auto arg = cs[i + 2];
                     const auto t = ast_.type(ast_.node(arg).type);
-                    if (t.prim == Prim::string_) {
+                    const auto& sp = specs[i];
+                    if (sp == "x") {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        cb_->call(rt_index(abi::Rt::str_from_i64_hex));
+                    } else if (!sp.empty() && sp.front() == '.') {
+                        const auto got = lower_expr(arg, ValType::f64);
+                        coerce(*cb_, got, ValType::f64);
+                        int prec = 0;
+                        for (std::size_t k = 1; k + 1 < sp.size(); ++k) {
+                            if (sp[k] >= '0' && sp[k] <= '9') prec = prec * 10 + (sp[k] - '0');
+                        }
+                        cb_->i32_const(prec);
+                        cb_->call(rt_index(abi::Rt::str_from_f64_prec));
+                    } else if (t.prim == Prim::string_) {
                         (void)lower_expr(arg, ValType::i32);
                     } else if (t.prim == Prim::int8 || t.prim == Prim::int16 ||
                                t.prim == Prim::int32 || t.prim == Prim::int64 ||

@@ -1515,3 +1515,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"4 2 2\n"});
 }
+// FEAT-STD-040：std::format 的 {:x} / {:.Nf} 说明符。
+CUPEL_TEST(container, std_format_specifiers) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:x} {:.2f}", 255, 3.14159);
+    b := std::format("{:x}", 16);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ff 3.14 10\n"});
+}

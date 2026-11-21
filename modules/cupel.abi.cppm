@@ -158,10 +158,12 @@ enum class Rt : std::uint8_t {
     atomic_notify = 96,   // (i32 global_idx, i32 count) -> ()
     atomic_exchange = 97, // (i32 gi, i64 v) -> i64 old
     atomic_cas = 98,      // (i32 gi, i64 expected, i64 desired) -> i32
+    str_from_i64_hex = 99,   // (i64 v) -> i32
+    str_from_f64_prec = 100, // (f64 v, i32 precision) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::atomic_cas) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_from_f64_prec) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -276,6 +278,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::atomic_notify: return "atomic_notify";
         case Rt::atomic_exchange: return "atomic_exchange";
         case Rt::atomic_cas: return "atomic_cas";
+        case Rt::str_from_i64_hex: return "str_from_i64_hex";
+        case Rt::str_from_f64_prec: return "str_from_f64_prec";
     }
     return "?";
 }
@@ -373,6 +377,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::atomic_notify: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::atomic_exchange: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
         case Rt::atomic_cas: return cupel::wasm::FuncType{{V::i32, V::i64, V::i64}, {V::i32}};
+        case Rt::str_from_i64_hex: return cupel::wasm::FuncType{{V::i64}, {V::i32}};
+        case Rt::str_from_f64_prec: return cupel::wasm::FuncType{{V::f64, V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

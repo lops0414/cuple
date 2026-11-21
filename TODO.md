@@ -134,7 +134,8 @@
 - [x] `std::unique_ptr`、`chan<T>`、`thread`、`std::atomic`、`std::mutex`、`std::condition_variable`、`std::after`
 - [x] `std::format` 基础 `{}` 占位（字符串/整数）
 - [x] `std::format` 浮点/布尔实参、`{{`/`}}` 转义
-- [ ] `std::format` 格式说明符（宽度/精度/对齐等）
+- [x] `std::format` 的 `{:x}` / `{:.Nf}` 说明符
+- [ ] `std::format` 宽度/对齐等其余说明符
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`

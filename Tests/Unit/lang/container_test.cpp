@@ -754,3 +754,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"heXXllo ho\n"});
 }
+// FEAT-STD-019：string.split(sep) -> vector<string>（保留空段）。
+CUPEL_TEST(container, string_split_by_separator) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "a,b,,c";
+    v := s.split(",");
+    n := v.size();
+    std::println("n=(n)$");
+    for v do (w) { std::println("[(w)$]"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=4\n[a]\n[b]\n[]\n[c]\n"});
+}

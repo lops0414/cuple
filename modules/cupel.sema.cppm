@@ -52,6 +52,7 @@ enum class Builtin : std::uint8_t {
     string_lower,        // s.to_lower() -> string
     string_insert,       // s.insert(pos, text) -> string
     string_erase,        // s.erase(pos, len) -> string
+    string_split,        // s.split(sep) -> vector<string>
     mutex_new,     // std::mutex() -> mutex
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
@@ -2801,6 +2802,7 @@ private:
                 if (name == "to_lower") return Builtin::string_lower;
                 if (name == "insert") return Builtin::string_insert;
                 if (name == "erase") return Builtin::string_erase;
+                if (name == "split") return Builtin::string_split;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
@@ -2892,6 +2894,7 @@ private:
             case Builtin::string_lower: return {0, 0};
             case Builtin::string_insert: return {2, 2};
             case Builtin::string_erase: return {2, 2};
+            case Builtin::string_split: return {1, 1};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }
@@ -2937,8 +2940,9 @@ private:
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::vector_resize:
             case Builtin::vector_pop:
-            case Builtin::str_split_ws: {
-                if (b == Builtin::str_split_ws) {
+            case Builtin::str_split_ws:
+            case Builtin::string_split: {
+                if (b == Builtin::str_split_ws || b == Builtin::string_split) {
                     TypeRef r{};
                     r.prim = Prim::vector_;
                     r.args = ast_.add_type_args(std::vector<TypeId>{t_prim(Prim::string_)});

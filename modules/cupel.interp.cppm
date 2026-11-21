@@ -1689,7 +1689,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2284,6 +2284,43 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(words[k]);
+                    store_mem(buf + k * 4, 0, 4, handle);
+                    if (ctx_.trap) return ctx_.trap;
+                }
+                store_mem(addr, 0, 4, buf);
+                store_mem(addr, 4, 4, n);
+                store_mem(addr, 8, 4, n);
+                return std::nullopt;
+            }
+            case abi::Rt::str_split_sep: {
+                const auto addr = as_u32(pop());
+                const auto seph = as_u32(pop());
+                const auto text = as_u32(pop());
+                std::string_view s{};
+                std::string_view sep{};
+                if (!str_view(text, s) || !str_view(seph, sep)) return ctx_.trap;
+                const std::string src{s};
+                const std::string delim{sep};
+                std::vector<std::string> parts{};
+                if (delim.empty()) {
+                    parts.push_back(src);
+                } else {
+                    std::size_t pos = 0;
+                    while (true) {
+                        const auto hit = src.find(delim, pos);
+                        if (hit == std::string::npos) {
+                            parts.push_back(src.substr(pos));
+                            break;
+                        }
+                        parts.push_back(src.substr(pos, hit - pos));
+                        pos = hit + delim.size();
+                    }
+                }
+                const auto n = static_cast<std::uint32_t>(parts.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    const auto handle = alloc_string(parts[k]);
                     store_mem(buf + k * 4, 0, 4, handle);
                     if (ctx_.trap) return ctx_.trap;
                 }

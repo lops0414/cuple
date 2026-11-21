@@ -301,7 +301,10 @@ private:
             const auto callee = n.first_child;
             if (callee != kNoNode && sema_.symbols[callee].kind == sema::SymKind::builtin) {
                 switch (static_cast<sema::Builtin>(sema_.symbols[callee].index)) {
-                    case sema::Builtin::str_split_ws: u.split = true; break;
+                    case sema::Builtin::str_split_ws:
+                    case sema::Builtin::string_split:
+                        u.split = true;
+                        break;
                     case sema::Builtin::file_read_all: u.read_all = true; break;
                     default: break;
                 }
@@ -333,7 +336,10 @@ private:
             need(abi::Rt::set_erase);
             need(abi::Rt::set_clear);
         }
-        if (u.split) need(abi::Rt::str_split_ws);
+        if (u.split) {
+            need(abi::Rt::str_split_ws);
+            need(abi::Rt::str_split_sep);
+        }
         if (u.read_all) need(abi::Rt::file_read_all);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
@@ -1008,7 +1014,8 @@ private:
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
                     }
-                    if (cb2 == sema::Builtin::str_split_ws) {
+                    if (cb2 == sema::Builtin::str_split_ws ||
+                        cb2 == sema::Builtin::string_split) {
                         // 12 字节 vector 头在函数头预留：这里只是声明，不实际分配
                     }
                     if (cb2 == sema::Builtin::vector_push) {
@@ -1963,8 +1970,10 @@ private:
                         // 为它多算一个局部不值得——判位置比浪费一个 i32 更贵。
                         add_temp_slot(c, sret_type_of(sym.index));
                     } else if (sym.kind == sema::SymKind::builtin &&
-                               static_cast<sema::Builtin>(sym.index) ==
-                                   sema::Builtin::str_split_ws) {
+                               (static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::str_split_ws ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::string_split)) {
                         add_temp_slot(c, n.type);  // 12 字节 vector 头
                     }
                 }
@@ -2599,7 +2608,9 @@ private:
                 cb_->op(WOp::drop);
             } else if (sym.kind == sema::SymKind::builtin &&
                        static_cast<sema::Builtin>(sym.index) ==
-                           sema::Builtin::str_split_ws) {
+                           sema::Builtin::str_split_ws ||
+                       static_cast<sema::Builtin>(sym.index) ==
+                           sema::Builtin::string_split) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -5861,6 +5872,28 @@ private:
                 }
                 cb_->local_get(addr);
                 cb_->call(rt_index(abi::Rt::str_split_ws));
+                cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::string_split: {
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const auto addr = obj_slots_[oi].ptr_slot;
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                    if (cs.size() > 1) {
+                        (void)lower_expr(cs[1], ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                } else {
+                    if (cs.size() > 1) (void)lower_expr(cs[1], ValType::i32);
+                    else cb_->i32_const(0);
+                    if (cs.size() > 2) (void)lower_expr(cs[2], ValType::i32);
+                    else cb_->i32_const(0);
+                }
+                cb_->local_get(addr);
+                cb_->call(rt_index(abi::Rt::str_split_sep));
                 cb_->local_get(addr);
                 return ValType::i32;
             }

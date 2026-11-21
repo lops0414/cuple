@@ -3038,3 +3038,35 @@ main: () -> int = {{
     CUPEL_CHECK(made);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-119：std::fs_hard_link(from, to)。
+CUPEL_TEST(container, fs_hard_link) {
+    const auto from = std::filesystem::temp_directory_path() / "cupel_fs_link_a.txt";
+    const auto to = std::filesystem::temp_directory_path() / "cupel_fs_link_b.txt";
+    std::error_code ec{};
+    std::filesystem::remove(from, ec);
+    std::filesystem::remove(to, ec);
+    {
+        std::ofstream f{from, std::ios::binary};
+        f << "hello";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_hard_link("{}", "{}");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           from.generic_string(), to.generic_string());
+    auto r = run_source(src);
+    std::string content{};
+    if (std::ifstream f{to, std::ios::binary}) {
+        content.assign(std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{});
+    }
+    std::filesystem::remove(from, ec);
+    std::filesystem::remove(to, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(content, std::string{"hello"});
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

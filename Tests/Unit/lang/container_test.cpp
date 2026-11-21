@@ -1651,3 +1651,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=2 a b\nn=2 1 2\n"});
 }
+// FEAT-STD-048：map.values() -> vector<V>（i64/f64/string 值）。
+CUPEL_TEST(container, map_values_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] = 10;
+    m["b"] = 20;
+    vs := m.values();
+    std::println("n=(vs.size())$ (vs[0])$ (vs[1])$");
+
+    f := std::map<std::string, f64>();
+    f["x"] = 1.5;
+    fv := f.values();
+    std::println("(fv[0])$");
+
+    s := std::map<std::string, std::string>();
+    s["k"] = "v";
+    sv := s.values();
+    std::println("(sv[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=2 10 20\n1.5\nv\n"});
+}

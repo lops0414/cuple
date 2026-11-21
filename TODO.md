@@ -149,7 +149,7 @@
 - [x] `std::map::contains` / `erase`
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
 - [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取），迭代同步
-- [x] map<i64,V> 键与 `map.keys()` 快照（其余键类型仍待办）
+- [x] map<i64,V> 键、`map.keys()` / `map.values()` 快照（其余键类型仍待办）
 - [x] `optional<@managed>` 的 has_value / value_or
 - [x] 值类型 `std::optional<i64>` / `optional<std::string>`（装箱 flag/value）
 - [x] `optional.value()`（空则 trap）

@@ -674,3 +674,33 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"id=9\n"});
 }
+// FEAT-GC-SUSPEND-001：挂起 fiber 的局部也是 GC 根。
+CUPEL_TEST(gc, suspended_fiber_locals_are_roots) {
+    auto r = run_source(R"(
+import std;
+Box: @managed type = {
+    v: i64 = 0;
+    operator=: (out this, i: i64) = { v = i; }
+}
+hold: (in ch: chan<i64>) = {
+    b := Box(42);
+    <-ch;
+    std::println("b=(b.v)$");
+}
+force_gc: (in ch: chan<i64>) = {
+    runtime.debug_gc();
+    ch <- 1;
+}
+main: () -> int = {
+    // 用缓冲通道：fiber 是协作式的，cap=0 的 send 会在同一执行体里等接收方，
+    // 接收方已挂起时没有 OS 线程可推进——这里只需要“hold 挂起在空通道上”。
+    ch := chan<i64>(1);
+    fiber hold(ch);
+    fiber force_gc(ch);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"b=42\n"});
+}

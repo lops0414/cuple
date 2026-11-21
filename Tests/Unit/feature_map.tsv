@@ -186,6 +186,7 @@ FEAT-GC-010	§5.2	GOGC 触发公式：goal = max(64 KiB, 上轮存活 × 2)，�
 FEAT-GC-011	§5.2	GC assist：标记期分配者/安全点分摊标记工作（assist_marks/assist_calls 可观测）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-STRESS-001	§5.2	`CUPEL_GC_STRESS`：每 64 次分配启动一轮异步回收	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-STRESS-003	§5.2	函数返回的 @managed 对象逃逸后 stress 下仍存活	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-SUSPEND-001	§5.3	挂起 fiber 的 locals/stack/exns 是 GC 根	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-STRESS-002	§9.6	宿主 root 固定对象在 GC stress 下保活，释放后死亡	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-GC-012	§5.4	cupel.gcmap 自定义节：@managed 对象字段位图 + vector<managed> 递归 trace；vector 里的子对象在 GC 后仍存活	done	Tests/Unit/lang/gc_test.cpp	4
 FEAT-GC-013	§5.3	操作数栈根：动态句柄标记（alloc/local/global/call/句柄 load/分支）+ 载入值不保守扫描；栈上句柄在 GC 后存活	done	Tests/Unit/lang/gc_test.cpp	1

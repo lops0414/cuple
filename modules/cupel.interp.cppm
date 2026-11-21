@@ -1378,6 +1378,15 @@ void Vm::gc_mark_roots_of(Vm& v) {
             if (v.ctx_.stack_tags[i] != 0) gc_mark_word(v.ctx_.stack[i]);
         }
         for (const auto& e : v.ctx_.exns) gc_mark_word(e.payload);
+    // 挂起 fiber 的根：fiber 被换出后 ctx 不在 ctx_ 里，只扫当前 ctx 会漏。
+    for (const auto& f : v.fibers_) {
+        for (auto w : f.ctx.locals) gc_mark_word(w);
+        for (auto w : f.ctx.stack) gc_mark_word(w);
+        for (const auto& e : f.ctx.exns) gc_mark_word(e.payload);
+        if (f.is_thread) {
+            for (auto w : f.globals) gc_mark_word(w);
+        }
+    }
 }
 
 void Vm::gc_start_async() {

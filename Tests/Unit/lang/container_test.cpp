@@ -2285,3 +2285,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"2 2 -1\n"});
 }
+// FEAT-STD-084：std::format 的 {:#b} / {:#o} 前缀说明符。
+CUPEL_TEST(container, std_format_bin_oct_prefix) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:#b} {:#o}", 5, 8);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"0b101 010\n"});
+}

@@ -79,6 +79,7 @@ enum class Builtin : std::uint8_t {
     runtime_debug_gc,  // runtime.debug_gc() -> void
     // —— 并发（§6.2）——
     atomic_fetch_add,  // a.fetch_add(v[, mo]) -> i64（返回旧值，与 std::atomic 一致）
+    atomic_fetch_sub,  // a.fetch_sub(v) -> i64
     atomic_load,       // a.load([mo]) -> i64
     atomic_store,      // a.store(v[, mo]) -> void
     atomic_wait,       // a.wait(expected[, timeout_ms]) -> void
@@ -3104,6 +3105,7 @@ private:
                 return std::nullopt;
             case Prim::atomic_:
                 if (name == "fetch_add") return Builtin::atomic_fetch_add;
+                    if (name == "fetch_sub") return Builtin::atomic_fetch_sub;
                 if (name == "load") return Builtin::atomic_load;
                 if (name == "store") return Builtin::atomic_store;
                 if (name == "wait") return Builtin::atomic_wait;
@@ -3138,6 +3140,7 @@ private:
             case Builtin::vector_resize:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
+            case Builtin::atomic_fetch_sub: return {1, 1};
             case Builtin::atomic_load: return {0, 1};
             case Builtin::atomic_wait: return {1, 2};
             case Builtin::atomic_notify_one: return {0, 0};
@@ -3223,6 +3226,7 @@ private:
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
+            case Builtin::atomic_fetch_sub:
             case Builtin::atomic_load: return t_prim(Prim::int64);
             case Builtin::atomic_exchange: return t_prim(Prim::int64);
             case Builtin::atomic_cas: return t_bool();

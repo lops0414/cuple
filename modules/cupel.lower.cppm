@@ -1007,6 +1007,9 @@ private:
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
+                        case sema::Builtin::atomic_fetch_sub:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
+                            break;
                         case sema::Builtin::atomic_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_wait)] = true;
                             break;
@@ -5716,6 +5719,7 @@ private:
                 return ValType::i64;
             }
             case sema::Builtin::atomic_fetch_add:
+            case sema::Builtin::atomic_fetch_sub:
             case sema::Builtin::atomic_load:
             case sema::Builtin::atomic_store: {
                 const auto& cal = ast_.node(cs[0]);
@@ -5742,6 +5746,10 @@ private:
                 cb_->i32_const(static_cast<std::int32_t>(gi));
                 const auto got = lower_expr(arg, ValType::i64);
                 coerce(*cb_, got, ValType::i64);
+                if (bi == sema::Builtin::atomic_fetch_sub) {
+                    cb_->i64_const(-1);
+                    cb_->op(WOp::i64_mul);
+                }
                 cb_->call(rt_index(abi::Rt::atomic_rmw));
                 return ValType::i64;
             }

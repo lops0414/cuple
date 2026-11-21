@@ -409,3 +409,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false 1 5\n"});
 }
+// FEAT-THR-012：std::atomic::fetch_sub。
+CUPEL_TEST(thread, atomic_fetch_sub) {
+    auto r = run_source(R"(
+import std;
+shared a: std::atomic<i64> = 10;
+main: () -> int = {
+    old := a.fetch_sub(3);
+    now := a.load();
+    std::println("(old)$ (now)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"10 7\n"});
+}

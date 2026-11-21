@@ -2556,6 +2556,37 @@ private:
                 n.type = unified != kInvalidTypeId ? unified : t_void();
                 return unified;
             }
+            case NodeKind::ternary_expr: {
+                auto cs = ast_.children(e);
+                if (cs.size() < 3) return kInvalidTypeId;
+                const auto cond = analyze_expr(cs[0], t_bool());
+                if (cond != kInvalidTypeId && ast_.type(cond).prim != Prim::bool_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[0], "?: 的条件必须是 bool");
+                }
+                const auto then_t = analyze_expr(cs[1], expected);
+                const auto else_t = analyze_expr(cs[2], expected);
+                TypeId unified = kInvalidTypeId;
+                if (then_t != kInvalidTypeId && else_t != kInvalidTypeId) {
+                    if (then_t == else_t) {
+                        unified = then_t;
+                    } else if (is_numeric(ast_.type(then_t)) && is_numeric(ast_.type(else_t))) {
+                        unified = unify_numeric(then_t, else_t);
+                    } else if (assignable(then_t, else_t)) {
+                        unified = then_t;
+                    } else if (assignable(else_t, then_t)) {
+                        unified = else_t;
+                    } else {
+                        error_at(ErrCode::sema_type_mismatch, e,
+                                 std::format("?: 两支类型不同（{} / {}）", tname(then_t),
+                                             tname(else_t)));
+                        unified = then_t;
+                    }
+                } else {
+                    unified = then_t != kInvalidTypeId ? then_t : else_t;
+                }
+                n.type = unified != kInvalidTypeId ? unified : t_void();
+                return unified;
+            }
             case NodeKind::deref: {
                 if (!in_unsafe_) {
                     error_at(ErrCode::sema_unsafe_required, e,

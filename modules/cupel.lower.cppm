@@ -4267,6 +4267,26 @@ private:
             case NodeKind::binary: return lower_binary(e, want);
             case NodeKind::assign: return lower_assign(e, want);
             case NodeKind::call: return lower_call(e, want);
+            case NodeKind::ternary_expr: {
+                auto cs = ast_.children(e);
+                if (cs.size() < 3) {
+                    emit_default(want);
+                    return want;
+                }
+                const auto vt = sema::to_valtype(ast_.type(n.type));
+                const auto cond_got = lower_expr(cs[0], ValType::i32);
+                coerce(*cb_, cond_got, ValType::i32);
+                cb_->if_(vt);
+                push_ctrl();
+                const auto a = lower_expr(cs[1], vt);
+                coerce(*cb_, a, vt);
+                cb_->else_();
+                const auto b = lower_expr(cs[2], vt);
+                coerce(*cb_, b, vt);
+                cb_->end();
+                pop_ctrl();
+                return vt;
+            }
             case NodeKind::if_expr: return lower_if(e, want);
             case NodeKind::vector_init: {
                 // 表达式位置的容器字面量，例如 `g.push_back(std::vector<i64>{1, 2})`：

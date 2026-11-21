@@ -262,6 +262,7 @@ FEAT-STD-024	§22.11	map/set 拷贝 = 整体深拷贝（声明初始化与赋值
 FEAT-STD-025	§8	vector.index_of(value) -> i64 / vector.contains(value) -> bool（线性扫描）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-026	§8	vector.capacity / vector.reserve（扩容并保留元素）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ELIF-001	§2.1	`elif` 语法糖：展开为 else if，不新增语义	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-TERNARY-001	§2.4	v0.20 `?:` 三元表达式（右结合，数值统一）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

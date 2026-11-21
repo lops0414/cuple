@@ -47,6 +47,7 @@ enum class NodeKind : std::uint8_t {
     brace_init,     // 指定初始化：`T{ .f = v, .g = w }`（children 交替 [字段名, 值]）
     as_expr,        // `x as T`（§2.4 显式转换）：child0 = 表达式，b = 目标类型
     is_expr,        // `x is T`：child0 = 表达式，b = 目标类型；a = 静态判定结果
+    ternary_expr,   // `c ? a : b`（v0.20）：child0=条件，child1=then，child2=else
     for_range,      // `for xs do (i) { }`：children = [范围表达式, 名字, 块]
     make_unique,    // `std::make_unique<T>(args...)`：b = T，children = 构造实参
     vector_init,    // `std::vector<T>{ e1, e2, ... }`：b = 元素类型，children = 元素表达式

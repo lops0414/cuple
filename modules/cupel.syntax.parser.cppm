@@ -1859,6 +1859,24 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             continue;
         }
 
+        if (op_tok.kind == Tok::question && min_bp == 0) {
+            take();
+            auto then_e = co_await parse_expression(0);
+            if (then_e == kNoNode) co_return kNoNode;
+            if (!match(Tok::colon)) {
+                error_expected(Tok::colon);
+                co_return kNoNode;
+            }
+            auto else_e = co_await parse_expression(0);
+            if (else_e == kNoNode) co_return kNoNode;
+            auto node = ast_->make(NodeKind::ternary_expr, ast_->node(lhs).span);
+            ast_->add_child(node, lhs);
+            ast_->add_child(node, then_e);
+            ast_->add_child(node, else_e);
+            lhs = node;
+            continue;
+        }
+
         if (op_tok.kind == Tok::kw_is) {
             take();
             const auto t = parse_type();

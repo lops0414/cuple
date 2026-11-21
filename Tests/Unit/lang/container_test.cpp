@@ -1014,3 +1014,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"two\n"});
 }
+// FEAT-TERNARY-001：v0.20 `?:` 三元表达式（含右结合嵌套）。
+CUPEL_TEST(container, ternary_expression) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    x := 2;
+    a := x == 2 ? 10 : 20;
+    b := x == 1 ? 1 : x == 2 ? 2 : 3;
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=10 b=2\n"});
+}

@@ -12,7 +12,7 @@
 > 源码扩展名 = `.cc2`（cpp2 语法血统 + Cupel 的 C）；字节码 = `.wasm`（1:1 承诺）。
 > 名字与扩展名刻意解耦，将来改名不动任何文件后缀。
 >
-> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.18**（2026-11-21）；修订记录见文末附录 A
+> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.19**（2026-11-21）；修订记录见文末附录 A
 >
 
 ---
@@ -132,13 +132,13 @@ cupel/                                  # Git 仓库根，CMake 工程根
 │   ├── cupel.gc.cppm                   # export module cupel.gc;
 │   ├── cupel.sched.cppm                # export module cupel.sched;
 │   ├── cupel.interp.cppm               # export module cupel.interp;
-│   ├── cupel.interop.cppm              # export module cupel.interop;         （§9 Facade）
+│   ├── cupel.interop.cppm              # export module cupel.interop;（§9 宿主侧唯一入口；Facade export 面，内部类型不 export）
 │   ├── cupel.opt.cppm                  # export module cupel.opt;          （§26 优化器，仅慢速路径；分区见 §26.8）
 │   ├── cupel.stdlib.cppm               # export module cupel.stdlib;
 │   ├── cupel.cli.cppm                  # export module cupel.cli;          （参数解析/退出码/诊断渲染）
 │   ├── cupel.cli.repl.cppm             # export module cupel.cli:repl;     （会话模块 + REPL frame，§24）
 │   ├── cupel.cli.lined.cppm            # export module cupel.cli:lined;    （自研行编辑，零依赖，§24.4）
-│   └── cupel.cppm                      # export module cupel;  伞模块（宿主侧 import cupel; 即可）
+│   └── cupel.cppm                      # export module cupel;  伞模块（工具/测试全量入口；宿主嵌入走 cupel.interop，§9.2）
 ├── src/                               # 少量无法模块化的实现（C 头适配、main）
 ├── tools/                             # cupelc / cupel / cupel-wat / cupel-golden（各自 CMake target）
 ├── Tests/                             # ★ 测试统一目录（§18）
@@ -152,7 +152,7 @@ cupel/                                  # Git 仓库根，CMake 工程根
 │   ├── 01_hello.cc2 … 10_interop.cc2（另有 `11_operators.cc2`、`12_generics.cc2`，§2.6/§2.9）
 │   │                                  # 编号 = 阅读顺序 = 学习顺序（01–06 无 @managed，§8 分配口径）
 │   ├── data/words.txt                 # 06 的输入样本
-│   └── host/host_demo.cpp             # 10 的宿主侧（CUPEL_HOST_MODULE 示例）
+│   └── host/host_demo.cpp             # 10 的宿主侧（§9.2 Facade 三形态示例）
 └── docs/                              # 使用指南（§20）、参考手册、内部设计
 ```
 
@@ -161,7 +161,7 @@ cupel/                                  # Git 仓库根，CMake 工程根
 1. **AOT 编译通路**：`cupelc foo.cc2 -o foo.wasm` → 产出**标准 WASM 模块**（默认 `-O2` 慢速路径，§12.2）。
    该文件在字节层面 100% 符合 WASM 规范——任何符合规范的校验器（wabt、wasm-tools、浏览器）都应接受它。
 2. **解释通路**：`cupel foo.cc2` = 编译 + 立即加载进内置 VM 执行（脚本语言的常规形态；**默认快速路径单遍直发，无 AST**，§12.1）。
-3. **嵌入通路**：宿主 C++ 程序链接 `libcupel`，先注册符号（§9 的 `CUPEL_HOST_MODULE`）再执行脚本，
+3. **嵌入通路**：宿主 C++ 程序链接 `libcupel`，先注册符号（§9.2 的 `host_module` Facade）再执行脚本，
    并可反向调用脚本函数——这是把 cupel 当"可编程插件层"用的形态。
 4. **交互通路（REPL）**：`cupel` 无参数进交互模式，**复用第 2 条的全部流水线**，
    差别只在 lowering 的顶层绑定模式（落内存槽，§24.3）。REPL 不执行第二套语义。
@@ -1286,10 +1286,19 @@ for (;;) {
 **明确不做**：不做 IDL 编译器、不做 C++ 反射（C++23 无静态反射，改用 NTTP 成员指针 + 模板推导）、
 脚本不可访问未注册的宿主符号（无 dlopen、无符号表枚举）——安全边界即注册边界。
 
-### 9.2 宿主侧 API 形态
+### 9.2 宿主侧 API 形态：C++23 Facade（v0.19 裁决，无宏）
+
+> **为什么不是宏**：C++20 模块**不导出宏**——宏在定义它的接口单元内有效，`import` 方
+> 看不见；要用宏宿主就必须 `#include` 头文件，直接违反本节"唯一入口、禁止 `#include`
+> 本项目头"。v0.19 废弃 `CUPEL_HOST_MODULE` 宏，改用 **C++23 Facade**：
+> **非类型模板参数（NTTP）字符串（FixedString）+ 无捕获 lambda 作模板实参 + Concept
+> 约束**三件套，零宏、零 `#include`、零运行时开销（`Fn(m)` 直接内联，机器码与手写
+> struct 完全等价），并把 `HostRegistry` / builder 生命周期彻底关进库内。
 
 ```cpp
 import cupel.interop;              // 宿主侧唯一入口（C++20 模块，禁止 #include 本项目头）
+                                   // Facade 经该模块 export；::cupel::interop::HostRegistry /
+                                   // ModuleBuilder 等内部类型不 export，宿主全程不可见
 
 struct Point {                       // 平凡聚合 → 走 inline 零封送路径
     double x = 0, y = 0;
@@ -1306,8 +1315,17 @@ public:
 
 enum class Color { Red, Green, Blue };
 
-// —— 模块注册：静态注册（编译期），推荐路径 ——
-CUPEL_HOST_MODULE(host_demo, m) {
+// —— 模块注册：三种形态任选，编译期静态注册（推荐路径）；builder API 三形态完全相同 ——
+//
+// 形态 A：类型式模块（调用形态 register_module<host_demo>() 与旧设计稿完全一致）
+using host_demo = cupel::host_module<"host_demo", [](cupel::Module& m) {
+    m.function<&std::sqrt>("sqrt");
+    m.constant("MAX_BUFFER", 4096);
+}>;
+vm.register_module<host_demo>();
+
+// 形态 B：内联就地注册（最轻量，连类型名都省）
+vm.register_module<"host_demo">([](cupel::Module& m) {
     // 1) 自由函数（成员/函数指针/无捕获 lambda 均可，需 constexpr 可取址）
     m.function<&std::sqrt>("sqrt");
     m.function<+[](int a, int b) { return a + b; }>("add");
@@ -1339,11 +1357,75 @@ CUPEL_HOST_MODULE(host_demo, m) {
 
     // 6) 文档与可见性（影响脚本侧 IDE 提示与 unsafe 要求）
     m.function<&std::getenv>("getenv").doc("返回环境变量").unsafe_required();
+});
+
+// 形态 C：值语义模块描述器（constexpr，支持捕获外部上下文 [=]）
+constexpr auto plugin_x = cupel::define_module<"plugin_x">([](cupel::Module& m) {
+    m.function_ptr("callback", &my_callback, signature_of<int(int)>());
+});
+vm.register_module(plugin_x);        // 传值；无捕获时也兼容 register_module<plugin_x>()
+
+// —— 动态注册（插件场景）：运行期字符串名字，同一套 builder 的运行期入口 ——
+auto* dyn = vm.dynamic_module("plugin_y");
+dyn->function_ptr("callback", &my_callback, signature_of<int(int)>());
+```
+
+**`cupel::Module&` 参数不是 `auto&`（关键语法坑）**：`auto& m` 是依赖类型，
+`m.function<&f>(...)` 的 `<` 会被解析成小于号，逼宿主写丑陋的
+`m.template function<...>`；写具体类型 `cupel::Module& m` 调用点直接合法、
+IDE 补全完整。
+
+**库侧 Facade 骨架**（`export module cupel.interop;` 的 export 面，这一层薄皮是宿主
+看到的全部——`Module` 是 `interop::ModuleBuilder` 的别名，`HostRegistry` 不进 export
+故不可见）：
+
+```cpp
+// 编译期字符串（Structural Type，可作 NTTP）
+template <std::size_t N>
+struct FixedString {
+    char value[N]{};
+    consteval FixedString(const char (&str)[N]) noexcept { std::copy_n(str, N, value); }
+    [[nodiscard]] constexpr std::string_view view() const noexcept { return {value, N - 1}; }
+};
+
+// 模块契约（向后兼容手写 struct 形态）
+template <typename T>
+concept HostModule = requires(interop::HostRegistry& reg) {
+    { T::register_into(reg) } -> std::same_as<void>;
+};
+
+// 类型式模块：宏 CUPEL_HOST_MODULE 的零宏等价物
+template <FixedString Name, auto Fn>
+    requires std::invocable<decltype(Fn), Module&>
+struct host_module {
+    static void register_into(interop::HostRegistry& reg) {
+        Module m{reg, Name.view()};
+        Fn(m);
+    }   // ← m 在此自动析构提交（RAII 收敛在库内，宿主不可能忘析构/传错 reg）
+};
+
+// 值语义模块描述器：支持有捕获 lambda
+template <FixedString Name, std::invocable<Module&> Fn>
+struct ModuleSpec {
+    [[no_unique_address]] Fn fn;
+    constexpr void register_into(interop::HostRegistry& reg) const {
+        Module m{reg, Name.view()};
+        fn(m);
+    }
+};
+template <FixedString Name, std::invocable<Module&> Fn>
+[[nodiscard]] constexpr auto define_module(Fn&& fn) noexcept {
+    return ModuleSpec<Name, std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
 
-// —— 动态注册（插件场景）：同一套 builder，只是名字为运行期字符串 ——
-auto* dyn = vm.dynamic_module("plugin_x");
-dyn->function_ptr("callback", &my_callback, signature_of<int(int)>());
+// Engine 注册入口四个重载（内部统一落到 HostRegistry）：
+// ① template <HostModule M> void register_module();              // 手写 struct / host_module
+// ② template <auto Spec> requires { Spec.register_into(r); }     // 值对象 NTTP
+//    void register_module();
+// ③ void register_module(const ModuleSpec& spec);                // 传值（支持捕获）
+// ④ template <FixedString Name, std::invocable<Module&> Fn>
+//    void register_module(Fn&&);                                 // 内联就地注册
+// 加分项：builder 全部成员返回 Module&（return *this;），链式/分号写法任选。
 ```
 
 **脚本侧（无额外语法，cpp2 原生风格）：**
@@ -3902,3 +3984,25 @@ to_cpp1.h 仅慢速路径）；§20.4 的 13→16 章；§22.9 反例 4 引用 �
 栈在 `call` 处需弹 N 压 M、签名未知则断链，是占位无法解决的类型信息问题——这是保留
 签名收集的根因。`-> _` 推导函数被前向引用 = E_SEM_0008 不变（收集也拿不到推导返回型）。
 ㊳**§16 风险 22 措辞同步**；版本行 v0.17→v0.18。
+
+### v0.19（2026-11-21）：宿主侧注册 API 重设计——C++23 Facade 替代宏
+
+用户否决 v0.18 的"手写 struct + register_into 模板"方案（以及更早的 `CUPEL_HOST_MODULE`
+宏）：宏在 C++20 模块下 `import` 方不可见，用宏就必须 `#include`，违反 §9.2 唯一入口；
+手写 struct 又太啰嗦。批准 C++23 Facade（NTTP FixedString + 无捕获 lambda 作模板实参 +
+Concept 约束三件套）：
+
+㊴**§9.2 全节重写**——三种注册形态：① `using host_demo = cupel::host_module<"host_demo",
+lambda>` 类型式（`register_module<host_demo>()` 调用形态不变）；② `vm.register_module<
+"host_demo">(lambda)` 内联就地；③ `cupel::define_module<"name">(lambda)` 值语义描述器
+（constexpr、支持捕获）。`cupel::Module` 别名屏蔽 `interop::ModuleBuilder`/`HostRegistry`
+（宿主全程不可见）；builder 全部成员返回 `Module&` 支持链式；RAII 提交收敛在库内。
+关键语法坑入文：lambda 参数必须写 `cupel::Module& m` 而非 `auto& m`（依赖类型逼出
+`m.template function<...>`，具体类型调用点直接合法 + IDE 补全）。库侧 Facade 骨架
+（FixedString/HostModule concept/host_module/ModuleSpec/define_module/Engine 四重载）
+入文；宿主入口**保持 `import cupel.interop;`**（cupel.interop 即 §9 宿主侧唯一入口，
+Facade 经它 export，内部类型不 export 故不可见）；运行期动态注册 `vm.dynamic_module`
+保留（插件场景独立路径）。零开销论证：
+`Fn(m)` 直接内联，机器码与手写 struct 等价。脚本侧 `import cpp.host_demo` 不变。
+㊵散点——目录树 cupel.interop.cppm 注释（实现分区）、§1.1 嵌入通路措辞、版本行
+v0.18→v0.19；examples/host/host_demo.cpp 与 10_interop.cc2 连带改 Facade 形态。

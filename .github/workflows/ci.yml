@@ -53,3 +53,43 @@ jobs:
         run: cmake --build --preset asan
       - name: 测试（CUPEL_GC_STRESS=1）
         run: ctest --preset asan
+
+  ubsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset ubsan）
+        run: cmake --preset ubsan
+      - name: 构建
+        run: cmake --build --preset ubsan
+      - name: 测试
+        run: ctest --preset ubsan
+
+  tsan:
+    # §6.10 / FEAT-THR：调度与 GC 的竞争检测（MSVC 不支持 TSan，仅 Linux）
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset tsan）
+        run: cmake --preset tsan
+      - name: 构建
+        run: cmake --build --preset tsan
+      - name: 测试
+        run: ctest --preset tsan
+
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset coverage）
+        run: cmake --preset coverage
+      - name: 构建
+        run: cmake --build --preset coverage
+      - name: 测试
+        run: ctest --preset coverage

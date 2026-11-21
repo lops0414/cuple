@@ -331,3 +331,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"hits=2000000\n"});
 }
+// FEAT-THR-009：多线程并发压测（8 线程 × 5 万原子累加，4 worker）。
+CUPEL_TEST(thread, many_threads_stress) {
+    auto r = run_source(R"(
+import std;
+shared total: std::atomic<i64> = 0;
+worker: (n: i64) = {
+    for 0 ..< n do (_) { total.fetch_add(1); }
+}
+main: () -> int = {
+    t1 := thread::spawn(worker, 50000);
+    t2 := thread::spawn(worker, 50000);
+    t3 := thread::spawn(worker, 50000);
+    t4 := thread::spawn(worker, 50000);
+    t5 := thread::spawn(worker, 50000);
+    t6 := thread::spawn(worker, 50000);
+    t7 := thread::spawn(worker, 50000);
+    t8 := thread::spawn(worker, 50000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    std::println("total=(total.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"total=400000\n"});
+}

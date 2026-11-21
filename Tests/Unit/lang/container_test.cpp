@@ -2162,3 +2162,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=3 a b c\n"});
 }
+// FEAT-STD-076：std::format 组合宽度+整数进制（{:>5d} / {:<5x} / {:^5b}）。
+CUPEL_TEST(container, std_format_int_width_base) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("[{:>5d}] [{:<5x}] [{:^5b}]", 42, 255, 5);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[   42] [ff   ] [ 101 ]\n"});
+}

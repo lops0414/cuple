@@ -6077,9 +6077,31 @@ private:
                                 spec_combined = ok;
                             }
                         }
+                        bool spec_int_comb = false;
+                        {
+                            const bool has_type = !spec.empty() &&
+                                                  (spec.back() == 'd' || spec.back() == 'x' ||
+                                                   spec.back() == 'b' || spec.back() == 'o');
+                            if (has_type && spec.size() >= 2) {
+                                std::size_t k = 0;
+                                if (spec.size() >= 2 &&
+                                    (spec[1] == '<' || spec[1] == '>' || spec[1] == '^')) {
+                                    k = 2;
+                                } else if (spec.front() == '<' || spec.front() == '>' ||
+                                           spec.front() == '^') {
+                                    k = 1;
+                                }
+                                bool ok = k < spec.size() - 1;
+                                for (std::size_t q = k; q + 1 < spec.size() && ok; ++q) {
+                                    if (spec[q] < '0' || spec[q] > '9') ok = false;
+                                }
+                                spec_int_comb = ok;
+                            }
+                        }
                         if (!spec.empty() && !spec_x && !spec_b && !spec_sci && !spec_general &&
-                            !spec_fixed && !spec_combined && !spec_hex_prefix && !spec_o &&
-                            !spec_d && !spec_sign && !spec_f && !spec_pad) {
+                            !spec_fixed && !spec_combined && !spec_int_comb &&
+                            !spec_hex_prefix && !spec_o && !spec_d && !spec_sign && !spec_f &&
+                            !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
                                   "std::format：目前只支持 {}、{:d}、{:x}、{:b}、{:o}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
@@ -6166,7 +6188,51 @@ private:
                             combined = ok && cw > 0;
                         }
                     }
-                    if (combined) {
+                    bool int_comb = false;
+                    int iw = 0;
+                    int ia = 1;
+                    char itype = 'd';
+                    {
+                        const bool has_type = !sp.empty() &&
+                                              (sp.back() == 'd' || sp.back() == 'x' ||
+                                               sp.back() == 'b' || sp.back() == 'o');
+                        if (has_type && sp.size() >= 2) {
+                            std::size_t k = 0;
+                            if (sp.size() >= 2 &&
+                                (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+                                k = 2;
+                            } else if (sp.front() == '<' || sp.front() == '>' ||
+                                       sp.front() == '^') {
+                                k = 1;
+                            }
+                            bool ok = k < sp.size() - 1;
+                            for (std::size_t q = k; q + 1 < sp.size() && ok; ++q) {
+                                if (sp[q] >= '0' && sp[q] <= '9') {
+                                    iw = iw * 10 + (sp[q] - '0');
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if (k > 0) {
+                                const char a = sp[k - 1];
+                                ia = a == '<' ? 0 : (a == '^' ? 2 : 1);
+                            }
+                            itype = sp.back();
+                            int_comb = ok && iw > 0;
+                        }
+                    }
+                    if (int_comb) {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        abi::Rt rt_conv = abi::Rt::str_from_i64;
+                        if (itype == 'x') rt_conv = abi::Rt::str_from_i64_hex;
+                        else if (itype == 'b') rt_conv = abi::Rt::str_from_i64_bin;
+                        else if (itype == 'o') rt_conv = abi::Rt::str_from_i64_oct;
+                        cb_->call(rt_index(rt_conv));
+                        cb_->i32_const(iw);
+                        cb_->i32_const(ia);
+                        cb_->call(rt_index(abi::Rt::str_pad));
+                    } else if (combined) {
                         const auto got = lower_expr(arg, ValType::f64);
                         coerce(*cb_, got, ValType::f64);
                         cb_->i32_const(cp);
@@ -6251,7 +6317,7 @@ private:
                     int pad_width = 0;
                     int pad_align = 1;
                     char pad_fill = ' ';
-                    if (!combined && !sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
+                    if (!combined && !int_comb && !sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
                         sp != "o" && sp.front() != '.') {
                         std::size_t k = 0;
                         if (sp.size() >= 2 &&

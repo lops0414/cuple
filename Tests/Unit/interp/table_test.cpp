@@ -49,8 +49,8 @@ namespace {
     mb.define_func(f_start, {}, std::move(cs).take());
     mb.add_export("_start", ExternKind::func, f_start);
 
-    mb.add_table(Table{ValType::funcref, 2, 2});
-    mb.add_elem(ElemSegment{0, {f_add, f_dbl}});
+    (void)mb.add_table(Table{ValType::funcref, 2, 2});
+    (void)mb.add_elem(ElemSegment{0, {f_add, f_dbl}});
     return mb.finish();
 }
 

@@ -89,7 +89,7 @@ public:
         // 帧指针的基址要等数据段与帧大小定下来才知道，所以这里只占位、稍后回填。
         const bool has_user_globals = !sema_.globals.empty();
         if (has_user_globals) {
-            mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
+            (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
             for (const auto& g : sema_.globals) {
                 const auto vt = sema::to_valtype(ast_.type(g.type));
                 auto bits = g.init_bits;
@@ -105,7 +105,7 @@ public:
         if (!vt_blob_.empty() || !string_blob_.empty()) {
             std::vector<std::uint8_t> bytes{vt_blob_};
             bytes.insert(bytes.end(), string_blob_.begin(), string_blob_.end());
-            mb_.add_data(kDataBase, std::move(bytes));
+            (void)mb_.add_data(kDataBase, std::move(bytes));
         }
         const std::uint64_t need = static_cast<std::uint64_t>(kDataBase) + vt_blob_.size() +
                                    string_blob_.size();
@@ -124,7 +124,7 @@ public:
             if (has_user_globals) {
                 mb_.set_global_init(0, frame_base_);
             } else {
-                mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
+                (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
             }
         }
         mb_.set_memory(pages, pages + 16);
@@ -1431,7 +1431,6 @@ private:
     /// 比较器 `cmp(x, y) -> bool` 返回「x 应排在 y 之前」；交换条件取反
     /// （cmp(elem[j], elem[j+1]) 为假 = 逆序 = 交换），升序降序由比较器自行决定。
     void emit_vector_sort(NodeId call, NodeId callee, NodeId cmp_expr, TypeId vec_type) {
-        if (std::getenv("CUPEL_NO_SORT") != nullptr) return;  // 临时诊断开关
         const auto elem = vector_elem(vec_type);
         const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         const auto eprim = ast_.type(elem).prim;
@@ -2512,10 +2511,10 @@ private:
             }
         }
         if (entries.empty()) return;
-        mb_.add_table(cupel::wasm::Table{cupel::wasm::ValType::funcref,
-                                         static_cast<std::uint32_t>(slots.size()),
-                                         static_cast<std::uint32_t>(slots.size())});
-        mb_.add_elem(cupel::wasm::ElemSegment{0, slots});
+        (void)mb_.add_table(cupel::wasm::Table{cupel::wasm::ValType::funcref,
+                                               static_cast<std::uint32_t>(slots.size()),
+                                               static_cast<std::uint32_t>(slots.size())});
+        (void)mb_.add_elem(cupel::wasm::ElemSegment{0, slots});
         for (const auto& e : entries) {
             vtable_addr_[e.type_index] = kDataBase + static_cast<std::uint32_t>(vt_blob_.size());
             for (std::size_t k = 0; k < sema_.types[e.type_index].vtable.size(); ++k) {
@@ -4605,6 +4604,7 @@ private:
 
     auto lower_method_call(NodeId e, NodeId callee, const std::vector<NodeId>& cs,
                            std::uint32_t decl) -> ValType {
+        (void)e;  // 调用点节点目前只用于诊断；保留参数以匹配其它 lower_* 形态
         const auto& fn = ast_.node(callee);
         // 虚派发（§8）：方法声明属于 @interface ⇒ 按对象头里的方法表走 call_indirect。
         // **必须排在 func_index_ 查询之前**：纯虚成员没有函数体，根本不在函数索引里。

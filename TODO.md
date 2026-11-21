@@ -20,9 +20,10 @@
 - [x] Golden 快照（token / AST / wat）
 - [x] AGENTS.md 规则：初稿用户专有；偏差只进 `docs/deviations.md`
 - [x] TODO 账本（本文件）
-- [ ] CI 流水线落仓库（GitHub Actions/等价）与每晚全量门禁
+- [x] CI 流水线落仓库（`.github/workflows/ci.yml`）与 `cmake --preset ci` 本机绿灯
 - [ ] 覆盖率门槛（§18.5）与 ASan/TSan/UBSan 的 CI 绿灯
-- [ ] `CMakePresets.json` 全预设（bench/release/asan/asan-strict/tsan/coverage/ci）实测锁定
+- [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（21/21）
+- [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定
 
 ## 1. 前端语法（§2）
 
@@ -75,6 +76,7 @@
 - [x] 高压写入屏障测试（标记期持续挂链，2 万节点遍历完整）
 - [x] 高压吞吐冒烟（1 万节点链 + 2 万垃圾，30s 宽松上限）
 - [x] 只读诊断 `gc::phase()` / `gc::concurrent_cycles()`
+- [x] C++ 层 `Vm::gc_stats()` 只读访问器（F1 改造后单测用它，不再依赖脚本 API）
 - [ ] **F1** 脚本侧 GC API 与 §5.2「无手动 API」冲突（`gc::collect`/`live_bytes`/…，见 FAIL）
 - [ ] **F2** 触发公式：初稿是 `上次存活 × GOGC(100%)`；当前固定 64 KiB 累计分配阈值
 - [ ] **F3** 根/对象体仍是保守扫描；初稿要求 `cupel.gcmap` 精确栈图
@@ -170,7 +172,8 @@
 - [ ] Wren 对齐硬指标（§19.3 门禁表）
 - [ ] `gc_stress` / `binary_trees` 的 RSS 与 GC 占比
 - [ ] ASan/UBSan 日常 CI 零缺陷
-- [ ] TSan 并发套件零报告
+- [x] ASan 预设本机 21/21 零报告（修掉 `do_throw` 里 handler 引用悬垂导致的 container-overflow）
+- [ ] TSan 并发套件零报告（Linux）
 - [ ] ASan 下 `-O1`/`-O2` 报告数一致性
 
 ---

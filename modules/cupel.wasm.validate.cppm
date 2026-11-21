@@ -343,8 +343,6 @@ auto validate(const WasmModule& module) -> Status {
                     if (ins.a >= f.catches.size()) return fail_at(pc, "catch 表索引越界");
                     const auto& table = f.catches[ins.a];
                     for (const auto& c : table.clauses) {
-                        const bool has_ref = c.kind == wasm::CatchClause::Kind::catch_ref ||
-                                             c.kind == wasm::CatchClause::Kind::catch_all_ref;
                         if (c.kind == wasm::CatchClause::Kind::catch_ ||
                             c.kind == wasm::CatchClause::Kind::catch_ref) {
                             if (c.tag >= module.tags.size()) return fail_at(pc, "catch 的 tag 越界");

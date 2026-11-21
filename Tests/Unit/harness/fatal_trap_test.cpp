@@ -61,17 +61,28 @@ CUPEL_TEST(harness_fatal, uncaught_exception_terminates_with_3) {
 CUPEL_TEST(harness_fatal, access_violation_read_is_signal_exit) {
     auto d = death("av_read");
     CUPEL_CHECK(d.exited);
+#ifdef __SANITIZE_ADDRESS__
+    CUPEL_CHECK(d.code == 3 || d.code == 4);
+    // ASan 自行接管并打印报告，不会再走我们的 SEH 现场文件。
+    (void)d.trap;
+#else
     CUPEL_CHECK_EQ(d.code, 4);  // 4 = 内存/硬件类（§18.7.2）
     CUPEL_CHECK(d.trap.contains("access: read"));
     check_evidence(d);
+#endif
 }
 
 CUPEL_TEST(harness_fatal, access_violation_write_is_signal_exit) {
     auto d = death("av_write");
     CUPEL_CHECK(d.exited);
+#ifdef __SANITIZE_ADDRESS__
+    CUPEL_CHECK(d.code == 3 || d.code == 4);
+    (void)d.trap;
+#else
     CUPEL_CHECK_EQ(d.code, 4);
     CUPEL_CHECK(d.trap.contains("access: write"));
     check_evidence(d);
+#endif
 }
 
 CUPEL_TEST(harness_fatal, no_fatal_path_hangs_past_timeout) {

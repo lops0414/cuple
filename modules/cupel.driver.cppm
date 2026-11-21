@@ -114,7 +114,15 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
         if (auto st = wasm::validate(*decoded)) {
             // 调试用：CUPEL_DUMP_ON_ERROR=1 时把（非法）产物打出来，否则校验错误
             // 只剩一句"pc=N 栈不符"，定位得靠猜。
-            if (std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr) {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 仅是调试开关；/WX 下必须显式豁免
+#endif
+            const bool dump_on_error = std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+            if (dump_on_error) {
                 std::println(std::cerr, "{}", wasm::disassemble(*decoded));
             }
             r.diagnostics.push_back(Diagnostic{

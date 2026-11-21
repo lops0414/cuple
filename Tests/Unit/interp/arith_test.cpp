@@ -326,7 +326,7 @@ CUPEL_TEST(interp_arith, memory_grow_returns_previous_page_count) {
 
 CUPEL_TEST(interp_arith, global_get_set_persists_in_vm) {
     ModuleBuilder mb{};
-    mb.add_global(Global{ValType::i32, true, 0});
+    (void)mb.add_global(Global{ValType::i32, true, 0});
     const auto f = mb.declare_func(FuncType{{}, {ValType::i32}});
     CodeBuilder cb{};
     cb.global_get(0);

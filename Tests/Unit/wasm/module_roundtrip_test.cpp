@@ -18,9 +18,9 @@ namespace {
     const auto print_i32 =
         mb.import_func("cupel", "print_i32", FuncType{{ValType::i32}, {}});
     mb.set_memory(1, 2);
-    mb.add_global(Global{ValType::i32, false, 5});
-    mb.add_data(16, {static_cast<std::uint8_t>('h'), static_cast<std::uint8_t>('i'),
-                     static_cast<std::uint8_t>(0)});
+    (void)mb.add_global(Global{ValType::i32, false, 5});
+    (void)mb.add_data(16, {static_cast<std::uint8_t>('h'), static_cast<std::uint8_t>('i'),
+                           static_cast<std::uint8_t>(0)});
 
     const auto start = mb.declare_func(FuncType{{}, {}});
     CodeBuilder cb{};
@@ -114,7 +114,7 @@ CUPEL_TEST(module_roundtrip, shared_memory_flag_roundtrip) {
 
 CUPEL_TEST(module_roundtrip, func_type_lookup_matches_signature) {
     ModuleBuilder mb{};
-    mb.import_func("cupel", "print_str", FuncType{{ValType::i32}, {}});
+    (void)mb.import_func("cupel", "print_str", FuncType{{ValType::i32}, {}});
     const auto f = mb.declare_func(FuncType{{ValType::i32, ValType::i32}, {ValType::i32}});
     CodeBuilder cb{};
     cb.local_get(0);

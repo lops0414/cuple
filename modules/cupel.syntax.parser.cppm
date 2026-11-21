@@ -1590,8 +1590,8 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
         case Tok::kw_this: {
             // `this` 作为表达式：成员函数体里表示接收者（§2.1）。
             // 与参数表里的 `this` 同名，sema 的普通名字查找即可命中。
-            const auto t = take();
-            auto node = ast_->make(NodeKind::name, span_of(t));
+            const auto tok = take();
+            auto node = ast_->make(NodeKind::name, span_of(tok));
             ast_->node(node).a = ast_->intern("this");
             co_return node;
         }

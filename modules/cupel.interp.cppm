@@ -67,6 +67,15 @@ public:
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return memory_.size_bytes(); }
+    /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
+    struct GcStats {
+        std::uint64_t total_bytes{};
+        std::uint64_t live_bytes{};
+        std::uint32_t runs{};
+        std::uint32_t concurrent_cycles{};
+        int phase{};  ///< 0 idle / 1 marking / 2 sweeping
+    };
+    [[nodiscard]] auto gc_stats() -> GcStats;
     [[nodiscard]] auto memory() const noexcept -> std::span<const std::uint8_t> {
         return memory_.bytes();
     }
@@ -793,6 +802,13 @@ void Vm::gc_collect() {
     gc_join();
 }
 
+auto Vm::gc_stats() -> GcStats {
+    std::lock_guard lk(gc_thread_->mu);
+    return GcStats{gc_total_bytes_, gc_live_bytes_, gc_runs_,
+                   gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
+                   gc_thread_->phase.load(std::memory_order_relaxed)};
+}
+
 void Vm::gc_mark_worker() {
     auto& ts = *gc_thread_;
     std::vector<std::uint32_t> work{};
@@ -1433,7 +1449,9 @@ auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_
     }
 
     for (auto hi = handlers_.size(); hi > 0; --hi) {
-        const auto& h = handlers_[hi - 1];
+        // 注意：下面会 resize(handlers_)，必须先**拷贝** handler，不能留引用（悬垂后
+        // frame_index 会读到已析构元素，ASan 下表现为 frames_ 的 container-overflow）。
+        const auto h = handlers_[hi - 1];
         const auto* hit = match_catch(*h.table, tag);
         if (hit == nullptr) continue;
 

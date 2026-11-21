@@ -257,7 +257,11 @@ CUPEL_TEST(rt_heap, make_object_is_unpoisoned_after_allocation) {
     rt::Heap heap{};
     Point* p = heap.make<Point>(1, 2);
     CUPEL_CHECK(!san::is_poisoned(p));
-    // 对象头可以紧贴在前面写（§4.2 的布局）
-    *rt::header_of(p) = rt::ObjectHeader::make(sizeof(Point), 1);
-    CUPEL_CHECK_EQ(rt::header_of(p)->size(), static_cast<std::uint32_t>(sizeof(Point)));
+    // Heap::make 只分配对象体；对象头（§4.2）由 GC 分配路径 host_alloc(+16) 预留。
+    // 非 ASan 构建里 poison 是 no-op，只有插桩构建才能观察红区。
+#ifdef __SANITIZE_ADDRESS__
+    CUPEL_CHECK(san::is_poisoned(static_cast<std::byte*>(static_cast<void*>(p)) -
+                                 rt::kHeaderBytes));
+#endif
+    CUPEL_CHECK_EQ(sizeof(Point), 8u);
 }

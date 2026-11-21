@@ -2955,7 +2955,6 @@ private:
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
             if (*bi == Builtin::vector_sort && cs.size() > 1) {
-                const auto& asym = ast_.node(cs[1]);
                 const auto& asy = result_.symbols[cs[1]];
                 if (asy.kind != SymKind::func) {
                     error_at(ErrCode::sema_type_mismatch, cs[1],

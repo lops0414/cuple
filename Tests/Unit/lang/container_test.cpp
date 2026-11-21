@@ -2428,3 +2428,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-090：std::fs_is_directory(path)。
+CUPEL_TEST(container, fs_is_directory) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::fs_is_directory(".");
+    b := std::fs_is_directory("__cupel_definitely_missing__");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

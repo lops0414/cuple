@@ -15,7 +15,10 @@
 **thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
 `join` 用 `binary_semaphore` 等待。池当前 **min(hardware, 4) 个 worker**：多个 thread 可真正并行；
 shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC；最后一个 worker 结束后的安全点自动补做一轮（静止点 GC）。worker 池使用每线程本地队列，空闲时从别人队列前端偷任务。
+`wait_idle` 用 `submitted_`/`done_` 计数 + counting_semaphore 判定（每个任务完成即 `done_++` 并 release）；
+析构时 `stop_` 置位后 worker 不再等 token，直接排空队列退出（否则部分 worker 会永久阻塞在 acquire）。
 通道/cv 的跨线程阻塞、原子堆分配、停止世界 GC、N=hardware 与抢占仍是 F4-b2d2/b2e。
+`CUPEL_GC_STRESS=1` 时每 64 次分配在分配前启动一轮异步回收，ASan 预设即在此模式下跑完整套件。
 
 ## 2. 执行体状态
 
@@ -41,6 +44,7 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 |---|---|
 | 量子耗尽 | 保存当前 `ExecCtx`，按轮转选下一个可运行执行体 |
 | `chan_send` 满 / `chan_recv` 空 | 实参压回栈，`yield_requested`，恢复后重试 |
+| 无缓冲 `chan<T>(0)` | 发送方把值放进会合槽并等 `space_sem`；接收方取走并唤醒发送方；close 同时唤醒两侧 |
 | `select` 无就绪 | `select_wait`：有其它执行体则让出；只有定时分支则睡到截止点；否则 trap |
 | `mutex_lock` 争用 | `try_lock` 失败且有其它执行体 → 让出重试；无可让者才阻塞 |
 | `join` | 目标未结束 → 让出并登记 `waiting_on`；目标结束 → 返回；死等 → trap |
@@ -53,6 +57,9 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - 标 `shared`：所有执行体读写同一个 `shared_values_` 单元；GC 也扫描它。
 - `std::atomic` 的 `fetch_add` 编译成单条运行时 `atomic_rmw(global,delta)`，
   避免协作调度在 get/set 之间切走造成丢更新。
+- `load/store/exchange/compare_exchange/fetch_sub/fetch_and·or·xor` 走
+  `std::atomic_ref` 的真实读改写；`wait/notify_one/notify_all` 用每全局槽的
+  `counting_semaphore` 阻塞/唤醒。
 
 ## 5. F4-b2：真 M:N 的施工方案
 
@@ -77,7 +84,9 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 
 ## 6. 测试与门禁
 
-- `Tests/Unit/lang/chan_test.cpp`：fiber 交错、select 等待、通道满/空让出。
-- `Tests/Unit/lang/thread_test.cpp`：spawn/join、shared vs thread-local、atomic。
+- `Tests/Unit/lang/chan_test.cpp`：fiber 交错、select 等待、通道满/空让出、无缓冲会合。
+- `Tests/Unit/lang/thread_test.cpp`：spawn/join、shared vs thread-local、atomic、
+  WorkerPool 完成计数/重复 wait/析构排空、16 线程压力。
 - 示例 08（原子/锁/条件变量/线程局部）、示例 09（fiber + chan + select）全绿。
-- 主构建 / `ctest --preset ci` / `ctest --preset asan` 均 22/22。
+- 主构建 / `ctest --preset ci` / `ctest --preset asan` 均 22/22；
+  ASan 预设带 `CUPEL_GC_STRESS=1`。

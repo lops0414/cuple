@@ -227,7 +227,8 @@
 - [x] `docs/deviations.md` 偏差账本
 - [x] 同步关键章节：02/09/14/15/16、internals/gc、reference/builtins·errors、examples README 到当前调度/互操作状态
 - [x] 同步测试计数（22 项）与 CLI argv 用法（guide 13 / internals）
-- [ ] 文档与实现逐章同步审计（其余章节/过时数字/命令）
+- [x] `docs/internals/scheduler.md` 与实现同步（wait_idle/析构、无缓冲通道、GC stress、atomic）
+- [ ] 其余章节的文档与实现同步审计
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
 - [ ] 压力/互操作/并发示例语料扩展
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁

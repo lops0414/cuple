@@ -2481,3 +2481,25 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"5 -1\n"});
 }
+// FEAT-STD-093：std::fs_create_directory(path)。
+CUPEL_TEST(container, fs_create_directory) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_mkdir_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(path, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_create_directory("{}");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    const bool made = std::filesystem::is_directory(path, ec);
+    std::filesystem::remove_all(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(made);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

@@ -872,6 +872,12 @@ private:
     std::vector<ObjSlot> obj_slots_{};
     std::unordered_map<NodeId, std::uint32_t> obj_of_decl_{};
     std::vector<std::vector<std::uint32_t>> scopes_{};
+    /// 宿主对象句柄的作用域表：离开作用域时调用 `Class.__release`。
+    struct HostHandle {
+        std::uint32_t slot{kNoSlot};
+        std::uint32_t ref{0};
+    };
+    std::vector<std::vector<HostHandle>> host_scopes_{};
     std::uint32_t frame_size_{0};
     std::uint32_t fp_local_{kNoSlot};
     std::uint32_t extra_locals_{0};
@@ -1780,10 +1786,23 @@ private:
     }
 
     /// 销毁 scopes_[from..] （由内向外、每层逆序）。
+    void emit_host_release(const HostHandle& h) {
+        if (h.ref >= host_func_of_ref_.size()) return;
+        const auto imp = host_func_of_ref_[h.ref];
+        if (imp == kNoImport) return;
+        cb_->local_get(h.slot);
+        cb_->call(imp);
+    }
+
     void emit_destroy_scopes_from(std::size_t from) {
         for (auto i = scopes_.size(); i > from; --i) {
             const auto& level = scopes_[i - 1];
             for (auto it = level.rbegin(); it != level.rend(); ++it) emit_destroy_slot(obj_slots_[*it]);
+        }
+        // 宿主对象：逆序调用 __release（generation++ 后旧句柄失效）。
+        for (auto i = host_scopes_.size(); i > from; --i) {
+            const auto& hs = host_scopes_[i - 1];
+            for (auto it = hs.rbegin(); it != hs.rend(); ++it) emit_host_release(*it);
         }
     }
 
@@ -1969,6 +1988,7 @@ private:
         ctrl_.clear();
         loop_stack_.clear();
         scopes_.clear();
+        host_scopes_.clear();
         obj_slots_.clear();
         obj_of_decl_.clear();
         temp_of_expr_.clear();
@@ -2088,7 +2108,9 @@ private:
         }
 
         scopes_.clear();
+        host_scopes_.clear();
         scopes_.emplace_back();
+        host_scopes_.emplace_back();
         // move 形参属于最外层作用域：函数返回（或提前 return / 展开）时都要析构。
         for (std::uint32_t i = 0; i < obj_slots_.size(); ++i) {
             if (obj_slots_[i].from_param) scopes_[0].push_back(i);
@@ -2604,11 +2626,13 @@ private:
     /// 以语句方式降级一个块（不产生值）。
     void lower_block_stmts(NodeId block) {
         scopes_.emplace_back();
+        host_scopes_.emplace_back();
         for (auto c : ast_.children(block)) {
             if (lower_stmt(c)) break;  // 遇到 return/break/continue 后的代码是死代码
         }
         emit_destroy_scopes_from(scopes_.size() - 1);
-        scopes_.pop_back();
+        if (!host_scopes_.empty()) host_scopes_.pop_back();
+            scopes_.pop_back();
     }
 
     /// 以值方式降级一个块：最后一条表达式语句的值即为块值。
@@ -2769,12 +2793,14 @@ private:
         auto stmts = ast_.children(block);
         if (stmts.empty()) return;
         scopes_.emplace_back();
+        host_scopes_.emplace_back();
         const auto scope = scopes_.size() - 1;
         struct ScopeExit {
             Lowerer* self;
             std::size_t scope;
             ~ScopeExit() {
                 self->emit_destroy_scopes_from(scope);
+                if (!self->host_scopes_.empty()) self->host_scopes_.pop_back();
                 self->scopes_.pop_back();
             }
         } exit_guard{this, scope};
@@ -2797,12 +2823,14 @@ private:
             return;
         }
         scopes_.emplace_back();
+        host_scopes_.emplace_back();
         const auto scope = scopes_.size() - 1;
         struct ScopeExit {
             Lowerer* self;
             std::size_t scope;
             ~ScopeExit() {
                 self->emit_destroy_scopes_from(scope);
+                if (!self->host_scopes_.empty()) self->host_scopes_.pop_back();
                 self->scopes_.pop_back();
             }
         } exit_guard{this, scope};
@@ -2909,6 +2937,14 @@ private:
                     emit_default(sema::to_valtype(ast_.type(n.b)));
                 }
                 cb_->local_set(sym.index);
+                if (ast_.type(n.b).prim == Prim::host_object_ && !host_scopes_.empty()) {
+                    const auto cls =
+                        std::string{ast_.name_text(ast_.type(n.b).pointee)};
+                    if (const auto it = sema_.host_release_refs.find(cls);
+                        it != sema_.host_release_refs.end()) {
+                        host_scopes_.back().push_back(HostHandle{sym.index, it->second});
+                    }
+                }
                 return false;
             }
             case NodeKind::return_stmt: {
@@ -3175,6 +3211,7 @@ private:
             // handler 自己也是一层作用域：catch 变量的清理责任在这里结束，
             // 不能挂到函数最外层——try 在循环里时每轮都会重新绑定同一个槽。
             scopes_.emplace_back();
+        host_scopes_.emplace_back();
             // 载荷落栈：用户类型是箱地址（i32），先存进临时槽——既用于拷回对象槽，
             // 也让 rethrow() 能原样重抛同一个箱子（身份不变）。
             const auto vt = payload_vt(typed[i].type);
@@ -3193,6 +3230,7 @@ private:
             if (!inner.empty()) lower_block_stmts(inner[0]);
             rethrow_stack_.pop_back();
             emit_destroy_scopes_from(scopes_.size() - 1);
+            if (!host_scopes_.empty()) host_scopes_.pop_back();
             scopes_.pop_back();
             cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
         }

@@ -33,6 +33,14 @@ struct Point {
     [[nodiscard]] double norm() const { return std::sqrt(x * x + y * y); }
 };
 
+// 生命周期观测：构造 +1、析构 -1；脚本作用域出口应触发 __release → 析构。
+struct Tracked {
+    static inline int alive = 0;
+    Tracked() { ++alive; }
+    ~Tracked() { --alive; }
+};
+long long host_alive() { return Tracked::alive; }
+
 /// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
 struct test_host {
     static void register_into(interop::HostRegistry& reg) {
@@ -47,6 +55,8 @@ struct test_host {
             .field<&Point::y>("y")
             .constructor<double, double>()
             .method<&Point::norm>("norm");
+        m.class_<Tracked>("Tracked").constructor<>();
+        m.function<&host_alive>("alive");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -371,4 +381,21 @@ CUPEL_TEST(interop, handle_generation_invalidates_after_release) {
     (void)(*release)(std::span<const std::uint64_t>{hargs, 1});
     // 旧句柄（generation 过期）必须不再命中任何对象。
     CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}), 0u);
+}
+// FEAT-INT-008：宿主对象在脚本作用域出口自动 __release（generation++、析构调用）。
+CUPEL_TEST(interop, host_object_released_at_scope_exit) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    {
+        p := host_demo::Tracked();
+        std::println("inside=(host_demo::alive())$");
+    }
+    std::println("after=(host_demo::alive())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"inside=1\nafter=0\n"});
 }

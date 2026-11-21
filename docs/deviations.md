@@ -6,7 +6,7 @@
 
 | 日期 | 参照文件 | 章节/行 | 偏差描述 | 决策 |
 |---|---|---|---|---|
-| 2026-11-21 | examples/10_interop.cc2、host/host_demo.cpp | §9.3/§9.6 | 宿主类型 handle + generation/`__release` 已落地；宿主→脚本回调、`script_ref`/gc root、脚本作用域自动 release 未实现 | 回调需要一等函数值；root/script_ref 随互操作 v2 剩余部分交付 |
+| 2026-11-21 | examples/10_interop.cc2、host/host_demo.cpp | §9.3/§9.6 | 宿主类型 handle + generation / `__release` / 脚本作用域自动 release 已落地；宿主→脚本回调与 `script_ref`/gc root 未实现 | 回调需要一等函数值；root/script_ref 随互操作 v2 剩余部分交付 |
 | 2026-11-21 | modules/cupel.lower.cppm、cupel.sched | §6.1/§6.6 | F-M-P 调度器未实现：`fiber` / `thread::spawn` 是调用点顺序执行体，通道满/空无法挂起 | v0.3 里程碑交付；示例 09 的容量因此按"装下整批"设置 |
 | 2026-11-21 | modules/cupel.syntax.parser.cppm | §12.1 | 只有 AST 慢速路径；"Parser 单遍直发、不物化 AST"与优化器（§26）尚未实现 | v0.2.5/v0.16 里程碑交付；当前所有功能走同一慢速路径 |
 | 2026-11-21 | tools/cupel.cpp | §24 | REPL 未交付：无参数时明确报"v0.2 交付"并以码 2 退出 | v0.2 里程碑交付；CLI 契约测试已锁退出码 |

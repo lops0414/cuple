@@ -164,6 +164,8 @@ struct HostRef {
 struct SemaResult {
     std::vector<Symbol> symbols{};        // 按 NodeId 索引
     std::vector<HostRef> host_refs{};     // 宿主符号引用（去重，下标即 Symbol.index）
+    /// 宿主类名 → `Class.__release` 的 host_refs 下标（lower 在作用域出口调用）。
+    std::unordered_map<std::string, std::uint32_t> host_release_refs{};
     std::vector<FuncInfo> funcs{};
     std::vector<TypeInfo> types{};        // 用户类型表
     std::vector<GlobalInfo> globals{};    // 模块级变量（下标即 lowering 的声明顺序）
@@ -2367,6 +2369,11 @@ private:
                                                     hs->class_name;
                             const auto ht = t_host_object(cls);
                             ast_.node(e).type = ht;
+                            // 预留 release：脚本作用域出口要能调用 `Class.__release`。
+                            const auto rel_qual = cls + ".__release";
+                            if (const auto* rel = host_->find(rel_qual); rel != nullptr) {
+                                result_.host_release_refs[cls] = host_index(*rel, rel_qual);
+                            }
                             return ht;
                         }
                         return ret;

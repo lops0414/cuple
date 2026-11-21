@@ -919,6 +919,19 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
 
     if (check(Tok::l_brace)) co_return co_await parse_block();
 
+    // `outer: while ...` / `outer: for ...`（Cpp1 标签循环，§2.1）。
+    // 只认"标签后面紧跟循环"的形态：`x: int = 1` 仍按声明解析，不与标签混淆。
+    if (check(Tok::identifier) && kind(1) == Tok::colon &&
+        (kind(2) == Tok::kw_while || kind(2) == Tok::kw_for)) {
+        const auto lt = take();  // 标签名
+        take();                  // ':'
+        auto inner = check(Tok::kw_while) ? co_await parse_while() : co_await parse_for();
+        if (inner == kNoNode) co_return kNoNode;
+        ast_->node(inner).a = ast_->intern(ts_.text_of(lt));
+        ast_->node(inner).flags |= kFlagHasLabel;
+        co_return inner;
+    }
+
     if (check(Tok::kw_while)) co_return co_await parse_while();
 
     if (check(Tok::kw_for)) co_return co_await parse_for();
@@ -944,6 +957,12 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
         const bool is_break = check(Tok::kw_break);
         const auto t = take();
         auto node = ast_->make(is_break ? NodeKind::break_stmt : NodeKind::continue_stmt, span_of(t));
+        // `break outer;` / `continue outer;`（可选标签）
+        if (check(Tok::identifier)) {
+            const auto lb = take();
+            ast_->node(node).a = ast_->intern(ts_.text_of(lb));
+            ast_->node(node).flags |= kFlagHasLabel;
+        }
         if (!expect(Tok::semicolon)) co_return kNoNode;
         co_return node;
     }
@@ -1163,7 +1182,21 @@ auto Parser::parse_select() -> coro::Task<NodeId> {
             ast_->node(cs).a = static_cast<std::uint32_t>(SelectCaseKind::pending);
         }
         if (!expect(Tok::colon)) co_return kNoNode;
-        auto body = co_await parse_block();
+        // case 体：`{ ... }` 块，或到下一个 `case` / `}` 为止的语句列表（Go 风格）。
+        NodeId body = kNoNode;
+        if (check(Tok::l_brace)) {
+            body = co_await parse_block();
+        } else {
+            body = ast_->make(NodeKind::block, span_of(ct));
+            while (!check(Tok::r_brace) && !check(Tok::eof) &&
+                   !(check(Tok::identifier) && ts_.text_of(peek()) == "case")) {
+                const auto pos_before = cursor_;
+                auto stmt = co_await parse_stmt();
+                if (stmt == kNoNode) break;
+                ast_->add_child(body, stmt);
+                if (cursor_ == pos_before) break;  // 进度不变式：坏输入不许卡死
+            }
+        }
         if (body == kNoNode) co_return kNoNode;
         ast_->add_child(cs, body);
         ast_->add_child(node, cs);

@@ -124,3 +124,24 @@ CUPEL_TEST(parse_control, inclusive_range_sets_flag) {
     CUPEL_CHECK((p.ast().node(incl_range).flags & kFlagRangeInclusive) != 0);
     CUPEL_CHECK((p.ast().node(excl_range).flags & kFlagRangeInclusive) == 0);
 }
+
+// 标签循环与带标签的 break：标签名同时出现在 while 节点与 break 节点上。
+CUPEL_TEST(parse_control, labeled_loop_and_labeled_break) {
+    Parsed p{
+        "f: () = {\n"
+        "    outer: while true {\n"
+        "        break outer;\n"
+        "    }\n"
+        "}"};
+    CUPEL_CHECK(p.ok());
+    const auto body = p.body_of_first_func();
+    const auto loop = p.child(body, 0);
+    CUPEL_CHECK(p.kind(loop) == NodeKind::while_stmt);
+    CUPEL_CHECK((p.ast().node(loop).flags & kFlagHasLabel) != 0);
+    CUPEL_CHECK_EQ(p.name(loop), std::string_view{"outer"});
+    const auto inner = p.child(loop, 1);
+    const auto brk = p.child(inner, 0);
+    CUPEL_CHECK(p.kind(brk) == NodeKind::break_stmt);
+    CUPEL_CHECK((p.ast().node(brk).flags & kFlagHasLabel) != 0);
+    CUPEL_CHECK_EQ(p.name(brk), std::string_view{"outer"});
+}

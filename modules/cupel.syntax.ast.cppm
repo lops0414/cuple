@@ -164,6 +164,8 @@ inline constexpr std::uint16_t kFlagShared = 1u << 11;
 inline constexpr std::uint16_t kFlagChanRange = 1u << 12;
 /// `range_expr` 是闭区间 `a ..= b`（终点含）；开区间 `a ..< b` 不带此位（§2.1）
 inline constexpr std::uint16_t kFlagRangeInclusive = 1u << 13;
+/// while/for 带标签（`outer: while ...`）；node.a 是标签名。break/continue 复用它表示目标标签
+inline constexpr std::uint16_t kFlagHasLabel = 1u << 14;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {

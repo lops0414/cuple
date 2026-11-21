@@ -2557,21 +2557,17 @@ private:
             }
             case NodeKind::select_stmt: return lower_select(s);
             case NodeKind::break_stmt: {
-                if (loop_stack_.empty()) {
-                    error(ErrCode::low_unsupported, s, "break 不在循环内");
-                    return false;
-                }
-                emit_destroy_scopes_from(loop_stack_.back().scope_depth);
-                cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_stack_.back().exit_level));
+                const auto* target = resolve_loop_target(s, "break");
+                if (target == nullptr) return false;
+                emit_destroy_scopes_from(target->scope_depth);
+                cb_->br(static_cast<std::uint32_t>(level() - 1 - target->exit_level));
                 return true;
             }
             case NodeKind::continue_stmt: {
-                if (loop_stack_.empty()) {
-                    error(ErrCode::low_unsupported, s, "continue 不在循环内");
-                    return false;
-                }
-                emit_destroy_scopes_from(loop_stack_.back().scope_depth);
-                cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_stack_.back().cont_level));
+                const auto* target = resolve_loop_target(s, "continue");
+                if (target == nullptr) return false;
+                emit_destroy_scopes_from(target->scope_depth);
+                cb_->br(static_cast<std::uint32_t>(level() - 1 - target->cont_level));
                 return true;
             }
             case NodeKind::block: {
@@ -2904,6 +2900,39 @@ private:
         return false;
     }
 
+    /// 循环上下文：break/continue 的跳转目标与清理边界。
+    struct LoopCtx {
+        int exit_level{};
+        int cont_level{};
+        std::size_t scope_depth{};  // 进入循环时的作用域深度（break/continue 的清理边界）
+        std::uint32_t label{kNoNode};  // `outer: while ...` 的标签名（interned），无标签 = kNoNode
+    };
+
+    /// 循环节点的标签（无标签返回 kNoNode）。
+    [[nodiscard]] auto loop_label(NodeId s) const -> std::uint32_t {
+        return (ast_.node(s).flags & kFlagHasLabel) != 0 ? ast_.node(s).a : kNoNode;
+    }
+
+    /// break/continue 的目标循环：带标签找最近同名标签，否则取最内层。
+    /// 返回 nullptr 表示已报错（不在循环内 / 标签不存在），调用方直接返回 false。
+    auto resolve_loop_target(NodeId s, std::string_view what) -> const LoopCtx* {
+        if ((ast_.node(s).flags & kFlagHasLabel) != 0) {
+            const auto name = ast_.node(s).a;
+            for (auto it = loop_stack_.rbegin(); it != loop_stack_.rend(); ++it) {
+                if (it->label == name) return &*it;
+            }
+            error(ErrCode::low_unsupported, s,
+                  std::format("{} 的目标标签 '{}' 不在任何外层循环上", what,
+                              ast_.name_text(name)));
+            return nullptr;
+        }
+        if (loop_stack_.empty()) {
+            error(ErrCode::low_unsupported, s, std::format("{} 不在循环内", what));
+            return nullptr;
+        }
+        return &loop_stack_.back();
+    }
+
     auto lower_while(NodeId s) -> bool {
         auto cs = ast_.children(s);
         if (cs.size() < 2) return false;
@@ -2913,7 +2942,7 @@ private:
         const auto loop_level = level();
         cb_->loop(ValType::empty);
         push_ctrl();
-        loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size()});
+        loop_stack_.push_back(LoopCtx{exit_level, loop_level, scopes_.size(), loop_label(s)});
 
         const auto got = lower_expr(cs[0], ValType::i32);
         coerce(*cb_, got, ValType::i32);
@@ -3009,7 +3038,7 @@ private:
         const auto cont_level = level();
         cb_->block(ValType::empty);
         push_ctrl();
-        loop_stack_.push_back(LoopCtx{exit_level, cont_level, scopes_.size()});
+        loop_stack_.push_back(LoopCtx{exit_level, cont_level, scopes_.size(), loop_label(s)});
 
         // 出口条件：整数范围是 va 里存的终点值本身，
         // 容器是 va 指向的头里的 len，通道是"已关闭且缓冲已空"
@@ -4575,12 +4604,6 @@ private:
             }
         }
     }
-
-    struct LoopCtx {
-        int exit_level{};
-        int cont_level{};
-        std::size_t scope_depth{};  // 进入循环时的作用域深度（break/continue 的清理边界）
-    };
 
     Ast& ast_;
     const sema::SemaResult& sema_;

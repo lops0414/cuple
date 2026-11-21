@@ -289,7 +289,7 @@ main: () -> int = {
 }
 
 // FEAT-CHAN-006：fiber 启动执行体（顺序执行体：返回点上已跑完）。
-CUPEL_TEST(chan, go_runs_body_at_call_site) {
+CUPEL_TEST(chan, fiber_runs_body_at_call_site) {
     auto r = run_source(R"(
 import std;
 worker: (n: i64) = { std::println("worker (n)$"); }
@@ -346,4 +346,24 @@ main: () -> int = {
 )");
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// select 的 case 体可以不带花括号：`case v <- c: stmt; stmt;`（Go 风格），
+// 到下一个 `case` 或 `}` 为止。示例 09 的 select 就靠这个形态。
+CUPEL_TEST(chan, select_case_inline_statement_list) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    ch := chan<i64>(2);
+    ch <- 7;
+    select {
+        case v <- ch:   std::println("got (v)$");
+        case default:   std::println("empty");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"got 7\n"});
 }

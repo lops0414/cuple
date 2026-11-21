@@ -113,8 +113,9 @@ block       = '{' { stmt } '}' ;
 
 stmt        = block
             | while_stmt | for_stmt | if_stmt [ ';' ]
+            | label ':' ( while_stmt | for_stmt )
             | 'return' [ expression ] ';'
-            | 'break' ';' | 'continue' ';'
+            | 'break' [ label ] ';' | 'continue' [ label ] ';'
             | unsafe_block | fiber_stmt | select_stmt
             | throw_stmt | try_stmt
             | declaration
@@ -132,16 +133,18 @@ fiber_stmt      = 'fiber' call ';' ;
   也可以是容器/通道（`for ch do (v)` 排空通道）。
   区间起点在 v0.4 只允许**字面量或单个标识符**（复合表达式会与 `.` 成员访问歧义，见 §8）。
 - `if` 是**表达式**：可以出现在表达式位置，`else` 分支同理；但每个分支必须是块。
-- `break` / `continue` 不带标签；`continue` 在 `for 0 ..< n` 里落到自增之前。
+- `break` / `continue` 可带循环标签：`outer: for … { break outer; }` 跳到该循环的出口；
+  `continue outer` 落到该循环的自增之前。不带标签时目标是**最内层**循环。
+- `continue` 在 `for 0 ..< n` 里落到自增之前。
 
 ### 5.1 `select`
 
 ```
 select_stmt = 'select' '{' { select_case } '}' [ ';' ] ;
-select_case = 'case' 'default' ':' block
-            | 'case' '<-' expression ':' block             (* 接收并丢弃 *)
-            | 'case' expression '<-' expression ':' block ;(* 方向由类型定：收或发 *)
-```
+select_case = 'case' 'default' ':' case_body
+            | 'case' '<-' expression ':' case_body             (* 接收并丢弃 *)
+            | 'case' expression '<-' expression ':' case_body ;(* 方向由类型定：收或发 *)
+case_body   = block | { stmt } ;                             (* 花括号可省：到下一个 case / } *)
 
 ## 6. 表达式
 

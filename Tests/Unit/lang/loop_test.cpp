@@ -145,3 +145,59 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, (std::string{"sum = 6\nhits = 1\n"}));
 }
+
+// 标签循环（Cpp1 形态）：`outer: for ...` + `break outer;` 从内层直接跳出外层。
+CUPEL_TEST(loop, labeled_break_leaves_outer_loop) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    total: i64 = 0;
+    outer: for 0 ..< 3 do (i) {
+        for 0 ..< 3 do (j) {
+            if j == 1 { break outer; }
+            total += 1;
+        }
+    }
+    std::println("total = (total)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, (std::string{"total = 1\n"}));
+}
+
+// `continue outer` 跳到外层循环的 continue 落点（自增之前），内层剩余轮次被跳过。
+CUPEL_TEST(loop, labeled_continue_targets_outer) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    total: i64 = 0;
+    outer: for 0 ..< 3 do (i) {
+        for 0 ..< 3 do (j) {
+            if j == 1 { continue outer; }
+            total += 1;
+        }
+    }
+    std::println("total = (total)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, (std::string{"total = 3\n"}));
+}
+
+// 标签写错必须是编译期诊断，而不是悄悄跳到最内层循环。
+CUPEL_TEST(loop, unknown_loop_label_is_rejected) {
+    auto r = run_source(R"(
+main: () -> int = {
+    outer: while true {
+        break nowhere;
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}

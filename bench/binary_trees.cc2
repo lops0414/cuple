@@ -1,0 +1,34 @@
+// 基准：托管树（分配 + 递归 + 字段访问；配合 GC 压力）。
+import std;
+
+Node: @managed type = {
+    left: std::optional<Node> = ();
+    right: std::optional<Node> = ();
+    value: i64 = 0;
+}
+
+build: (depth: i64) -> Node = {
+    n := Node();
+    n.value = depth;
+    if depth > 0 {
+        n.left = build(depth - 1);
+        n.right = build(depth - 1);
+    }
+    return n;
+}
+
+sum: (n: Node) -> i64 = {
+    s := n.value;
+    l: std::optional<Node> = n.left;
+    r: std::optional<Node> = n.right;
+    if l.has_value() { s += sum(l.value_or(n)); }
+    if r.has_value() { s += sum(r.value_or(n)); }
+    return s;
+}
+
+main: () -> int = {
+    root := build(12);
+    std::println("tree sum = (sum(root))$");
+    runtime.debug_gc();
+    return 0;
+}

@@ -202,7 +202,8 @@
 - [x] `docs/deviations.md` 偏差账本
 - [ ] 文档与实现逐章同步审计（含过时数字/命令）
 - [ ] 示例语料扩展（§25 要求的压力/互操作/并发样例）
-- [ ] 性能基准套件 `tools/bench` 全量（method_call/deltablue/binary_trees/fib/gc_stress/thread_scaling）
+- [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
+- [ ] deltablue 基准与完整指标报告（RSS/GC 占比/扩展比）
 
 ## 12. 性能与内存正确性（§19 / §21）
 

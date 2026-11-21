@@ -96,6 +96,15 @@ add_test(NAME cupel_cli_exit_codes
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(cupel_cli_exit_codes PROPERTIES LABELS "ci" TIMEOUT 120)
 
+# §19 基准冒烟：bench/ 下每个脚本都要能编译+跑，输出 steps（完整指标由 tools/bench 报告）
+add_test(NAME cupel_bench_smoke
+         COMMAND ${CMAKE_COMMAND}
+                 -DBENCH=$<TARGET_FILE:cupel-bench>
+                 -DBENCH_DIR=${PROJECT_SOURCE_DIR}/bench
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_smoke.cmake
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_bench_smoke PROPERTIES LABELS "ci" TIMEOUT 180)
+
 # ——— CI 静态门禁（§18.5）———
 # 这些检查原来只挂在 git hook 上，意味着"绕过 hook 提交"就没人管；进 CTest 才是同一套判据。
 find_package(Python3 COMPONENTS Interpreter QUIET)

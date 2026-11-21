@@ -1,0 +1,18 @@
+// 基准：线程扩展性（多个 thread 各自原子累加）。
+import std;
+
+shared total: std::atomic<i64> = 0;
+
+worker: (n: i64) = {
+    for 0 ..< n do (_) { total.fetch_add(1); }
+}
+
+main: () -> int = {
+    t1 := thread::spawn(worker, 100000);
+    t2 := thread::spawn(worker, 100000);
+    t3 := thread::spawn(worker, 100000);
+    t4 := thread::spawn(worker, 100000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    std::println("total = (total.load())$");
+    return 0;
+}

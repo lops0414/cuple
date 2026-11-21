@@ -1,0 +1,28 @@
+// 基准：GC 压力（循环分配托管对象 + 周期回收）。
+import std;
+
+Node: @managed type = {
+    next: std::optional<Node> = ();
+    value: i64 = 0;
+}
+
+main: () -> int = {
+    head: std::optional<Node> = ();
+    for 0 ..< 5000 do (i) {
+        n := Node();
+        n.value = i;
+        n.next = head;
+        head = n;
+    }
+    runtime.debug_gc();
+    dummy := Node();
+    count := 0;
+    cur: std::optional<Node> = head;
+    while cur.has_value() {
+        node := cur.value_or(dummy);
+        count += 1;
+        cur = node.next;
+    }
+    std::println("gc list = (count)$");
+    return 0;
+}

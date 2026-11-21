@@ -1,0 +1,15 @@
+// 基准：方法调用（对象地址 + 虚/非虚调用 + 字段读写）。
+import std;
+
+Counter: type = {
+    n: i64 = 0;
+    bump: (inout this) = { n += 1; }
+    get: (this) -> i64 = { return n; }
+}
+
+main: () -> int = {
+    c := Counter();
+    for 0 ..< 200000 do (_) { c.bump(); }
+    std::println("counter = (c.get())$");
+    return 0;
+}

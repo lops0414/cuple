@@ -3016,3 +3016,25 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(content, std::string{"hello"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-118：std::fs_create_directories(path)。
+CUPEL_TEST(container, fs_create_directories) {
+    const auto root = std::filesystem::temp_directory_path() / "cupel_fs_mkdirs_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(root, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_create_directories("{}/a/b/c");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           root.generic_string());
+    auto r = run_source(src);
+    const bool made = std::filesystem::is_directory(root / "a" / "b" / "c", ec);
+    std::filesystem::remove_all(root, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(made);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

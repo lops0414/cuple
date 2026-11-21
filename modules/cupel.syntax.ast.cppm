@@ -88,7 +88,7 @@ enum class Op : std::uint8_t {
 };
 
 /// 参数/变量修饰符（cppfront 语义，§2.1）。
-enum class Pass : std::uint8_t { in = 0, inout, move_, out, forward, copy };
+enum class Pass : std::uint8_t { in = 0, inout, move_, out, forward, copy, const_ };
 
 /// 内建标量类型 + 受控指针。v0.1 不含 class（其布局见 §4，v0.2 交付）。
 enum class Prim : std::uint8_t {

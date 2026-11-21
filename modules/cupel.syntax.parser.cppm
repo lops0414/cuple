@@ -598,6 +598,8 @@ auto Parser::parse_param_list(NodeId func) -> bool {
         TypeId type = kInvalidType;
         if (match(Tok::colon)) {
             type = parse_type();
+            // 参数语境 `T'` ≡ in（只读快照）；默认 copy 语义的切换另列 TODO。
+            if (match(Tok::apostrophe)) pass = Pass::in;
         }
         auto p = ast_->make(NodeKind::param, span_of(start_tok));
         ast_->node(p).a = ast_->intern(ts_.text_of(name_tok));
@@ -894,11 +896,13 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         co_return fn;
     }
 
-    // x: int = 42
+    // x: int = 42（`x: int' = 42` 为 v0.20 常量声明）
     auto type = parse_type();
+    const bool is_const = match(Tok::apostrophe);
     auto node = ast_->make(NodeKind::decl, span_of(name_tok));
     ast_->node(node).a = name;
     ast_->node(node).b = type;
+    if (is_const) ast_->node(node).pass = Pass::const_;
     if (is_shared) ast_->node(node).flags |= kFlagShared;
     if (match(Tok::eq)) {
         if (check(Tok::l_brace)) {

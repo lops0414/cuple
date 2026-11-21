@@ -26,6 +26,7 @@ enum class SymKind : std::uint8_t {
 struct Symbol {
     SymKind kind{SymKind::none};
     std::uint32_t index{0};
+    bool is_const{false};
 };
 
 /// 内建函数表（v0.1 只有输出与少量数学函数；其余在 stdlib 里程碑接入）。
@@ -283,6 +284,7 @@ struct SlotBinding {
     std::uint32_t slot{};
     TypeId type{};
     bool is_param{};
+    bool is_const{};
     SymKind kind{SymKind::local};
 };
 
@@ -585,7 +587,8 @@ private:
         return std::nullopt;
     }
 
-    auto declare(std::uint32_t name, TypeId type, bool is_param, NodeId decl) -> std::uint32_t {
+    auto declare(std::uint32_t name, TypeId type, bool is_param, NodeId decl,
+                 bool is_const = false) -> std::uint32_t {
         auto& scope = scopes_.back();
         if (scope.names.contains(name)) {
             error_at(ErrCode::sema_duplicate_symbol, decl,
@@ -595,7 +598,7 @@ private:
         current_func_->slot_types.push_back(to_valtype(ast_.type(type)));
         current_func_->slot_ast_types.push_back(type);
         current_func_->local_count = static_cast<std::uint32_t>(current_func_->slot_types.size());
-        scope.names.emplace(name, SlotBinding{slot, type, is_param});
+        scope.names.emplace(name, SlotBinding{slot, type, is_param, is_const});
         result_.symbols[decl] = Symbol{SymKind::local, slot};
         return slot;
     }
@@ -1443,7 +1446,8 @@ private:
                 }
                 check_declared_type(declared, s);
                 n.type = declared;
-                declare(name, declared, false, s);
+                declare(name, declared, false, s, n.pass == Pass::const_);
+                if (n.pass == Pass::const_) result_.symbols[s].is_const = true;
                 return kInvalidTypeId;
             }
             case NodeKind::return_stmt: {
@@ -2360,6 +2364,15 @@ private:
                     ln.kind != NodeKind::member && ln.kind != NodeKind::index) {
                     error_at(ErrCode::syn_bad_assignment_target, l, "赋值左侧必须是变量");
                     return kInvalidTypeId;
+                }
+                if (ln.kind == NodeKind::name) {
+                    const auto b = lookup(ln.a);
+                    if (b && b->is_const) {
+                        error_at(ErrCode::syn_bad_assignment_target, l,
+                                 std::format("'{}' 是常量（v0.20 `T'` 声明），不能赋值",
+                                             ast_.name_text(ln.a)));
+                        return kInvalidTypeId;
+                    }
                 }
                 // 宿主对象字段写：`p.x = 6.0` → 宿主侧 setter（§9.3）
                 if (ln.kind == NodeKind::member) {

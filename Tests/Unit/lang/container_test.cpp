@@ -1047,3 +1047,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=false b=true c=true\n"});
 }
+// FEAT-CONST-001：v0.20 类型后缀 `'` 声明常量；赋值必须编译期报错。
+CUPEL_TEST(container, const_type_suffix) {
+    auto ok = run_source(R"(
+import std;
+main: () -> int = {
+    c: i64' = 5;
+    std::println("c=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"c=5\n"});
+
+    auto bad = run_source(R"(
+import std;
+main: () -> int = {
+    c: i64' = 5;
+    c = 6;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+}

@@ -264,6 +264,7 @@ FEAT-STD-026	§8	vector.capacity / vector.reserve（扩容并保留元素）	don
 FEAT-STD-027	§8	string.empty() -> bool（空字面量按 0 句柄处理）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ELIF-001	§2.1	`elif` 语法糖：展开为 else if，不新增语义	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-TERNARY-001	§2.4	v0.20 `?:` 三元表达式（右结合，数值统一）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CONST-001	§2.1	v0.20 类型后缀 `'`：变量声明常量，赋值编译期报错	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

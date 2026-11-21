@@ -42,6 +42,7 @@ enum class Tok : std::uint8_t {
     l_paren, r_paren, l_brace, r_brace, l_square, r_square,
     colon, colon_colon, colon_eq, semicolon, comma,
     dot, dot_dot, arrow, fat_arrow, question, at, ellipsis,
+    apostrophe,
     /// `<-`：语言的唯一新增运算符（§2.4.6-D）。中缀 = 发送（`ch <- v`），
     /// 前缀 = 接收（`v := <-ch`）。方向由"哪一侧是 chan<T>"在 sema 里判定。
     l_arrow,
@@ -653,6 +654,7 @@ auto Scanner::scan_punctuator() -> Token {
         case ',': return make(Tok::comma, 1);
         case '?': return make(Tok::question, 1);
         case '@': return make(Tok::at, 1);
+        case '\'': return make(Tok::apostrophe, 1);
         case '^': return make(Tok::caret, 1);
         case '~': return make(Tok::tilde, 1);
         default: break;

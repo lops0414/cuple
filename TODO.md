@@ -186,5 +186,22 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
-| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |
+| F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（每 fiber 解释器上下文 + futex + 抢占式安全点），超出本 run 剩余轮次 |
+| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
+
+## 阻塞（需用户决策）
+
+本轮为自动 run 的最后一轮。剩余 FAIL 均不是“补一个函数”能收口的项：
+
+- **F4（真 M:N 调度器）**：需要 per-fiber 解释器上下文、futex wait/notify、抢占式安全点、
+  chan/mutex/cv 阻塞唤醒、GC 多线程根/屏障；工作量是独立里程碑。
+- **F5（快速路径 + 优化器）**：需要 parser 单遍直发（不物化 AST）、fast/full 逐字节差分、
+  HIR/MIR/SSA + §26 pass 管线；同样是独立里程碑。
+
+可选推进方式（请用户选择其一）：
+
+1. 延长自动 run（追加轮次）并优先 F4 或 F5 中的一条；
+2. 把 F4/F5 拆成两个新目标，分别交付；
+3. 由用户书面豁免其中一条或两条（按 AGENTS.md，豁免只能由用户批准）。
+
+在获得上述决策前，本目标不能宣称完成；其余 FAIL 已清零，`TODO.md` 的 73 项已完成。

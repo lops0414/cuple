@@ -1839,6 +1839,16 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             continue;
         }
 
+        if (op_tok.kind == Tok::kw_is) {
+            take();
+            const auto t = parse_type();
+            auto node = ast_->make(NodeKind::is_expr, ast_->node(lhs).span);
+            ast_->node(node).b = t;
+            ast_->add_child(node, lhs);
+            lhs = node;
+            continue;
+        }
+
         // `x as T`（§2.4 显式转换）：尾缀档，绑定力最强，转换后还能继续接 `.成员` / `(...)`。
         // 必须放在 binding_power 的提前 break 之前：`as` 不在二元运算符表里。
         if (op_tok.kind == Tok::kw_as) {

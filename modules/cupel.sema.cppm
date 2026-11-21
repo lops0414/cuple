@@ -2007,6 +2007,17 @@ private:
                 n.type = tid;
                 return tid;
             }
+            case NodeKind::is_expr: {
+                auto cs = ast_.children(e);
+                if (cs.empty()) return kInvalidTypeId;
+                const auto from = analyze_expr(cs[0], kInvalidTypeId);
+                const auto to = n.b;
+                if (from == kInvalidTypeId || to == kInvalidTypeId) return kInvalidTypeId;
+                const bool yes = from == to || derives_from(from, to);
+                n.a = yes ? 1u : 0u;
+                n.type = t_bool();
+                return n.type;
+            }
             case NodeKind::as_expr: {
                 // `x as T`（§2.4）：v0.1 允许「标量↔标量」与「string → 整数」两种组合。
                 // 后者是唯一会失败的转换，失败即运行时错误（§23.5 的四通道之外，

@@ -99,10 +99,13 @@ CUPEL_TEST(parse_control, return_without_value) {
     CUPEL_CHECK_EQ(p.ast().children(ret).size(), std::size_t{0});
 }
 
-CUPEL_TEST(parse_control, is_and_as_are_not_in_the_v01_subset) {
-    // 诚实边界：v0.1 不实现 is/as，必须给"尚未实现"诊断而不是静默接受
+CUPEL_TEST(parse_control, is_operator_parses) {
     Parsed p{"f: (x: int) -> bool = { return x is int; }"};
-    CUPEL_CHECK(!p.ok());
+    CUPEL_CHECK(p.ok());
+    const auto ret = p.child(p.body_of_first_func(), 0);
+    CUPEL_CHECK(p.kind(ret) == NodeKind::return_stmt);
+    const auto expr = p.child(ret, 0);
+    CUPEL_CHECK(p.kind(expr) == NodeKind::is_expr);
 }
 
 // 闭区间 `..=` 与开区间 `..<` 的差别落在 range_expr 的标志位上，

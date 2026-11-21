@@ -806,3 +806,22 @@ main: () -> int = {
                    std::string{"body\ndefer2\ndefer1\nv=7\ng-body\ng-defer\n"
                                "h-defer\nh-defer\nh1=1 h2=2\n"});
 }
+// FEAT-IS-001：`x is T` 静态类型判断（标量/精确用户类型）。
+CUPEL_TEST(container, is_operator_static) {
+    auto r = run_source(R"(
+import std;
+P: @value type = { x: i64 = 1; }
+Q: @value type = { y: i64 = 2; }
+main: () -> int = {
+    p := P{};
+    a := p is P;
+    b := p is Q;
+    c := 5 is i32;
+    std::println("a=(a)$ b=(b)$ c=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false c=true\n"});
+}

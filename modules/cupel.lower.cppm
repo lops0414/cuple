@@ -3868,6 +3868,15 @@ private:
                     default: cb_->i32_const(0); return ValType::i32;
                 }
             }
+            case NodeKind::is_expr: {
+                auto cs = ast_.children(e);
+                if (!cs.empty()) {
+                    const auto got = lower_expr(cs[0], ValType::empty);
+                    if (got != ValType::empty) cb_->op(WOp::drop);
+                }
+                cb_->i32_const(n.a != 0 ? 1 : 0);
+                return ValType::i32;
+            }
             case NodeKind::as_expr: {
                 // `x as T`（§2.4）：string → 整数走运行时的 str_to_i64，其余是标量重解释
                 auto cs = ast_.children(e);

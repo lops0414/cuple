@@ -2396,3 +2396,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[  A]\n"});
 }
+// FEAT-STD-088：std::error 最小消息类型 + expected.error().message()。
+CUPEL_TEST(container, std_error_message) {
+    auto r = run_source(R"(
+import std;
+fail: () -> std::expected<i64, std::error> = {
+    return std::unexpected("bad");
+}
+main: () -> int = {
+    e := fail();
+    std::println("error=[(e.error().message())$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"error=[bad]\n"});
+}

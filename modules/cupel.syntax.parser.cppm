@@ -176,6 +176,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
 /// 标准库类型名（含 `std::` 限定）→ Prim。这些是编译器内建的宿主句柄类型（§8）。
 [[nodiscard]] constexpr auto std_type_of(std::string_view name) noexcept -> Prim {
     if (name == "std::string") return Prim::string_;
+    if (name == "std::error") return Prim::string_;  // v0.22 最小错误类型：以 message 为值
     if (name == "std::fs::File") return Prim::file_;
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;

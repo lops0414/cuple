@@ -1769,3 +1769,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"0 2 -1\n"});
 }
+// FEAT-STD-053：string.trim_start / trim_end。
+CUPEL_TEST(container, string_trim_start_end) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "  x  ".trim_start();
+    b := "  x  ".trim_end();
+    c := "  x  ".trim();
+    std::println("[(a)$][(b)$][(c)$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[x  ][  x][x]\n"});
+}

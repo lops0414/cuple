@@ -45,6 +45,8 @@ enum class Builtin : std::uint8_t {
     string_empty,   // s.empty() -> bool
     string_repeat,  // s.repeat(n) -> string
     string_rfind,   // s.rfind(needle) -> i64
+    string_trim_left,
+    string_trim_right,
     string_find,   // s.find(needle) -> i64（-1 = 不存在）
     string_substr, // s.substr(start,len) -> string
     string_starts_with,  // s.starts_with(prefix) -> bool
@@ -3055,6 +3057,8 @@ private:
                 if (name == "empty") return Builtin::string_empty;
                 if (name == "repeat") return Builtin::string_repeat;
                 if (name == "rfind") return Builtin::string_rfind;
+                if (name == "trim_start" || name == "trim_left") return Builtin::string_trim_left;
+                if (name == "trim_end" || name == "trim_right") return Builtin::string_trim_right;
                 if (name == "find") return Builtin::string_find;
                 if (name == "substr") return Builtin::string_substr;
                 if (name == "starts_with") return Builtin::string_starts_with;
@@ -3188,6 +3192,8 @@ private:
             case Builtin::string_empty: return {0, 0};
             case Builtin::string_repeat: return {1, 1};
             case Builtin::string_rfind: return {1, 1};
+            case Builtin::string_trim_left: return {0, 0};
+            case Builtin::string_trim_right: return {0, 0};
             case Builtin::vector_first: return {0, 0};
             case Builtin::vector_last: return {0, 0};
             case Builtin::vector_index_of: return {1, 1};
@@ -3236,6 +3242,8 @@ private:
             case Builtin::string_empty: return t_bool();
             case Builtin::string_repeat: return t_prim(Prim::string_);
             case Builtin::string_rfind: return t_prim(Prim::int64);
+            case Builtin::string_trim_left: return t_prim(Prim::string_);
+            case Builtin::string_trim_right: return t_prim(Prim::string_);
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
             case Builtin::string_starts_with:

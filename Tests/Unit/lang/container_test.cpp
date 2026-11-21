@@ -3492,3 +3492,27 @@ main: () -> int = {
     CUPEL_CHECK_EQ(std::string{a->output()}, std::string{b->output()});
     CUPEL_CHECK_EQ(std::string{a->output()}, std::string{"sum=9900\nn=4 last=4\n"});
 }
+// FEAT-OPT-009：--opt 产物 golden 快照（字节数 + FNV-1a 64）。
+CUPEL_TEST(container, opt_golden_snapshot) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    x := 7;
+    a := x + 0;
+    std::println("(a)$");
+    return 0;
+}
+)";
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt-golden>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!opt.ok()) return;
+    std::uint64_t h = 1469598103934665603ull;
+    for (const auto b : opt.wasm) {
+        h ^= static_cast<std::uint8_t>(b);
+        h *= 1099511628211ull;
+    }
+    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(262));
+    CUPEL_CHECK_EQ(h, 0x38b4310b44b3f2bdull);
+}

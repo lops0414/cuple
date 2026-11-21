@@ -258,7 +258,8 @@
 - [x] `--opt-stats`（折叠次数到 stderr）
 - [ ] `--emit=mir` / `--verify-ir` 与其余优化
 - [x] 优化差分测试：`--opt` 与未优化同源码输出一致
-- [ ] IR 不变式 / 反证用例 / golden 优化快照
+- [x] golden 优化快照（字节数 + FNV-1a）
+- [ ] IR 不变式 / 反证用例
 - [ ] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms）
 
 ## 10. CLI / REPL / 工具链（§24）

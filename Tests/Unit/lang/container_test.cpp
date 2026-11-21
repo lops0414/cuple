@@ -1678,3 +1678,28 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=2 10 20\n1.5\nv\n"});
 }
+// FEAT-OPT-004：--opt 消除 `while false`。
+CUPEL_TEST(container, constant_while_false_elimination) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    x := 0;
+    while false { x += 1; std::println("never"); }
+    std::println("x=(x)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt4-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt4-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"x=0\n"});
+}

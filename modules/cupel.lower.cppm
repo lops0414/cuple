@@ -3871,6 +3871,11 @@ private:
     auto lower_while(NodeId s) -> bool {
         auto cs = ast_.children(s);
         if (cs.size() < 2) return false;
+        // `--opt`：`while false` 整段不生成。
+        if (opt_.fold_constants && ast_.node(cs[0]).kind == NodeKind::bool_lit &&
+            ast_.node(cs[0]).a == 0) {
+            return false;
+        }
         const auto exit_level = level();
         cb_->block(ValType::empty);
         push_ctrl();

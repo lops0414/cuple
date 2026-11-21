@@ -1022,6 +1022,15 @@ private:
                         case sema::Builtin::atomic_fetch_sub:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
+                        case sema::Builtin::atomic_fetch_and:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_and)] = true;
+                            break;
+                        case sema::Builtin::atomic_fetch_or:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_or)] = true;
+                            break;
+                        case sema::Builtin::atomic_fetch_xor:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_xor)] = true;
+                            break;
                         case sema::Builtin::atomic_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_wait)] = true;
                             break;
@@ -5726,6 +5735,31 @@ private:
                     cb_->call(rt_index(abi::Rt::atomic_notify));
                 }
                 return ValType::empty;
+            }
+            case sema::Builtin::atomic_fetch_and:
+            case sema::Builtin::atomic_fetch_or:
+            case sema::Builtin::atomic_fetch_xor: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto gi = global_index_of(recv);
+                if (gi == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "std::atomic 的 fetch_and/or/xor 只支持模块级变量");
+                    return ValType::i64;
+                }
+                cb_->i32_const(static_cast<std::int32_t>(gi));
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(bi == sema::Builtin::atomic_fetch_and
+                                       ? abi::Rt::atomic_and
+                                       : (bi == sema::Builtin::atomic_fetch_or
+                                              ? abi::Rt::atomic_or
+                                              : abi::Rt::atomic_xor)));
+                return ValType::i64;
             }
             case sema::Builtin::atomic_exchange:
             case sema::Builtin::atomic_cas: {

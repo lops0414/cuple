@@ -425,3 +425,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"10 7\n"});
 }
+// FEAT-THR-013：std::atomic::fetch_and / fetch_or / fetch_xor。
+CUPEL_TEST(thread, atomic_bitwise_fetch) {
+    auto r = run_source(R"(
+import std;
+shared a: std::atomic<i64> = 12;
+main: () -> int = {
+    o1 := a.fetch_and(10);
+    o2 := a.fetch_or(1);
+    o3 := a.fetch_xor(3);
+    now := a.load();
+    std::println("(o1)$ (o2)$ (o3)$ (now)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"12 8 9 10\n"});
+}

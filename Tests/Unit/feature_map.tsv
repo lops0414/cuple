@@ -200,6 +200,7 @@ FEAT-THR-009	§6.10	多线程压测：8 线程 × 5 万原子累加，4 worker �
 FEAT-THR-010	§6.4	std::atomic::wait / notify_one / notify_all（信号量阻塞/唤醒）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-011	§6.4	std::atomic::exchange / compare_exchange（原子读改写）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-012	§6.4	std::atomic::fetch_sub（返回旧值）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-013	§6.4	std::atomic::fetch_and / fetch_or / fetch_xor（返回旧值）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-PANIC-001	§18.7	`panic([msg])`：打印可选消息后 trap 终止	done	Tests/Unit/lang/exception_test.cpp	1
 FEAT-CHAN-001	§6.3	`chan<T>(cap)`：容量/长度查询、容量是硬上限、元素类型限整数/bool	done	Tests/Unit/lang/chan_test.cpp	4
 FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`；严格 FIFO，空且未关闭即报错	done	Tests/Unit/lang/chan_test.cpp	3

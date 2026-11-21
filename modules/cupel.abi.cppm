@@ -163,10 +163,13 @@ enum class Rt : std::uint8_t {
     str_pad = 101,           // (i32 str, i32 width, i32 align) -> i32
     vector_reverse = 102,    // (i32 vec, i32 esize) -> ()
     str_rfind = 103,         // (i32 s, i32 needle) -> i64
+    atomic_and = 104,        // (i32 gi, i64 v) -> i64 old
+    atomic_or = 105,         // (i32 gi, i64 v) -> i64 old
+    atomic_xor = 106,        // (i32 gi, i64 v) -> i64 old
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_rfind) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::atomic_xor) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -286,6 +289,9 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_pad: return "str_pad";
         case Rt::vector_reverse: return "vector_reverse";
         case Rt::str_rfind: return "str_rfind";
+        case Rt::atomic_and: return "atomic_and";
+        case Rt::atomic_or: return "atomic_or";
+        case Rt::atomic_xor: return "atomic_xor";
     }
     return "?";
 }
@@ -388,6 +394,9 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_pad: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
         case Rt::vector_reverse: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::str_rfind: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i64}};
+        case Rt::atomic_and: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
+        case Rt::atomic_or: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
+        case Rt::atomic_xor: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

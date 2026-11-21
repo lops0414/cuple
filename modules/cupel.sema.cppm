@@ -89,6 +89,9 @@ enum class Builtin : std::uint8_t {
     atomic_notify_all, // a.notify_all() -> void
     atomic_exchange,   // a.exchange(v) -> i64
     atomic_cas,        // a.compare_exchange(expected, desired) -> bool
+    atomic_fetch_and,  // a.fetch_and(v) -> i64
+    atomic_fetch_or,   // a.fetch_or(v) -> i64
+    atomic_fetch_xor,  // a.fetch_xor(v) -> i64
     cv_wait,           // cv.wait(guard, pred) -> void
     cv_notify_one,     // cv.notify_one() -> void
     thread_spawn,      // thread::spawn(f, args...) -> thread
@@ -3122,6 +3125,9 @@ private:
                 if (name == "notify_all") return Builtin::atomic_notify_all;
                 if (name == "exchange") return Builtin::atomic_exchange;
                 if (name == "compare_exchange") return Builtin::atomic_cas;
+                if (name == "fetch_and") return Builtin::atomic_fetch_and;
+                if (name == "fetch_or") return Builtin::atomic_fetch_or;
+                if (name == "fetch_xor") return Builtin::atomic_fetch_xor;
                 return std::nullopt;
             case Prim::condvar_:
                 if (name == "wait") return Builtin::cv_wait;
@@ -3149,6 +3155,9 @@ private:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_fetch_sub: return {1, 1};
+            case Builtin::atomic_fetch_and: return {1, 1};
+            case Builtin::atomic_fetch_or: return {1, 1};
+            case Builtin::atomic_fetch_xor: return {1, 1};
             case Builtin::atomic_load: return {0, 1};
             case Builtin::vector_sort: return {0, 1};
             case Builtin::atomic_wait: return {1, 2};
@@ -3244,6 +3253,9 @@ private:
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_fetch_sub:
+            case Builtin::atomic_fetch_and:
+            case Builtin::atomic_fetch_or:
+            case Builtin::atomic_fetch_xor:
             case Builtin::atomic_load: return t_prim(Prim::int64);
             case Builtin::atomic_exchange: return t_prim(Prim::int64);
             case Builtin::atomic_cas: return t_bool();

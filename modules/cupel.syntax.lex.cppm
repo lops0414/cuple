@@ -29,6 +29,11 @@ enum class Tok : std::uint8_t {
     // cpp2 惯用短名（int = int32，f64 = float64，i32/u8 等为等宽别名）
     kw_int, kw_uint, kw_f32, kw_f64,
     kw_i8, kw_i16, kw_i32, kw_i64, kw_u8, kw_u16, kw_u32, kw_u64,
+    // Cpp1 基本类型名（common.md「Fundamental data types」；v0.17 ㉞）
+    // 多字名在 cpp2 里不允许，单字别名见 ushort/uint/ulong/longlong/ulonglong；
+    // 与 char 同宽的 signed/unsigned char 用故意难看的 _schar/_uchar。
+    kw_short, kw_ushort, kw_long, kw_ulong, kw_longlong, kw_ulonglong,
+    kw_float, kw_double, kw_char, kw_schar, kw_uchar, kw_char8_t, kw_char16_t,
 
     // —— 字面量 ——
     int_lit, float_lit, string_lit,
@@ -226,6 +231,19 @@ auto tok_name(Tok k) noexcept -> std::string_view {
         case Tok::kw_u16: return "u16";
         case Tok::kw_u32: return "u32";
         case Tok::kw_u64: return "u64";
+        case Tok::kw_short: return "short";
+        case Tok::kw_ushort: return "ushort";
+        case Tok::kw_long: return "long";
+        case Tok::kw_ulong: return "ulong";
+        case Tok::kw_longlong: return "longlong";
+        case Tok::kw_ulonglong: return "ulonglong";
+        case Tok::kw_float: return "float";
+        case Tok::kw_double: return "double";
+        case Tok::kw_char: return "char";
+        case Tok::kw_schar: return "_schar";
+        case Tok::kw_uchar: return "_uchar";
+        case Tok::kw_char8_t: return "char8_t";
+        case Tok::kw_char16_t: return "char16_t";
         case Tok::int_lit: return "int-literal";
         case Tok::float_lit: return "float-literal";
         case Tok::string_lit: return "string-literal";
@@ -309,6 +327,11 @@ inline constexpr KeywordEntry kKeywordList[] = {
     {"f64", Tok::kw_f64},           {"i8", Tok::kw_i8},             {"i16", Tok::kw_i16},
     {"i32", Tok::kw_i32},           {"i64", Tok::kw_i64},           {"u8", Tok::kw_u8},
     {"u16", Tok::kw_u16},           {"u32", Tok::kw_u32},           {"u64", Tok::kw_u64},
+    {"short", Tok::kw_short},       {"ushort", Tok::kw_ushort},     {"long", Tok::kw_long},
+    {"ulong", Tok::kw_ulong},       {"longlong", Tok::kw_longlong}, {"ulonglong", Tok::kw_ulonglong},
+    {"float", Tok::kw_float},       {"double", Tok::kw_double},     {"char", Tok::kw_char},
+    {"_schar", Tok::kw_schar},      {"_uchar", Tok::kw_uchar},      {"char8_t", Tok::kw_char8_t},
+    {"char16_t", Tok::kw_char16_t},
 };
 
 inline constexpr std::size_t kKeywordSlots = 128;

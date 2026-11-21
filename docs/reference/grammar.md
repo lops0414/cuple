@@ -30,10 +30,11 @@ class public protected private this
 unsafe is as new delete go defer
 in inout move out forward copy const override
 void bool
-int8 int16 int32 int64 uint8 uint16 uint32 uint64
-float32 float64 char8 char16 string type
-int uint f32 f64
 i8 i16 i32 i64 u8 u16 u32 u64
+short ushort int uint long ulong longlong ulonglong
+float double char char8_t char16_t _schar _uchar
+type
+(* 等宽别名：int8..uint64 / float32 / float64 / char8 / char16 / f32 / f64 *)
 ```
 
 其中 `is` / `new` / `delete` / `defer` 是**保留但未实现**的产生式（见 §8）；
@@ -89,8 +90,11 @@ contracts   = { 'pre' '(' expression ')'
 ```
 type       = '*' type | 'const' type | prim_type | named_type ;
 
-prim_type  = 'void' | 'bool' | ( 'int' | 'uint' | 'i' | 'u' ) digits...
-           | 'f32' | 'f64' | 'float32' | 'float64' ;
+prim_type  = 'void' | 'bool'
+           | 'i8' | 'i16' | 'i32' | 'i64' | 'u8' | 'u16' | 'u32' | 'u64'
+           | 'short' | 'ushort' | 'int' | 'uint' | 'long' | 'ulong' | 'longlong' | 'ulonglong'
+           | 'float' | 'double' | 'char' | 'char8_t' | 'char16_t' | '_schar' | '_uchar'
+           | 'f32' | 'f64' | 'float32' | 'float64' | 'char8' | 'char16' ;   (* 等宽别名 *)
 
 named_type = dotted_name [ '<' type { ',' type } '>' ] ;
 ```
@@ -98,8 +102,9 @@ named_type = dotted_name [ '<' type { ',' type } '>' ] ;
 - `const` 只是标记（`parse_type` 里直接放过），不改变类型标识。
 - 泛型实参个数在语法层就校验：`std::vector<T>`（1 个）、`std::unique_ptr<T>`（1 个）、
   `std::expected<T, E>`（2 个）、`chan<T>`（1 个）。
-- `std::vector<std::vector<i64>>` 的 `>>` 会被拆成两个 `>`（`parse_type` 支持），
-  但**容器套容器**目前会被降级层拒掉（`E_LOW_0300`，元素类型只支持数值标量 / 用户类型 / `unique_ptr`）。
+- `std::vector<std::vector<i64>>` 的 `>>` 会被拆成两个 `>`（`parse_type` 支持）；
+  容器套容器要求最内层是数值标量（中间层只能是容器），内层元素带析构责任时
+  降级层报 `E_LOW_0300`（递归销毁簿记尚未实现，见 §8/§22.11）。
 
 ## 5. 语句
 

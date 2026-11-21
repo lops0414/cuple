@@ -59,6 +59,7 @@ SEM-TYPE-003	§2.2	未知类型名	done	Tests/Unit/sema/type_test.cpp	1
 SEM-TYPE-004	§2.2	返回类型不匹配与缺少 return	done	Tests/Unit/sema/type_test.cpp	2
 SEM-TYPE-005	§2.2	if 表达式分支类型统一	done	Tests/Unit/sema/type_test.cpp	2
 SEM-BUILTIN-001	§8	println 实参约束（格式串必须字面量）	done	Tests/Unit/sema/type_test.cpp	2
+SYN-TYPE-003	§2.3	Cpp1 基本类型名单字化（common.md）：short/ushort/int/uint/long/ulong/longlong/ulonglong/float/double/char/char8_t/char16_t/_schar/_uchar 映射 wasm 槽位（wasm32 ABI：long=32 位，longlong=64 位）；多字名被拒	done	Tests/Unit/sema/type_test.cpp	2
 RT-OBJ-001	§4.2	对象头 8 字节位布局与三色位/epoch 往返	done	Tests/Unit/rt/heap_test.cpp	5
 RT-HEAP-001	§4.1	64 KiB Slab 分段 bump 分配与对齐	done	Tests/Unit/rt/heap_test.cpp	2
 RT-HEAP-002	§4.1	quarantine 淘汰后 bump 才回退（栈顶回收）	done	Tests/Unit/rt/heap_test.cpp	2

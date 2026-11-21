@@ -148,6 +148,21 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
         case Tok::kw_u16: return Prim::uint16;
         case Tok::kw_u32: return Prim::uint32;
         case Tok::kw_u64: return Prim::uint64;
+        // Cpp1 基本类型名（common.md「Fundamental data types」，v0.17 ㉞）。
+        // 宽度按 wasm32 目标 ABI：long = 32 位，longlong = 64 位；多字名用单字别名。
+        case Tok::kw_short: return Prim::int16;
+        case Tok::kw_ushort: return Prim::uint16;
+        case Tok::kw_long: return Prim::int32;
+        case Tok::kw_ulong: return Prim::uint32;
+        case Tok::kw_longlong: return Prim::int64;
+        case Tok::kw_ulonglong: return Prim::uint64;
+        case Tok::kw_float: return Prim::float32;
+        case Tok::kw_double: return Prim::float64;
+        case Tok::kw_char: return Prim::char8;
+        case Tok::kw_schar: return Prim::char8;
+        case Tok::kw_uchar: return Prim::char8;
+        case Tok::kw_char8_t: return Prim::char8;
+        case Tok::kw_char16_t: return Prim::char16;
         default: return Prim::invalid;
     }
 }

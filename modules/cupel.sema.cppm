@@ -92,6 +92,8 @@ enum class Builtin : std::uint8_t {
     map_size,
     map_contains,
     map_erase,
+    map_clear,
+    map_empty,
     /// `std::set<T>` 的宿主侧操作（§8）
     set_insert,
     set_contains,
@@ -2843,6 +2845,8 @@ private:
                 if (name == "size" || name == "length") return Builtin::map_size;
                 if (name == "contains") return Builtin::map_contains;
                 if (name == "erase") return Builtin::map_erase;
+                if (name == "clear") return Builtin::map_clear;
+                if (name == "empty") return Builtin::map_empty;
                 return std::nullopt;
             case Prim::set_:
                 if (name == "insert") return Builtin::set_insert;
@@ -2908,6 +2912,8 @@ private:
             case Builtin::vector_last: return {0, 0};
             case Builtin::map_contains: return {1, 1};
             case Builtin::map_erase: return {1, 1};
+            case Builtin::map_clear: return {0, 0};
+            case Builtin::map_empty: return {0, 0};
             case Builtin::string_substr: return {2, 2};
             case Builtin::string_starts_with:
             case Builtin::string_ends_with:
@@ -2960,6 +2966,8 @@ private:
             case Builtin::map_size: return t_i32();
             case Builtin::map_contains: return t_bool();
             case Builtin::map_erase: return t_void();
+            case Builtin::map_clear: return t_void();
+            case Builtin::map_empty: return t_bool();
             case Builtin::set_size: return t_i32();
             case Builtin::set_insert: return t_void();
             case Builtin::set_contains: return t_bool();

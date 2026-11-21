@@ -844,3 +844,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=10 b=30\n"});
 }
+// FEAT-STD-021：map.empty / map.clear。
+CUPEL_TEST(container, map_empty_and_clear) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    a := m.empty();
+    m["x"] = 1;
+    b := m.empty();
+    m.clear();
+    c := m.empty();
+    n := m.size();
+    std::println("a=(a)$ b=(b)$ c=(c)$ n=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false c=true n=0\n"});
+}

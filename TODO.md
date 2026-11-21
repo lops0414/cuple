@@ -102,7 +102,8 @@
 - [x] **F4-b2b1** GC 数据面（对象表/索引/自由表/finalizer/统计/root 集）迁入 `SharedState`
 - [x] **F4-b2b1** `WorkerPool`：atomic 自旋队列 + `counting_semaphore` 唤醒 + `binary_semaphore` 完成（独立测试）
 - [x] **F4-b2b2a** shared 全局位图/共享单元迁入 `SharedState`（多 worker 共享同一格）
-- [ ] **F4-b2b2** 把 `thread::spawn/join` 接到 WorkerPool（每 worker 私有 Vm + 共享 SharedState）
+- [x] **F4-b2b2b** `Vm::fork_for_thread()`：私有模块/普通全局 + 共享 `SharedState`；shared 全局跨 fork 可见
+- [ ] **F4-b2b2c** 把 `thread::spawn/join` 接到 WorkerPool（投递 fork 的 Vm + 完成信号）
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试

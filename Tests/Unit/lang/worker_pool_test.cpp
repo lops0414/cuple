@@ -2,6 +2,7 @@
 import std;
 import cupel.core;
 import cupel.interp;
+import cupel.driver;
 import cupel.test;
 #include "framework.hpp"
 
@@ -37,4 +38,31 @@ CUPEL_TEST(sched, worker_pool_single_worker_is_serial) {
     }
     pool.wait_idle();
     CUPEL_CHECK_EQ(done.load(), 8);
+}
+
+// FEAT-SCHED-002：fork_for_thread 共享 SharedState 的 shared 全局。
+CUPEL_TEST(sched, fork_for_thread_shares_shared_globals) {
+    auto cr = cupel::driver::compile_text(R"(
+import std;
+shared total: std::atomic<i64> = 0;
+main: () -> int = {
+    total.fetch_add(1);
+    std::println("t=(total.load())$");
+    return 0;
+}
+)",
+                                          "fork_test.cc2");
+    CUPEL_CHECK(cr.ok());
+    CUPEL_CHECK(!cr.wasm.empty());
+    if (!cr.ok() || cr.wasm.empty()) return;
+    auto vm = cupel::interp::Vm::load(cr.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"t=1\n"});
+    auto fork = vm->fork_for_thread();
+    CUPEL_CHECK(fork.run().has_value());
+    CUPEL_CHECK_EQ(std::string{fork.output()}, std::string{"t=2\n"});
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"t=3\n"});
 }

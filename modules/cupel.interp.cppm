@@ -53,6 +53,10 @@ public:
     /// 加载已解码模块（测试与嵌入场景，跳过解码）。
     [[nodiscard]] static auto load_module(wasm::WasmModule module) -> Result<Vm>;
 
+    /// F4-b2：为 worker 线程准备一个私有 `Vm`：模块/host 绑定/普通全局复制，
+    /// 但线性内存与 GC 走同一个 `SharedState`（调用方负责在 worker 上 invoke）。
+    [[nodiscard]] auto fork_for_thread() const -> Vm;
+
     /// 执行导出函数（默认 "_start"），返回其整数返回值（void 视为 0）。
     [[nodiscard]] auto run(std::string_view entry = "_start", RunOptions options = {})
         -> Result<std::int64_t>;
@@ -556,6 +560,23 @@ auto Vm::load_module(wasm::WasmModule module) -> Result<Vm> {
     Vm vm;
     vm.module_ = std::move(module);
     if (auto st = vm.instantiate()) return std::unexpected(*st);
+    return vm;
+}
+
+auto Vm::fork_for_thread() const -> Vm {
+    Vm vm;
+    vm.module_ = module_;
+    vm.shared_ = shared_;
+    vm.host_schema_ = host_schema_;
+    vm.host_invoker_ = host_invoker_;
+    vm.globals_ = globals_;
+    for (std::size_t i = 0; i < vm.globals_.size(); ++i) {
+        if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
+        if (i < module_.globals.size()) vm.globals_[i] = module_.globals[i].init;
+    }
+    if (shared_->shared_values.size() != globals_.size()) {
+        shared_->shared_values = globals_;
+    }
     return vm;
 }
 
@@ -2155,7 +2176,9 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     main_result_ = 0;
     quantum_left_ = quantum_;
     base_globals_ = globals_;
-    shared_->shared_values = globals_;
+    if (shared_->shared_values.size() != globals_.size()) {
+        shared_->shared_values = globals_;
+    }
 
     auto trap_now = [this](ErrCode code, std::string msg) {
         ctx_.trap = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};

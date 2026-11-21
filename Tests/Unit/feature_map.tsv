@@ -186,8 +186,9 @@ FEAT-GC-010	§5.2	GOGC 触发公式：goal = max(64 KiB, 上轮存活 × 2)，�
 FEAT-GC-011	§5.2	GC assist：标记期分配者/安全点分摊标记工作（assist_marks/assist_calls 可观测）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-012	§5.4	cupel.gcmap 自定义节：@managed 对象字段位图 + vector<managed> 递归 trace；vector 里的子对象在 GC 后仍存活	done	Tests/Unit/lang/gc_test.cpp	4
 FEAT-GC-013	§5.3	操作数栈根：动态句柄标记（alloc/local/global/call/句柄 load/分支）+ 载入值不保守扫描；栈上句柄在 GC 后存活	done	Tests/Unit/lang/gc_test.cpp	1
-FEAT-SCHED-001	§6.5	worker 池：atomic 自旋队列 + counting_semaphore 唤醒 + inary_semaphore 完成；4 worker 并行/单 worker 串行	done	Tests/Unit/lang/worker_pool_test.cpp	2
-FEAT-THR-001	§6	`thread::spawn(f, args...)` + `t.join()`：确定性顺序执行体（v0.3 边界，§15.4）	done	Tests/Unit/lang/thread_test.cpp	2
+FEAT-SCHED-001	§6.5	worker 池：atomic 自旋队列 + counting_semaphore 唤醒 + binary_semaphore 完成；4 worker 并行/单 worker 串行	done	Tests/Unit/lang/worker_pool_test.cpp	2
+FEAT-SCHED-002	§6.5	fork_for_thread：私有 Vm 共享 SharedState，shared 全局跨 fork 可见	done	Tests/Unit/lang/worker_pool_test.cpp	1
+FEAT-THR-001	§6	`thread::spawn(f, args...)` 创建 thread 型执行体；`t.join()` 让出等待	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-THR-002	§6	`std::atomic<i64>`：fetch_add 返回旧值 / load / store，内存序参数被接受	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-003	§6	`std::mutex` + `std::scoped_lock` / `std::unique_lock`：RAII 守卫，出口必解锁	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-004	§6	`std::condition_variable`：wait(guard, pred) 谓词求值；无等待者时是死锁陷阱而不是静默挂起	done	Tests/Unit/lang/thread_test.cpp	2
@@ -198,7 +199,7 @@ FEAT-CHAN-002	§6.3	`<-` 两个方向：中缀发 `ch <- v`、前缀收 `<-ch`�
 FEAT-CHAN-003	§6.3	`close()`：残值仍可读完、读空后给零值、关闭后再发即报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-004	§6.3	`for ch do (v)`：排空到"已关闭且缓冲已空"；未关闭就想排空 = 报错	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-CHAN-005	§6.3	`select`：按书写顺序取第一个就绪分支，支持收/发/default；都不就绪且无 default 报错	done	Tests/Unit/lang/chan_test.cpp	4
-FEAT-FIBER-001	§6.3	`fiber f(args)` 语句：启动执行体（v0.3 为确定性顺序执行体，§15.4）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-FIBER-001	§6.3	`fiber f(args)` 创建协作式执行体（ExecCtx + 1000 指令量子）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-FIBER-002	§6.3	协作调度：通道满/空让出并在恢复后重试；select 无就绪时等待其它 fiber/定时器	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-INT-001	§9.2	`import cpp.<mod>;` + `mod::自由函数(...)`：形状来自注册表，调用落 thunk	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-002	§9.2	宿主常量 `mod::NAME`：编译期落成立即数，运行期不产生调用	done	Tests/Unit/lang/interop_test.cpp	2

@@ -8048,6 +8048,18 @@ private:
                 cb_->op(WOp::i32_eqz);
                 return ValType::i32;
             }
+            case sema::Builtin::set_empty: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_size));
+                cb_->op(WOp::i32_eqz);
+                return ValType::i32;
+            }
             case sema::Builtin::set_size: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {

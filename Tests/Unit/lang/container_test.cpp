@@ -3429,3 +3429,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a+b+a\n"});
 }
+// FEAT-STD-137：std::set<T>::empty()。
+CUPEL_TEST(container, set_empty) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::set<i64>();
+    a := s.empty();
+    s.insert(1);
+    b := s.empty();
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

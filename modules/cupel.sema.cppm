@@ -132,6 +132,7 @@ enum class Builtin : std::uint8_t {
     set_insert,
     set_contains,
     set_size,
+    set_empty,
     set_erase,
     set_clear,
     set_values,
@@ -3194,6 +3195,7 @@ private:
                 if (name == "clear") return Builtin::set_clear;
                 if (name == "values") return Builtin::set_values;
                 if (name == "size" || name == "length") return Builtin::set_size;
+                if (name == "empty") return Builtin::set_empty;
                 return std::nullopt;
             case Prim::expected_:
                 if (name == "has_value") return Builtin::expected_has_value;
@@ -3311,6 +3313,7 @@ private:
             case Builtin::time_unix_ms: return {0, 0};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
+            case Builtin::set_empty: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
             case Builtin::expected_error_or: return {1, 1};
@@ -3448,6 +3451,7 @@ private:
             case Builtin::map_keys: return kInvalidTypeId;
             case Builtin::map_values: return kInvalidTypeId;
             case Builtin::set_size: return t_i32();
+            case Builtin::set_empty: return t_bool();
             case Builtin::set_insert: return t_void();
             case Builtin::set_contains: return t_bool();
             case Builtin::set_erase: return t_void();

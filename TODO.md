@@ -167,7 +167,7 @@
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）
 - [x] `vector.fill(value)` 全区间填充
 - [ ] 迭代器/views/ranges 管道等其余算法
-- [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename`
+- [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename` / `fs_copy_file`
 - [ ] 其余文件系统/网络/进程 stdlib 映射
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）

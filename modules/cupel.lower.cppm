@@ -375,6 +375,7 @@ private:
         bool fs_read_text{false};
         bool fs_write_text{false};
         bool fs_rename{false};
+        bool fs_copy_file{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -426,6 +427,7 @@ private:
                     case sema::Builtin::fs_read_text: u.fs_read_text = true; break;
                     case sema::Builtin::fs_write_text: u.fs_write_text = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
+                    case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     default: break;
                 }
             }
@@ -480,6 +482,7 @@ private:
         if (u.fs_read_text) need(abi::Rt::fs_read_text);
         if (u.fs_write_text) need(abi::Rt::fs_write_text);
         if (u.fs_rename) need(abi::Rt::fs_rename);
+        if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7962,6 +7965,18 @@ private:
                 cb_->call(rt_index(has_limit ? abi::Rt::str_split_limit
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_copy_file: {
+                for (std::size_t i = 1; i <= 2; ++i) {
+                    if (i < cs.size()) {
+                        const auto got = lower_expr(cs[i], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                }
+                cb_->call(rt_index(abi::Rt::fs_copy_file));
                 return ValType::i32;
             }
             case sema::Builtin::fs_rename: {

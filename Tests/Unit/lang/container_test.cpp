@@ -2604,3 +2604,34 @@ main: () -> int = {{
     CUPEL_CHECK(moved);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-098：std::fs_copy_file(from, to)。
+CUPEL_TEST(container, fs_copy_file) {
+    const auto from = std::filesystem::temp_directory_path() / "cupel_fs_copy_a.txt";
+    const auto to = std::filesystem::temp_directory_path() / "cupel_fs_copy_b.txt";
+    std::error_code ec{};
+    {
+        std::ofstream f{from, std::ios::binary};
+        f << "hello";
+    }
+    std::filesystem::remove(to, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_copy_file("{}", "{}");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           from.generic_string(), to.generic_string());
+    auto r = run_source(src);
+    std::string content{};
+    if (std::ifstream f{to, std::ios::binary}) {
+        content.assign(std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{});
+    }
+    std::filesystem::remove(from, ec);
+    std::filesystem::remove(to, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(content, std::string{"hello"});
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

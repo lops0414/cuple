@@ -260,7 +260,7 @@ inline constexpr std::uint32_t kStringLenBytes = 4;
 // ————————————————————————————————————————————————————————————————————————
 
 /// 宿主与脚本之间唯一的标量公约（§9.3 的 inline 路径只走这几类）。
-enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean };
+enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string };
 
 [[nodiscard]] constexpr auto scalar_name(Scalar s) noexcept -> std::string_view {
     switch (s) {
@@ -268,6 +268,7 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean };
         case Scalar::i64: return "i64";
         case Scalar::f64: return "f64";
         case Scalar::boolean: return "bool";
+        case Scalar::string: return "string";
     }
     return "?";
 }
@@ -275,7 +276,8 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean };
 [[nodiscard]] constexpr auto scalar_bytes(Scalar s) noexcept -> std::uint32_t {
     switch (s) {
         case Scalar::i32:
-        case Scalar::boolean: return 4;
+        case Scalar::boolean:
+        case Scalar::string: return 4;
         case Scalar::i64:
         case Scalar::f64: return 8;
     }
@@ -362,6 +364,17 @@ struct HostSchema {
 
 /// 宿主分发：把实参位模式交给宿主实现，返回结果位模式。
 /// 参数顺序与 `HostSymbol::params` 一致；无返回值时返回值被忽略。
+/// 宿主调用上下文（§9.5）：字符串编组与脚本回调的唯一库内入口。
+struct HostContext {
+    /// 读取脚本字符串（参数是线性内存里的字符串头偏移）。
+    std::function<std::string(std::uint32_t)> read_string{};
+    /// 在脚本线性内存里构造字符串，返回头偏移（宿主返回值/回调实参用）。
+    std::function<std::uint32_t(std::string_view)> alloc_string{};
+};
+
+/// VM 在调用宿主 thunk 期间设置的线程局部上下文（thunk 不暴露参数，保持 ABI 简单）。
+inline thread_local HostContext* tls_host_ctx = nullptr;
+
 using HostInvoker =
     std::function<std::uint64_t(std::string_view mod, std::string_view sym,
                                 std::span<const std::uint64_t> args)>;

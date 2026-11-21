@@ -1150,7 +1150,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         const auto& ft = imp.type;
         std::vector<std::uint64_t> args(ft.params.size(), 0);
         for (std::size_t i = ft.params.size(); i-- > 0;) args[i] = pop();
-        const auto r = host_invoker_(mod, imp.name, args);
+        const auto r = [&] {
+            abi::HostContext ctx{};
+            ctx.read_string = [this](std::uint32_t hdr) -> std::string {
+                std::string_view v{};
+                if (!str_view(hdr, v)) return {};
+                return std::string{v};
+            };
+            ctx.alloc_string = [this](std::string_view s) { return alloc_string(s); };
+            auto* prev = abi::tls_host_ctx;
+            abi::tls_host_ctx = &ctx;
+            const auto out = host_invoker_(mod, imp.name, args);
+            abi::tls_host_ctx = prev;
+            return out;
+        }();
         if (!ft.results.empty()) push(r);
         return std::nullopt;
     }

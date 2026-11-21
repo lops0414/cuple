@@ -41,6 +41,10 @@ struct Tracked {
 };
 long long host_alive() { return Tracked::alive; }
 
+// 字符串编组（§9.5）：参数读脚本内存，返回值分配进脚本内存。
+long long host_echo_len(std::string s) { return static_cast<long long>(s.size()); }
+std::string host_greet(std::string s) { return "hi " + s; }
+
 /// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
 struct test_host {
     static void register_into(interop::HostRegistry& reg) {
@@ -57,6 +61,8 @@ struct test_host {
             .method<&Point::norm>("norm");
         m.class_<Tracked>("Tracked").constructor<>();
         m.function<&host_alive>("alive");
+        m.function<&host_echo_len>("echo_len");
+        m.function<&host_greet>("greet");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -398,4 +404,19 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"inside=1\nafter=0\n"});
+}
+// FEAT-INT-009：字符串跨边界（参数读、返回值分配）。
+CUPEL_TEST(interop, string_marshalling) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n := host_demo::echo_len("hello");
+    g := host_demo::greet("cupel");
+    std::println("len=(n)$ greet=(g)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"len=5 greet=hi cupel\n"});
 }

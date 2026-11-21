@@ -64,6 +64,12 @@ struct scalar_map<float> {
     static constexpr bool supported = true;
     static constexpr abi::Scalar value = abi::Scalar::f64;
 };
+/// 字符串只支持**函数形参/返回值**（按线性内存偏移编组），字段/成员仍是标量。
+template <>
+struct scalar_map<std::string> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::string;
+};
 
 template <class T>
 inline constexpr bool supported_v = scalar_map<std::remove_cvref_t<T>>::supported;
@@ -133,6 +139,33 @@ template <class T>
 }
 
 }  // namespace detail
+
+/// 实参转换：std::string 走 VM 线程局部的字符串上下文，其余走位模式。
+template <class T>
+[[nodiscard]] auto from_arg(std::uint64_t w) -> T {
+    if constexpr (std::is_same_v<std::remove_cvref_t<T>, std::string>) {
+        if (abi::tls_host_ctx != nullptr && abi::tls_host_ctx->read_string) {
+            return abi::tls_host_ctx->read_string(static_cast<std::uint32_t>(w));
+        }
+        return {};
+    } else {
+        return detail::from_bits<T>(w);
+    }
+}
+
+/// 返回值转换：std::string 分配进脚本内存，返回字符串头偏移。
+template <class T>
+[[nodiscard]] auto to_result(T&& v) -> std::uint64_t {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (std::is_same_v<U, std::string> || std::is_same_v<U, std::string_view>) {
+        if (abi::tls_host_ctx != nullptr && abi::tls_host_ctx->alloc_string) {
+            return abi::tls_host_ctx->alloc_string(std::string_view{v});
+        }
+        return 0;
+    } else {
+        return detail::to_bits<U>(std::forward<T>(v));
+    }
+}
 
 // ————————————————————————————————————————————————————————————————————————
 // 注册：ModuleBuilder（宏里那个 `m`）+ HostRegistry（VM 持有的表）
@@ -419,10 +452,10 @@ private:
         using Ret = typename Tr::ret;
         using Args = typename Tr::args;
         if constexpr (std::is_void_v<Ret>) {
-            F(detail::from_bits<std::tuple_element_t<I, Args>>(a[I])...);
+            F(from_arg<std::tuple_element_t<I, Args>>(a[I])...);
             return 0;
         } else {
-            return detail::to_bits<Ret>(F(detail::from_bits<std::tuple_element_t<I, Args>>(a[I])...));
+            return to_result(F(from_arg<std::tuple_element_t<I, Args>>(a[I])...));
         }
     }
     template <auto F, class Tr>

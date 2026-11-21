@@ -330,6 +330,7 @@ private:
             case abi::Scalar::i64: return t_prim(Prim::int64);
             case abi::Scalar::f64: return t_prim(Prim::float64);
             case abi::Scalar::boolean: return t_bool();
+            case abi::Scalar::string: return t_prim(Prim::string_);
         }
         return kInvalidTypeId;
     }

@@ -598,7 +598,8 @@ private:
         using V = cupel::wasm::ValType;
         switch (sc) {
             case abi::Scalar::i32:
-            case abi::Scalar::boolean: return V::i32;
+            case abi::Scalar::boolean:
+            case abi::Scalar::string: return V::i32;
             case abi::Scalar::i64: return V::i64;
             case abi::Scalar::f64: return V::f64;
         }

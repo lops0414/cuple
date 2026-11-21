@@ -28,7 +28,7 @@
 | `07_managed_graph.cc2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
 | `08_threads.cc2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
 | `09_channels.cc2` | `fiber` + `chan` + `select` 管道 | FEAT-FIBER-001, FEAT-CHAN-001..003 | 否 |
-| `10_interop.cc2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..004 | **是**（`host/host_demo.cpp`）|
+| `10_interop.cc2` | 宿主注册的自由函数/常量/标量封送（v1 表面；类型与回调见 §15.4）| FEAT-INT-001..003, FEAT-INT-005 | **是**（`host/host_demo.cpp`）|
 | `11_operators.cc2` | 类运算符重载：算术/下标/memberwise 比较（§2.6） | FEAT-OPS-001..003 | 否 |
 | `12_generics.cc2` | 泛型：deduced 参数 / `<T: type>` / 泛型类型 `Stack<T>`（§2.9） | FEAT-GEN-001..003 | 否 |
 

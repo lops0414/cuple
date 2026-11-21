@@ -59,9 +59,7 @@ set_tests_properties(cupel_docs PROPERTIES LABELS "docs")
 
 # 示例语料（§25.3 门禁 1+2）：examples/*.cc2 必须能跑，且输出与文件头注释逐行一致。
 # CUPEL_EXAMPLES 是"本里程碑承诺全绿的示例编号前缀"清单——设计稿的分批交付意味着
-# 不能一次性把 01–12 全开（02 起需要 RAII/异常/GC），但新增一批必须在这里登记。
-# 当前缺口：06/07 等 std::map/std::optional，09 等循环标签，10 等 interop v2，
-# 11/12 等 §2.6 运算符重载与 §2.9 泛型；补齐后把编号加进来。
+# 不能一次性把 01–12 全开，但新增一批必须在这里登记。
 # 10_interop 不在这个清单里：它要用宿主注册表，判据见下面的 cupel_example_10_interop。
 # 注意：这里刻意**不用 CACHE 变量**。用 CACHE 的话，第一次 configure 的值会被永久
 # 记住，之后把默认值改大（新增一批示例）也不会生效——表现为"示例明明加了却没跑"，
@@ -75,25 +73,17 @@ set_tests_properties(cupel_examples PROPERTIES LABELS "examples")
 # 10_interop 需要宿主注册表：进程内解释器没有，由 docexec 的 --host= 在本进程内
 # 绑一份示例宿主（形状见 examples/host/host_demo.cpp，值见 tools/docexec.cpp）。
 # 判据仍是同一套「期望输出」逐字节比对——不另开一条"宽松"的校验路径。
-#
-# ⚠ 暂缓（设计稿 v0.5 互操作 v2）：新 10_interop.cc2 用到宿主类型构造/方法、
-# 字段直通与宿主→脚本回调，当前注册表层只有自由函数 + 常量。实现后把默认值
-# 改成 ON（或去这个开关），两条测试即恢复。
-option(CUPEL_INTEROP_V2 "启用 10_interop 新示例（依赖 interop v2）" OFF)
-if(CUPEL_INTEROP_V2)
-    add_test(NAME cupel_example_10_interop
-             COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=10 --host=host_demo
-             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(cupel_example_10_interop PROPERTIES LABELS "examples")
+add_test(NAME cupel_example_10_interop
+         COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=10 --host=host_demo
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_example_10_interop PROPERTIES LABELS "examples")
 
-    # 真正的宿主程序（§9.2 / §9.5）：编得出来 + 跑得完 + 退出码 0。
-    # 与上面那条互补：上面验"脚本 + 注册表形状"，这条验"宿主侧的写法真的能编译并跑通"。
-    # 只判退出码（§18.7.10）：host_demo 在任一环节失败都会返回非 0，不再用文本匹配。
-    add_test(NAME cupel_host_demo
-             COMMAND host_demo ${PROJECT_SOURCE_DIR}/examples/10_interop.cc2
-             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(cupel_host_demo PROPERTIES LABELS "examples")
-endif()
+# 真正的宿主程序（§9.2 / §9.5）：编得出来 + 跑得完 + 退出码 0。
+# 只判退出码（§18.7.10）：host_demo 在任一环节失败都会返回非 0，不再用文本匹配。
+add_test(NAME cupel_host_demo
+         COMMAND host_demo ${PROJECT_SOURCE_DIR}/examples/10_interop.cc2
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_host_demo PROPERTIES LABELS "examples")
 
 # CLI 契约（§24.1）：退出码 0/1/2/65 + "stdout 只有脚本输出"这两件事被指南 13 章
 # 当成 shell 判据来教，所以它们本身也得有门禁。判据写在 cli_exit_codes.cmake 里：

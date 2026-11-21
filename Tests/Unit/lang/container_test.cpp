@@ -1118,3 +1118,25 @@ main: () -> int = { return g(); }
 )");
     CUPEL_CHECK(!bad.compiled);
 }
+// FEAT-PARAMSUGAR-001：v0.20 参数后缀糖 T' / T& / T&&。
+CUPEL_TEST(container, parameter_suffix_sugar) {
+    auto r = run_source(R"(
+import std;
+Counter: type = {
+    n: i64 = 0;
+    bump: (inout this) = { n += 1; }
+}
+inc: (c: Counter&) = { c.n += 10; }
+read: (c: Counter') -> i64 = { return c.n; }
+main: () -> int = {
+    c := Counter();
+    inc(c);
+    c.bump();
+    std::println("n=(read(c))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=11\n"});
+}

@@ -598,8 +598,14 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         TypeId type = kInvalidType;
         if (match(Tok::colon)) {
             type = parse_type();
-            // 参数语境 `T'` ≡ in（只读快照）；默认 copy 语义的切换另列 TODO。
-            if (match(Tok::apostrophe)) pass = Pass::in;
+            // v0.20 参数后缀糖：T' = in，T& = inout，T&& = move。
+            if (match(Tok::apostrophe)) {
+                pass = Pass::in;
+            } else if (match(Tok::amp_amp)) {
+                pass = Pass::move_;
+            } else if (match(Tok::amp)) {
+                pass = Pass::inout;
+            }
         }
         auto p = ast_->make(NodeKind::param, span_of(start_tok));
         ast_->node(p).a = ast_->intern(ts_.text_of(name_tok));

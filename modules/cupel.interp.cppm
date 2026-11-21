@@ -228,7 +228,6 @@ private:
     /// 非 thread 执行体（main/fiber）共享的全局视图。
     std::vector<std::uint64_t> base_globals_{};
     /// `shared` 全局的共享单元（所有执行体读写同一格；§6.3）。
-    std::vector<std::uint64_t> shared_values_{};
     std::uint32_t current_fiber_{0};
     std::uint32_t quantum_{1000};
     std::uint32_t quantum_left_{1000};
@@ -312,6 +311,9 @@ private:
         std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes{};
         std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
         std::vector<ChanObj> chans{};
+        /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
+        std::vector<bool> shared_global{};
+        std::vector<std::uint64_t> shared_values{};
         // GC 数据面（§5）：对象表/索引/自由表/finalizer 队列/统计/root 集。
         std::vector<GcObject> gc_objects{};
         std::unordered_map<std::uint32_t, std::uint32_t> gc_index{};
@@ -343,7 +345,6 @@ private:
         if (handle == 0 || handle > shared_->chans.size()) return nullptr;
         return &shared_->chans[handle - 1];
     }
-    std::vector<bool> shared_global_{};
     /// 与 ctx_.stack 平行的"可能是 GC 句柄"标记（F3 操作数栈根位图）。
     /// 与 ctx_.locals 平行的句柄标记（参数/局部）。
     static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
@@ -614,9 +615,9 @@ auto Vm::instantiate() -> Status {
     shared_->heap_top = static_cast<std::uint32_t>(shared_->memory.size_bytes());
 
     // 4.5) 线程隔离的元数据：cupel.threads 节列出的全局是 shared，其余每线程一份。
-    shared_global_.assign(globals_.size(), false);
+    shared_->shared_global.assign(globals_.size(), false);
     for (auto g : module_.shared_globals) {
-        if (g < shared_global_.size()) shared_global_[g] = true;
+        if (g < shared_->shared_global.size()) shared_->shared_global[g] = true;
     }
 
     return std::nullopt;
@@ -820,7 +821,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     if (is_thread) {
         f.globals = globals_;
         for (std::size_t i = 0; i < f.globals.size(); ++i) {
-            if (i < shared_global_.size() && shared_global_[i]) continue;
+            if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
             if (i < module_.globals.size()) f.globals[i] = module_.globals[i].init;
         }
     }
@@ -1120,7 +1121,7 @@ void Vm::gc_start_async() {
         // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
         for (auto h : shared_->gc_roots) gc_mark_word(h);
         // shared 全局与普通全局都是根。
-        for (auto w : shared_values_) gc_mark_word(w);
+        for (auto w : shared_->shared_values) gc_mark_word(w);
         // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
         for (std::size_t i = 0; i < ctx_.stack.size() && i < ctx_.stack_tags.size(); ++i) {
             if (ctx_.stack_tags[i] != 0) gc_mark_word(ctx_.stack[i]);
@@ -1676,9 +1677,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto delta = static_cast<std::int64_t>(pop());
                 const auto gi = as_u32(pop());
                 std::uint64_t old = 0;
-                if (gi < shared_global_.size() && shared_global_[gi]) {
-                    old = shared_values_[gi];
-                    shared_values_[gi] = old + static_cast<std::uint64_t>(delta);
+                if (gi < shared_->shared_global.size() && shared_->shared_global[gi]) {
+                    old = shared_->shared_values[gi];
+                    shared_->shared_values[gi] = old + static_cast<std::uint64_t>(delta);
                 } else if (gi < globals_.size()) {
                     old = globals_[gi];
                     globals_[gi] = old + static_cast<std::uint64_t>(delta);
@@ -1867,7 +1868,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 // §6.3：未标 shared 的全局在进入新执行体时重置为初值，退出时恢复。
                 std::vector<std::uint64_t> saved = globals_;
                 for (std::size_t i = 0; i < globals_.size(); ++i) {
-                    if (i < shared_global_.size() && shared_global_[i]) continue;
+                    if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
                     if (i < module_.globals.size()) globals_[i] = module_.globals[i].init;
                 }
                 ctx_.thread_globals.push_back(std::move(saved));
@@ -1879,7 +1880,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (token == 0 || token != ctx_.thread_globals.size()) return std::nullopt;
                 const auto& saved = ctx_.thread_globals.back();
                 for (std::size_t i = 0; i < globals_.size() && i < saved.size(); ++i) {
-                    if (i < shared_global_.size() && shared_global_[i]) continue;
+                    if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
                     globals_[i] = saved[i];
                 }
                 ctx_.thread_globals.pop_back();
@@ -2154,7 +2155,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     main_result_ = 0;
     quantum_left_ = quantum_;
     base_globals_ = globals_;
-    shared_values_ = globals_;
+    shared_->shared_values = globals_;
 
     auto trap_now = [this](ErrCode code, std::string msg) {
         ctx_.trap = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};
@@ -2489,7 +2490,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     break;
                 }
                 if (ins.op == wasm::Op::global_get) {
-                    const bool shared = ins.a < shared_global_.size() && shared_global_[ins.a];
+                    const bool shared = ins.a < shared_->shared_global.size() && shared_->shared_global[ins.a];
                     bool handle = false;
                     for (auto gi : module_.gc_global_handles) {
                         if (gi == ins.a) {
@@ -2497,12 +2498,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                             break;
                         }
                     }
-                    const auto v = shared ? shared_values_[ins.a] : globals_[ins.a];
+                    const auto v = shared ? shared_->shared_values[ins.a] : globals_[ins.a];
                     push(v, handle);
                 } else {
                     const auto v = pop();
-                    if (ins.a < shared_global_.size() && shared_global_[ins.a]) {
-                        shared_values_[ins.a] = v;
+                    if (ins.a < shared_->shared_global.size() && shared_->shared_global[ins.a]) {
+                        shared_->shared_values[ins.a] = v;
                     } else {
                         globals_[ins.a] = v;
                     }

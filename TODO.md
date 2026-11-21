@@ -101,6 +101,7 @@
 - [x] **F4-b2a** `SharedState`：线性内存/堆/通道/宿主互斥/cv 表收拢（worker 私有 `Vm` 的共享底座）
 - [x] **F4-b2b1** GC 数据面（对象表/索引/自由表/finalizer/统计/root 集）迁入 `SharedState`
 - [x] **F4-b2b1** `WorkerPool`：atomic 自旋队列 + `counting_semaphore` 唤醒 + `binary_semaphore` 完成（独立测试）
+- [x] **F4-b2b2a** shared 全局位图/共享单元迁入 `SharedState`（多 worker 共享同一格）
 - [ ] **F4-b2b2** 把 `thread::spawn/join` 接到 WorkerPool（每 worker 私有 Vm + 共享 SharedState）
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化

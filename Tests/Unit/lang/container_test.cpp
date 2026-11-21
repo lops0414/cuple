@@ -3174,3 +3174,30 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[][]\n"});
 }
+// FEAT-STD-124：std::fs_is_empty(path)。
+CUPEL_TEST(container, fs_is_empty) {
+    const auto root = std::filesystem::temp_directory_path() / "cupel_fs_empty_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "empty", ec);
+    std::filesystem::create_directories(root / "full", ec);
+    {
+        std::ofstream f{root / "full" / "a.txt", std::ios::binary};
+        f << "x";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    a := std::fs_is_empty("{}/empty");
+    b := std::fs_is_empty("{}/full");
+    std::println("(a)$ (b)$");
+    return 0;
+}}
+)",
+                           root.generic_string(), root.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove_all(root, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

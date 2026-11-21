@@ -163,6 +163,7 @@ enum class Builtin : std::uint8_t {
     fs_last_write_ms,
     fs_is_symlink,
     fs_read_symlink,
+    fs_is_empty,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -3276,6 +3277,7 @@ private:
             case Builtin::fs_last_write_ms: return {1, 1};
             case Builtin::fs_is_symlink: return {1, 1};
             case Builtin::fs_read_symlink: return {1, 1};
+            case Builtin::fs_is_empty: return {1, 1};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3450,6 +3452,7 @@ private:
             case Builtin::fs_last_write_ms: return t_prim(Prim::int64);
             case Builtin::fs_is_symlink: return t_bool();
             case Builtin::fs_read_symlink: return t_prim(Prim::string_);
+            case Builtin::fs_is_empty: return t_bool();
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -4023,6 +4026,15 @@ private:
                 (void)analyze_expr(cs[1], t_prim(Prim::string_));
                 return t_vector_of(t_prim(Prim::string_));
             }
+            case Builtin::fs_is_empty: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_is_empty 需要 1 个路径实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_bool();
+            }
             case Builtin::fs_read_symlink: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4315,6 +4327,7 @@ private:
         if (name == "std::fs_last_write_ms") return Builtin::fs_last_write_ms;
         if (name == "std::fs_is_symlink") return Builtin::fs_is_symlink;
         if (name == "std::fs_read_symlink") return Builtin::fs_read_symlink;
+        if (name == "std::fs_is_empty") return Builtin::fs_is_empty;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

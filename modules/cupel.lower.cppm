@@ -4256,6 +4256,8 @@ private:
                     cb_->call(rt_index(abi::Rt::map_get));
                     if (vt == ValType::f64) {
                         cb_->op(WOp::f64_reinterpret_i64);
+                    } else if (vt == ValType::i32) {
+                        cb_->op(WOp::i32_wrap_i64);
                     } else {
                         coerce(*cb_, ValType::i64, vt);
                     }
@@ -4782,6 +4784,10 @@ private:
                     const auto got = lower_expr(rhs, ValType::f64);
                     coerce(*cb_, got, ValType::f64);
                     cb_->op(WOp::i64_reinterpret_f64);
+                } else if (vt == ValType::i32) {
+                    const auto got = lower_expr(rhs, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->op(WOp::i64_extend_i32_u);
                 } else {
                     const auto val = lower_expr(rhs, ValType::i64);
                     coerce(*cb_, val, ValType::i64);
@@ -4789,6 +4795,8 @@ private:
                 cb_->call(rt_index(abi::Rt::map_set));
                 if (vt == ValType::f64) {
                     cb_->op(WOp::f64_reinterpret_i64);
+                } else if (vt == ValType::i32) {
+                    cb_->op(WOp::i32_wrap_i64);
                 } else {
                     coerce(*cb_, ValType::i64, vt);
                 }
@@ -6519,6 +6527,10 @@ private:
                         const auto d = lower_expr(cs[2], ValType::f64);
                         coerce(*cb_, d, ValType::f64);
                         cb_->op(WOp::i64_reinterpret_f64);
+                    } else if (vt == ValType::i32) {
+                        const auto d = lower_expr(cs[2], ValType::i32);
+                        coerce(*cb_, d, ValType::i32);
+                        cb_->op(WOp::i64_extend_i32_u);
                     } else {
                         const auto d = lower_expr(cs[2], ValType::i64);
                         coerce(*cb_, d, ValType::i64);
@@ -6530,6 +6542,10 @@ private:
                 if (vt == ValType::f64) {
                     cb_->op(WOp::f64_reinterpret_i64);
                     return ValType::f64;
+                }
+                if (vt == ValType::i32) {
+                    cb_->op(WOp::i32_wrap_i64);
+                    return ValType::i32;
                 }
                 return ValType::i64;
             }

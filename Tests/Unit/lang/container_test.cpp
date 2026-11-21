@@ -1315,3 +1315,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ababab []\n"});
 }
+// FEAT-STD-034：map<string,string> 值（句柄按 i32 存取）。
+CUPEL_TEST(container, map_string_values) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, std::string>();
+    m["a"] = "one";
+    m["b"] = "two";
+    x := m["a"];
+    y := m.get_or("b", "none");
+    z := m.get_or("c", "none");
+    std::println("(x)$ (y)$ (z)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"one two none\n"});
+}

@@ -391,3 +391,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"woke\n"});
 }
+// FEAT-THR-011：std::atomic::exchange / compare_exchange。
+CUPEL_TEST(thread, atomic_exchange_cas) {
+    auto r = run_source(R"(
+import std;
+shared a: std::atomic<i64> = 0;
+main: () -> int = {
+    ok1 := a.compare_exchange(0, 1);
+    ok2 := a.compare_exchange(0, 2);
+    old := a.exchange(5);
+    now := a.load();
+    std::println("(ok1)$ (ok2)$ (old)$ (now)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false 1 5\n"});
+}

@@ -1014,6 +1014,12 @@ private:
                         case sema::Builtin::atomic_notify_all:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_notify)] = true;
                             break;
+                        case sema::Builtin::atomic_exchange:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_exchange)] = true;
+                            break;
+                        case sema::Builtin::atomic_cas:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_cas)] = true;
+                            break;
                         case sema::Builtin::cv_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_wait)] = true;
                             break;
@@ -5677,6 +5683,37 @@ private:
                     cb_->call(rt_index(abi::Rt::atomic_notify));
                 }
                 return ValType::empty;
+            }
+            case sema::Builtin::atomic_exchange:
+            case sema::Builtin::atomic_cas: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto gi = global_index_of(recv);
+                if (gi == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "std::atomic 的 exchange/compare_exchange 只支持模块级变量");
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                cb_->i32_const(static_cast<std::int32_t>(gi));
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                if (bi == sema::Builtin::atomic_cas) {
+                    if (cs.size() > 2) {
+                        const auto got = lower_expr(cs[2], ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                    } else {
+                        cb_->i64_const(0);
+                    }
+                    cb_->call(rt_index(abi::Rt::atomic_cas));
+                    return ValType::i32;
+                }
+                cb_->call(rt_index(abi::Rt::atomic_exchange));
+                return ValType::i64;
             }
             case sema::Builtin::atomic_fetch_add:
             case sema::Builtin::atomic_load:

@@ -84,6 +84,8 @@ enum class Builtin : std::uint8_t {
     atomic_wait,       // a.wait(expected[, timeout_ms]) -> void
     atomic_notify_one, // a.notify_one() -> void
     atomic_notify_all, // a.notify_all() -> void
+    atomic_exchange,   // a.exchange(v) -> i64
+    atomic_cas,        // a.compare_exchange(expected, desired) -> bool
     cv_wait,           // cv.wait(guard, pred) -> void
     cv_notify_one,     // cv.notify_one() -> void
     thread_spawn,      // thread::spawn(f, args...) -> thread
@@ -3107,6 +3109,8 @@ private:
                 if (name == "wait") return Builtin::atomic_wait;
                 if (name == "notify_one") return Builtin::atomic_notify_one;
                 if (name == "notify_all") return Builtin::atomic_notify_all;
+                if (name == "exchange") return Builtin::atomic_exchange;
+                if (name == "compare_exchange") return Builtin::atomic_cas;
                 return std::nullopt;
             case Prim::condvar_:
                 if (name == "wait") return Builtin::cv_wait;
@@ -3138,6 +3142,8 @@ private:
             case Builtin::atomic_wait: return {1, 2};
             case Builtin::atomic_notify_one: return {0, 0};
             case Builtin::atomic_notify_all: return {0, 0};
+            case Builtin::atomic_exchange: return {1, 1};
+            case Builtin::atomic_cas: return {2, 2};
             case Builtin::string_find: return {1, 1};
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
@@ -3218,6 +3224,8 @@ private:
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_load: return t_prim(Prim::int64);
+            case Builtin::atomic_exchange: return t_prim(Prim::int64);
+            case Builtin::atomic_cas: return t_bool();
             case Builtin::thread_spawn: return t_prim(Prim::thread_);
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();

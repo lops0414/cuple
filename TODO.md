@@ -115,7 +115,7 @@
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试
-- [x] `std::atomic::wait/notify_one/notify_all`（信号量阻塞/唤醒）
+- [x] `std::atomic::wait/notify_one/notify_all` / `exchange` / `compare_exchange`
 - [ ] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`）
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
 - [ ] 无缓冲通道的挂起语义（当前必须容量 > 0）

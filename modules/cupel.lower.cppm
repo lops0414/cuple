@@ -1037,6 +1037,12 @@ private:
                         case sema::Builtin::string_find_first_of:
                             needed_[static_cast<std::size_t>(abi::Rt::str_find_first_of)] = true;
                             break;
+                        case sema::Builtin::string_find_first_not_of:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_find_first_not_of)] = true;
+                            break;
+                        case sema::Builtin::string_find_last_not_of:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_find_last_not_of)] = true;
+                            break;
                         case sema::Builtin::string_compare:
                             needed_[static_cast<std::size_t>(abi::Rt::str_compare)] = true;
                             break;
@@ -6658,7 +6664,8 @@ private:
                 cb_->call(rt_index(abi::Rt::str_compare));
                 return ValType::i64;
             }
-            case sema::Builtin::string_find_first_of: {
+            case sema::Builtin::string_find_first_of:
+            case sema::Builtin::string_find_first_not_of: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
@@ -6672,10 +6679,13 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                cb_->call(rt_index(abi::Rt::str_find_first_of));
+                cb_->call(rt_index(bi == sema::Builtin::string_find_first_of
+                                       ? abi::Rt::str_find_first_of
+                                       : abi::Rt::str_find_first_not_of));
                 return ValType::i64;
             }
-            case sema::Builtin::string_find_last_of: {
+            case sema::Builtin::string_find_last_of:
+            case sema::Builtin::string_find_last_not_of: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
                     const auto got = lower_expr(cal.first_child, ValType::i32);
@@ -6689,7 +6699,9 @@ private:
                 } else {
                     cb_->i32_const(0);
                 }
-                cb_->call(rt_index(abi::Rt::str_find_last_of));
+                cb_->call(rt_index(bi == sema::Builtin::string_find_last_of
+                                       ? abi::Rt::str_find_last_of
+                                       : abi::Rt::str_find_last_not_of));
                 return ValType::i64;
             }
             case sema::Builtin::string_replace_last: {

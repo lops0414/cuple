@@ -2269,3 +2269,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 -1\n"});
 }
+// FEAT-STD-083：string.find_first_not_of / find_last_not_of。
+CUPEL_TEST(container, string_find_not_of) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "xxabc".find_first_not_of("x");
+    b := "abcxx".find_last_not_of("x");
+    c := "xxx".find_first_not_of("x");
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 2 -1\n"});
+}

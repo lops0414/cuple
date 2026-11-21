@@ -150,7 +150,7 @@
 - [x] `string.replace_last(from,to)`
 - [x] `string.find_last_of(chars)`
 - [x] `string.find_first_of(chars)`
-- [ ] `std::string` 其余查找形态
+- [x] `std::string` 其余查找形态（find_first_not_of / find_last_not_of）
 - [x] `std::set<i64>`：insert / contains / size / erase / clear
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`

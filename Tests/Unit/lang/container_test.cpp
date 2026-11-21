@@ -3368,3 +3368,17 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(content, std::string{"a\nb"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-133：std::env_names()。
+CUPEL_TEST(container, env_names) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::env_names();
+    std::println("ok=(v.size() > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

@@ -680,6 +680,9 @@ private:
     std::vector<std::uint32_t> scratch_locals_{};
     std::vector<ValType> scratch_types_{};
     std::vector<bool> scratch_used_{};
+    /// 表达式位置的容器字面量 → 存放 12 字节头的地址槽（同一个节点重复求值时复用，
+    /// 避免 scratch 池被重复占用耗尽）
+    std::unordered_map<NodeId, std::uint32_t> vec_init_addr_{};
     /// rethrow() 需要知道"当前 catch 的载荷槽与 tag"（§23.1 身份不变）
     struct RethrowInfo {
         std::uint32_t payload_slot{kNoSlot};
@@ -747,6 +750,11 @@ private:
                 out.push_back(ValType::i32);  // 容器头地址
                 out.push_back(ValType::i32);  // 下标
                 out.push_back(ValType::i32);  // 元素地址（赋值用）
+            } else if (cn.kind == NodeKind::vector_init) {
+                // 表达式位置的容器字面量（`g.push_back(std::vector<i64>{1, 2})`）：
+                // 12 字节头得先落在帧内，再交给调用方——需要一个地址槽。
+                // 作为声明初始化的那一个会白占一格，12 字节的帧空间换实现简单。
+                out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::try_stmt) {
                 const auto cls = ast_.children(c);
                 for (std::size_t i = 1; i < cls.size(); ++i) {
@@ -976,6 +984,16 @@ private:
         cb_->load(WOp::i32_store, 2, 0);
     }
 
+    /// 把一个容器的 12 字节头清零（ptr/len/cap 三格）：移交所有权后源对象要变成
+    /// "空容器"，否则它的析构会把同一批元素再析构一次。参数是**存着头部地址的局部槽**。
+    void emit_zero_vector_header(std::uint32_t addr_slot) {
+        for (const auto off : {kVecPtrOff, kVecLenOff, kVecCapOff}) {
+            cb_->local_get(addr_slot);
+            cb_->i32_const(0);
+            cb_->load(WOp::i32_store, 2, off);
+        }
+    }
+
     /// 析构容器：len 个元素逆序调用用户析构，然后把 len 清零（幂等）。
     void emit_vector_destroy(TypeId vec_type, std::uint32_t vec_slot,
                              std::uint32_t iter_slot) {
@@ -1045,6 +1063,47 @@ private:
         pop_ctrl();
     }
 
+    /// `std::vector<T>{ e1, e2, … }`：一次 alloc 定容（不扩容），元素按序写入。
+    /// addr_slot 是"存放 12 字节头地址"的局部——声明初始化时是对象槽，表达式位置是
+    /// 一个 scratch 地址槽。元素只支持标量：聚合元素需要逐个处置所有权（拷贝构造 /
+    /// 头移交），那套逻辑还没做，宁可报错也不写出一半。
+    void emit_vector_init_at(std::uint32_t addr_slot, NodeId init) {
+        auto elems = ast_.children(init);
+        const auto elem = vector_elem(ast_.node(init).type);
+        const auto esize = vector_elem_size(elem);
+        const auto eprim = ast_.type(elem).prim;
+        const auto n = static_cast<std::uint32_t>(elems.size());
+        if (is_addr_elem(elem)) {
+            error(ErrCode::low_unsupported, init,
+                  "容器字面量暂不支持聚合元素（用户类型 / 嵌套容器）："
+                  "请先声明空容器，再逐个 push_back");
+            return;
+        }
+        // header.ptr = alloc(n * esize)
+        cb_->local_get(addr_slot);
+        cb_->i32_const(static_cast<std::int32_t>(n * esize));
+        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->load(WOp::i32_store, 2, kVecPtrOff);
+        // header.len = header.cap = n
+        cb_->local_get(addr_slot);
+        cb_->i32_const(static_cast<std::int32_t>(n));
+        cb_->load(WOp::i32_store, 2, kVecLenOff);
+        cb_->local_get(addr_slot);
+        cb_->i32_const(static_cast<std::int32_t>(n));
+        cb_->load(WOp::i32_store, 2, kVecCapOff);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            // 元素地址 = ptr + i * esize（先压地址再求元素值：store 吃 [addr, value]）
+            cb_->local_get(addr_slot);
+            cb_->load(WOp::i32_load, 2, kVecPtrOff);
+            cb_->i32_const(static_cast<std::int32_t>(i * esize));
+            cb_->op(WOp::i32_add);
+            const auto want = sema::to_valtype(ast_.type(elem));
+            const auto got = lower_expr(elems[i], want);
+            coerce(*cb_, got, want);
+            cb_->load(store_op(esize, eprim), log2_align(esize), 0);
+        }
+    }
+
     /// push_back：容量不足时翻倍扩容（alloc + mem_copy 旧元素），再把新元素拷贝构造进去。
     void emit_vector_push(NodeId call, NodeId callee, NodeId elem_expr, TypeId vec_type,
                           std::uint32_t iter_slot) {
@@ -1052,7 +1111,10 @@ private:
         const auto* eti = type_info(elem);
         const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         const auto elem_prim = ast_.type(elem).prim;
-        const bool elem_is_scalar = (eti == nullptr) &&
+        // 嵌套容器元素：12 字节头（ptr/len/cap）。它既不是"可直接 store 的标量"，
+        // 也不是"有拷贝构造的用户类型"——按整块搬 + 源置空（move）来处理。
+        const bool elem_is_vector = (elem_prim == Prim::vector_);
+        const bool elem_is_scalar = (eti == nullptr) && !elem_is_vector &&
                                     elem_prim != Prim::unique_ptr_ && elem_prim != Prim::user;
         const auto elem_vt = sema::to_valtype(ast_.type(elem));
 
@@ -1149,6 +1211,14 @@ private:
             coerce(*cb_, got, elem_vt);
             cb_->load(store_op(vector_elem_size(elem), elem_prim),
                       log2_align(vector_elem_size(elem)), 0);
+        } else if (elem_is_vector) {
+            // 嵌套容器：整块搬 12 字节头，然后把源头的三格清零——所有权转交给容器。
+            // 不清零的话源临时对象析构时会把同一批元素再析构一次（双重销毁），
+            // 这与上面 unique_ptr 分支"存指针 + 源置空"是同一条规则。
+            cb_->local_get(ea);
+            cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
+            cb_->call(rt_index(abi::Rt::mem_copy));
+            emit_zero_vector_header(ea);
         } else if (ast_.type(elem).prim == Prim::unique_ptr_) {
             // 独占句柄：元素就是 4 字节指针，直接存值（不做拷贝构造）
             cb_->local_get(ea);
@@ -1505,6 +1575,7 @@ private:
         obj_slots_.clear();
         obj_of_decl_.clear();
         temp_of_expr_.clear();
+        vec_init_addr_.clear();
         current_return_ = info.return_type;
         current_func_ = &info;
         frame_size_ = 0;
@@ -2029,36 +2100,7 @@ private:
                 error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
             }
         } else if (init != kNoNode && ast_.node(init).kind == NodeKind::vector_init) {
-            // `x := std::vector<T>{ e1, e2, ... }`：一次 alloc 定容（不扩容），
-            // 元素按序写入。对标量元素这就是"值初始化列表"的本义。
-            auto elems = ast_.children(init);
-            const auto elem = vector_elem(o.type);
-            const auto esize = vector_elem_size(elem);
-            const auto eprim = ast_.type(elem).prim;
-            const auto n = static_cast<std::uint32_t>(elems.size());
-            // header.ptr = alloc(n * esize)
-            cb_->local_get(o.ptr_slot);
-            cb_->i32_const(static_cast<std::int32_t>(n * esize));
-            cb_->call(rt_index(abi::Rt::alloc));
-            cb_->load(WOp::i32_store, 2, kVecPtrOff);
-            // header.len = header.cap = n
-            cb_->local_get(o.ptr_slot);
-            cb_->i32_const(static_cast<std::int32_t>(n));
-            cb_->load(WOp::i32_store, 2, kVecLenOff);
-            cb_->local_get(o.ptr_slot);
-            cb_->i32_const(static_cast<std::int32_t>(n));
-            cb_->load(WOp::i32_store, 2, kVecCapOff);
-            for (std::uint32_t i = 0; i < n; ++i) {
-                // 元素地址 = ptr + i * esize（先压地址再求元素值：store 吃 [addr, value]）
-                cb_->local_get(o.ptr_slot);
-                cb_->load(WOp::i32_load, 2, kVecPtrOff);
-                cb_->i32_const(static_cast<std::int32_t>(i * esize));
-                cb_->op(WOp::i32_add);
-                const auto want = sema::to_valtype(ast_.type(elem));
-                const auto got = lower_expr(elems[i], want);
-                coerce(*cb_, got, want);
-                cb_->load(store_op(esize, eprim), log2_align(esize), 0);
-            }
+            emit_vector_init_at(o.ptr_slot, init);
         } else if (init != kNoNode && ast_.node(init).kind == NodeKind::brace_init) {
             // `x := T{ .f = v }`：先构造临时对象，再逐成员复制到 x 的存储
             const auto tmp_oi = add_temp_slot(init, ast_.node(init).type);
@@ -2996,9 +3038,8 @@ private:
                 cb_->op(WOp::i64_extend_i32_s);
             }
             cb_->local_set(sym.index);
-        } else if (type_info(elem) != nullptr ||
-                   ast_.type(elem).prim == Prim::unique_ptr_) {
-            // 用户类型与 unique_ptr 元素：循环变量持有**元素的地址**
+        } else if (is_addr_elem(elem) || ast_.type(elem).prim == Prim::unique_ptr_) {
+            // 用户类型 / 嵌套容器 / unique_ptr 元素：循环变量持有**元素的地址**
             // （unique_ptr 的名字表达式约定"槽 = 格地址，load 一次得指针"，两者必须一致；
             //  标量元素没有这个约定，直接拷值）
             cb_->local_get(va);
@@ -3271,6 +3312,29 @@ private:
             case NodeKind::assign: return lower_assign(e, want);
             case NodeKind::call: return lower_call(e, want);
             case NodeKind::if_expr: return lower_if(e, want);
+            case NodeKind::vector_init: {
+                // 表达式位置的容器字面量，例如 `g.push_back(std::vector<i64>{1, 2})`：
+                // 12 字节头先建在帧内地址槽里，再把这个**地址**交给调用方
+                // （push_back 会整块搬走头部并把源置空，容器因此拿到所有权）。
+                // 元素只支持标量，所以这个临时容器没有析构责任，不需要登记到作用域。
+                auto it = vec_init_addr_.find(e);
+                std::uint32_t addr = kNoSlot;
+                if (it != vec_init_addr_.end()) {
+                    addr = it->second;
+                } else {
+                    addr = scratch_local(ValType::i32);
+                    if (addr != kNoSlot) vec_init_addr_.emplace(e, addr);
+                }
+                if (addr == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：容器字面量需要 1 个地址槽，预扫描没算够");
+                    emit_default(want);
+                    return want;
+                }
+                emit_vector_init_at(addr, e);
+                cb_->local_get(addr);
+                return ValType::i32;
+            }
             case NodeKind::block: {
                 const auto t = sema::to_valtype(ast_.type(n.type));
                 lower_block_value(e, t);

@@ -215,3 +215,4 @@ RT-EH-004	§23.4	catch 子句按书写顺序匹配第一个 tag 相同的子句	
 STD-VECTOR-004	§8	用户类型元素的下标访问给出元素地址（`vs[0].x` 不再恒为 0）	done	Tests/Unit/lang/container_test.cpp	1
 STD-VECTOR-005	§8	聚合元素整体赋值按 sizeof(T) 位搬（不写坏 f64 后半截）	done	Tests/Unit/lang/container_test.cpp	1
 STD-VECTOR-006	§8	`c := vs[0]` 按 @value 值语义拷贝构造，改副本不影响元素	done	Tests/Unit/lang/container_test.cpp	1
+STD-VECTOR-007	§8	容器套容器：外层元素是内层容器的 12 字节头（ptr/len/cap）；两层下标与整体搬移、push_back 移交所有权（源清零）、表达式位置字面量；内层元素带析构责任即编译错误	done	Tests/Unit/lang/container_test.cpp	7

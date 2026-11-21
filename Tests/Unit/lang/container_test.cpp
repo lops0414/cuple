@@ -303,3 +303,168 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"c=100 element=3\n"});
 }
+
+// §8 容器套容器：外层元素是**内层容器的 12 字节头**（ptr/len/cap）。
+// 曾经在 sema 就被拒（"元素类型暂不支持"），现在通了——验证尺寸、两层下标、
+// 通过外层元素改写内层（别名语义）、以及 push_back 的所有权移交。
+CUPEL_TEST(container, nested_vector_basic) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    g: std::vector<std::vector<i64>>;
+    a: std::vector<i64> = std::vector<i64>{ 1, 2, 3 };
+    b: std::vector<i64> = std::vector<i64>{ 10, 20 };
+    g.push_back(a);
+    g.push_back(b);
+    std::println("rows=(g.size())$ r0=(g[0].size())$ r1=(g[1].size())$");
+    std::println("g10=(g[1][0])$ g02=(g[0][2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"rows=2 r0=3 r1=2\ng10=10 g02=3\n"});
+}
+
+// push_back 对嵌套容器是**所有权移交**（move）：源容器的头被清零，之后是空容器。
+// 若改成浅拷贝（别名），两个头指向同一块 buffer，析构就会重复跑一遍元素析构。
+CUPEL_TEST(container, nested_vector_push_moves_header) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    g: std::vector<std::vector<i64>>;
+    a: std::vector<i64> = std::vector<i64>{ 1, 2 };
+    g.push_back(a);
+    std::println("moved-out size=(a.size())$");
+    g[0].push_back(9);
+    std::println("row size=(g[0].size())$ last=(g[0][2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"moved-out size=0\nrow size=3 last=9\n"});
+}
+
+// 外层扩容（cap 4 → 8）必须整块搬 12 字节头；若按 4 字节搬，
+// 第 1 行的 len/cap 会被写进第 2 行的 ptr 里，读出来是野指针。
+CUPEL_TEST(container, nested_vector_survives_realloc) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    g: std::vector<std::vector<i64>>;
+    i: i64 = 0;
+    while i < 6 {
+        row: std::vector<i64>;
+        j: i64 = 0;
+        while j <= i {
+            row.push_back(j);
+            j += 1;
+        }
+        g.push_back(row);
+        i += 1;
+    }
+    total: i64 = 0;
+    for g do (r) {
+        for r do (v) {
+            total += v;
+        }
+    }
+    std::println("rows=(g.size())$ total=(total)$ r5=(g[5].size())$ v=(g[5][5])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"rows=6 total=35 r5=6 v=5\n"});
+}
+
+// 表达式位置的容器字面量：`g.push_back(std::vector<i64>{ 1, 2 })`。
+// 头先建在帧内地址槽，再整块移交——之前这种写法直接报"该表达式尚未实现"。
+CUPEL_TEST(container, nested_vector_inline_literal) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    g: std::vector<std::vector<i64>>;
+    g.push_back(std::vector<i64>{ 1, 2 });
+    g.push_back(std::vector<i64>{ 3 });
+    std::println("rows=(g.size())$ a=(g[0].size())$ b=(g[1].size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"rows=2 a=2 b=1\n"});
+}
+
+// 三层：内层全是标量，所以最里面的容器仍然没有析构责任，不需要递归销毁。
+CUPEL_TEST(container, nested_vector_three_levels) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    cube: std::vector<std::vector<std::vector<i64>>>;
+    plane: std::vector<std::vector<i64>>;
+    row: std::vector<i64>;
+    row.push_back(7);
+    plane.push_back(row);
+    cube.push_back(plane);
+    std::println("d0=(cube.size())$ d1=(cube[0].size())$ d2=(cube[0][0].size())$ v=(cube[0][0][0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"d0=1 d1=1 d2=1 v=7\n"});
+}
+
+// 内层元素带析构责任（用户类型）时必须**报错而不是硬跑**：
+// 那需要"销毁时递归进内层、逐元素跑 dtor"，这套簿记还没做，
+// 静默放行会得到"能编译、泄漏/漏析构"的程序。
+CUPEL_TEST(container, nested_vector_rejects_inner_dtor) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: @value type = {
+    x: i64 = 0;
+    operator=: (out this, a: i64) = { x = a; }
+}
+
+main: () -> int = {
+    g: std::vector<std::vector<Vec2>>;
+    inner: std::vector<Vec2>;
+    g.push_back(inner);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    bool said{false};
+    for (const auto& d : r.diagnostics) {
+        if (d.message.find("最内层元素是数值标量") != std::string::npos) said = true;
+    }
+    CUPEL_CHECK(said);
+}
+
+// 容器字面量里的聚合元素同样明确报错（不写出一半的字节）。
+CUPEL_TEST(container, aggregate_element_literal_is_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    g: std::vector<std::vector<i64>> = std::vector<std::vector<i64>>{ std::vector<i64>{ 1 } };
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    bool said{false};
+    for (const auto& d : r.diagnostics) {
+        if (d.message.find("容器字面量暂不支持聚合元素") != std::string::npos) said = true;
+    }
+    CUPEL_CHECK(said);
+}

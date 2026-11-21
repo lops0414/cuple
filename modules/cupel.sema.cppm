@@ -2494,15 +2494,49 @@ private:
                              std::format("'{}' 的元素类型不完整", tname(lt)));
                     return kInvalidTypeId;
                 }
-                // 三种元素：用户类型（逐元素构造/析构）、std::unique_ptr<T>（虚析构）、
-                // 标量数值（直接存取，无构造/析构）。string 元素随 §17.2 的 stdlib 域交付。
+                // 四种元素：用户类型（逐元素构造/析构）、std::unique_ptr<T>（虚析构）、
+                // 标量数值（直接存取，无构造/析构）、嵌套容器（内层 12 字节头）。
+                // 嵌套容器只放行"内层元素没有析构责任"的形态（见下）：容器 buffer 在 v0.4
+                // 只由 alloc 取出、没有 free 导入，所以内层析构不需要释放任何东西；
+                // 但内层元素若有 dtor，销毁就得递归进两层，那套簿记还没做。
                 if (const auto ep = ast_.type(vargs[0]).prim;
-                    ep != Prim::user && ep != Prim::unique_ptr_ && !is_scalar_elem(ep)) {
+                    ep != Prim::user && ep != Prim::unique_ptr_ &&
+                    ep != Prim::vector_ && !is_scalar_elem(ep)) {
                     error_at(ErrCode::low_unsupported, call,
                              std::format("std::vector<T> 的元素类型 {} 暂不支持"
-                                         "（用户类型 / unique_ptr / 数值标量之外，随 §17.2 交付）",
+                                         "（用户类型 / unique_ptr / 数值标量 / 嵌套容器之外，"
+                                         "随 §17.2 交付）",
                                          tname(vargs[0])));
                     return kInvalidTypeId;
+                }
+                if (ast_.type(vargs[0]).prim == Prim::vector_) {
+                    // 往里走到最内层：中间只能是容器，最内层必须是数值标量
+                    auto cur = vargs[0];
+                    bool inner_ok = false;
+                    for (int depth = 0; depth < 8; ++depth) {
+                        const auto p = ast_.type(cur).prim;
+                        if (is_scalar_elem(p)) {
+                            inner_ok = true;
+                            break;
+                        }
+                        if (p != Prim::vector_) break;
+                        const auto a = ast_.type_args_at(ast_.type(cur).args);
+                        if (a.size() != 1) break;
+                        cur = a[0];
+                    }
+                    if (!inner_ok) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("容器套容器目前只支持最内层元素是数值标量"
+                                             "（{} 的内层元素带析构责任，递归销毁尚未实现）",
+                                             tname(vargs[0])));
+                        return kInvalidTypeId;
+                    }
+                    if (ast_.type(ast_.node(cs[1]).type).prim != Prim::vector_) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 std::format("push_back 需要 {}，实际 {}", tname(vargs[0]),
+                                             tname(ast_.node(cs[1]).type)));
+                        return kInvalidTypeId;
+                    }
                 }
                 if (ast_.type(vargs[0]).prim == Prim::unique_ptr_ &&
                     ast_.type(ast_.node(cs[1]).type).prim != Prim::unique_ptr_) {

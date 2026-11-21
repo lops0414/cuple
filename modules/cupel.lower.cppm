@@ -922,6 +922,7 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_pad)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
                             break;
                         case sema::Builtin::expected_value:
@@ -5891,9 +5892,25 @@ private:
                         const bool spec_x = spec == "x";
                         const bool spec_f = spec.size() >= 3 && spec.front() == '.' &&
                                             spec.back() == 'f';
-                        if (!spec.empty() && !spec_x && !spec_f) {
+                        bool spec_pad = false;
+                        {
+                            std::size_t k = 0;
+                            if (!spec.empty() &&
+                                (spec.front() == '<' || spec.front() == '>' ||
+                                 spec.front() == '^')) {
+                                k = 1;
+                            }
+                            if (k < spec.size()) {
+                                bool digits = true;
+                                for (std::size_t q = k; q < spec.size(); ++q) {
+                                    if (spec[q] < '0' || spec[q] > '9') digits = false;
+                                }
+                                spec_pad = digits;
+                            }
+                        }
+                        if (!spec.empty() && !spec_x && !spec_f && !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
-                                  "std::format：目前只支持 {}、{:x}、{:.Nf}");
+                                  "std::format：目前只支持 {}、{:x}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
                             return ValType::empty;
                         }
@@ -5980,6 +5997,26 @@ private:
                         error(ErrCode::low_unsupported, arg,
                               "std::format 目前只支持字符串/整数/浮点/布尔实参");
                         cb_->i32_const(static_cast<std::int32_t>(intern_string("")));
+                    }
+                    bool pad_spec = false;
+                    int pad_width = 0;
+                    int pad_align = 1;
+                    if (!sp.empty() && sp != "x" && sp.front() != '.') {
+                        std::size_t k = 0;
+                        if (sp.front() == '<') { pad_align = 0; k = 1; }
+                        else if (sp.front() == '>') { pad_align = 1; k = 1; }
+                        else if (sp.front() == '^') { pad_align = 2; k = 1; }
+                        for (; k < sp.size(); ++k) {
+                            if (sp[k] >= '0' && sp[k] <= '9') {
+                                pad_width = pad_width * 10 + (sp[k] - '0');
+                            }
+                        }
+                        pad_spec = pad_width > 0;
+                    }
+                    if (pad_spec) {
+                        cb_->i32_const(pad_width);
+                        cb_->i32_const(pad_align);
+                        cb_->call(rt_index(abi::Rt::str_pad));
                     }
                     cb_->local_set(tmp);
                     cb_->local_get(acc);

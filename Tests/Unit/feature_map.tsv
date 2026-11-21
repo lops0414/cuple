@@ -280,6 +280,7 @@ FEAT-STD-037	§8	optional<T>.value()（空则 bad_optional_access trap）	done	T
 FEAT-STD-038	§8	std::format 的 `{{` / `}}` 转义与未闭合诊断	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-039	§8	vector.shrink_to_fit（cap 降到 len）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-040	§8	std::format 的 `{:x}` 十六进制与 `{:.Nf}` 定点说明符	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-041	§8	std::format 宽度/对齐 `{:N}` / `{:<N}` / `{:>N}` / `{:^N}`	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

@@ -1530,3 +1530,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ff 3.14 10\n"});
 }
+// FEAT-STD-041：std::format 宽度/对齐（{:N} / {:<N} / {:>N} / {:^N}）。
+CUPEL_TEST(container, std_format_width_align) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::format("[{:<5}][{:>5}][{:^5}]", "ab", "cd", "ef");
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[ab   ][   cd][ ef  ]\n"});
+}

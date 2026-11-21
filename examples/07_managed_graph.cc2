@@ -10,7 +10,7 @@
 //     [finalize] node 2
 //     [finalize] node 3
 //     [finalize] node 4
-//   gc: allocated=64 live=0 cycles=1
+//   gc: allocated=96 live=0 cycles=1
 //   orphan id = 99
 // ===========================================================================
 //

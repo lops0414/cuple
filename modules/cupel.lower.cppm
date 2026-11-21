@@ -415,6 +415,22 @@ private:
                 break;
             }
         }
+        // 聚合成员（vector / pair / 非托管用户类型）的赋值按 sizeof 整块搬，同样要 mem_copy
+        for (const auto& ti : sema_.types) {
+            bool agg = false;
+            for (const auto& m : ti.members) {
+                const auto p = ast_.type(m.type).prim;
+                if (p == Prim::vector_ || p == Prim::pair_ ||
+                    (p == Prim::user && !is_managed(m.type))) {
+                    agg = true;
+                    break;
+                }
+            }
+            if (agg) {
+                needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
+                break;
+            }
+        }
         // 按 Rt 的**枚举全序**遍历，不写死清单：新增导入时漏改一处 = 静默少一个 import，
         // 那种 bug 会以"funcidx 错位 / 实参类型不符"的面目出现在几十行之外。
         for (std::size_t k = 0; k < abi::kRtCount; ++k) {
@@ -3569,8 +3585,17 @@ private:
                         return want;
                     }
                     const auto& mem = sema_.types[owner].members[sym.index];
+                    const auto prim = ast_.type(mem.type).prim;
                     cb_->local_get(cur_this_slot_);
-                    emit_load_field(ast_.type(mem.type).prim, mem.size, mem.offset);
+                    // 聚合成员（vector / pair / 非托管用户类型）在表达式里是**地址**：
+                    // 读出成员块的首 4 字节会把容器的 ptr 当成头地址（两个实例互相踩）。
+                    if (prim == Prim::vector_ || prim == Prim::pair_ ||
+                        (prim == Prim::user && !is_managed(mem.type))) {
+                        cb_->i32_const(static_cast<std::int32_t>(mem.offset));
+                        cb_->op(WOp::i32_add);
+                        return ValType::i32;
+                    }
+                    emit_load_field(prim, mem.size, mem.offset);
                     return sema::to_valtype(ast_.type(mem.type));
                 }
                 if (sym.kind == sema::SymKind::host) {
@@ -3668,8 +3693,16 @@ private:
                     return want;
                 }
                 const auto& mem = ti->members[sema_.symbols[e].index];
+                const auto mprim = ast_.type(mem.type).prim;
                 emit_receiver_addr(e);  // 对象地址
-                emit_load_field(ast_.type(mem.type).prim, mem.size, mem.offset);
+                // 聚合成员表达式就是它的地址（vector 头 / pair / 非托管对象本体）
+                if (mprim == Prim::vector_ || mprim == Prim::pair_ ||
+                    (mprim == Prim::user && !is_managed(mem.type))) {
+                    cb_->i32_const(static_cast<std::int32_t>(mem.offset));
+                    cb_->op(WOp::i32_add);
+                    return ValType::i32;
+                }
+                emit_load_field(mprim, mem.size, mem.offset);
                 return sema::to_valtype(ast_.type(mem.type));
             }
             case NodeKind::unary: return lower_unary(e, want);
@@ -4218,7 +4251,26 @@ private:
             }
         };
         const auto t = sema::to_valtype(ast_.type(ln.type));
+        const bool agg_member = prim == Prim::vector_ || prim == Prim::pair_ ||
+                                (prim == Prim::user && !is_managed(ln.type));
 
+        if (n.op == Op::assign && agg_member) {
+            // 聚合成员赋值 = 按 sizeof 整块搬（server 临时对象的地址 → 成员存储）
+            push_addr();
+            cb_->i32_const(static_cast<std::int32_t>(offset));
+            cb_->op(WOp::i32_add);
+            const auto got = lower_expr(rhs, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->i32_const(static_cast<std::int32_t>(size));
+            cb_->call(rt_index(abi::Rt::mem_copy));
+            if (want != ValType::empty) {
+                push_addr();
+                cb_->i32_const(static_cast<std::int32_t>(offset));
+                cb_->op(WOp::i32_add);
+                return ValType::i32;
+            }
+            return ValType::empty;
+        }
         if (n.op == Op::assign) {
             push_addr();
             const auto got = lower_expr(rhs, t);
@@ -4954,6 +5006,26 @@ private:
                 pop_ctrl();
                 cb_->local_get(va);
                 cb_->local_get(nv);
+                cb_->load(WOp::i32_store, 2, kVecLenOff);
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_pop: {
+                // v0.3 只做 len -= 1（标量元素没有析构；元素内存随容器 buffer 一起留待 GC/作用域）
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto va = scratch_local(ValType::i32);
+                if (recv == kNoNode || va == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "vector.pop_back 需要接收者与 1 个临时局部");
+                    return ValType::empty;
+                }
+                (void)lower_expr(recv, ValType::i32);
+                cb_->local_set(va);
+                cb_->local_get(va);
+                cb_->local_get(va);
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                cb_->i32_const(1);
+                cb_->op(WOp::i32_sub);
                 cb_->load(WOp::i32_store, 2, kVecLenOff);
                 return ValType::empty;
             }

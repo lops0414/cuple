@@ -14,6 +14,8 @@ enum class NodeKind : std::uint8_t {
     import_decl,
     func_decl,
     param,
+    /// 类型参数（`<T: type>`）：a = 名字；只在模板声明里出现（§2.9）
+    type_param,
     decl,        // 局部变量声明
     return_stmt,
     break_stmt,
@@ -334,6 +336,7 @@ private:
             case NodeKind::import_decl: return "import";
             case NodeKind::func_decl: return "func";
             case NodeKind::param: return "param";
+        case NodeKind::type_param: return "type_param";
             case NodeKind::decl: return "decl";
             case NodeKind::return_stmt: return "return";
             case NodeKind::break_stmt: return "break";
@@ -518,7 +521,9 @@ private:
         out += ')';
     }
 
-    std::vector<Node> nodes_{};
+    /// 节点池用 deque：泛型实例化会在分析途中追加节点，vector 扩容会让
+    /// 分析器手里持有的 `Node&` 悬垂（`n.type` 写坏是那种 bug 的表现）。
+    std::deque<Node> nodes_{};
     std::vector<std::string> names_{};
     std::unordered_map<std::string, std::uint32_t> name_index_{};
     std::vector<std::int64_t> ints_{};

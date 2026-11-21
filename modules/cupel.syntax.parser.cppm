@@ -736,15 +736,49 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
 
     if (!expect(Tok::colon)) co_return kNoNode;
 
+    // `<T: type>` 类型参数表（§2.9）：函数与泛型类型共用同一形态。
+    std::vector<std::uint32_t> type_params{};
+    if (check(Tok::lt)) {
+        take();  // '<'
+        for (;;) {
+            if (!check(Tok::identifier)) {
+                error_expected(Tok::identifier);
+                co_return kNoNode;
+            }
+            type_params.push_back(ast_->intern(ts_.text_of(take())));
+            if (!expect(Tok::colon)) co_return kNoNode;
+            if (!check(Tok::kw_type)) {
+                report(ErrCode::syn_unexpected_token, peek(), "类型参数目前只支持 `<T: type>`");
+                co_return kNoNode;
+            }
+            take();  // type
+            if (!match(Tok::comma)) break;
+        }
+        if (!expect(Tok::gt)) co_return kNoNode;
+    }
+
     // T: [@value] type = { ... } —— 只在文件作用域（类型不能嵌套定义）
     if (!in_type_body_ && (check(Tok::at) || check(Tok::kw_type))) {
-        co_return co_await parse_type_decl(name, name_tok);
+        auto td = co_await parse_type_decl(name, name_tok);
+        if (td != kNoNode) {
+            for (auto tp : type_params) {
+                auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
+                ast_->node(p).a = tp;
+                ast_->add_child(td, p);
+            }
+        }
+        co_return td;
     }
 
     // f: (params) -> ret = body
     if (check(Tok::l_paren)) {
         auto fn = ast_->make(NodeKind::func_decl, span_of(name_tok));
         ast_->node(fn).a = name;
+        for (auto tp : type_params) {
+            auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
+            ast_->node(p).a = tp;
+            ast_->add_child(fn, p);
+        }
         if (!parse_param_list(fn)) co_return kNoNode;
         const auto outer_fn = current_fn_;
         current_fn_ = fn;  // 函数体内的 lambda 提升为它的子声明（λ-lifting）
@@ -802,8 +836,16 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         }
 
         TypeId ret = kInvalidType;
-        if (match(Tok::arrow)) ret = parse_type();
-        if (ret == kInvalidType) {
+        bool deduced_return = false;
+        if (match(Tok::arrow)) {
+            if (check(Tok::identifier) && ts_.text_of(peek()) == "_") {
+                take();
+                deduced_return = true;
+            } else {
+                ret = parse_type();
+            }
+        }
+        if (ret == kInvalidType && !deduced_return) {
             TypeRef v{};
             v.prim = Prim::void_;
             ret = ast_->add_type(v);
@@ -1488,6 +1530,58 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                 auto node = ast_->make(NodeKind::default_init, span_of(t));
                 ast_->node(node).type = tid;
                 co_return node;
+            }
+            // `Stack<i64>()`（§2.9 泛型类型）：扫描到配对 `>` 且紧跟 `(` 才当泛型构造，
+            // 否则 `<` 仍按比较运算符解析（`a < b`）。
+            if (check(Tok::lt) && name.find("::") == std::string::npos) {
+                std::uint32_t j = 1;
+                std::uint32_t depth = 0;
+                bool ctor = false;
+                for (; j < 128; ++j) {
+                    const auto k = kind(j);
+                    if (k == Tok::lt) {
+                        ++depth;
+                        continue;
+                    }
+                    if (k == Tok::gt) {
+                        if (depth == 0) {
+                            ctor = (kind(j + 1) == Tok::l_paren);
+                            break;
+                        }
+                        --depth;
+                        continue;
+                    }
+                    if (k == Tok::identifier || prim_of(k) != Prim::invalid ||
+                        k == Tok::comma || k == Tok::colon_colon) {
+                        continue;
+                    }
+                    break;
+                }
+                if (ctor) {
+                    take();  // '<'
+                    std::vector<TypeId> args;
+                    for (;;) {
+                        auto a = parse_type();
+                        if (a == kInvalidType) co_return kNoNode;
+                        args.push_back(a);
+                        if (!match(Tok::comma)) break;
+                    }
+                    if (!expect_generic_close()) co_return kNoNode;
+                    if (!check(Tok::l_paren)) {
+                        report(ErrCode::syn_unexpected_token, peek(),
+                               "泛型类型构造需要 `()`：Stack<T>()");
+                        co_return kNoNode;
+                    }
+                    take();  // '('
+                    if (!expect(Tok::r_paren)) co_return kNoNode;
+                    TypeRef r{};
+                    r.prim = Prim::user;
+                    r.pointee = ast_->intern(name);
+                    r.args = ast_->add_type_args(std::move(args));
+                    auto node = ast_->make(NodeKind::default_init, span_of(t));
+                    ast_->node(node).type = ast_->add_type(r);
+                    co_return node;
+                }
             }
             auto node = ast_->make(NodeKind::name, span_of(t));
             ast_->node(node).a = ast_->intern(name);

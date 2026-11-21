@@ -58,9 +58,12 @@ op_symbol   = '+' | '-' | '*' | '/' | '%' | '==' | '!=' | '<' | '<=' | '>' | '>=
             | '&&' | '||' | '<<' | '>>' | '=' | '[]' ;  (* 与 operator 无空白相邻 *)
 
 decl_tail   = ':=' expression ';'                                        (* 类型推导 *)
-            | ':' annotations 'type' type_body                           (* 类型声明 *)
-            | ':' '(' param_list ')' contracts [ '->' type ] func_rhs    (* 函数 *)
+            | ':' [ type_params ] annotations 'type' type_body           (* 类型声明（可泛型）*)
+            | ':' [ type_params ] '(' param_list ')' contracts [ '->' type | '->' '_' ] func_rhs
             | ':' type [ '=' expression ] ';' ;                          (* 变量 *)
+
+type_params = '<' name ':' 'type' { ',' name ':' 'type' } '>' ;           (* §2.9，v1 只支持 type 约束 *)
+(* 函数参数的 `name` 可省略类型（deduced）；`-> _` 表示返回类型在实例化点推导 *)
 
 annotations = { '@' ( 'value' | 'interface' | 'managed' ) } ;
 
@@ -212,7 +215,7 @@ postfix   = primary { '(' [ arg { ',' arg } ] ')'
 | `defer { … }` | 未交付 | `E_LOW_0300 defer 尚未实现` |
 | `for (0 + 1) ..< n do (i)` | 起点只允许单记号 | 语法错误（`..` 被吃成成员访问，随后级联）|
 | 一等函数值 / 闭包 | 未交付；只有局部函数与内联 lambda（λ-lifting）| `E_SEMA_0201 缺少类型且无法推导` |
-| `std::vector<std::vector<i64>>` 之类容器套容器 | 语法能解析，降级层拒绝 | `E_LOW_0300 元素类型 … 暂不支持` |
+| `std::vector<std::vector<i64>>` | 支持（中间层只能是容器、最内层必须是数值标量；内层元素带析构责任时拒绝）| `E_LOW_0300 容器套容器目前只支持最内层元素是数值标量` |
 | 文件作用域的"只声明不定义"函数（`f: () -> i32;`）| 只有 `@interface` 与类型体内允许 | `E_LOW_0300 v0.1 不支持只声明不定义的函数` |
 
 ## 9. 一段覆盖性示例
@@ -280,7 +283,7 @@ item item len=4 sum=9
 | `is` / `as` | 都有 | 只有 `as`（`is` 待交付）|
 | 一等函数 / 闭包 | 有（`:(x) -> …` 形态）| 无；lambda 只能内联传给接受函数的 API |
 | 编译期元函数 | `@value`/`@interface` 之外还能自定义 | 只有三个内置注解（`@value`/`@interface`/`@managed`）|
-| 泛型 | 模板式 | 只有 `std::vector`/`std::unique_ptr`/`std::expected`/`chan` 四个实例，参数个数固定 |
+| 泛型 | 模板式 | 函数级 `<T: type>` / deduced 参数 / `-> _`，以及泛型类型 `T<...> type`；编译期单态化，无运行期泛型税 |
 | `for` 起点 | 任意表达式 | 字面量或单个标识符（消歧的临时限制）|
 | 模块 | 有 `module;` | `module;` 被接受但无副作用（单文件编译）|
 

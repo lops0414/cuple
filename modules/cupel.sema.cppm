@@ -83,6 +83,8 @@ enum class Builtin : std::uint8_t {
     file_read_all,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
+    /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
+    vector_pop,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -262,7 +264,9 @@ public:
         collect_globals();
         check_main();
         // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
-        for (auto fn : func_order_) {
+        for (std::size_t fi = 0; fi < func_order_.size(); ++fi) {
+            // 实例化会在分析过程中追加模板实例，所以按索引遍历（size 每轮重取）
+            const auto fn = func_order_[fi];
             // 纯虚成员（@interface 的成员）没有函数体，不产生 wasm 函数
             if ((ast_.node(fn).flags & kFlagNoBody) != 0) continue;
             analyze_function(fn, owner_type_of(fn));
@@ -560,6 +564,15 @@ private:
             if (ast_.node(c).kind == NodeKind::type_decl) {
                 auto& n = ast_.node(c);
                 if ((n.flags & kFlagForward) != 0) continue;
+                // 泛型类型声明只登记，等实例化点克隆（§2.9）
+                bool is_generic = false;
+                for (auto m : ast_.children(c)) {
+                    if (ast_.node(m).kind == NodeKind::type_param) is_generic = true;
+                }
+                if (is_generic) {
+                    generic_types_.emplace(n.a, c);
+                    continue;
+                }
                 if (types_by_name_.contains(n.a)) {
                     error_at(ErrCode::sema_duplicate_symbol, c,
                              std::format("类型 '{}' 重复定义", ast_.name_text(n.a)));
@@ -643,6 +656,7 @@ private:
             return {result_.types[it->second].size, result_.types[it->second].align};
         }
         if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
+        if (r.prim == Prim::vector_) return {12, 4};  // {ptr,len,cap} 三格
         if (r.prim == Prim::map_) return {4, 4};     // 宿主侧有序表的句柄
         if (r.prim == Prim::pair_) {
             const auto args = ast_.type_args_at(r.args);
@@ -981,6 +995,19 @@ private:
             collect_functions_in(c);  // 先递归：内层先登记
             if (ast_.node(c).kind == NodeKind::func_decl) {
                 const auto name = ast_.node(c).a;
+                // 模板函数（§2.9）：带 `<T: type>`、有省略类型的参数或 `-> _`。
+                bool is_template = false;
+                for (auto ch : ast_.children(c)) {
+                    if (ast_.node(ch).kind == NodeKind::type_param) is_template = true;
+                    if (ast_.node(ch).kind == NodeKind::param && ast_.node(ch).b == kInvalidTypeId) {
+                        is_template = true;
+                    }
+                }
+                if (ast_.node(c).b == kInvalidTypeId) is_template = true;
+                if (is_template) {
+                    templates_.emplace(name, c);
+                    continue;
+                }
                 if (functions_.contains(name)) {
                     error_at(ErrCode::sema_duplicate_symbol, c,
                              std::format("函数 '{}' 重复定义", ast_.name_text(name)));
@@ -1609,6 +1636,172 @@ private:
         }
     }
 
+    /// §2.9 泛型：把类型里的类型参数替换成具体类型。
+    [[nodiscard]] auto subst_type(TypeId t, const std::unordered_map<std::uint32_t, TypeId>& subst)
+        -> TypeId {
+        if (t == kInvalidTypeId) return t;
+        const TypeRef r = ast_.type(t);
+        if (r.prim == Prim::user && r.args == 0) {
+            if (auto it = subst.find(r.pointee); it != subst.end()) return it->second;
+        }
+        if (r.args != 0) {
+            const auto args = ast_.type_args_at(r.args);
+            std::vector<TypeId> na{};
+            na.reserve(args.size());
+            bool changed = false;
+            for (auto a : args) {
+                auto s = subst_type(a, subst);
+                na.push_back(s);
+                if (s != a) changed = true;
+            }
+            if (!changed) return t;
+            TypeRef nr = r;
+            nr.args = ast_.add_type_args(std::move(na));
+            return ast_.add_type(nr);
+        }
+        if (r.prim == Prim::pointer && r.pointee != kInvalidTypeId) {
+            const auto p = subst_type(r.pointee, subst);
+            if (p == r.pointee) return t;
+            TypeRef nr = r;
+            nr.pointee = p;
+            return ast_.add_type(nr);
+        }
+        return t;
+    }
+
+    /// 深拷贝一棵声明子树，同时做类型替换；pinject 用于给省略类型的参数落具体类型。
+    auto clone_tree(NodeId src, const std::unordered_map<std::uint32_t, TypeId>& subst,
+                    const std::unordered_map<NodeId, TypeId>& pinject) -> NodeId {
+        const Node sn = ast_.node(src);  // 拷贝：make/递归会让节点池重分配
+        const auto nid = ast_.make(sn.kind, sn.span);
+        {
+            auto& dn = ast_.node(nid);
+            dn.a = sn.a;
+            dn.op = sn.op;
+            dn.pass = sn.pass;
+            dn.flags = sn.flags;
+            dn.b = (sn.b == kInvalidTypeId) ? kInvalidTypeId : subst_type(sn.b, subst);
+            dn.type = (sn.type == kInvalidTypeId) ? kInvalidTypeId : subst_type(sn.type, subst);
+            if (auto it = pinject.find(src); it != pinject.end()) dn.b = it->second;
+        }
+        for (auto c : ast_.children(src)) {
+            if (ast_.node(c).kind == NodeKind::type_param) continue;
+            ast_.add_child(nid, clone_tree(c, subst, pinject));
+        }
+        return nid;
+    }
+
+    /// 在调用点实例化一个泛型函数（编译期单态化：克隆声明 + 类型替换 + 排队分析）。
+    auto instantiate_function_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
+                                   NodeId tdecl) -> TypeId {
+        std::vector<std::uint32_t> tnames{};
+        for (auto c : ast_.children(tdecl)) {
+            if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
+        }
+        const auto params = param_nodes(tdecl);
+        std::vector<TypeId> argt{};
+        for (std::size_t i = 1; i < cs.size(); ++i) {
+            argt.push_back(analyze_expr(cs[i], kInvalidTypeId));
+        }
+        std::unordered_map<std::uint32_t, TypeId> subst{};
+        std::unordered_map<NodeId, TypeId> pinject{};
+        std::vector<TypeId> effective{};
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const TypeId pt = ast_.node(params[i]).b;
+            const TypeId at = i < argt.size() ? argt[i] : kInvalidTypeId;
+            if (pt == kInvalidTypeId) {
+                pinject.emplace(params[i], at);
+                effective.push_back(at);
+                continue;
+            }
+            const TypeRef pr = ast_.type(pt);
+            if (pr.prim == Prim::user && pr.args == 0 &&
+                std::ranges::find(tnames, pr.pointee) != tnames.end()) {
+                subst.emplace(pr.pointee, at);
+            }
+            effective.push_back(subst_type(pt, subst));
+        }
+        TypeId ret = ast_.node(tdecl).b;
+        if (ret == kInvalidTypeId) {
+            // `-> _`：v0.1 用"第一个参数的实际类型"（示例里的 larger(a,b)）
+            if (effective.empty() || effective.front() == kInvalidTypeId) {
+                error_at(ErrCode::sema_type_mismatch, tdecl,
+                         "`-> _` 的返回类型无法推导（没有可用参数）");
+                return kInvalidTypeId;
+            }
+            ret = effective.front();
+        } else {
+            ret = subst_type(ret, subst);
+        }
+        const auto clone = clone_tree(tdecl, subst, pinject);
+        ast_.node(clone).b = ret;
+        ast_.add_child(ast_.root(), clone);
+        if (result_.symbols.size() < ast_.node_count()) result_.symbols.resize(ast_.node_count());
+        func_order_.push_back(clone);
+        result_.symbols[callee] = Symbol{SymKind::func, clone};
+        const auto cparams = param_nodes(clone);
+        for (std::size_t i = 0; i < cparams.size() && i < argt.size(); ++i) {
+            const auto want = ast_.node(cparams[i]).b;
+            if (want != kInvalidTypeId && argt[i] != kInvalidTypeId && !assignable(want, argt[i])) {
+                error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                         std::format("第 {} 个实参应为 {}，实际 {}", i + 1, tname(want),
+                                     tname(argt[i])));
+            }
+        }
+        ast_.node(call).type = ret;
+        return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+    }
+
+    /// 实例化一个泛型类型（`Stack<i64>`）：克隆类型体 + 子类型替换 + 布局 + 排队分析方法。
+    [[nodiscard]] auto instantiate_generic_type(const TypeRef& ref) -> std::uint32_t {
+        const auto args = ast_.type_args_at(ref.args);
+        std::string key{ast_.name_text(ref.pointee)};
+        for (auto a : args) key += "#" + std::to_string(a);
+        if (auto it = generic_inst_.find(key); it != generic_inst_.end()) return it->second;
+        const auto git = generic_types_.find(ref.pointee);
+        if (git == generic_types_.end()) return kNoType;
+        const NodeId decl = git->second;
+        std::vector<std::uint32_t> tnames{};
+        for (auto c : ast_.children(decl)) {
+            if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
+        }
+        if (tnames.size() != args.size()) {
+            error_at(ErrCode::sema_type_mismatch, decl,
+                     "泛型类型的实参个数与类型参数表不一致");
+            return kNoType;
+        }
+        std::unordered_map<std::uint32_t, TypeId> subst{};
+        for (std::size_t i = 0; i < tnames.size(); ++i) subst.emplace(tnames[i], args[i]);
+        const auto clone = clone_tree(decl, subst, {});
+        std::string disp{ast_.name_text(ref.pointee)};
+        disp += "<";
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i != 0) disp += ", ";
+            disp += tname(args[i]);
+        }
+        disp += ">";
+        const auto name_id = ast_.intern(disp);
+        ast_.node(clone).a = name_id;
+        ast_.add_child(ast_.root(), clone);
+        if (result_.symbols.size() < ast_.node_count()) result_.symbols.resize(ast_.node_count());
+
+        TypeInfo ti{};
+        ti.decl = clone;
+        ti.name = name_id;
+        const auto idx = static_cast<std::uint32_t>(result_.types.size());
+        result_.types.push_back(std::move(ti));
+        type_by_decl_.emplace(clone, idx);
+        types_by_name_.emplace(name_id, idx);
+        generic_inst_.emplace(key, idx);
+        layout_type(idx);
+        for (auto m : ast_.children(clone)) {
+            if (ast_.node(m).kind != NodeKind::func_decl) continue;
+            func_owner_.emplace(m, idx);
+            func_order_.push_back(m);
+        }
+        return idx;
+    }
+
     /// 期望类型 expected 用于双向推导（字面量在不同上下文里取不同类型）。
     auto analyze_expr(NodeId e, TypeId expected) -> TypeId {
         if (e == kNoNode) return kInvalidTypeId;
@@ -1752,6 +1945,16 @@ private:
             }
             case NodeKind::default_init: {
                 // `std::vector<T>()` 自带类型（泛型默认构造）；裸 `()` 取上下文要求的类型。
+                // 用户泛型类型 `Stack<i64>()`：实例化后把节点类型收敛成具体类型。
+                if (n.type != kInvalidTypeId && ast_.type(n.type).prim == Prim::user &&
+                    ast_.type(n.type).args != 0) {
+                    if (const auto idx = instantiate_generic_type(ast_.type(n.type));
+                        idx != kNoType) {
+                        n.type = t_user(idx);
+                        return n.type;
+                    }
+                    return kInvalidTypeId;
+                }
                 if (n.type != kInvalidTypeId && ast_.type(n.type).prim != Prim::invalid) {
                     return n.type;
                 }
@@ -2126,6 +2329,9 @@ private:
                     }
                 }
 
+                if (auto t = templates_.find(name); t != templates_.end()) {
+                    return instantiate_function_call(e, callee, cs, t->second);
+                }
                 const auto f = functions_.find(name);
                 if (f == functions_.end()) {
                     if (auto bi = builtin_of(ast_.name_text(name))) {
@@ -2452,6 +2658,7 @@ private:
                 if (name == "size" || name == "length") return Builtin::vector_size;
                 if (name == "sort") return Builtin::vector_sort;
                 if (name == "resize") return Builtin::vector_resize;
+                if (name == "pop_back") return Builtin::vector_pop;
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
@@ -2517,6 +2724,7 @@ private:
             case Builtin::map_size: return t_i32();
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::vector_resize:
+            case Builtin::vector_pop:
             case Builtin::str_split_ws: {
                 if (b == Builtin::str_split_ws) {
                     TypeRef r{};
@@ -2969,6 +3177,11 @@ private:
     const SourceFile* src_{};
     const abi::HostSchema* host_{nullptr};
     std::unordered_map<std::uint32_t, NodeId> functions_{};
+    /// 泛型函数/类型模板（§2.9）：声明名 → 声明；实例化后追加进 func_order_
+    std::unordered_map<std::uint32_t, NodeId> templates_{};
+    std::unordered_map<std::uint32_t, NodeId> generic_types_{};
+    /// 泛型类型实例键（`Stack<i64>` 的类型实参 id 串）→ 具体类型下标
+    std::unordered_map<std::string, std::uint32_t> generic_inst_{};
     std::unordered_map<std::uint32_t, std::uint32_t> globals_by_name_{};
     std::vector<NodeId> func_order_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标

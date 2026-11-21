@@ -234,4 +234,7 @@ FEAT-OPS-001	§2.6	`operator+` / `operator+=` 是普通成员函数，`a + b` / 
 FEAT-OPS-002	§2.6	`operator[]` 后缀下标：`a[i]` 调用成员函数，返回类型由声明决定	done	Tests/Unit/lang/operator_test.cpp	1
 FEAT-OPS-003	§2.6	`operator<=>` / `operator==` 省略函数体 ⇒ memberwise 字典序生成（当前直接映射到成员逐个比较）	done	Tests/Unit/lang/operator_test.cpp	1
 FEAT-OPS-004	§2.6	缺运算符重载的用户类型在 `+` / `[]` 处必须编译期报错，不静默按内建运算处理	done	Tests/Unit/lang/operator_test.cpp	2
+FEAT-GEN-001	§2.9	deduced 参数（省略类型）与 `-> _` 返回推导：每个调用点按实参类型单态化	done	Tests/Unit/lang/generics_test.cpp	1
+FEAT-GEN-002	§2.9	显式类型参数表 `<T: type>`：同一 T 的多参数约束，实参类型不一致在实例化点报错	done	Tests/Unit/lang/generics_test.cpp	2
+FEAT-GEN-003	§2.9	泛型类型 `Stack<T>`：克隆类型体+方法并按具体 T 布局；不同实例互不影响	done	Tests/Unit/lang/generics_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

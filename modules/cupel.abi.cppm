@@ -218,10 +218,11 @@ enum class Rt : std::uint8_t {
     fs_join = 156,             // (i32 a, i32 b) -> i32
     fs_parent = 157,           // (i32 path) -> i32
     fs_filename = 158,         // (i32 path) -> i32
+    fs_extension = 159,        // (i32 path) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_filename) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_extension) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -396,6 +397,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_join: return "fs_join";
         case Rt::fs_parent: return "fs_parent";
         case Rt::fs_filename: return "fs_filename";
+        case Rt::fs_extension: return "fs_extension";
     }
     return "?";
 }
@@ -553,6 +555,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_join: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::fs_parent: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::fs_filename: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::fs_extension: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

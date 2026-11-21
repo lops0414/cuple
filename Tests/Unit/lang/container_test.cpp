@@ -2822,3 +2822,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"b.txt\n"});
 }
+// FEAT-STD-109：std::fs_extension(path)。
+CUPEL_TEST(container, fs_extension) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_extension("a/b.txt");
+    q := std::fs_extension("a/noext");
+    std::println("(p)$ [(q)$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{".txt []\n"});
+}

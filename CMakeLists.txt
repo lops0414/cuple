@@ -56,34 +56,8 @@ if(CUPEL_SANITIZE)
         endif()
         add_compile_options(/fsanitize=address /Zi)
         add_link_options(/fsanitize=address)
-        # ASan 运行库必须能被 Windows 加载器找到；否则缺 PATH 时会弹系统错误框。
-        # 把 DLL 复制到各可执行文件目录（优先于 PATH 搜索），从根上避免弹窗。
-        get_filename_component(_cupel_cl_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-        set(_cupel_asan_dll "${_cupel_cl_dir}/clang_rt.asan_dynamic-x86_64.dll")
-        if(EXISTS "${_cupel_asan_dll}")
-            file(GLOB _cupel_crt_candidates
-                 "${_cupel_cl_dir}/../../../../../../Redist/MSVC/*/debug_nonredist/x64/Microsoft.VC*.DebugCRT/vcruntime140d.dll")
-            list(SORT _cupel_crt_candidates)
-            set(_cupel_crt_dir "")
-            if(_cupel_crt_candidates)
-                list(GET _cupel_crt_candidates -1 _cupel_crt_probe)
-                get_filename_component(_cupel_crt_dir "${_cupel_crt_probe}" DIRECTORY)
-            endif()
-            set(_cupel_asan_dests
-                "${CMAKE_BINARY_DIR}" "${CMAKE_BINARY_DIR}/tools"
-                "${CMAKE_BINARY_DIR}/Tests/Unit" "${CMAKE_BINARY_DIR}/examples")
-            add_custom_target(cupel_asan_runtime ALL
-                COMMAND ${CMAKE_COMMAND}
-                        "-DASAN_DLL=${_cupel_asan_dll}"
-                        "-DCRT_DIR=${_cupel_crt_dir}"
-                        "-DDESTS=${_cupel_asan_dests}"
-                        -P "${CMAKE_SOURCE_DIR}/tools/ci/copy_asan_runtime.cmake"
-                COMMENT "copy ASan + debug CRT next to executables")
-        else()
-            message(WARNING
-                "找不到 ASan 运行库：${_cupel_asan_dll}；"
-                "测试前必须 dot-source tools/ci/sanitizer_env.ps1。")
-        endif()
+        # 禁止把 ASan DLL / DebugCRT 复制进构建/源码目录（污染仓库）。
+        # 运行期 DLL 只由 tools/ci/sanitizer_env.ps1 设置的 PATH/LIB/INCLUDE 提供。
     else()
         add_compile_options(-fsanitize=${_cupel_san} -fno-omit-frame-pointer -g)
         add_link_options(-fsanitize=${_cupel_san})

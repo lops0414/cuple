@@ -185,6 +185,154 @@ public:
         desc_.symbols.push_back(std::move(sym));
     }
 
+/// 注册宿主类型（§9.3 handle 路径）：字段/方法/构造都摊平成宿主符号。
+    ///   m.class_<Point>("Point")
+    ///       .field<&Point::x>("x")
+    ///       .constructor<double, double>()
+    ///       .method<&Point::norm>("norm");
+    template <class T>
+    class ClassBuilder {
+    public:
+        ClassBuilder(ModuleBuilder& owner, std::string_view name)
+            : owner_(owner), objects_(std::make_shared<std::vector<std::unique_ptr<T>>>()) {
+            abi::HostClass c{};
+            c.name = std::string{name};
+            owner_.desc_.classes.push_back(std::move(c));
+            cls_ = static_cast<std::uint32_t>(owner_.desc_.classes.size() - 1);
+        }
+
+        template <auto F>
+        auto field(std::string_view fname) -> ClassBuilder& {
+            using FT = std::remove_cvref_t<decltype(std::declval<T&>().*F)>;
+            static_assert(detail::supported_v<FT>,
+                          "宿主字段只支持 bool / int / long long / double（§9.3）");
+            const auto fptr = F;  // NTTP 不能被 lambda 直接捕获，先落成局部变量
+            const auto base = class_name() + "." + std::string{fname};
+            owner_.desc_.classes[cls_].fields.push_back(
+                abi::HostClassField{std::string{fname}, detail::scalar_of<FT>});
+
+            abi::HostSymbol get{};
+            get.name = base + ".get";
+            get.has_result = true;
+            get.result = detail::scalar_of<FT>;
+            get.params.push_back(abi::Scalar::i32);
+            auto objs = objects_;
+            owner_.add_symbol(std::move(get),
+                              [objs, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  const auto idx = static_cast<std::size_t>(a[0]);
+                                  if (idx == 0 || idx > objs->size()) return 0;
+                                  return detail::to_bits<FT>((*objs)[idx - 1].get()->*fptr);
+                              });
+
+            abi::HostSymbol set{};
+            set.name = base + ".set";
+            set.params.push_back(abi::Scalar::i32);
+            set.params.push_back(detail::scalar_of<FT>);
+            owner_.add_symbol(std::move(set),
+                              [objs, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  const auto idx = static_cast<std::size_t>(a[0]);
+                                  if (idx == 0 || idx > objs->size()) return 0;
+                                  (*objs)[idx - 1].get()->*fptr = detail::from_bits<FT>(a[1]);
+                                  return 0;
+                              });
+            return *this;
+        }
+
+        template <class... A>
+        auto constructor() -> ClassBuilder& {
+            abi::HostSymbol ctor{};
+            ctor.name = class_name();
+            ctor.is_constructor = true;
+            ctor.class_name = class_name();
+            ctor.has_result = true;
+            ctor.result = abi::Scalar::i32;
+            (ctor.params.push_back(detail::scalar_of<A>), ...);
+            auto objs = objects_;
+            owner_.add_symbol(std::move(ctor),
+                              [objs](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  make_object<A...>(objs, a, std::index_sequence_for<A...>{});
+                                  return objs->size();
+                              });
+            return *this;
+        }
+
+        template <auto M>
+        auto method(std::string_view mname) -> ClassBuilder& {
+            using Tr = detail::fn_traits<decltype(M)>;
+            using Ret = typename Tr::ret;
+            abi::HostSymbol ms{};
+            ms.name = class_name() + "." + std::string{mname};
+            ms.has_result = !std::is_void_v<Ret>;
+            if constexpr (!std::is_void_v<Ret>) ms.result = detail::scalar_of<Ret>;
+            ms.params.push_back(abi::Scalar::i32);  // 隐藏的对象句柄
+            add_arg_types<typename Tr::args>(ms);
+            auto objs = objects_;
+            owner_.add_symbol(
+                std::move(ms), [objs](std::span<const std::uint64_t> a) -> std::uint64_t {
+                    return call_method<M, Tr>(
+                        objs, a,
+                        std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
+                });
+            return *this;
+        }
+
+    private:
+        [[nodiscard]] auto class_name() -> std::string& {
+            return owner_.desc_.classes[cls_].name;
+        }
+
+        template <class... A, std::size_t... I>
+        static void make_object(const std::shared_ptr<std::vector<std::unique_ptr<T>>>& objs,
+                                std::span<const std::uint64_t> a, std::index_sequence<I...>) {
+            objs->push_back(std::make_unique<T>(detail::from_bits<A>(a[I])...));
+        }
+
+        template <class Tuple, std::size_t... I>
+        static void add_arg_types_impl(abi::HostSymbol& sym, std::index_sequence<I...>) {
+            (sym.params.push_back(detail::scalar_of<std::tuple_element_t<I, Tuple>>), ...);
+        }
+        template <class Tuple>
+        static void add_arg_types(abi::HostSymbol& sym) {
+            add_arg_types_impl<Tuple>(sym,
+                                      std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
+
+        template <auto M, class Tr, std::size_t... I>
+        static auto call_method(const std::shared_ptr<std::vector<std::unique_ptr<T>>>& objs,
+                                std::span<const std::uint64_t> a, std::index_sequence<I...>)
+            -> std::uint64_t {
+            const auto idx = static_cast<std::size_t>(a[0]);
+            if (idx == 0 || idx > objs->size()) return 0;
+            using Args = typename Tr::args;
+            using Ret = typename Tr::ret;
+            auto& o = *(*objs)[idx - 1];
+            if constexpr (std::is_void_v<Ret>) {
+                (o.*M)(detail::from_bits<std::tuple_element_t<I, Args>>(a[I + 1])...);
+                return 0;
+            } else {
+                return detail::to_bits<Ret>(
+                    (o.*M)(detail::from_bits<std::tuple_element_t<I, Args>>(a[I + 1])...));
+            }
+        }
+
+        ModuleBuilder& owner_;
+        std::shared_ptr<std::vector<std::unique_ptr<T>>> objects_;
+        std::uint32_t cls_{};
+    };
+
+    /// `m.class_<Point>("Point")`：进入宿主类型的登记。
+    template <class T>
+    auto class_(std::string_view name) -> ClassBuilder<T> {
+        return ClassBuilder<T>{*this, name};
+    }
+
+    /// 内部：ClassBuilder 逐项添加符号（描述与实现按同一顺序追加）。
+    void add_symbol(abi::HostSymbol sym, HostThunk thunk) {
+        const auto name = sym.name;
+        desc_.symbols.push_back(std::move(sym));
+        impl_.push_back(Impl{desc_.name, name, std::move(thunk)});
+    }
+
 private:
     struct Impl {
         std::string module{};

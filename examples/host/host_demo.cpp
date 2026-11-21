@@ -33,6 +33,14 @@ bool host_is_even(long long n) { return n % 2 == 0; }
 // 无参数版本：验证空形参表也能注册
 long long host_answer() { return 42; }
 
+// --- 被注册的宿主类型（§9.3 handle 路径）-----------------------------------
+struct Point {
+    double x = 0.0;
+    double y = 0.0;
+
+    [[nodiscard]] double norm() const { return std::sqrt(x * x + y * y); }
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -46,6 +54,13 @@ struct host_demo {
         m.function<&host_add>("add");         // cpp.host_demo::add(long long, long long) -> long long
         m.function<&host_is_even>("is_even"); // cpp.host_demo::is_even(long long) -> bool
         m.function<&host_answer>("answer");   // cpp.host_demo::answer() -> long long
+
+        // 宿主类型：构造 / 字段读写 / 方法（对象以 4 字节句柄跨边界）
+        m.class_<Point>("Point")
+            .field<&Point::x>("x")
+            .field<&Point::y>("y")
+            .constructor<double, double>()
+            .method<&Point::norm>("norm");
 
         // 常量：编译进脚本，取用时是立即数（不产生调用）
         m.constant("MAX_BUFFER", 4096);

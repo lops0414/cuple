@@ -145,6 +145,12 @@ bool host_is_even(long long n) { return n % 2 == 0; }
 long long host_answer() { return 42; }
 int host_negate(int v) { return -v; }
 
+struct Point {
+    double x = 0.0;
+    double y = 0.0;
+    [[nodiscard]] double norm() const { return std::sqrt(x * x + y * y); }
+};
+
 struct host_demo {
     static void register_into(cupel::interop::HostRegistry& reg) {
         cupel::interop::ModuleBuilder m{reg, "host_demo"};
@@ -153,6 +159,11 @@ struct host_demo {
         m.function<&host_is_even>("is_even");
         m.function<&host_answer>("answer");
         m.function<&host_negate>("negate");
+        m.class_<Point>("Point")
+            .field<&Point::x>("x")
+            .field<&Point::y>("y")
+            .constructor<double, double>()
+            .method<&Point::norm>("norm");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }

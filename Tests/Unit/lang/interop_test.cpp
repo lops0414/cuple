@@ -26,6 +26,13 @@ long long host_answer() { return 42; }
 // i32 车道：验证窄整数不被符号扩展污染
 int host_negate(int v) { return -v; }
 
+// 宿主类型（§9.3 handle 路径）：构造 / 字段 / 方法
+struct Point {
+    double x = 0.0;
+    double y = 0.0;
+    [[nodiscard]] double norm() const { return std::sqrt(x * x + y * y); }
+};
+
 /// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
 struct test_host {
     static void register_into(interop::HostRegistry& reg) {
@@ -35,6 +42,11 @@ struct test_host {
         m.function<&host_is_even>("is_even");
         m.function<&host_answer>("answer");
         m.function<&host_negate>("negate");
+        m.class_<Point>("Point")
+            .field<&Point::x>("x")
+            .field<&Point::y>("y")
+            .constructor<double, double>()
+            .method<&Point::norm>("norm");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -293,6 +305,42 @@ import cpp.host_demo;
 
 main: () -> int = {
     x := host_demo::no_such_function(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
+}
+
+// FEAT-INT-006：宿主类型的 handle 路径——构造返回 4 字节句柄，字段读写与方法调用
+// 都落成宿主 thunk（脚本侧看不到任何运行期反射）。
+CUPEL_TEST(interop, host_class_constructor_method_field) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    p := host_demo::Point(3.0, 4.0);
+    std::println("norm=(p.norm():.3f)$");
+    p.x = 6.0;
+    std::println("after x=6: norm=(p.norm():.3f)$ x=(p.x:.1f)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"norm=5.000\nafter x=6: norm=7.211 x=6.0\n"});
+}
+
+// 反向约束：宿主类型上不存在的字段/方法必须是编译期诊断。
+CUPEL_TEST(interop, host_class_unknown_member_rejected) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    p := host_demo::Point(1.0, 2.0);
+    p.z = 3.0;
     return 0;
 }
 )");

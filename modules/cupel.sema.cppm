@@ -312,6 +312,13 @@ private:
         r.pointee = pointee;
         return ast_.add_type(r);
     }
+    /// 宿主类型实例（`mod::Class`）：4 字节句柄，pointee 存限定类名。
+    [[nodiscard]] auto t_host_object(std::string_view qualified) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::host_object_;
+        r.pointee = ast_.intern(qualified);
+        return ast_.add_type(r);
+    }
 
     // —— 宿主互操作（§9）——
 
@@ -444,6 +451,7 @@ private:
                 if (args.size() != 1) return "chan<?>";
                 return std::format("chan<{}>", tname(args[0]));
             }
+            case Prim::host_object_: return std::string{ast_.name_text(t.pointee)};
             case Prim::optional_: {
                 const auto args = ast_.type_args_at(t.args);
                 if (args.size() != 1) return "std::optional<?>";
@@ -658,6 +666,7 @@ private:
         if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
         if (r.prim == Prim::vector_) return {12, 4};  // {ptr,len,cap} 三格
         if (r.prim == Prim::map_) return {4, 4};     // 宿主侧有序表的句柄
+        if (r.prim == Prim::host_object_) return {4, 4};  // 宿主对象句柄
         if (r.prim == Prim::pair_) {
             const auto args = ast_.type_args_at(r.args);
             if (args.size() != 2) return {4, 4};
@@ -2238,6 +2247,34 @@ private:
                     error_at(ErrCode::syn_bad_assignment_target, l, "赋值左侧必须是变量");
                     return kInvalidTypeId;
                 }
+                // 宿主对象字段写：`p.x = 6.0` → 宿主侧 setter（§9.3）
+                if (ln.kind == NodeKind::member) {
+                    const auto recv = analyze_expr(ln.first_child, kInvalidTypeId);
+                    if (ast_.type(recv).prim == Prim::host_object_) {
+                        const auto cls = std::string{ast_.name_text(ast_.type(recv).pointee)};
+                        const auto fname = std::string{ast_.name_text(ln.a)};
+                        const auto qual = cls + "." + fname + ".set";
+                        const auto* hs = host_ != nullptr ? host_->find(qual) : nullptr;
+                        if (hs == nullptr) {
+                            error_at(ErrCode::sema_unknown_identifier, l,
+                                     std::format("宿主类型 '{}' 没有可写字段 '{}'", cls, fname));
+                            return kInvalidTypeId;
+                        }
+                        const auto want = hs->params.size() >= 2
+                                              ? scalar_type(hs->params[1])
+                                              : kInvalidTypeId;
+                        const auto rt = analyze_expr(r, want);
+                        if (want != kInvalidTypeId && rt != kInvalidTypeId &&
+                            !assignable(want, rt)) {
+                            error_at(ErrCode::sema_type_mismatch, e,
+                                     std::format("字段 '{}' 应为 {}，实际 {}", qual, tname(want),
+                                                 tname(rt)));
+                        }
+                        result_.symbols[l] = Symbol{SymKind::host, host_index(*hs, qual)};
+                        n.type = want;
+                        return n.type;
+                    }
+                }
                 const auto lt = analyze_expr(l, kInvalidTypeId);
                 const auto rt = analyze_expr(r, lt);
                 if (ln.kind == NodeKind::name && lt == kInvalidTypeId) {
@@ -2325,7 +2362,17 @@ private:
                                      std::format("'{}' 是宿主常量，不能调用", text));
                             return kInvalidTypeId;
                         }
-                        return analyze_host_call(e, callee, cs, *hs, text);
+                        const auto ret = analyze_host_call(e, callee, cs, *hs, text);
+                        if (hs->is_constructor) {
+                            // `mod::Point(3.0, 4.0)` → 宿主对象句柄（§9.3）
+                            const auto pos = text.find("::");
+                            const std::string cls = std::string{text.substr(0, pos)} + "::" +
+                                                    hs->class_name;
+                            const auto ht = t_host_object(cls);
+                            ast_.node(e).type = ht;
+                            return ht;
+                        }
+                        return ret;
                     }
                 }
 
@@ -2426,6 +2473,21 @@ private:
                     }
                 }
                 const auto lt = receiver_type(e, analyze_expr(lhs, kInvalidTypeId));
+                if (ast_.type(lt).prim == Prim::host_object_) {
+                    // 宿主对象字段读：`p.x` → 宿主侧 getter（§9.3）
+                    const auto cls = std::string{ast_.name_text(ast_.type(lt).pointee)};
+                    const auto mname = std::string{ast_.name_text(n.a)};
+                    const auto qual = cls + "." + mname + ".get";
+                    if (const auto* hs = host_ != nullptr ? host_->find(qual) : nullptr;
+                        hs != nullptr) {
+                        result_.symbols[e] = Symbol{SymKind::host, host_index(*hs, qual)};
+                        n.type = scalar_type(hs->result);
+                        return n.type;
+                    }
+                    error_at(ErrCode::sema_unknown_identifier, e,
+                             std::format("宿主类型 '{}' 没有字段 '{}'", cls, mname));
+                    return kInvalidTypeId;
+                }
                 // `std::pair<A, B>` 的 first / second：字段下标就是 0 / 1。
                 if (ast_.type(lt).prim == Prim::pair_) {
                     const auto args = ast_.type_args_at(ast_.type(lt).args);
@@ -2822,6 +2884,41 @@ private:
         }
 
         const auto lt = receiver_type(callee, analyze_expr(lhs, kInvalidTypeId));
+        if (ast_.type(lt).prim == Prim::host_object_) {
+            // 宿主对象方法：`p.norm()` → 宿主侧 thunk（句柄作为隐藏的第一个实参）
+            const auto cls = std::string{ast_.name_text(ast_.type(lt).pointee)};
+            const auto method = std::string{ast_.name_text(mname)};
+            const auto qual = cls + "." + method;
+            const auto* hs = host_ != nullptr ? host_->find(qual) : nullptr;
+            if (hs == nullptr) {
+                error_at(ErrCode::sema_unknown_identifier, callee,
+                         std::format("宿主类型 '{}' 没有方法 '{}'", cls, method));
+                return kInvalidTypeId;
+            }
+            const auto want_args = hs->params.empty() ? 0 : hs->params.size() - 1;
+            if (argc != want_args) {
+                error_at(ErrCode::sema_arity_mismatch, call,
+                         std::format("宿主方法 '{}' 需要 {} 个实参，实际 {}", qual, want_args, argc));
+            }
+            for (std::size_t i = 0; i < argc; ++i) {
+                const auto want = (i + 1 < hs->params.size()) ? scalar_type(hs->params[i + 1])
+                                                              : kInvalidTypeId;
+                const auto got = analyze_expr(cs[i + 1], want);
+                if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                             std::format("宿主方法 '{}' 的第 {} 个实参应为 {}，实际 {}", qual, i + 1,
+                                         tname(want), tname(got)));
+                }
+            }
+            result_.symbols[callee] = Symbol{SymKind::host, host_index(*hs, qual)};
+            if (!hs->has_result) {
+                ast_.node(call).type = t_void();
+                return kInvalidTypeId;
+            }
+            const auto t = scalar_type(hs->result);
+            ast_.node(call).type = t;
+            return t;
+        }
         if (const auto tidx = type_index_of(lt); tidx != kNoType) {
             auto md = find_method(tidx, mname, argc, true);
             if (md == kNoNode) {

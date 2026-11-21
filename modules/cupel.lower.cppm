@@ -3671,6 +3671,21 @@ private:
                     const auto a = ast_.type_args_at(ast_.type(recv_type).args);
                     if (!a.empty()) recv_type = a[0];
                 }
+                // 宿主对象字段读（§9.3）：接收者是 4 字节句柄，字段读取由宿主 getter 完成
+                if (sema_.symbols[e].kind == sema::SymKind::host) {
+                    const auto hi = sema_.symbols[e].index;
+                    const auto& ref = sema_.host_refs[hi];
+                    const auto* hs = find_host_symbol(ref);
+                    if (hs == nullptr || hi >= host_func_of_ref_.size()) {
+                        error(ErrCode::low_unsupported, e, "内部错误：宿主字段缺少导入");
+                        emit_default(want);
+                        return want;
+                    }
+                    const auto got = lower_expr(n.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(host_func_of_ref_[hi]);
+                    return scalar_valtype(hs->result);
+                }
                 // `std::pair.first / .second`
                 if (ast_.type(recv_type).prim == Prim::pair_) {
                     const auto args = ast_.type_args_at(ast_.type(recv_type).args);
@@ -4214,6 +4229,25 @@ private:
     auto lower_member_assign(NodeId e, NodeId lhs, NodeId rhs, ValType want) -> ValType {
         const auto& n = ast_.node(e);
         const auto& ln = ast_.node(lhs);
+        // 宿主对象字段写（§9.3）：receiver 句柄 + 值 → 宿主 setter
+        if (sema_.symbols[lhs].kind == sema::SymKind::host) {
+            const auto hi = sema_.symbols[lhs].index;
+            const auto& ref = sema_.host_refs[hi];
+            const auto* hs = find_host_symbol(ref);
+            if (hs == nullptr || hi >= host_func_of_ref_.size()) {
+                error(ErrCode::low_unsupported, e, "内部错误：宿主字段 setter 缺少导入");
+                emit_default(want);
+                return want;
+            }
+            const auto recv = lower_expr(ln.first_child, ValType::i32);
+            coerce(*cb_, recv, ValType::i32);
+            const auto val_vt = hs->params.size() >= 2 ? scalar_valtype(hs->params[1])
+                                                      : ValType::i32;
+            const auto got = lower_expr(rhs, val_vt);
+            coerce(*cb_, got, val_vt);
+            cb_->call(host_func_of_ref_[hi]);
+            return ValType::empty;
+        }
         std::uint32_t offset = 0;
         std::uint32_t size = 4;
         Prim prim = Prim::int32;
@@ -4394,8 +4428,18 @@ private:
                 emit_default(want);
                 return want;
             }
-            for (std::size_t i = 0; i < hs->params.size(); ++i) {
-                const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+            // 宿主方法调用：接收者（对象句柄）作为隐藏的第一个实参
+            std::size_t first_arg = 0;
+            bool member_call = false;
+            if (ast_.node(callee).kind == NodeKind::member) {
+                const auto recv = lower_expr(ast_.node(callee).first_child, ValType::i32);
+                coerce(*cb_, recv, ValType::i32);
+                first_arg = 1;
+                member_call = true;
+            }
+            for (std::size_t i = first_arg; i < hs->params.size(); ++i) {
+                const auto arg_index = member_call ? i : i + 1;
+                const auto arg = (arg_index < cs.size()) ? cs[arg_index] : kNoNode;
                 const auto want_vt = scalar_valtype(hs->params[i]);
                 const auto got = lower_expr(arg, want_vt);
                 coerce(*cb_, got, want_vt);

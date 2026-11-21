@@ -268,15 +268,32 @@ struct HostSymbol {
     std::string name{};
     bool is_constant{false};
     bool has_result{false};
+    /// 宿主类型构造：脚本侧 `mod::Point(...)` 的结果是 `host_object` 句柄。
+    bool is_constructor{false};
+    /// 构造函数所属的宿主类名（`Point`）；其余符号为空。
+    std::string class_name{};
     std::vector<Scalar> params{};
     Scalar result{Scalar::i32};
     /// 常量的位模式（按 `result` 解释；i64/f64 用满 64 位）。
     std::uint64_t const_bits{0};
 };
 
+struct HostClassField {
+    std::string name{};
+    Scalar type{Scalar::i32};
+};
+
+/// 宿主类（§9.3 handle 路径）：字段/方法都摊平成符号（`Point.norm` 等），
+/// 运行时按 1 起的对象句柄访问。
+struct HostClass {
+    std::string name{};
+    std::vector<HostClassField> fields{};
+};
+
 struct HostModuleDesc {
     std::string name{};  ///< 脚本侧前缀：`import cpp.<name>;` 之后写 `<name>::f(...)`
     std::vector<HostSymbol> symbols{};
+    std::vector<HostClass> classes{};
 };
 
 /// 一个 VM 实例可见的全部宿主符号（由 HostRegistry 生成的只读视图）。
@@ -299,6 +316,19 @@ struct HostSchema {
         const auto sym = qualified.substr(pos + 2);
         for (const auto& s : m->symbols) {
             if (s.name == sym) return &s;
+        }
+        return nullptr;
+    }
+
+    /// `"mod::Class"` → 宿主类描述（没有 `::` 或找不到返回 nullptr）。
+    [[nodiscard]] auto find_class(std::string_view qualified) const -> const HostClass* {
+        const auto pos = qualified.find("::");
+        if (pos == std::string_view::npos) return nullptr;
+        const auto* m = find_module(qualified.substr(0, pos));
+        if (m == nullptr) return nullptr;
+        const auto cls = qualified.substr(pos + 2);
+        for (const auto& c : m->classes) {
+            if (c.name == cls) return &c;
         }
         return nullptr;
     }

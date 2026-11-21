@@ -19,6 +19,9 @@ target_link_libraries(cupel-golden PRIVATE cupel_driver cupel_flags)
 # 基准工具在 v0.1 只做冒烟（§19 的完整套件随 GC/JIT 里程碑接入）
 add_executable(cupel-bench cupel-bench.cpp)
 target_link_libraries(cupel-bench PRIVATE cupel_driver cupel_flags)
+if(WIN32)
+    target_link_libraries(cupel-bench PRIVATE psapi)
+endif()
 
 # 文档示例门禁（§20.3）：docs 下 ```cpp2 run 代码块必须能编译、能运行、输出与期望一致
 add_executable(cupel-doccheck doccheck.cpp)

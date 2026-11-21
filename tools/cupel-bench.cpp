@@ -7,7 +7,43 @@ import cupel.core.fatal;
 import cupel.driver;
 import cupel.interp;
 
+// 不引入 C 头：RSS 只用 std 与最小 Win32 声明（§18.7.9 禁止清单）。
+#if defined(_WIN32)
+extern "C" {
+__declspec(dllimport) void* __stdcall GetCurrentProcess();
+__declspec(dllimport) int __stdcall K32GetProcessMemoryInfo(void*, void*, unsigned long);
+}
+#endif
+
 namespace {
+
+[[nodiscard]] auto rss_kb() -> std::uint64_t {
+#if defined(_WIN32)
+    struct Pmc {
+        unsigned long cb;
+        unsigned long page_faults;
+        unsigned long long peak_working_set;
+        unsigned long long working_set;
+        unsigned long long quota_peak_paged;
+        unsigned long long quota_paged;
+        unsigned long long quota_peak_nonpaged;
+        unsigned long long quota_nonpaged;
+        unsigned long long pagefile;
+        unsigned long long peak_pagefile;
+    };
+    Pmc pmc{};
+    pmc.cb = sizeof(Pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) == 0) return 0;
+    return static_cast<std::uint64_t>(pmc.working_set / 1024);
+#else
+    std::ifstream f{"/proc/self/statm"};
+    std::uint64_t size = 0;
+    std::uint64_t resident = 0;
+    if (!(f >> size >> resident)) return 0;
+    (void)size;
+    return resident * 4;
+#endif
+}
 
 [[nodiscard]] auto now_ns() -> std::uint64_t {
     return static_cast<std::uint64_t>(
@@ -113,6 +149,7 @@ int main(int argc, char** argv) {
         std::println(R"(  "gc_total_bytes": {},)", gc.total_bytes);
         std::println(R"(  "gc_live_bytes": {},)", gc.live_bytes);
         std::println(R"(  "gc_runs": {},)", gc.runs);
+        std::println(R"(  "rss_kb": {},)", rss_kb());
         std::println(R"(  "iterations": {},)", iterations);
         std::println(R"(  "exit_code": {})", last_rc);
         std::println("}}");
@@ -126,6 +163,7 @@ int main(int argc, char** argv) {
     std::println("模块大小       {} 字节", bytes);
     std::println("GC 总量/存活   {} / {} 字节（{} 轮）", gc.total_bytes, gc.live_bytes,
                  gc.runs);
+    std::println("RSS            {} KB", rss_kb());
     if (run_med > 0) {
         const auto mips = static_cast<double>(steps) * 1e9 / static_cast<double>(run_med) / 1e6;
         std::println("吞吐           {:.1f} M 指令/秒", mips);

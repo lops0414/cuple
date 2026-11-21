@@ -5224,7 +5224,11 @@ private:
         const auto n_args = callee_sret ? ft.params.size() - 1 : ft.params.size();
         std::vector<std::uint32_t> moved_live;
         for (std::size_t i = 0; i < n_args; ++i) {
-            const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+            const auto arg = [&]() -> NodeId {
+                auto a = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+                if (a == kNoNode && i < formal.size()) a = ast_.node(formal[i]).first_child;
+                return a;
+            }();
             auto got = lower_expr(arg, ft.params[i]);
             coerce(*cb_, got, ft.params[i]);
             // `move` 形参：所有权转交，调用返回后源对象不再有析构责任
@@ -5284,11 +5288,11 @@ private:
                 cb_->local_set(obj);
                 cb_->local_get(obj);  // this
                 const auto vparams = ctor_params(decl);
-                for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
-                    const auto want = i < vparams.size()
-                                          ? sema::to_valtype(ast_.type(ast_.node(vparams[i]).b))
-                                          : ValType::i32;
-                    const auto got = lower_expr(cs[i + 1], want);
+                for (std::size_t i = 0; i < vparams.size(); ++i) {
+                    auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+                    if (arg == kNoNode) arg = ast_.node(vparams[i]).first_child;
+                    const auto want = sema::to_valtype(ast_.type(ast_.node(vparams[i]).b));
+                    const auto got = lower_expr(arg, want);
                     coerce(*cb_, got, want);
                 }
                 cb_->local_get(obj);
@@ -5315,10 +5319,11 @@ private:
             cb_->local_get(cur_this_slot_);
         }
         const auto params = ctor_params(decl);  // 与"去掉 this 的形参表"同形
-        for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
-            const auto want =
-                i < params.size() ? sema::to_valtype(ast_.type(ast_.node(params[i]).b)) : ValType::i32;
-            const auto got = lower_expr(cs[i + 1], want);
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+            if (arg == kNoNode) arg = ast_.node(params[i]).first_child;
+            const auto want = sema::to_valtype(ast_.type(ast_.node(params[i]).b));
+            const auto got = lower_expr(arg, want);
             coerce(*cb_, got, want);
         }
         cb_->call(fit->second);

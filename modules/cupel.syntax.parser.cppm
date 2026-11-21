@@ -406,7 +406,7 @@ private:
     [[nodiscard]] auto parse_type() -> TypeId;
     /// 游标 index 处是否像"类型起点"（用于 '->' 后的类型/表达式消歧）。
     [[nodiscard]] auto type_starts_at(std::size_t index) const noexcept -> bool;
-    [[nodiscard]] auto parse_param_list(NodeId func) -> bool;
+    [[nodiscard]] auto parse_param_list(NodeId func) -> coro::Task<bool>;
     void parse_sync();  // panic-mode 同步
 
     static constexpr std::size_t kMaxDiagnostics = 64;
@@ -551,9 +551,9 @@ auto Parser::parse_type() -> TypeId {
     return kInvalidType;
 }
 
-auto Parser::parse_param_list(NodeId func) -> bool {
-    if (!expect(Tok::l_paren)) return false;
-    if (match(Tok::r_paren)) return true;
+auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
+    if (!expect(Tok::l_paren)) co_return false;
+    if (match(Tok::r_paren)) co_return true;
     for (;;) {
         if (check(Tok::r_paren)) break;
         const auto start_tok = peek();
@@ -592,7 +592,7 @@ auto Parser::parse_param_list(NodeId func) -> bool {
         if (!check(Tok::identifier)) {
             report(ErrCode::syn_bad_parameter, peek(), "参数缺少名字");
             parse_sync();
-            return false;
+            co_return false;
         }
         auto name_tok = take();
         TypeId type = kInvalidType;
@@ -606,9 +606,14 @@ auto Parser::parse_param_list(NodeId func) -> bool {
         ast_->node(p).b = type;
         ast_->node(p).pass = pass;
         ast_->add_child(func, p);
+        // 参数默认值（v0.20）：`f:(x: int = 0)`，默认表达式作为 param 的子节点。
+        if (match(Tok::eq)) {
+            auto def = co_await parse_expression(0);
+            if (def != kNoNode) ast_->add_child(p, def);
+        }
         if (!match(Tok::comma)) break;
     }
-    return expect(Tok::r_paren);
+    co_return expect(Tok::r_paren);
 }
 
 auto Parser::parse_file() -> coro::Task<NodeId> {
@@ -784,7 +789,7 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             ast_->node(p).a = tp;
             ast_->add_child(fn, p);
         }
-        if (!parse_param_list(fn)) co_return kNoNode;
+        if (!co_await parse_param_list(fn)) co_return kNoNode;
         const auto outer_fn = current_fn_;
         current_fn_ = fn;  // 函数体内的 lambda 提升为它的子声明（λ-lifting）
 
@@ -1675,7 +1680,7 @@ auto Parser::parse_lambda(const Token& intro) -> coro::Task<NodeId> {
     // '(' 不在这里吃：parse_param_list 自己消费它（双吃会报"期望 '('"）
     auto lfn = ast_->make(NodeKind::func_decl, span_of(intro));
     ast_->node(lfn).a = ast_->intern(std::format("_lambda_{}", lambda_count_++));
-    if (!parse_param_list(lfn)) co_return kNoNode;
+    if (!co_await parse_param_list(lfn)) co_return kNoNode;
     TypeId ret = kInvalidType;
     if (match(Tok::arrow)) ret = parse_type();
     if (ret == kInvalidType) {

@@ -1216,6 +1216,31 @@ private:
             declare(ast_.node(c).a, ptype, true, c);
         }
 
+        // 参数默认值（v0.20）：在参数作用域内分析；当前只允许不引用名字的表达式。
+        for (auto c : ast_.children(fn)) {
+            if (ast_.node(c).kind != NodeKind::param) continue;
+            const auto def = ast_.node(c).first_child;
+            if (def == kNoNode) continue;
+            bool has_name = false;
+            std::function<void(NodeId)> scan_names = [&](NodeId id) {
+                if (id == kNoNode) return;
+                if (ast_.node(id).kind == NodeKind::name) has_name = true;
+                for (auto ch : ast_.children(id)) scan_names(ch);
+            };
+            scan_names(def);
+            if (has_name) {
+                error_at(ErrCode::low_unsupported, def,
+                         "参数默认值暂不支持引用名字（只能是字面量/常量表达式）");
+            }
+            const auto dt = analyze_expr(def, ast_.node(c).b);
+            if (dt != kInvalidTypeId && ast_.node(c).b != kInvalidTypeId &&
+                !assignable(ast_.node(c).b, dt)) {
+                error_at(ErrCode::sema_type_mismatch, def,
+                         std::format("参数默认值类型应为 {}，实际 {}",
+                                     tname(ast_.node(c).b), tname(dt)));
+            }
+        }
+
         // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
         // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
         // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
@@ -2836,10 +2861,17 @@ private:
             params.erase(params.begin());
         }
         const auto argc = cs.size() - 1;
-        if (argc != params.size()) {
+        if (argc > params.size()) {
             error_at(ErrCode::sema_arity_mismatch, call,
-                     std::format("'{}' 需要 {} 个实参，实际 {}", ast_.name_text(ast_.node(fn).a),
+                     std::format("'{}' 最多需要 {} 个实参，实际 {}", ast_.name_text(ast_.node(fn).a),
                                  params.size(), argc));
+        }
+        for (std::size_t i = argc; i < params.size(); ++i) {
+            if (ast_.node(params[i]).first_child == kNoNode) {
+                error_at(ErrCode::sema_arity_mismatch, call,
+                         std::format("'{}' 缺少第 {} 个实参，且该参数没有默认值",
+                                     ast_.name_text(ast_.node(fn).a), i + 1));
+            }
         }
         for (std::size_t i = 0; i < argc; ++i) {
             const auto ptype = (i < params.size()) ? ast_.node(params[i]).b : kInvalidTypeId;

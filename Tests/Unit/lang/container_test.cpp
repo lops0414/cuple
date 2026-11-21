@@ -1088,3 +1088,33 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=7 b=42\n"});
 }
+// FEAT-DEFAULT-001：v0.20 参数默认值（自由函数与成员函数）。
+CUPEL_TEST(container, parameter_defaults) {
+    auto r = run_source(R"(
+import std;
+f: (x: i64, y: i64 = 2) -> i64 = { return x + y; }
+C: type = {
+    v: i64 = 1;
+    add: (this, x: i64 = 5) -> i64 = { return v + x; }
+}
+main: () -> int = {
+    a := f(1);
+    b := f(1, 3);
+    c := C();
+    d := c.add();
+    e := c.add(2);
+    std::println("(a)$ (b)$ (d)$ (e)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 4 6 3\n"});
+
+    auto bad = run_source(R"(
+import std;
+g: (x: i64) -> i64 = { return x; }
+main: () -> int = { return g(); }
+)");
+    CUPEL_CHECK(!bad.compiled);
+}

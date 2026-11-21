@@ -93,6 +93,34 @@ cli_expect("未知选项" 2 STDERR_HAS "--nope" CMD ok.cc2 --nope)
 # ⑨ main(args)：脚本路径之后的非选项参数注入 argv
 cli_expect("main(args)" 0 STDOUT "argc=2\n[one]\n[two]\n" CMD argv.cc2 one two)
 
+# ⑩ cupelc -O1：优化档位必须可观察（产物更小）
+if(DEFINED CUPELC AND DEFINED OUT)
+    file(WRITE "${OUT}/_cupelc_opt.cc2"
+         "import std;\nmain: () -> int = {\n    x := 7;\n    a := x + 0;\n    std::println(\"(a)$\");\n    return 0;\n}\n")
+    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" -o "${OUT}/_cupelc_o0.wasm"
+                    RESULT_VARIABLE rc0 OUTPUT_QUIET ERROR_QUIET)
+    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" -O1 -o "${OUT}/_cupelc_o1.wasm"
+                    RESULT_VARIABLE rc1 OUTPUT_QUIET ERROR_QUIET)
+    math(EXPR n "${checks} + 1")
+    set(checks ${n})
+    if(NOT rc0 EQUAL 0 OR NOT rc1 EQUAL 0)
+        message(SEND_ERROR "  ✗ cupelc -O1: 编译失败（${rc0}/${rc1}）")
+        math(EXPR f "${failures} + 1")
+        set(failures ${f})
+    else()
+        file(SIZE "${OUT}/_cupelc_o0.wasm" size0)
+        file(SIZE "${OUT}/_cupelc_o1.wasm" size1)
+        if(NOT size1 LESS size0)
+            message(SEND_ERROR "  ✗ cupelc -O1: O1=${size1} 不小于 O0=${size0}")
+            math(EXPR f "${failures} + 1")
+            set(failures ${f})
+        else()
+            message(STATUS "  ✓ cupelc -O1（${size0} -> ${size1}）")
+        endif()
+    endif()
+    file(REMOVE "${OUT}/_cupelc_opt.cc2" "${OUT}/_cupelc_o0.wasm" "${OUT}/_cupelc_o1.wasm")
+endif()
+
 if(failures GREATER 0)
     message(FATAL_ERROR "CLI 契约：${checks} 项里 ${failures} 项不符")
 endif()

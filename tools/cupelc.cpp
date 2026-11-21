@@ -16,6 +16,7 @@ struct Options {
     std::string emit{"wasm"};
     bool check_only{false};
     bool stats{false};
+    bool optimize{false};
     std::uint32_t max_depth{65536};
 };
 
@@ -29,6 +30,7 @@ void usage() {
     std::println("  --emit=<kind>    wasm | wat | ast | tokens（默认 wasm）");
     std::println("  --check          只做语法/语义检查，不产出文件");
     std::println("  --stats          输出 AST 节点数、代码大小等统计");
+    std::println("  --opt / -O1      开启常量折叠/代数恒等式/死代码消除（-O0 关闭）");
     std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
     std::println("  -h, --help       显示本帮助");
 }
@@ -70,6 +72,14 @@ int main(int argc, char** argv) {
         }
         if (a == "--stats") {
             opt.stats = true;
+            continue;
+        }
+        if (a == "--opt" || a == "-O1") {
+            opt.optimize = true;
+            continue;
+        }
+        if (a == "-O0") {
+            opt.optimize = false;
             continue;
         }
         if (a.starts_with("--emit=")) {
@@ -127,6 +137,7 @@ int main(int argc, char** argv) {
 
     cupel::driver::CompileOptions copt{};
     copt.max_depth = opt.max_depth;
+    copt.lower.fold_constants = opt.optimize;
     auto result = cupel::driver::compile_file(opt.input, copt);
 
     if (!result.ok()) {

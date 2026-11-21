@@ -91,6 +91,8 @@ set_tests_properties(cupel_host_demo PROPERTIES LABELS "examples")
 add_test(NAME cupel_cli_exit_codes
          COMMAND ${CMAKE_COMMAND}
                  -DCUPEL=$<TARGET_FILE:cupel>
+                 -DCUPELC=$<TARGET_FILE:cupelc>
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}
                  -DCLI=${CMAKE_CURRENT_SOURCE_DIR}/cli
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/cli_exit_codes.cmake
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

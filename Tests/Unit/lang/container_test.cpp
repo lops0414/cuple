@@ -2443,3 +2443,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-091：std::fs_current_path()。
+CUPEL_TEST(container, fs_current_path) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_current_path();
+    std::println("ok=(p.size() > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

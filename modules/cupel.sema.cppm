@@ -138,6 +138,7 @@ enum class Builtin : std::uint8_t {
     file_read_all,
     fs_exists,
     fs_is_directory,
+    fs_current_path,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3211,6 +3212,7 @@ private:
             case Builtin::set_clear: return {0, 0};
             case Builtin::fs_exists: return {1, 1};
             case Builtin::fs_is_directory: return {1, 1};
+            case Builtin::fs_current_path: return {0, 0};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
@@ -3352,6 +3354,7 @@ private:
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::fs_exists: return t_bool();
             case Builtin::fs_is_directory: return t_bool();
+            case Builtin::fs_current_path: return t_prim(Prim::string_);
             case Builtin::vector_resize:
             case Builtin::vector_pop:
             case Builtin::str_split_ws:
@@ -3846,6 +3849,14 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
+            case Builtin::fs_current_path: {
+                if (cs.size() != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_current_path 不接受实参");
+                    return kInvalidTypeId;
+                }
+                return t_prim(Prim::string_);
+            }
             case Builtin::fs_is_directory: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -3883,6 +3894,7 @@ private:
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::fs_exists") return Builtin::fs_exists;
         if (name == "std::fs_is_directory") return Builtin::fs_is_directory;
+        if (name == "std::fs_current_path") return Builtin::fs_current_path;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

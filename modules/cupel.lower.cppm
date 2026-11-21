@@ -368,6 +368,7 @@ private:
         bool read_all{false};
         bool fs_exists{false};
         bool fs_is_directory{false};
+        bool fs_current_path{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -412,6 +413,7 @@ private:
                     case sema::Builtin::file_read_all: u.read_all = true; break;
                     case sema::Builtin::fs_exists: u.fs_exists = true; break;
                     case sema::Builtin::fs_is_directory: u.fs_is_directory = true; break;
+                    case sema::Builtin::fs_current_path: u.fs_current_path = true; break;
                     default: break;
                 }
             }
@@ -459,6 +461,7 @@ private:
         if (u.read_all) need(abi::Rt::file_read_all);
         if (u.fs_exists) need(abi::Rt::fs_exists);
         if (u.fs_is_directory) need(abi::Rt::fs_is_directory);
+        if (u.fs_current_path) need(abi::Rt::fs_current_path);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7941,6 +7944,10 @@ private:
                 cb_->call(rt_index(has_limit ? abi::Rt::str_split_limit
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_current_path: {
+                cb_->call(rt_index(abi::Rt::fs_current_path));
                 return ValType::i32;
             }
             case sema::Builtin::fs_is_directory: {

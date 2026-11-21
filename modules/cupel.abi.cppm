@@ -174,10 +174,11 @@ enum class Rt : std::uint8_t {
     str_trim_left = 112,     // (i32 s) -> i32
     str_trim_right = 113,    // (i32 s) -> i32
     str_count = 114,         // (i32 s, i32 needle) -> i64
+    str_replace_first = 115, // (i32 s, i32 from, i32 to) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_count) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_replace_first) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -308,6 +309,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_trim_left: return "str_trim_left";
         case Rt::str_trim_right: return "str_trim_right";
         case Rt::str_count: return "str_count";
+        case Rt::str_replace_first: return "str_replace_first";
     }
     return "?";
 }
@@ -421,6 +423,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_trim_left: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::str_trim_right: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::str_count: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i64}};
+        case Rt::str_replace_first: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

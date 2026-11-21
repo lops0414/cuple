@@ -48,6 +48,7 @@ enum class Builtin : std::uint8_t {
     string_trim_left,
     string_trim_right,
     string_count,
+    string_replace_first,
     string_find,   // s.find(needle) -> i64（-1 = 不存在）
     string_substr, // s.substr(start,len) -> string
     string_starts_with,  // s.starts_with(prefix) -> bool
@@ -3061,6 +3062,7 @@ private:
                 if (name == "trim_start" || name == "trim_left") return Builtin::string_trim_left;
                 if (name == "trim_end" || name == "trim_right") return Builtin::string_trim_right;
                 if (name == "count") return Builtin::string_count;
+                if (name == "replace_first") return Builtin::string_replace_first;
                 if (name == "find") return Builtin::string_find;
                 if (name == "substr") return Builtin::string_substr;
                 if (name == "starts_with") return Builtin::string_starts_with;
@@ -3197,6 +3199,7 @@ private:
             case Builtin::string_trim_left: return {0, 0};
             case Builtin::string_trim_right: return {0, 0};
             case Builtin::string_count: return {1, 1};
+            case Builtin::string_replace_first: return {2, 2};
             case Builtin::vector_first: return {0, 0};
             case Builtin::vector_last: return {0, 0};
             case Builtin::vector_index_of: return {1, 1};
@@ -3248,6 +3251,7 @@ private:
             case Builtin::string_trim_left: return t_prim(Prim::string_);
             case Builtin::string_trim_right: return t_prim(Prim::string_);
             case Builtin::string_count: return t_prim(Prim::int64);
+            case Builtin::string_replace_first: return t_prim(Prim::string_);
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
             case Builtin::string_starts_with:

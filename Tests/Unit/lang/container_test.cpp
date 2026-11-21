@@ -1801,3 +1801,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"3 0 1\n"});
 }
+// FEAT-STD-055：string.replace_first(from, to)。
+CUPEL_TEST(container, string_replace_first) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "aaa".replace_first("a", "b");
+    b := "abc".replace_first("z", "y");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"baa abc\n"});
+}

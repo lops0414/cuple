@@ -3096,3 +3096,33 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(size, static_cast<std::uintmax_t>(5));
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-121：std::fs_last_write_ms(path)。
+CUPEL_TEST(container, fs_last_write_ms) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_mtime_test.txt";
+    std::error_code ec{};
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "x";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    t := std::fs_last_write_ms("{}");
+    std::println("(t)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    std::int64_t got = 0;
+    std::from_chars(r.output.data(), r.output.data() + r.output.size(), got);
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    CUPEL_CHECK(got > 0);
+    CUPEL_CHECK(got <= now + 60'000);
+    CUPEL_CHECK(got >= now - 3'600'000);
+}

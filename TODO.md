@@ -185,6 +185,7 @@
 - [x] `std::fs_create_directories(path)`
 - [x] `std::fs_hard_link(from, to)`
 - [x] `std::fs_resize_file(path, size)`
+- [x] `std::fs_last_write_ms(path)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

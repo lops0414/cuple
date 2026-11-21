@@ -2983,3 +2983,36 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"4\n"});
 }
+// FEAT-STD-117：std::fs_copy_directory(from, to)。
+CUPEL_TEST(container, fs_copy_directory) {
+    const auto src_dir = std::filesystem::temp_directory_path() / "cupel_fs_copydir_src";
+    const auto dst_dir = std::filesystem::temp_directory_path() / "cupel_fs_copydir_dst";
+    std::error_code ec{};
+    std::filesystem::remove_all(src_dir, ec);
+    std::filesystem::remove_all(dst_dir, ec);
+    std::filesystem::create_directories(src_dir / "sub", ec);
+    {
+        std::ofstream f{src_dir / "sub" / "a.txt", std::ios::binary};
+        f << "hello";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_copy_directory("{}", "{}");
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           src_dir.generic_string(), dst_dir.generic_string());
+    auto r = run_source(src);
+    std::string content{};
+    if (std::ifstream f{dst_dir / "sub" / "a.txt", std::ios::binary}) {
+        content.assign(std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{});
+    }
+    std::filesystem::remove_all(src_dir, ec);
+    std::filesystem::remove_all(dst_dir, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(content, std::string{"hello"});
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

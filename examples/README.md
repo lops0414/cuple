@@ -35,7 +35,9 @@
 运行全部（除 10）：
 
 ```bash
-for f in examples/0*.cc2 examples/1[0-9]_*.cc2; do cupel "$f" || echo "FAILED: $f"; done
+for f in examples/0*.cc2 examples/1[12]_*.cc2; do cupel "$f" || echo "FAILED: $f"; done
+# 10_interop 需要宿主注册表：
+./build/examples/host_demo examples/10_interop.cc2
 ```
 
 ## 示例即 stdlib 表面的契约

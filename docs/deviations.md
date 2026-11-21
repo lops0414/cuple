@@ -11,3 +11,7 @@
 | 2026-11-21 | modules/cupel.syntax.parser.cppm | §12.1 | 只有 AST 慢速路径；"Parser 单遍直发、不物化 AST"与优化器（§26）尚未实现 | v0.2.5/v0.16 里程碑交付；当前所有功能走同一慢速路径 |
 | 2026-11-21 | tools/cupel.cpp | §24 | REPL 未交付：无参数时明确报"v0.2 交付"并以码 2 退出 | v0.2 里程碑交付；CLI 契约测试已锁退出码 |
 | 2026-11-21 | modules/cupel.sema.cppm | §2.9 | 泛型 `-> _` 用"第一个参数的实际类型"推导；无约束/特化/偏特化 | v1 诚实边界；示例与测试只依赖该形态 |
+| 2026-11-21 | modules/cupel.sema.cppm、lower.cppm | §22.11 | stdlib 容器**整体拷贝**（`w := v`）仍被拒绝（`E_LOW_0300`）；v0.12 要求深拷贝 | 深拷贝需要逐元素拷贝构造/析构的递归簿记；在 §8 容器批次补齐，当前不静默浅拷贝 |
+| 2026-11-21 | modules/cupel.sema.cppm、parser.cppm | §8 | `std::optional<T>` 只支持 `T` 为 `@managed`（4 字节句柄）；值类型 optional 需要 flag+载荷布局 | 随 §8 stdlib 交付；其它形态 sema 明确报错 |
+| 2026-11-21 | modules/cupel.sema.cppm、lower.cppm | §8 | `std::map<K,V>` 只支持键 `std::string`、值标量；下标只支持 `+=`，迭代一次产出 pair 快照 | v1 子集；其它键/值类型与更多修改形态随 §8 交付 |
+| 2026-11-21 | modules/cupel.driver.cppm、examples/06 | §24.1 | `main(args)` 的 argv 注入未实现；示例 06 固定 `examples/data/words.txt` | v0.2 随 CLI/REPL 交付；`args` 参数目前在 sema 拒绝 |

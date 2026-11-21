@@ -1403,3 +1403,28 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"13\n"});
 }
+// FEAT-OPT-002：--opt 常量条件分支消除。
+CUPEL_TEST(container, constant_branch_elimination) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    if 1 + 1 == 2 { std::println("yes"); } else { std::println("no"); }
+    x := 3 * 4 > 10 ? 1 : 2;
+    std::println("(x)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt2-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt2-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"yes\n1\n"});
+}

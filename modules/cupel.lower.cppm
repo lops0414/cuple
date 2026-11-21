@@ -95,6 +95,12 @@ public:
                                                        static_cast<std::uint64_t>(b)); break;
             case Op::div: if (b == 0) return; v = a / b; break;
             case Op::mod: if (b == 0) return; v = a % b; break;
+            case Op::eq: n.kind = NodeKind::bool_lit; n.a = a == b ? 1u : 0u; return;
+            case Op::ne: n.kind = NodeKind::bool_lit; n.a = a != b ? 1u : 0u; return;
+            case Op::lt: n.kind = NodeKind::bool_lit; n.a = a < b ? 1u : 0u; return;
+            case Op::le: n.kind = NodeKind::bool_lit; n.a = a <= b ? 1u : 0u; return;
+            case Op::gt: n.kind = NodeKind::bool_lit; n.a = a > b ? 1u : 0u; return;
+            case Op::ge: n.kind = NodeKind::bool_lit; n.a = a >= b ? 1u : 0u; return;
             default: return;
         }
         n.kind = NodeKind::int_lit;
@@ -5157,6 +5163,27 @@ private:
         const auto t = ast_.node(e).type;
         const bool produces_value = want != ValType::empty && !is_void(ast_, t);
         const auto result_type = produces_value ? sema::to_valtype(ast_.type(t)) : ValType::empty;
+
+        // `--opt`：常量条件只生成被选中的分支。
+        if (opt_.fold_constants && ast_.node(cs[0]).kind == NodeKind::bool_lit) {
+            const bool take_then = ast_.node(cs[0]).a != 0;
+            const auto chosen = take_then ? cs[1] : (cs.size() > 2 ? cs[2] : kNoNode);
+            if (chosen == kNoNode) {
+                if (produces_value) emit_default(result_type);
+                return result_type;
+            }
+            if (produces_value) {
+                if (ast_.node(chosen).kind == NodeKind::block) {
+                    lower_block_value(chosen, result_type);
+                } else {
+                    const auto got = lower_expr(chosen, result_type);
+                    coerce(*cb_, got, result_type);
+                }
+            } else {
+                (void)lower_single_stmt(chosen);
+            }
+            return result_type;
+        }
 
         const auto cond_got = lower_expr(cs[0], ValType::i32);
         coerce(*cb_, cond_got, ValType::i32);

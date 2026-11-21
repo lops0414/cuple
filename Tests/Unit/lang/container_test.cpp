@@ -1628,3 +1628,26 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"9 n=1\n"});
 }
+// FEAT-STD-047：map.keys() -> vector<K>（string / i64 键）。
+CUPEL_TEST(container, map_keys_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["b"] = 2;
+    m["a"] = 1;
+    ks := m.keys();
+    std::println("n=(ks.size())$ (ks[0])$ (ks[1])$");
+
+    mi := std::map<i64, i64>();
+    mi[2] = 20;
+    mi[1] = 10;
+    ki := mi.keys();
+    std::println("n=(ki.size())$ (ki[0])$ (ki[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=2 a b\nn=2 1 2\n"});
+}

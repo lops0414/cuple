@@ -111,6 +111,7 @@ enum class Builtin : std::uint8_t {
     map_erase,
     map_clear,
     map_empty,
+    map_keys,
     /// `std::set<T>` 的宿主侧操作（§8）
     set_insert,
     set_contains,
@@ -3096,6 +3097,7 @@ private:
                 if (name == "erase") return Builtin::map_erase;
                 if (name == "clear") return Builtin::map_clear;
                 if (name == "empty") return Builtin::map_empty;
+                if (name == "keys") return Builtin::map_keys;
                 return std::nullopt;
             case Prim::set_:
                 if (name == "insert") return Builtin::set_insert;
@@ -3195,6 +3197,7 @@ private:
             case Builtin::map_erase: return {1, 1};
             case Builtin::map_clear: return {0, 0};
             case Builtin::map_empty: return {0, 0};
+            case Builtin::map_keys: return {0, 0};
             case Builtin::string_substr: return {2, 2};
             case Builtin::string_starts_with:
             case Builtin::string_ends_with:
@@ -3268,6 +3271,7 @@ private:
             case Builtin::map_erase: return t_void();
             case Builtin::map_clear: return t_void();
             case Builtin::map_empty: return t_bool();
+            case Builtin::map_keys: return kInvalidTypeId;
             case Builtin::set_size: return t_i32();
             case Builtin::set_insert: return t_void();
             case Builtin::set_contains: return t_bool();
@@ -3566,6 +3570,14 @@ private:
             } else if (*bi == Builtin::map_get_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[1];
+            } else if (*bi == Builtin::map_keys) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 2) {
+                    TypeRef vr{};
+                    vr.prim = Prim::vector_;
+                    vr.args = ast_.add_type_args(std::vector<TypeId>{args[0]});
+                    t = ast_.add_type(vr);
+                }
             } else {
                 t = builtin_type(*bi);
             }

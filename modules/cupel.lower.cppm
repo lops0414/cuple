@@ -421,6 +421,7 @@ private:
             need(abi::Rt::map_clear);
             need(abi::Rt::map_clone);
             need(abi::Rt::map_get_or);
+            need(abi::Rt::map_keys);
             need(abi::Rt::str_from_i64);
             need(abi::Rt::str_to_i64);
         }
@@ -2897,10 +2898,12 @@ private:
                 (void)lower_call(init, ValType::i32, o.ptr_slot);
                 cb_->op(WOp::drop);
             } else if (sym.kind == sema::SymKind::builtin &&
-                       static_cast<sema::Builtin>(sym.index) ==
-                           sema::Builtin::str_split_ws ||
-                       static_cast<sema::Builtin>(sym.index) ==
-                           sema::Builtin::string_split) {
+                       (static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::str_split_ws ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::string_split ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::map_keys)) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -6974,6 +6977,23 @@ private:
                 cb_->call(rt_index(bi == sema::Builtin::map_contains ? abi::Rt::map_contains
                                                                      : abi::Rt::map_erase));
                 return bi == sema::Builtin::map_contains ? ValType::i32 : ValType::empty;
+            }
+            case sema::Builtin::map_keys: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                const auto mt = cal.kind == NodeKind::member
+                                    ? ast_.node(cal.first_child).type
+                                    : 0;
+                const auto ma = mt != 0 ? ast_.type_args_at(ast_.type(mt).args)
+                                        : std::vector<TypeId>{};
+                cb_->i32_const(ma.size() == 2 && ast_.type(ma[0]).prim == Prim::int64 ? 1 : 0);
+                cb_->call(rt_index(abi::Rt::map_keys));
+                return ValType::i32;
             }
             case sema::Builtin::map_get_or: {
                 const auto& cal = ast_.node(cs[0]);

@@ -225,3 +225,81 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"3 2\n"});
 }
+
+// §8 聚合元素的 vector：元素块里存的是**对象本体**，所以 `xs[i]` 的"值"是元素地址。
+// 曾经的缺陷：读元素时又按元素宽度 load 了一次，`vs[0].x` 读到的是 x 的低 4 字节，
+// 于是用户类型元素的下标访问恒为 0。
+CUPEL_TEST(container, user_type_element_index_reads_address) {
+    auto r = run_source(R"(
+import std;
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    operator=: (out this, a: f64, b: f64) = { x = a; y = b; }
+}
+len_sq: (v: Vec2) -> f64 = { return v.x*v.x + v.y*v.y; }
+
+main: () -> int = {
+    vs: std::vector<Vec2>;
+    vs.push_back(Vec2(3.0, 4.0));
+    vs.push_back(Vec2(1.0, 2.0));
+    std::println("a=(vs[0].x)$ (vs[0].y)$");
+    std::println("b=(vs[1].x)$ (vs[1].y)$");
+    std::println("len_sq=(len_sq(vs[0]))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"a=3 4\nb=1 2\nlen_sq=25\n"});
+}
+
+// §8 聚合元素只能整体覆盖：按位搬 sizeof(T) 字节。
+// 曾经写成单条 store，只写了首字段的低 4 字节——f64 的后半截留在原地，读出来是垃圾。
+CUPEL_TEST(container, user_type_element_whole_assign) {
+    auto r = run_source(R"(
+import std;
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    operator=: (out this, a: f64, b: f64) = { x = a; y = b; }
+}
+
+main: () -> int = {
+    vs: std::vector<Vec2>;
+    vs.push_back(Vec2(1.0, 2.0));
+    vs.push_back(Vec2(3.0, 4.0));
+    vs[1] = Vec2(5.0, 6.0);
+    std::println("(vs[1].x)$ (vs[1].y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 6\n"});
+}
+
+// §8 `c := vs[0]`：@value 的值语义 = 拷贝构造。源元素仍归容器，改 c 不影响它。
+CUPEL_TEST(container, copy_init_from_element) {
+    auto r = run_source(R"(
+import std;
+Vec2: @value type = {
+    x: f64 = 0.0;
+    y: f64 = 0.0;
+    operator=: (out this, a: f64, b: f64) = { x = a; y = b; }
+}
+
+main: () -> int = {
+    vs: std::vector<Vec2>;
+    vs.push_back(Vec2(3.0, 4.0));
+    c := vs[0];
+    c.x = 100.0;
+    std::println("c=(c.x)$ element=(vs[0].x)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"c=100 element=3\n"});
+}

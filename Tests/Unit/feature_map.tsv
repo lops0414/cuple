@@ -212,3 +212,6 @@ RT-EH-001	§23.4	try_table 分派到 catch 落点并把 tag 载荷带出来	done
 RT-EH-002	§23.4	catch_all_ref + throw_ref 跨帧重抛同一异常对象（载荷不换身份）	done	Tests/Unit/interp/eh_test.cpp	1
 RT-EH-003	§23.7	未捕获异常报 E_RT_0400，不把函数当正常返回	done	Tests/Unit/interp/eh_test.cpp	1
 RT-EH-004	§23.4	catch 子句按书写顺序匹配第一个 tag 相同的子句	done	Tests/Unit/interp/eh_test.cpp	1
+STD-VECTOR-004	§8	用户类型元素的下标访问给出元素地址（`vs[0].x` 不再恒为 0）	done	Tests/Unit/lang/container_test.cpp	1
+STD-VECTOR-005	§8	聚合元素整体赋值按 sizeof(T) 位搬（不写坏 f64 后半截）	done	Tests/Unit/lang/container_test.cpp	1
+STD-VECTOR-006	§8	`c := vs[0]` 按 @value 值语义拷贝构造，改副本不影响元素	done	Tests/Unit/lang/container_test.cpp	1

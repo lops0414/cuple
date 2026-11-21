@@ -893,8 +893,18 @@ private:
         if (const auto* eti = type_info(elem); eti != nullptr) return eti->size;
         switch (ast_.type(elem).prim) {
             case Prim::int64: case Prim::uint64: case Prim::float64: return 8;
+            // 嵌套容器的元素是**内层容器的 12 字节头**（ptr/len/cap），
+            // 不是 4 字节句柄——按 4 存会把 len/cap 写进下一个元素的 ptr 里。
+            case Prim::vector_: return kVectorBytes;
             default: return 4;
         }
+    }
+
+    /// 元素在表达式里是"对象地址"而非可 `load` 的标量：用户类型（元素块里是对象本体）
+    /// 与嵌套容器（12 字节头）。对它们 `xs[i]` 压地址，不再读值。
+    [[nodiscard]] auto is_addr_elem(TypeId elem) const -> bool {
+        const auto p = ast_.type(elem).prim;
+        return p == Prim::user || p == Prim::vector_;
     }
 
     // —— std::unique_ptr<T>（§22 FEAT-VAL-005「无 GC 的多态」）——
@@ -2084,6 +2094,17 @@ private:
                     cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
                 }
             }
+        } else if (init != kNoNode && ti != nullptr &&
+                   (ast_.node(init).kind == NodeKind::index ||
+                    ast_.node(init).kind == NodeKind::member)) {
+            // `c := vs[0]` / `c := p.inner`：源表达式给的是**对象地址**（聚合在表达式里
+            // 就是地址），按位复制到新对象的帧内存储。@value 是值语义，这里是拷贝构造
+            // 的等价物；源对象仍归它自己，不改动。
+            cb_->local_get(o.ptr_slot);                       // dst
+            const auto got = lower_expr(init, ValType::i32);  // src
+            coerce(*cb_, got, ValType::i32);
+            cb_->i32_const(static_cast<std::int32_t>(ti->size));
+            cb_->call(rt_index(abi::Rt::mem_copy));
         } else if (init != kNoNode) {
             error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
         }
@@ -3214,12 +3235,15 @@ private:
                 return sema::to_valtype(ast_.type(n.type));
             }
             case NodeKind::index: {
-                // `xs[i]`：边界检查后按元素宽度读出
+                // `xs[i]`：边界检查后按元素宽度读出。聚合元素的"值"就是它的地址——
+                // 元素块里存的是对象本体（用户类型）或 12 字节头（嵌套容器），
+                // 再 load 一次会读到首字段的低 4 字节（`vs[0].x` 曾经恒为 0）。
                 const auto elem = emit_index_addr(e);
                 if (elem == kInvalidType) {
                     emit_default(want);
                     return want;
                 }
+                if (is_addr_elem(elem)) return ValType::i32;
                 const auto esize = vector_elem_size(elem);
                 cb_->load(load_op(esize, ast_.type(elem).prim), log2_align(esize), 0);
                 return sema::to_valtype(ast_.type(elem));
@@ -3567,6 +3591,26 @@ private:
                 return want;
             }
             (void)emit_index_addr(lhs, ad);
+            if (is_addr_elem(elem)) {
+                // 聚合元素只能整体覆盖：按位搬 esize 字节。用 store 只会写掉
+                // 首字段的低 4 字节（`vs[1] = Vec2(...)` 曾把 f64 的后半截留在原地）。
+                if (n.op != Op::assign) {
+                    error(ErrCode::low_unsupported, e,
+                          "聚合元素不支持复合赋值（只能整体赋值）");
+                    emit_default(want);
+                    return want;
+                }
+                cb_->local_get(ad);
+                const auto got = lower_expr(rhs, ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->call(rt_index(abi::Rt::mem_copy));
+                if (want != ValType::empty) {
+                    cb_->local_get(ad);  // 赋值表达式的值 = 元素地址
+                    return ValType::i32;
+                }
+                return ValType::empty;
+            }
             if (n.op == Op::assign) {
                 // [addr, value] → store
                 cb_->local_get(ad);

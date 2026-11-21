@@ -2808,3 +2808,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-108：std::fs_filename(path)。
+CUPEL_TEST(container, fs_filename) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_filename("a/b.txt");
+    std::println("(p)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"b.txt\n"});
+}

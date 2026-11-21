@@ -147,6 +147,7 @@ enum class Builtin : std::uint8_t {
     fs_read_dir,
     fs_join,
     fs_parent,
+    fs_filename,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -3244,6 +3245,7 @@ private:
             case Builtin::fs_read_dir: return {1, 1};
             case Builtin::fs_join: return {2, 2};
             case Builtin::fs_parent: return {1, 1};
+            case Builtin::fs_filename: return {1, 1};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3402,6 +3404,7 @@ private:
             case Builtin::fs_read_dir: return t_vector_of(t_prim(Prim::string_));
             case Builtin::fs_join: return t_prim(Prim::string_);
             case Builtin::fs_parent: return t_prim(Prim::string_);
+            case Builtin::fs_filename: return t_prim(Prim::string_);
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -3975,6 +3978,15 @@ private:
                 (void)analyze_expr(cs[1], t_prim(Prim::string_));
                 return t_vector_of(t_prim(Prim::string_));
             }
+            case Builtin::fs_filename: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_filename 需要 1 个路径实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_prim(Prim::string_);
+            }
             case Builtin::fs_parent: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4104,6 +4116,7 @@ private:
         if (name == "std::fs_read_dir") return Builtin::fs_read_dir;
         if (name == "std::fs_join") return Builtin::fs_join;
         if (name == "std::fs_parent") return Builtin::fs_parent;
+        if (name == "std::fs_filename") return Builtin::fs_filename;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

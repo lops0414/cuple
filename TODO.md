@@ -172,6 +172,7 @@
 - [x] `std::fs_read_dir(path)` -> `vector<string>`
 - [x] `std::fs_join(a, b)`
 - [x] `std::fs_parent(path)`
+- [x] `std::fs_filename(path)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

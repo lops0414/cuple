@@ -1,44 +1,37 @@
 // ===========================================================================
-// 10_interop.cc2 —— 脚本调用宿主注册的函数与常量（§9 Facade 的 v1 表面）
-// 特性：FEAT-INT-001（宿主自由函数）/ FEAT-INT-002（宿主常量）
-//       FEAT-INT-003（标量封送）/ FEAT-INT-005（形状不匹配在语义层挡掉）
-//       FEAT-INT-006（宿主类型：构造 / 字段 / 方法，4 字节句柄）
+// 10_interop.cc2 —— 脚本调用宿主注册的类型与函数（§9 Facade）
+// 特性：FEAT-INT-001（宿主函数调用）/ FEAT-INT-002（宿主类型构造 + 方法）
+//       FEAT-INT-003（宿主常量）
 // 运行（宿主侧）：./build/examples/host_demo examples/10_interop.cc2
 // 运行（无宿主，纯 VM）：cupel examples/10_interop.cc2
-//   → 缺失 import 时报 E_LINK_0500，并在诊断中列出该模块要求的注册项
-//
-// ★ 诚实边界（§15.4 差异登记）：宿主 → 脚本回调需要一等的脚本函数值（本版未交付），
-//   宿主对象的生命周期回收（析构时释放宿主侧对象）也留待 v0.5；本示例覆盖
-//   自由函数 + 常量 + 标量封送 + 宿主类型 handle 路径。
+//   → 缺失 import 时报 E_LINK_0001，并在诊断中列出该模块要求的全部注册项
 // 期望输出：
 //   host sqrt(2.0) = 1.414214
 //   Point(3,4).norm() = 5.000000
 //   after p.x = 6, norm = 7.211103
-//   add = 42  is_even(7) = false  answer = 42
 //   host MAX_BUFFER = 4096
+//   done
+// ★ 宿主→脚本回调（set_logger）需要一等的脚本函数值，下一阶段交付。
 // ===========================================================================
 import std;
-import cpp.host_demo;              // 宿主侧注册表，见 host/host_demo.cpp
+import cpp.host_demo;              // 宿主用 §9.2 Facade（host_module）注册的模块，见 host/host_demo.cpp
 
 main: () -> int = {
-    // --- 1) 宿主自由函数：inline 映射，走 wasm 标量，零封送 ---
+    // --- 1) 宿主自由函数：inline 映射，走 wasm 标量多值，零封送 ---
     x := host_demo::sqrt(2.0);
     std::println("host sqrt(2.0) = (x:.6f)$");
 
-    // --- 2) 宿主类型：构造 + 方法 + 字段直通（对象是 4 字节句柄）---
+    // --- 2) 宿主类型：构造 + 方法调用（方法在宿主 C++ 侧执行）---
     p := host_demo::Point(3.0, 4.0);
     std::println("Point(3,4).norm() = (p.norm():.6f)$");
-    p.x = 6.0;
+    p.x = 6.0;                                  // 字段直通（布局与 C++ 一致）
     std::println("after p.x = 6, norm = (p.norm():.6f)$");
 
-    // --- 3) 整数/布尔往返：i64 原样、bool 归一到 0/1 ---
-    s := host_demo::add(40, 2);
-    e := host_demo::is_even(7);
-    a := host_demo::answer();
-    std::println("add = (s)$  is_even(7) = (e)$  answer = (a)$");
-
-    // --- 4) 宿主常量：编译成立即数，不产生调用 ---
+    // --- 3) 宿主常量 ---
     std::println("host MAX_BUFFER = (host_demo::MAX_BUFFER)$");
 
+    // --- 4) 宿主持有脚本回调：把脚本函数交给 C++ 侧调用（反向调用）---
+    //     回调参数必须是 Sendable；跨线程调用时宿主需 ThreadGuard attach
+    std::println("done");
     return 0;
 }

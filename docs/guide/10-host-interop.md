@@ -47,23 +47,30 @@ add_like(40, 2) = 42
 is_even_like(42) = true
 -->
 
-现在把这三个函数**搬到宿主里**注册，名字换成 `host_demo::` 前缀。宿主侧只多一段声明式注册：
+现在把这三个函数**搬到宿主里**注册，名字换成 `host_demo::` 前缀。v0.19 用 **Facade 形态 A**（无宏、无 include）：
 
-```cpp2
+```cpp
 // examples/host/host_demo.cpp（宿主侧，C++）
-struct host_demo {
-    static void register_into(cupel::interop::HostRegistry& reg) {
-        cupel::interop::ModuleBuilder m{reg, "host_demo"};
+import cupel;
 
-        m.function<&host_sqrt>("sqrt");        // f64 -> f64
-        m.function<&host_add>("add");          // i64,i64 -> i64
-        m.function<&host_is_even>("is_even");  // i64    -> bool
-
-        m.constant("MAX_BUFFER", 4096);        // 常量：编译进脚本
-        m.constant("EPSILON", 1e-9);
-    }
+inline constexpr auto kRegister = [](cupel::Module& m) {
+    m.function<&host_sqrt>("sqrt");        // f64 -> f64
+    m.function<&host_add>("add");          // i64,i64 -> i64
+    m.function<&host_is_even>("is_even");  // i64    -> bool
+    m.global<int>("MAX_BUFFER", 4096);     // 常量：编译进脚本
 };
+using host_demo = cupel::host_module<cupel::FixedString{"host_demo"}, kRegister>;
+
+int main(int argc, char** argv) {
+    cupel::VM vm;
+    vm.register_module<host_demo>();
+    auto result = vm.run_file(argv[1]);
+    ...
+}
 ```
+
+> lambda 形参必须写具体类型 `cupel::Module&`（不能 `auto&`），否则
+> `m.function<...>` 的 `<` 会被当成小于号，调用点要写 `.template`。
 
 脚本侧就变成了两个 token 的差别（`import` + `前缀::`）：
 

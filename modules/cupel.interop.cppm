@@ -89,6 +89,10 @@ struct fn_traits<R (C::*)(A...)> : fn_traits<R (*)(A...)> {};
 
 template <class C, class R, class... A>
 struct fn_traits<R (C::*)(A...) const> : fn_traits<R (*)(A...)> {};
+template <class C, class R, class... A>
+struct fn_traits<R (C::*)(A...) noexcept> : fn_traits<R (*)(A...)> {};
+template <class C, class R, class... A>
+struct fn_traits<R (C::*)(A...) const noexcept> : fn_traits<R (*)(A...)> {};
 
 /// 位模式 → C++ 标量。i32 必须先符号扩展：wasm 车道上它是 32 位，高位是脏的。
 template <class T>
@@ -183,6 +187,13 @@ public:
         sym.result = detail::scalar_of<T>;
         sym.const_bits = detail::to_bits<T>(value);
         desc_.symbols.push_back(std::move(sym));
+    }
+
+    /// v0.19 Facade：`m.global<T>("NAME", value)`（等价于 constant，宿主更自然的叫法）。
+    template <class T>
+    auto global(std::string_view name, T value) -> ModuleBuilder& {
+        constant<T>(name, value);
+        return *this;
     }
 
 /// 注册宿主类型（§9.3 handle 路径）：字段/方法/构造都摊平成宿主符号。
@@ -480,4 +491,52 @@ inline auto HostRegistry::invoker() const -> abi::HostInvoker {
 // 差异已登记在 docs/deviations.md。
 // ————————————————————————————————————————————————————————————————————————
 
+// ---------------------------------------------------------------------------
+// v0.19 Facade（§9.2）：FixedString + 无捕获 lambda NTTP，零宏。
+//   using host_demo = cupel::host_module<"host_demo", [](cupel::Module& m) { ... }>;
+//   vm.register_module<host_demo>();
+// ---------------------------------------------------------------------------
+
+/// 编译期字符串（Structural Type，可作 NTTP）。
+template <std::size_t N>
+struct FixedString {
+    char value[N]{};
+    consteval FixedString(const char (&str)[N]) noexcept { std::copy_n(str, N, value); }
+    [[nodiscard]] constexpr auto view() const noexcept -> std::string_view {
+        return {value, N - 1};
+    }
+};
+
+/// 类型式模块：`CUPEL_HOST_MODULE` 的零宏等价物。
+template <FixedString Name, auto Fn>
+    requires std::invocable<decltype(Fn), ModuleBuilder&>
+struct host_module {
+    static void register_into(HostRegistry& reg) {
+        ModuleBuilder m{reg, Name.view()};
+        Fn(m);
+    }
+};
+
+/// 值语义模块描述器（支持有捕获 lambda）。
+template <FixedString Name, std::invocable<ModuleBuilder&> Fn>
+struct ModuleSpec {
+    [[no_unique_address]] Fn fn;
+    constexpr void register_into(HostRegistry& reg) const {
+        ModuleBuilder m{reg, Name.view()};
+        fn(m);
+    }
+};
+template <FixedString Name, std::invocable<ModuleBuilder&> Fn>
+[[nodiscard]] constexpr auto define_module(Fn&& fn) noexcept {
+    return ModuleSpec<Name, std::decay_t<Fn>>{std::forward<Fn>(fn)};
+}
+
 }  // namespace cupel::interop
+
+// 宿主侧短名（§9.2 的 `cupel::Module` / `cupel::host_module`）。
+export namespace cupel {
+using interop::define_module;
+using interop::FixedString;
+using interop::host_module;
+using Module = interop::ModuleBuilder;
+}  // namespace cupel

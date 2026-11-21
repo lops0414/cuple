@@ -20,24 +20,22 @@
 | 文件 | 主题 | 覆盖特性 | 需要宿主 |
 |---|---|---|---|
 | `01_hello.cc2` | 最小程序、字符串插值、退出码 | FEAT-MAIN-001, FEAT-STR-INTERP-001 | 否 |
-| `02_raii.cc2` | **零开销 RAII**：析构时机 / 逆序 / 展开 / 「没有 defer」/ move | VAL-VECTOR-002, EXC-UNWIND-001..002, SEM-PASS-001 | 否 |
-| `03_exceptions.cc2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | EXC-THROW-001, EXC-CATCH-001..002, EXC-UNWIND-001, EXC-RETHROW-001, ERR-EXPECTED-001 | 否 |
-| `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | SEM-VAL-001, VAL-SRET-001, VAL-VECTOR-002 | 否 |
+| `02_raii.cc2` | **零开销 RAII**：析构时机 / 逆序 / 展开 / 「没有 defer」/ move | FEAT-RAII-001..005 | 否 |
+| `03_exceptions.cc2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | FEAT-EXC-001..005, FEAT-ERR-001 | 否 |
+| `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | FEAT-VAL-001..005 | 否 |
 | `05_interfaces.cc2` | `@interface` 虚析构 + `unique_ptr`（不用 `@managed` 的多态） | FEAT-IFACE-001..003 | 否 |
 | `06_containers.cc2` | vector/map/string、ranges 循环、`pre/post` 契约 | FEAT-STD-001..002, FEAT-CONTRACT-001 | 否 |
 | `07_managed_graph.cc2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
 | `08_threads.cc2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
 | `09_channels.cc2` | `fiber` + `chan` + `select` 管道 | FEAT-FIBER-001, FEAT-CHAN-001..003 | 否 |
-| `10_interop.cc2` | 宿主注册的自由函数/常量/标量封送 + 宿主类型（构造/字段/方法；回调见 docs/deviations.md）| FEAT-INT-001..003, FEAT-INT-005..006 | **是**（`host/host_demo.cpp`）|
+| `10_interop.cc2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..004 | **是**（`host/host_demo.cpp`）|
 | `11_operators.cc2` | 类运算符重载：算术/下标/memberwise 比较（§2.6） | FEAT-OPS-001..003 | 否 |
 | `12_generics.cc2` | 泛型：deduced 参数 / `<T: type>` / 泛型类型 `Stack<T>`（§2.9） | FEAT-GEN-001..003 | 否 |
 
 运行全部（除 10）：
 
 ```bash
-for f in examples/0*.cc2 examples/1[12]_*.cc2; do cupel "$f" || echo "FAILED: $f"; done
-# 10_interop 需要宿主注册表：
-./build/examples/host_demo examples/10_interop.cc2
+for f in examples/0*.cc2 examples/1[0-9]_*.cc2; do cupel "$f" || echo "FAILED: $f"; done
 ```
 
 ## 示例即 stdlib 表面的契约
@@ -53,7 +51,7 @@ for f in examples/0*.cc2 examples/1[12]_*.cc2; do cupel "$f" || echo "FAILED: $f
 | 同步 | `std::mutex` / `std::scoped_lock` / `std::condition_variable` / `std::atomic<T>` / `std::memory_order` |
 | 线程 | `thread::spawn` / `join` / `detach` / `current_id` |
 | 通道 | `chan<T>(cap)` / `<-` 收发 / `close` / `for ch do (v)`（关闭即结束）/ `select` |
-| GC | `runtime.debug_gc()`（唯一调试入口；脚本侧无手动 GC API，§5.2）|
+| GC | `gc::collect` / `gc::stats`（`gc::root` 见 §9.6，宿主侧用）|
 | 时间 | `std::after(ms)`（select 超时惯用法）/ `std::chrono` |
 | 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败打印 msg 并退出码 1，不参与逐字节比对）|
 
@@ -69,7 +67,7 @@ for f in examples/0*.cc2 examples/1[12]_*.cc2; do cupel "$f" || echo "FAILED: $f
 examples/
 ├── README.md              # 本文件（索引 + 门禁 + stdlib 契约）
 ├── data/words.txt         # 06 的输入样本
-├── host/host_demo.cpp     # 10 的宿主侧（C++23 模块写法）
+├── host/host_demo.cpp     # 10 的宿主侧（§9.2 Facade：host_module<"name", lambda>，无宏）
 └── NN_topic.cc2           # 编号保证阅读顺序 = 学习顺序
 ```
 

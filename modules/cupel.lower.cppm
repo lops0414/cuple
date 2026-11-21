@@ -3479,6 +3479,16 @@ private:
             case NodeKind::expr_stmt: {
                 auto e = n.first_child;
                 if (e == kNoNode) return false;
+                bool terminator = false;
+                if (opt_.fold_constants && ast_.node(e).kind == NodeKind::call) {
+                    const auto ccs = ast_.children(e);
+                    if (!ccs.empty() &&
+                        sema_.symbols[ccs[0]].kind == sema::SymKind::builtin &&
+                        static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index) ==
+                            sema::Builtin::panic_fatal) {
+                        terminator = true;
+                    }
+                }
                 const auto t = ast_.node(e).type;
                 if (is_void(ast_, t)) {
                     (void)lower_expr(e, ValType::empty);
@@ -3486,7 +3496,7 @@ private:
                     const auto got = lower_expr(e, sema::to_valtype(ast_.type(t)));
                     if (got != ValType::empty) cb_->op(WOp::drop);
                 }
-                return false;
+                return terminator;
             }
             case NodeKind::while_stmt: return lower_while(s);
             case NodeKind::for_range: return lower_for_range(s);

@@ -2327,3 +2327,27 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"7 7 7\n"});
 }
+// FEAT-OPT-007：--opt 删除 panic 之后的不可达语句。
+CUPEL_TEST(container, dead_code_after_panic_opt) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    std::println("before");
+    panic("boom");
+    std::println("after");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt7-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt7-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(!vm->run().has_value());
+}

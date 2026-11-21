@@ -325,6 +325,9 @@ private:
         /// 定时通道（`std::after(ms)`）：到点后第一次接收返回 0 并自动关闭。
         bool timer{};
         std::int64_t deadline_ms{};
+        /// 无缓冲通道（cap=0）的会合槽：发送方放入，接收方取走。
+        bool slot_ready{};
+        std::int64_t slot{};
         /// 跨 worker 的阻塞唤醒（元素就绪 / 空位就绪）。
         std::shared_ptr<std::counting_semaphore<1000000>> data_sem{};
         std::shared_ptr<std::counting_semaphore<1000000>> space_sem{};
@@ -3320,10 +3323,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::chan_new: {
                 const auto cap = as_i32(pop());
-                if (cap <= 0) {
+                if (cap < 0) {
                     return failure(ErrCode::rt_trap, SourcePos{},
-                                   "chan<T>(cap) 的容量必须 > 0：v0.3 只支持带缓冲通道，"
-                                   "无缓冲收发需要能挂起的调度器（§15.4）");
+                                   "chan<T>(cap) 的容量不能为负");
                 }
                 shared_->chans.push_back(ChanObj{});
                 auto& cnew = shared_->chans.back();
@@ -3353,6 +3355,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         shared_->unlock_chan();
                         return failure(ErrCode::rt_trap, SourcePos{},
                                        "std::after 返回的是只读定时通道，不能发送");
+                    }
+                    if (c->cap == 0) {
+                        if (!c->slot_ready) {
+                            c->slot = v;
+                            c->slot_ready = true;
+                            shared_->unlock_chan();
+                            c->data_sem->release();
+                            // 等接收方取走；close 也会唤醒（此时发送视为完成/丢弃）。
+                            c->space_sem->acquire();
+                            return std::nullopt;
+                        }
+                        shared_->unlock_chan();
+                        c->space_sem->acquire();
+                        continue;
                     }
                     if (c->buf.size() < c->cap) {
                         c->buf.push_back(v);
@@ -3395,6 +3411,14 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         push(v);
                         return std::nullopt;
                     }
+                    if (c->cap == 0 && c->slot_ready) {
+                        const auto v = static_cast<std::uint64_t>(c->slot);
+                        c->slot_ready = false;
+                        shared_->unlock_chan();
+                        c->space_sem->release(1024);  // 唤醒所有等待的发送方
+                        push(v);
+                        return std::nullopt;
+                    }
                     if (c->closed) {
                         shared_->unlock_chan();
                         push(0);
@@ -3426,7 +3450,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 shared_->lock_chan();
                 if (auto* c = chan_of(h); c != nullptr) {
                     c->closed = true;
-                    c->data_sem->release(1024);  // 唤醒所有等待者（closed 后收零值）
+                    c->data_sem->release(1024);
+                    c->space_sem->release(1024);
                 }
                 shared_->unlock_chan();
                 return std::nullopt;

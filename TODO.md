@@ -119,7 +119,7 @@
 - [x] `std::atomic` 的 wait/notify / exchange / compare_exchange / fetch_sub / fetch_and·or·xor
 - [ ] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`）
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
-- [ ] 无缓冲通道的挂起语义（当前必须容量 > 0）
+- [x] 无缓冲通道（cap=0）的发送/接收会合
 - [ ] 多线程 GC 协同、写屏障原子化
 - [x] 多线程压测用例（8 线程 × 5 万原子累加）
 - [ ] TSan CI 实跑 / `guarded_by` 标注

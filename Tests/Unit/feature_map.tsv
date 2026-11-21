@@ -355,6 +355,7 @@ FEAT-LOOP-005	§2.1	标签循环 `outer: while/for` + `break outer;` / `continue
 SYN-CTRL-006	§2.1	标签循环与带标签 break 的语法形态（标签名记录在循环/break 节点上）	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-CHAN-007	§6.3	select 的 case 体可省略花括号：语句列表到下一个 `case`/`}` 为止（Go 风格）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-CHAN-008	§6.3	字符串句柄作为通道元素（4 字节句柄，槽按 8 字节承载，收发零扩展/截断）	done	Tests/Unit/lang/chan_test.cpp	1
+FEAT-CHAN-012	§6.3	无缓冲通道（cap=0）发送/接收会合	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-STR-INTERP-003	§8	字符串插值作为值：运行期按段拼接，整数段走 str_from_i64（浮点/布尔待 §8 fmt 运行时）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-TIME-001	§6.3	`std::after(ms)`：定时通道，select 就绪检查睡到截止点后触发一次	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-OPS-001	§2.6	`operator+` / `operator+=` 是普通成员函数，`a + b` / `a += b` 在调用点派发（sret 返回值按用户类型布局）	done	Tests/Unit/lang/operator_test.cpp	1

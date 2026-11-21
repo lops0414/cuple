@@ -304,19 +304,19 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"before\nafter\nworker 3\n"});
 }
 
-// 无缓冲通道（cap = 0）需要能挂起的收发方：v0.3 明确拒绝，不静默降级。
-CUPEL_TEST(chan, zero_capacity_rejected) {
+// 无缓冲通道（cap = 0）在 v0.22 起由会合槽支持；容量/长度报告为 0。
+CUPEL_TEST(chan, zero_capacity_supported) {
     auto r = run_source(R"(
 import std;
 main: () -> int = {
     ch := chan<i64>(0);
+    std::println("cap=(ch.cap())$ len=(ch.len())$");
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
-    CUPEL_CHECK(!r.ran);
-    CUPEL_CHECK(r.has_code(ErrCode::rt_trap));
-    CUPEL_CHECK(r.message_contains("容量必须 > 0"));
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"cap=0 len=0\n"});
 }
 
 // 元素类型必须是整数/布尔/字符串句柄：聚合元素还没有逐元素搬运方式，编译期就说清楚。
@@ -462,4 +462,24 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"got=42\n"});
+}
+// FEAT-CHAN-012：无缓冲通道（cap=0）的发送/接收会合。
+CUPEL_TEST(chan, unbuffered_rendezvous) {
+    auto r = run_source(R"(
+import std;
+send_one: (in ch: chan<i64>) = {
+    ch <- 42;
+}
+main: () -> int = {
+    ch := chan<i64>(0);
+    t := thread::spawn(send_one, ch);
+    v := <-ch;
+    t.join();
+    std::println("v=(v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=42\n"});
 }

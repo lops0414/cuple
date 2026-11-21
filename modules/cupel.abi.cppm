@@ -211,10 +211,11 @@ enum class Rt : std::uint8_t {
     env_get = 149,             // (i32 name) -> i32
     env_set = 150,             // (i32 name, i32 value) -> i32
     process_id = 151,          // () -> i64
+    process_sleep_ms = 152,    // (i64 ms) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::process_id) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::process_sleep_ms) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -382,6 +383,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::env_get: return "env_get";
         case Rt::env_set: return "env_set";
         case Rt::process_id: return "process_id";
+        case Rt::process_sleep_ms: return "process_sleep_ms";
     }
     return "?";
 }
@@ -532,6 +534,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::env_get: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_set: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::process_id: return cupel::wasm::FuncType{{}, {V::i64}};
+        case Rt::process_sleep_ms: return cupel::wasm::FuncType{{V::i64}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

@@ -171,6 +171,7 @@
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
+- [x] `std::process_sleep_ms`
 - [ ] 网络/进程其余 stdlib 映射
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）

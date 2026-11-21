@@ -2702,3 +2702,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-102：std::process_sleep_ms(ms)。
+CUPEL_TEST(container, process_sleep_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::process_sleep_ms(30);
+    std::println("ok");
+    return 0;
+}
+)");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(elapsed >= 10);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok\n"});
+}

@@ -379,6 +379,7 @@ private:
         bool env_get{false};
         bool env_set{false};
         bool process_id{false};
+        bool process_sleep_ms{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -434,6 +435,7 @@ private:
                     case sema::Builtin::env_get: u.env_get = true; break;
                     case sema::Builtin::env_set: u.env_set = true; break;
                     case sema::Builtin::process_id: u.process_id = true; break;
+                    case sema::Builtin::process_sleep_ms: u.process_sleep_ms = true; break;
                     default: break;
                 }
             }
@@ -492,6 +494,7 @@ private:
         if (u.env_get) need(abi::Rt::env_get);
         if (u.env_set) need(abi::Rt::env_set);
         if (u.process_id) need(abi::Rt::process_id);
+        if (u.process_sleep_ms) need(abi::Rt::process_sleep_ms);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7975,6 +7978,16 @@ private:
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
                 return ValType::i32;
+            }
+            case sema::Builtin::process_sleep_ms: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::process_sleep_ms));
+                return ValType::empty;
             }
             case sema::Builtin::process_id: {
                 cb_->call(rt_index(abi::Rt::process_id));

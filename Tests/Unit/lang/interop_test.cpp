@@ -347,3 +347,28 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
 }
+
+// FEAT-INT-007：宿主对象 handle 的 generation 校验——release 后旧句柄必须失效。
+CUPEL_TEST(interop, handle_generation_invalidates_after_release) {
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+    const auto* ctor = reg.thunk_of("host_demo", "Point");
+    const auto* norm = reg.thunk_of("host_demo", "Point.norm");
+    const auto* release = reg.thunk_of("host_demo", "Point.__release");
+    CUPEL_CHECK(ctor != nullptr);
+    CUPEL_CHECK(norm != nullptr);
+    CUPEL_CHECK(release != nullptr);
+    if (ctor == nullptr || norm == nullptr || release == nullptr) return;
+
+    const std::uint64_t ctor_args[2] = {interop::detail::to_bits(3.0),
+                                        interop::detail::to_bits(4.0)};
+    const auto handle = (*ctor)(std::span<const std::uint64_t>{ctor_args, 2});
+    CUPEL_CHECK(handle != 0);
+    const std::uint64_t hargs[1] = {handle};
+    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}),
+                   interop::detail::to_bits(5.0));
+
+    (void)(*release)(std::span<const std::uint64_t>{hargs, 1});
+    // 旧句柄（generation 过期）必须不再命中任何对象。
+    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}), 0u);
+}

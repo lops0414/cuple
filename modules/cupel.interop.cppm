@@ -205,11 +205,31 @@ public:
     class ClassBuilder {
     public:
         ClassBuilder(ModuleBuilder& owner, std::string_view name)
-            : owner_(owner), objects_(std::make_shared<std::vector<std::unique_ptr<T>>>()) {
+            : owner_(owner), objects_(std::make_shared<std::vector<std::unique_ptr<T>>>()),
+              gens_(std::make_shared<std::vector<std::uint16_t>>()) {
             abi::HostClass c{};
             c.name = std::string{name};
             owner_.desc_.classes.push_back(std::move(c));
             cls_ = static_cast<std::uint32_t>(owner_.desc_.classes.size() - 1);
+
+            // 句柄 = (generation << 16) | (index + 1)；release 后 generation++，
+            // 旧句柄在 thunk 入口直接失效（§9.6 的 generation 校验）。
+            abi::HostSymbol rel{};
+            rel.name = class_name() + ".__release";
+            rel.params.push_back(abi::Scalar::i32);
+            auto objs = objects_;
+            auto gens = gens_;
+            owner_.add_symbol(std::move(rel),
+                              [objs, gens](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
+                                  const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
+                                  if (idx == 0 || idx > objs->size()) return 0;
+                                  if (gen != (*gens)[idx - 1]) return 0;
+                                  (*objs)[idx - 1].reset();
+                                  (*gens)[idx - 1] = static_cast<std::uint16_t>(
+                                      (*gens)[idx - 1] == 0xFFFFu ? 1 : (*gens)[idx - 1] + 1);
+                                  return 0;
+                              });
         }
 
         template <auto F>
@@ -228,10 +248,13 @@ public:
             get.result = detail::scalar_of<FT>;
             get.params.push_back(abi::Scalar::i32);
             auto objs = objects_;
+            auto gens = gens_;
             owner_.add_symbol(std::move(get),
-                              [objs, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
-                                  const auto idx = static_cast<std::size_t>(a[0]);
+                              [objs, gens, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
+                                  const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
                                   if (idx == 0 || idx > objs->size()) return 0;
+                                  if (gen != (*gens)[idx - 1]) return 0;
                                   return detail::to_bits<FT>((*objs)[idx - 1].get()->*fptr);
                               });
 
@@ -240,9 +263,11 @@ public:
             set.params.push_back(abi::Scalar::i32);
             set.params.push_back(detail::scalar_of<FT>);
             owner_.add_symbol(std::move(set),
-                              [objs, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
-                                  const auto idx = static_cast<std::size_t>(a[0]);
+                              [objs, gens, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                  const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
+                                  const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
                                   if (idx == 0 || idx > objs->size()) return 0;
+                                  if (gen != (*gens)[idx - 1]) return 0;
                                   (*objs)[idx - 1].get()->*fptr = detail::from_bits<FT>(a[1]);
                                   return 0;
                               });
@@ -259,10 +284,14 @@ public:
             ctor.result = abi::Scalar::i32;
             (ctor.params.push_back(detail::scalar_of<A>), ...);
             auto objs = objects_;
+            auto gens = gens_;
             owner_.add_symbol(std::move(ctor),
-                              [objs](std::span<const std::uint64_t> a) -> std::uint64_t {
+                              [objs, gens](std::span<const std::uint64_t> a) -> std::uint64_t {
                                   make_object<A...>(objs, a, std::index_sequence_for<A...>{});
-                                  return objs->size();
+                                  gens->push_back(1);
+                                  const auto idx = static_cast<std::uint32_t>(objs->size());
+                                  if (idx >= 0xFFFFu) return 0;
+                                  return (std::uint64_t{1} << 16) | idx;
                               });
             return *this;
         }
@@ -278,10 +307,11 @@ public:
             ms.params.push_back(abi::Scalar::i32);  // 隐藏的对象句柄
             add_arg_types<typename Tr::args>(ms);
             auto objs = objects_;
+            auto gens = gens_;
             owner_.add_symbol(
-                std::move(ms), [objs](std::span<const std::uint64_t> a) -> std::uint64_t {
+                std::move(ms), [objs, gens](std::span<const std::uint64_t> a) -> std::uint64_t {
                     return call_method<M, Tr>(
-                        objs, a,
+                        objs, gens, a,
                         std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
                 });
             return *this;
@@ -310,10 +340,13 @@ public:
 
         template <auto M, class Tr, std::size_t... I>
         static auto call_method(const std::shared_ptr<std::vector<std::unique_ptr<T>>>& objs,
+                                const std::shared_ptr<std::vector<std::uint16_t>>& gens,
                                 std::span<const std::uint64_t> a, std::index_sequence<I...>)
             -> std::uint64_t {
-            const auto idx = static_cast<std::size_t>(a[0]);
+            const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
+            const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
             if (idx == 0 || idx > objs->size()) return 0;
+            if (gen != (*gens)[idx - 1]) return 0;
             using Args = typename Tr::args;
             using Ret = typename Tr::ret;
             auto& o = *(*objs)[idx - 1];
@@ -328,6 +361,7 @@ public:
 
         ModuleBuilder& owner_;
         std::shared_ptr<std::vector<std::unique_ptr<T>>> objects_;
+        std::shared_ptr<std::vector<std::uint16_t>> gens_;
         std::uint32_t cls_{};
     };
 

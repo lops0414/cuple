@@ -124,7 +124,8 @@
 - [x] 编译期 schema 校验、运行期未绑定 `E_LINK_0500`
 - [x] **F6** v0.19 Facade：`host_module<"name", lambda>` + `cupel::Module` + `VM::register_module<T>()`（初稿已废弃宏）
 - [ ] 宿主 → 脚本回调（需一等函数值）
-- [ ] `gc::root` / `script_ref` / handle generation 与宿主对象生命周期回收（F8）
+- [x] 宿主对象 handle generation + `__release` thunk（release 后旧句柄失效）
+- [ ] `gc::root` / `script_ref` 与宿主对象生命周期自动回收（F8 剩余）
 - [ ] 字符串/span/枚举/重载/多返回值跨边界
 - [ ] C++ 异常 ↔ `std::expected` 的 thunk 映射
 - [ ] 性能预算（§9.8：inline <10ns / handle <25ns）
@@ -184,4 +185,4 @@
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |
-| F8 | §9.6 宿主持有脚本对象需 root/generation | 宿主句柄不 root、对象只增不减 | `docs/deviations.md` | 实现 root/generation |
+| F8 | §9.6 宿主持有脚本对象需 root/generation | generation 已落；**没有 script_ref/root、对象仍需显式 release** | `docs/deviations.md` | 实现 root/script_ref 与自动释放 |

@@ -204,6 +204,7 @@ FEAT-INT-003	§9.3	标量封送：i32 符号位 / i64 原样 / bool 0-1 / f64 �
 FEAT-INT-004	§9.4	编译时有注册、运行期未绑 → E_LINK_0500（不静默返回 0）	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-INT-005	§9.2	形状不匹配在语义层挡掉：实参个数 / 实参类型 / 常量当函数调 / 未注册符号	done	Tests/Unit/lang/interop_test.cpp	4
 FEAT-INT-006	§9.3	宿主类型 handle 路径：构造返回 4 字节句柄、字段 get/set、方法调用都落 thunk；未知成员编译期报错	done	Tests/Unit/lang/interop_test.cpp	2
+FEAT-INT-007	§9.6	宿主对象 handle 的 generation 校验 + __release thunk：release 后旧句柄失效（方法/字段返回 0）	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-LOOP-001	§2.1	整数范围循环里的 `continue` 仍然自增（落点在自增之前，不是 loop 头）	done	Tests/Unit/lang/loop_test.cpp	2
 FEAT-LOOP-002	§2.1	`while` 里的 `continue` 落回条件判定；`break` 从循环的 exit block 出去	done	Tests/Unit/lang/loop_test.cpp	1
 FEAT-LOOP-003	§2.1	`for a ..< b` 的起点生效（下标不是写死从 0 开始）	done	Tests/Unit/lang/loop_test.cpp	1

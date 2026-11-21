@@ -3288,3 +3288,26 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-130：std::fs_read_lines(path) -> vector<string>。
+CUPEL_TEST(container, fs_read_lines) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_lines_test.txt";
+    std::error_code ec{};
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "a\nb\nc";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    v := std::fs_read_lines("{}");
+    std::println("n=(v.size())$ first=(v[0])$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=3 first=a\n"});
+}

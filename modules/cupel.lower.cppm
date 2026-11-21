@@ -4762,6 +4762,16 @@ private:
             return lower_operator_call(e, lhs, rhs, n.b, want);
         }
         const auto result_type = sema::to_valtype(ast_.type(n.type));
+        // `--opt` 代数恒等式：x+0 / x-0 / x*1 / x/1 直接降级左值。
+        if (opt_.fold_constants && rhs != kNoNode &&
+            ast_.node(rhs).kind == NodeKind::int_lit) {
+            const auto v = ast_.int_at(ast_.node(rhs).a);
+            if ((n.op == Op::add && v == 0) || (n.op == Op::sub && v == 0) ||
+                (n.op == Op::mul && v == 1) || (n.op == Op::div && v == 1)) {
+                ++fold_count_;
+                return lower_expr(lhs, want);
+            }
+        }
 
         switch (n.op) {
             case Op::logical_and: {

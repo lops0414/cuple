@@ -2299,3 +2299,31 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"0b101 010\n"});
 }
+// FEAT-OPT-006：--opt 代数恒等式 x+0/x-0/x*1/x/1。
+CUPEL_TEST(container, algebraic_identity_opt) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    x := 7;
+    a := x + 0;
+    b := x * 1;
+    c := x - 0;
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt6-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt6-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    CUPEL_CHECK(opt.opt_folds >= 3u);
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"7 7 7\n"});
+}

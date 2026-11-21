@@ -1030,3 +1030,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=10 b=2\n"});
 }
+// FEAT-STD-027：string.empty。
+CUPEL_TEST(container, string_empty) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "x".empty();
+    b := "".empty();
+    s := "";
+    c := s.empty();
+    std::println("a=(a)$ b=(b)$ c=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=true c=true\n"});
+}

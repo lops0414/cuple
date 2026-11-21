@@ -5729,6 +5729,31 @@ private:
                                                                      : abi::Rt::str_lower));
                 return ValType::i32;
             }
+            case sema::Builtin::string_empty: {
+                // 空字面量可能是 0 句柄：先判空，再读长度。
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->op(WOp::i32_eqz);
+                cb_->if_(ValType::i32);
+                push_ctrl();
+                cb_->i32_const(1);
+                cb_->else_();
+                if (cal.kind == NodeKind::member) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->load(WOp::i32_load, 2, 0);  // 字符串头偏移 0 = 长度
+                cb_->op(WOp::i32_eqz);
+                cb_->end();
+                pop_ctrl();
+                return ValType::i32;
+            }
             case sema::Builtin::file_write:
             case sema::Builtin::file_close:
             case sema::Builtin::file_is_open:

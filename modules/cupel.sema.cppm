@@ -39,7 +39,8 @@ enum class Builtin : std::uint8_t {
     file_write,    // file.write(s) -> void
     file_close,    // file.close() -> void
     file_is_open,  // file.is_open() -> bool
-    string_size,   // s.size() -> int
+    string_size,
+    string_empty,   // s.empty() -> bool
     string_find,   // s.find(needle) -> i64（-1 = 不存在）
     string_substr, // s.substr(start,len) -> string
     string_starts_with,  // s.starts_with(prefix) -> bool
@@ -2858,6 +2859,7 @@ private:
                 return std::nullopt;
             case Prim::string_:
                 if (name == "size" || name == "length") return Builtin::string_size;
+                if (name == "empty") return Builtin::string_empty;
                 if (name == "find") return Builtin::string_find;
                 if (name == "substr") return Builtin::string_substr;
                 if (name == "starts_with") return Builtin::string_starts_with;
@@ -2959,6 +2961,7 @@ private:
             case Builtin::optional_value_or: return {1, 1};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
+            case Builtin::string_empty: return {0, 0};
             case Builtin::vector_first: return {0, 0};
             case Builtin::vector_last: return {0, 0};
             case Builtin::vector_index_of: return {1, 1};
@@ -2994,6 +2997,7 @@ private:
             case Builtin::optional_has_value: return t_bool();
             case Builtin::optional_value_or: return kInvalidTypeId;  // 由成员类型实参给出
             case Builtin::string_size: return t_i32();
+            case Builtin::string_empty: return t_bool();
             case Builtin::string_find: return t_prim(Prim::int64);
             case Builtin::string_substr: return t_prim(Prim::string_);
             case Builtin::string_starts_with:

@@ -1647,6 +1647,11 @@ private:
                 }
                 return kInvalidTypeId;
             }
+            case NodeKind::defer_stmt: {
+                auto cs = ast_.children(s);
+                if (!cs.empty()) analyze_block(cs[0], false);
+                return kInvalidTypeId;
+            }
             case NodeKind::block: {
                 // 裸块语句：子节点**就是**语句列表，不能再往下取一层
                 // （取 cs[0] 会把第一条语句当块，块内其余语句全部被跳过）。

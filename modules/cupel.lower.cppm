@@ -2111,7 +2111,14 @@ private:
             }
         }
 
+        defers_.clear();
+        defer_ret_slot_ = kNoSlot;
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
+        // defer 有返回值时先把返回值存进临时局部，再跑 defer，最后取回。
+        if (body != kNoNode && has_defer(body) && !is_void(ast_, info.return_type) &&
+            !info.has_sret) {
+            defer_ret_slot_ = next_local(base, sema::to_valtype(ast_.type(info.return_type)));
+        }
         if (body != kNoNode) collect_frame_slots(body);
         // 形参不在函数体里，必须单独收集（move 参数的对象所有权落在这里）
         for (auto c : ast_.children(info.decl)) {
@@ -2226,10 +2233,13 @@ private:
         } else if (want_value) {
             cb.i32_const(0);  // 空体 + 非 void：给一个确定值（sema 已报警）
         }
-        // 隐式落到函数末尾的返回路径：post 在析构之前检查
+        // 隐式落到函数末尾的返回路径：先把返回值存进临时槽，post/defer 后取回
+        if (want_value && defer_ret_slot_ != kNoSlot) cb.local_set(defer_ret_slot_);
         for (auto c : contracts_of(info.decl, /*pre=*/false)) {
             emit_contract_check(c);
         }
+        emit_defers();
+        if (want_value && defer_ret_slot_ != kNoSlot) cb.local_get(defer_ret_slot_);
         // 尾部清理：隐式返回路径也要析构（栈上的返回值不受影响，析构是栈平衡的）
         emit_destroy_scopes_from(0);
         emit_frame_restore();
@@ -3055,11 +3065,24 @@ private:
                     }
                     emit_contract_check(c);
                 }
-                // 提前返回：作用域内的对象先析构，再恢复帧指针（§22.7 逆序销毁）
+                // 提前返回：defer 先跑（有返回值时先存临时槽），再析构作用域对象
+                const bool has_stack_value = e != kNoNode && sret_slot_ == kNoSlot;
+                if (has_stack_value && defer_ret_slot_ != kNoSlot) {
+                    cb_->local_set(defer_ret_slot_);
+                }
+                emit_defers();
+                if (has_stack_value && defer_ret_slot_ != kNoSlot) {
+                    cb_->local_get(defer_ret_slot_);
+                }
                 emit_destroy_scopes_from(0);
                 emit_frame_restore();
                 cb_->op(WOp::return_);
                 return true;
+            }
+            case NodeKind::defer_stmt: {
+                auto cs = ast_.children(s);
+                if (!cs.empty()) defers_.push_back(cs[0]);
+                return false;
             }
             case NodeKind::expr_stmt: {
                 auto e = n.first_child;
@@ -6043,6 +6066,24 @@ private:
     std::vector<int> ctrl_{};
     std::vector<LoopCtx> loop_stack_{};
     const sema::FuncInfo* current_func_{};
+    /// defer 栈（每个函数一份，LIFO 执行）
+    std::vector<NodeId> defers_{};
+    std::uint32_t defer_ret_slot_{kNoSlot};
+    void emit_defers() {
+        const auto list = defers_;
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            auto cs = ast_.children(*it);
+            if (!cs.empty()) lower_block_stmts(cs[0]);
+        }
+    }
+    [[nodiscard]] auto has_defer(NodeId id) const -> bool {
+        if (id == kNoNode) return false;
+        if (ast_.node(id).kind == NodeKind::defer_stmt) return true;
+        for (auto c : ast_.children(id)) {
+            if (has_defer(c)) return true;
+        }
+        return false;
+    }
     TypeId current_return_{};
 
 };

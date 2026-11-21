@@ -771,3 +771,38 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=4\n[a]\n[b]\n[]\n[c]\n"});
 }
+// FEAT-DEFER-001：defer 在函数退出时逆序执行（含提前 return 与 void 路径）。
+CUPEL_TEST(container, defer_runs_lifo_on_all_returns) {
+    auto r = run_source(R"(
+import std;
+f: () -> i64 = {
+    defer { std::println("defer1"); }
+    defer { std::println("defer2"); }
+    std::println("body");
+    return 7;
+}
+g: () = {
+    defer { std::println("g-defer"); }
+    std::println("g-body");
+}
+h: (x: i64) -> i64 = {
+    defer { std::println("h-defer"); }
+    if x > 0 { return 1; }
+    return 2;
+}
+main: () -> int = {
+    v := f();
+    std::println("v=(v)$");
+    g();
+    a := h(1);
+    b := h(0);
+    std::println("h1=(a)$ h2=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"body\ndefer2\ndefer1\nv=7\ng-body\ng-defer\n"
+                               "h-defer\nh-defer\nh1=1 h2=2\n"});
+}

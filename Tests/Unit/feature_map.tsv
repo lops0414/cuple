@@ -254,6 +254,7 @@ FEAT-STD-016	§8	optional<@managed>.has_value / value_or（空取默认值）	do
 FEAT-STD-017	§8	string.to_upper / to_lower（ASCII 大小写）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-018	§8	string.insert(pos,text) / erase(pos,len)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-019	§8	string.split(sep) -> vector<string>（保留空段）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-DEFER-001	§2.1	`defer { ... }`：函数退出时逆序执行，覆盖提前 return/void 路径	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-006	§2.1	cpp2 lambda 前缀冒号形态 `:(...) -> T = { ... }`（无捕获列表；`[]` 保留兼容）	done	Tests/Unit/syntax/parse_function_test.cpp	1
 SYN-CTRL-005	§2.1	闭区间 `a ..= b` 与开区间 `a ..< b` 在 range_expr 标志位上区分	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-LOOP-004	§2.1	闭区间 `for 1 ..= 3` 含终点（降级把排他上界加一，与 `..<` 共用计数循环）	done	Tests/Unit/lang/loop_test.cpp	1

@@ -1088,9 +1088,12 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
     }
 
     if (check(Tok::kw_defer)) {
-        report(ErrCode::low_unsupported, peek(), "defer 在 v0.1 子集中尚未实现（见 docs/features）");
-        parse_sync();
-        co_return kNoNode;
+        const auto start = peek();
+        (void)take();
+        auto blk = co_await parse_block();
+        auto node = ast_->make(NodeKind::defer_stmt, span_of(start));
+        if (blk != kNoNode) ast_->add_child(node, blk);
+        co_return node;
     }
 
     // 声明还是表达式：identifier 后跟 ':' / ':=' 即为声明

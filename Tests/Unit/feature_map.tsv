@@ -208,6 +208,7 @@ FEAT-INT-007	§9.6	宿主对象 handle 的 generation 校验 + __release thunk�
 FEAT-INT-008	§9.6	宿主对象在脚本作用域出口自动 __release：析构调用 + generation 失效	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-INT-009	§9.5	字符串跨边界：std::string 形参经 HostContext 读脚本内存，返回值 alloc 回脚本内存	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-INT-010	§9.5	宿主→脚本回调：std::function<void(std::string)> 形参、脚本 lambda 传函数索引、VM 回调队列在安全点执行	done	Tests/Unit/lang/interop_test.cpp	1
+FEAT-INT-011	§9.6	脚本对象 root：cupel::script_ref + gc::root<script_ref> RAII + GC root 集；裸句柄弱引用	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-LOOP-001	§2.1	整数范围循环里的 `continue` 仍然自增（落点在自增之前，不是 loop 头）	done	Tests/Unit/lang/loop_test.cpp	2
 FEAT-LOOP-002	§2.1	`while` 里的 `continue` 落回条件判定；`break` 从循环的 exit block 出去	done	Tests/Unit/lang/loop_test.cpp	1
 FEAT-LOOP-003	§2.1	`for a ..< b` 的起点生效（下标不是写死从 0 开始）	done	Tests/Unit/lang/loop_test.cpp	1

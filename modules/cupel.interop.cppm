@@ -13,6 +13,13 @@ import std;
 import cupel.core;
 import cupel.abi;
 
+/// 宿主持有的脚本对象句柄（§9.6）：裸句柄是弱引用；用 `gc::root<script_ref>` 保活。
+export namespace cupel {
+struct script_ref {
+    std::uint32_t handle{};
+};
+}  // namespace cupel
+
 export namespace cupel::interop {
 
 // ————————————————————————————————————————————————————————————————————————
@@ -75,6 +82,12 @@ template <class R, class... A>
 struct scalar_map<std::function<R(A...)>> {
     static constexpr bool supported = std::is_void_v<R>;
     static constexpr abi::Scalar value = abi::Scalar::callback;
+};
+/// 脚本对象句柄（§9.6）：必须是 managed 句柄。
+template <>
+struct scalar_map<cupel::script_ref> {
+    static constexpr bool supported = true;
+    static constexpr abi::Scalar value = abi::Scalar::handle;
 };
 
 template <class T>
@@ -186,6 +199,8 @@ template <class T>
             return abi::tls_host_ctx->read_string(static_cast<std::uint32_t>(w));
         }
         return {};
+    } else if constexpr (std::is_same_v<std::remove_cvref_t<T>, cupel::script_ref>) {
+        return cupel::script_ref{static_cast<std::uint32_t>(w)};
     } else if constexpr (detail::is_std_function_v<std::remove_cvref_t<T>>) {
         using Fn = std::remove_cvref_t<T>;
         return detail::make_host_callback<Fn>(static_cast<std::uint32_t>(w));
@@ -648,3 +663,45 @@ using interop::FixedString;
 using interop::host_module;
 using Module = interop::ModuleBuilder;
 }  // namespace cupel
+
+/// 宿主侧 GC root（§9.6）：RAII 登记/解除 managed 句柄。
+export namespace cupel::gc {
+template <class T>
+class root {
+public:
+    explicit root(T v) : value_(v) { acquire(); }
+    root(const root&) = delete;
+    auto operator=(const root&) -> root& = delete;
+    root(root&& other) noexcept : value_(other.value_), active_(other.active_) {
+        other.active_ = false;
+    }
+    auto operator=(root&& other) noexcept -> root& {
+        if (this != &other) {
+            release();
+            value_ = other.value_;
+            active_ = other.active_;
+            other.active_ = false;
+        }
+        return *this;
+    }
+    ~root() { release(); }
+    [[nodiscard]] auto get() const noexcept -> const T& { return value_; }
+    [[nodiscard]] auto handle() const noexcept -> std::uint32_t { return value_.handle; }
+
+private:
+    void acquire() {
+        if (abi::tls_host_ctx != nullptr && abi::tls_host_ctx->root_handle) {
+            abi::tls_host_ctx->root_handle(value_.handle);
+            active_ = true;
+        }
+    }
+    void release() {
+        if (active_ && abi::tls_host_ctx != nullptr && abi::tls_host_ctx->unroot_handle) {
+            abi::tls_host_ctx->unroot_handle(value_.handle);
+            active_ = false;
+        }
+    }
+    T value_{};
+    bool active_{false};
+};
+}  // namespace cupel::gc

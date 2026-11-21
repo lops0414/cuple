@@ -260,7 +260,7 @@ inline constexpr std::uint32_t kStringLenBytes = 4;
 // ————————————————————————————————————————————————————————————————————————
 
 /// 宿主与脚本之间唯一的标量公约（§9.3 的 inline 路径只走这几类）。
-enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback };
+enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback, handle };
 
 [[nodiscard]] constexpr auto scalar_name(Scalar s) noexcept -> std::string_view {
     switch (s) {
@@ -270,6 +270,7 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback 
         case Scalar::boolean: return "bool";
         case Scalar::string: return "string";
         case Scalar::callback: return "callback";
+        case Scalar::handle: return "handle";
     }
     return "?";
 }
@@ -280,6 +281,7 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback 
         case Scalar::boolean:
         case Scalar::string: return 4;
         case Scalar::callback: return 4;
+        case Scalar::handle: return 4;
         case Scalar::i64:
         case Scalar::f64: return 8;
     }
@@ -375,6 +377,10 @@ struct HostContext {
     /// 宿主 → 脚本回调：把 (函数索引, 位模式实参) 投递到 VM 的回调队列，
     /// 由解释器在安全点执行（避免宿主 thunk 重入解释器）。
     std::function<void(std::uint32_t, std::span<const std::uint64_t>)> post_callback{};
+    /// 脚本对象根协议（§9.6）：宿主持有的 managed 句柄必须登记为 root。
+    std::function<void(std::uint32_t)> root_handle{};
+    std::function<void(std::uint32_t)> unroot_handle{};
+    std::function<bool(std::uint32_t)> is_live{};
 };
 
 /// VM 在调用宿主 thunk 期间设置的线程局部上下文（thunk 不暴露参数，保持 ABI 简单）。

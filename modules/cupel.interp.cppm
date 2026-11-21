@@ -333,6 +333,8 @@ private:
     std::uint64_t gc_live_bytes_{};
     std::uint32_t gc_runs_{};
     std::uint64_t gc_alloc_since_{};
+    /// 宿主 root 集（§9.6）：宿主持有的 managed 句柄，标记时作为强根。
+    std::unordered_set<std::uint32_t> gc_roots_{};
     bool finalizer_active_{};
     std::uint32_t finalizer_offset_{};
     std::uint32_t finalizer_base_{};
@@ -899,6 +901,8 @@ void Vm::gc_start_async() {
         } else {
             for (auto w : locals_) gc_mark_word(w);
         }
+        // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
+        for (auto h : gc_roots_) gc_mark_word(h);
         // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
         for (std::size_t i = 0; i < stack_.size() && i < stack_tags_.size(); ++i) {
             if (stack_tags_[i] != 0) gc_mark_word(stack_[i]);
@@ -1199,6 +1203,19 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 cb.func = func;
                 cb.args.assign(a.begin(), a.end());
                 pending_callbacks_.push_back(std::move(cb));
+            };
+            ctx.root_handle = [this](std::uint32_t h) {
+                std::lock_guard lk(gc_thread_->mu);
+                gc_roots_.insert(h);
+            };
+            ctx.unroot_handle = [this](std::uint32_t h) {
+                std::lock_guard lk(gc_thread_->mu);
+                gc_roots_.erase(h);
+            };
+            ctx.is_live = [this](std::uint32_t h) {
+                std::lock_guard lk(gc_thread_->mu);
+                const auto it = gc_index_.find(h);
+                return it != gc_index_.end() && !gc_objects_[it->second].freed;
             };
             auto* prev = abi::tls_host_ctx;
             abi::tls_host_ctx = &ctx;

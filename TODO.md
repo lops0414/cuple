@@ -127,7 +127,7 @@
 - [ ] 带捕获闭包作为一等函数值（回调目前只支持无捕获 lambda/函数名）
 - [x] 宿主对象 handle generation + `__release` thunk（release 后旧句柄失效）
 - [x] 宿主对象在脚本作用域出口自动 `__release`（generation++ / 析构调用）
-- [ ] `gc::root` / `script_ref`：宿主持有脚本对象时的 root 协议（F8 剩余，依赖回调/函数值）
+- [x] `gc::root<script_ref>` + 宿主 root 集：宿主持有的脚本对象按强根扫描（F8 收口）
 - [x] 字符串跨边界（std::string 形参/返回值，§9.5）
 - [ ] span/枚举/重载/多返回值跨边界
 - [ ] C++ 异常 ↔ `std::expected` 的 thunk 映射
@@ -188,4 +188,3 @@
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |
-| F8 | §9.6 宿主持有脚本对象需 root/generation | generation + 自动 release 已落；**`script_ref`/gc root 未实现（宿主无法持有脚本对象）** | `docs/deviations.md` | 随回调/函数值实现 root 协议 |

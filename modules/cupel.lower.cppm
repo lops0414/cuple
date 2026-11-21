@@ -600,7 +600,8 @@ private:
             case abi::Scalar::i32:
             case abi::Scalar::boolean:
             case abi::Scalar::string:
-            case abi::Scalar::callback: return V::i32;
+            case abi::Scalar::callback:
+            case abi::Scalar::handle: return V::i32;
             case abi::Scalar::i64: return V::i64;
             case abi::Scalar::f64: return V::f64;
         }
@@ -4713,6 +4714,11 @@ private:
             for (std::size_t i = first_arg; i < hs->params.size(); ++i) {
                 const auto arg_index = member_call ? i : i + 1;
                 const auto arg = (arg_index < cs.size()) ? cs[arg_index] : kNoNode;
+                if (hs->params[i] == abi::Scalar::handle) {
+                    const auto got = lower_expr(arg, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    continue;
+                }
                 if (hs->params[i] == abi::Scalar::callback) {
                     // 宿主回调：把脚本函数索引作为 i32 传过去（VM 侧投递队列）。
                     std::uint32_t fi = 0;

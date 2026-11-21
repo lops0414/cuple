@@ -332,6 +332,7 @@ private:
             case abi::Scalar::boolean: return t_bool();
             case abi::Scalar::string: return t_prim(Prim::string_);
             case abi::Scalar::callback: return t_i32();
+            case abi::Scalar::handle: return t_i32();
         }
         return kInvalidTypeId;
     }
@@ -362,6 +363,23 @@ private:
         for (std::size_t i = 1; i < cs.size(); ++i) {
             const auto kind = (i - 1 < hs.params.size()) ? hs.params[i - 1]
                                                           : abi::Scalar::i32;
+            if (kind == abi::Scalar::handle) {
+                // 宿主持有的脚本对象句柄：实参必须是 @managed / optional<@managed>。
+                const auto got = analyze_expr(cs[i], kInvalidTypeId);
+                const auto gt = ast_.type(got);
+                bool ok = false;
+                if (gt.prim == Prim::user) {
+                    ok = is_managed_type(got);
+                } else if (gt.prim == Prim::optional_) {
+                    const auto args = ast_.type_args_at(gt.args);
+                    ok = args.size() == 1 && is_managed_type(args[0]);
+                }
+                if (got != kInvalidTypeId && !ok) {
+                    error_at(ErrCode::sema_type_mismatch, cs[i],
+                             "宿主 handle 形参需要 @managed 对象实参");
+                }
+                continue;
+            }
             if (kind == abi::Scalar::callback) {
                 // 宿主→脚本回调形参：实参必须是无捕获 lambda / 函数名。
                 const auto arg = cs[i];

@@ -11,6 +11,7 @@ import cupel.sema;
 import cupel.driver;
 import cupel.interp;
 import cupel.interop;
+import cupel.abi;
 import cupel.test;
 #include "framework.hpp"
 
@@ -52,6 +53,14 @@ void host_fire(std::string msg) {
     if (g_cb) g_cb(std::move(msg));
 }
 
+// 脚本对象 root（§9.6）：宿主用 gc::root<script_ref> 保活。
+std::optional<cupel::gc::root<cupel::script_ref>> g_obj_root{};
+void host_root_obj(cupel::script_ref r) { g_obj_root.emplace(r); }
+bool host_rooted_live() {
+    return g_obj_root && abi::tls_host_ctx != nullptr && abi::tls_host_ctx->is_live &&
+           abi::tls_host_ctx->is_live(g_obj_root->handle());
+}
+
 /// 与 examples/host/host_demo.cpp 同形：注册项 = 自由函数 + 常量。
 struct test_host {
     static void register_into(interop::HostRegistry& reg) {
@@ -72,6 +81,8 @@ struct test_host {
         m.function<&host_greet>("greet");
         m.function<&host_set_cb>("set_cb");
         m.function<&host_fire>("fire");
+        m.function<&host_root_obj>("root_obj");
+        m.function<&host_rooted_live>("rooted_live");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -445,4 +456,28 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"cb=ok\nafter\n"});
+}
+// FEAT-INT-011：宿主 root 脚本对象——裸句柄是弱引用，gc::root<script_ref> 保活。
+CUPEL_TEST(interop, host_root_keeps_script_object_alive) {
+    auto r = run_source(R"(
+import std;
+
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+
+main: () -> int = {
+    {
+        n := Node(7);
+        host_demo::root_obj(n);      // 宿主持有并 root 该脚本对象
+    }
+    runtime.debug_gc();              // 局部句柄已离开作用域，只有宿主 root 保活
+    std::println("live=(host_demo::rooted_live())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"live=true\n"});
 }

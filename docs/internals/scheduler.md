@@ -14,7 +14,7 @@
 
 **thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
 `join` 用 `binary_semaphore` 等待。池当前 **min(hardware, 4) 个 worker**：多个 thread 可真正并行；
-shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC。
+shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC；最后一个 worker 结束后的安全点自动补做一轮（静止点 GC）。
 通道/cv 的跨线程阻塞、原子堆分配、停止世界 GC、N=hardware 与抢占仍是 F4-b2d2/b2e。
 
 ## 2. 执行体状态

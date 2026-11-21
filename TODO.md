@@ -108,7 +108,8 @@
 - [x] **F4-b2d2** 池开到 min(hardware,4)；堆分配加轻量锁；shared 单元 atomic_ref；输出自旋锁
 - [x] **F4-b2d3a** 通道跨 worker：deque 通道表 + 自旋锁 + data/space 信号量
 - [x] **F4-b2d3b1** cv 跨 worker：谓词循环 + counting_semaphore 等待/notify
-- [ ] **F4-b2d3b2** 停止世界 GC（所有 worker 根集）+ TSan/压测
+- [x] **F4-b2d3b2a** 静止点 GC：worker 活跃期间延迟回收，最后一个 worker 结束后在安全点补做
+- [ ] **F4-b2d3b2b** 并发停止世界（所有 worker 根集）+ TSan/压测
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试

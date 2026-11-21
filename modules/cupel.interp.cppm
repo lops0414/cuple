@@ -343,6 +343,8 @@ private:
         std::atomic<int> workers_active{0};
         /// 已提交但尚未完成的 thread 任务数（含排队中，用于跨线程通道阻塞）。
         std::atomic<int> threads_pending{0};
+        /// worker 活跃期间被推迟的 GC 请求：等最后一个 worker 结束后补做。
+        std::atomic<bool> gc_deferred{false};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
@@ -1198,8 +1200,12 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
 }
 
 void Vm::gc_start_async() {
-    // b2d 之前：worker 活跃时不做并发回收（根集尚未在所有 Vm 间同步）。
-    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) return;
+    // b2d3b2：worker 活跃时不做并发回收，记为 deferred，最后一个 worker 结束后补做。
+    if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
+        shared_->threads_pending.load(std::memory_order_acquire) > 0) {
+        shared_->gc_deferred.store(true, std::memory_order_release);
+        return;
+    }
     {
         std::lock_guard lk(gc_thread_->mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
@@ -1469,6 +1475,11 @@ void Vm::gc_release_block(std::uint32_t offset) {
 }
 
 void Vm::gc_safe_point() {
+    // 延迟的 GC：最后一个 worker 结束后的安全点补做一轮（根集此时是静止的）。
+    if (shared_->workers_active.load(std::memory_order_acquire) == 0 &&
+        shared_->gc_deferred.exchange(false, std::memory_order_acq_rel)) {
+        gc_start_async();
+    }
     // 上一个 finalizer 已经返回：它保护的对象现在可以真正释放了。
     if (ctx_.finalizer_active && ctx_.frames.size() <= ctx_.finalizer_base) {
         gc_release_block(ctx_.finalizer_offset);

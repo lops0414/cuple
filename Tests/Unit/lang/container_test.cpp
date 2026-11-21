@@ -3274,3 +3274,17 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::format("true {}\n", dir.string()));
 }
+// FEAT-STD-129：std::net_hostname()。
+CUPEL_TEST(container, net_hostname) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    h := std::net_hostname();
+    std::println("ok=(h.size() > 0)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

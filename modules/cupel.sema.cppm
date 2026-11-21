@@ -168,6 +168,7 @@ enum class Builtin : std::uint8_t {
     fs_read_symlink,
     fs_is_empty,
     fs_set_current_path,
+    net_hostname,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -3286,6 +3287,7 @@ private:
             case Builtin::fs_read_symlink: return {1, 1};
             case Builtin::fs_is_empty: return {1, 1};
             case Builtin::fs_set_current_path: return {1, 1};
+            case Builtin::net_hostname: return {0, 0};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3468,6 +3470,7 @@ private:
             case Builtin::fs_read_symlink: return t_prim(Prim::string_);
             case Builtin::fs_is_empty: return t_bool();
             case Builtin::fs_set_current_path: return t_bool();
+            case Builtin::net_hostname: return t_prim(Prim::string_);
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -4041,6 +4044,14 @@ private:
                 (void)analyze_expr(cs[1], t_prim(Prim::string_));
                 return t_vector_of(t_prim(Prim::string_));
             }
+            case Builtin::net_hostname: {
+                if (cs.size() != 1) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_hostname 不接受实参");
+                    return kInvalidTypeId;
+                }
+                return t_prim(Prim::string_);
+            }
             case Builtin::fs_set_current_path: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4353,6 +4364,7 @@ private:
         if (name == "std::fs_read_symlink") return Builtin::fs_read_symlink;
         if (name == "std::fs_is_empty") return Builtin::fs_is_empty;
         if (name == "std::fs_set_current_path") return Builtin::fs_set_current_path;
+        if (name == "std::net_hostname") return Builtin::net_hostname;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

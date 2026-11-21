@@ -244,7 +244,8 @@
 - [ ] **F9** REPL（无参数时的交互模式；当前明确报未交付并退出 2）
 - [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
-- [ ] `cupelc` 模块编译/链接与缓存
+- [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）
+- [ ] `cupelc` 模块编译/链接
 - [ ] `wasm-tools validate` 集成与产物签名/校验
 
 ## 11. 文档与示例（§20 / §25）

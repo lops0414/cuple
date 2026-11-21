@@ -17,6 +17,7 @@ struct Options {
     bool check_only{false};
     bool stats{false};
     bool optimize{false};
+    std::string cache_dir{};
     std::uint32_t max_depth{65536};
 };
 
@@ -31,6 +32,7 @@ void usage() {
     std::println("  --check          只做语法/语义检查，不产出文件");
     std::println("  --stats          输出 AST 节点数、代码大小等统计");
     std::println("  --opt / -O1      开启常量折叠/代数恒等式/死代码消除（-O0 关闭）");
+    std::println("  --cache=<dir>    按源码内容缓存 .wasm 产物（同输入直接复用）");
     std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
     std::println("  -h, --help       显示本帮助");
 }
@@ -86,6 +88,10 @@ int main(int argc, char** argv) {
             opt.emit = std::string{a.substr(7)};
             continue;
         }
+        if (a.starts_with("--cache=")) {
+            opt.cache_dir = std::string{a.substr(8)};
+            continue;
+        }
         if (a.starts_with("--max-nesting=")) {
             opt.max_depth = static_cast<std::uint32_t>(std::stoul(std::string{a.substr(14)}));
             continue;
@@ -138,6 +144,43 @@ int main(int argc, char** argv) {
     cupel::driver::CompileOptions copt{};
     copt.max_depth = opt.max_depth;
     copt.lower.fold_constants = opt.optimize;
+    const auto out_path =
+        opt.output.empty() ? derive_output(opt.input, ".wasm") : opt.output;
+
+    // --cache：单文件内容寻址缓存（不改变语义；只在 hit 时跳过 compile_file）。
+    std::string cache_path{};
+    if (!opt.cache_dir.empty() && opt.emit == "wasm") {
+        const auto text = cupel::driver::read_file(opt.input);
+        if (text) {
+            std::uint64_t h = 1469598103934665603ull;
+            const auto mix = [&h](std::string_view s) {
+                for (unsigned char c : s) {
+                    h ^= c;
+                    h *= 1099511628211ull;
+                }
+            };
+            mix(*text);
+            mix(opt.optimize ? "O1" : "O0");
+            std::error_code ec{};
+            std::filesystem::create_directories(opt.cache_dir, ec);
+            cache_path = (std::filesystem::path{opt.cache_dir} /
+                          std::format("{:016x}.wasm", h))
+                             .string();
+            if (std::filesystem::exists(cache_path, ec)) {
+                std::ifstream in{cache_path, std::ios::binary};
+                std::string bytes{std::istreambuf_iterator<char>{in},
+                                  std::istreambuf_iterator<char>{}};
+                std::vector<std::byte> raw(bytes.size());
+                std::memcpy(raw.data(), bytes.data(), bytes.size());
+                if (write_binary(out_path, raw)) {
+                    std::println("cupelc: [cache] hit {}", cache_path);
+                    std::println("cupelc: 已写入 {}（{} 字节，缓存命中）", out_path, raw.size());
+                    return 0;
+                }
+            }
+        }
+    }
+
     auto result = cupel::driver::compile_file(opt.input, copt);
 
     if (!result.ok()) {
@@ -172,12 +215,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const auto out_path =
-        opt.output.empty() ? derive_output(opt.input, ".wasm") : opt.output;
     if (!write_binary(out_path, result.wasm)) {
         std::println("cupelc: 无法写入 '{}'", out_path);
         return 1;
     }
+    if (!cache_path.empty()) (void)write_binary(cache_path, result.wasm);
 
     if (opt.stats) {
         auto decoded = cupel::wasm::decode(result.wasm);

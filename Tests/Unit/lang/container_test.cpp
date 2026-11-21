@@ -2037,3 +2037,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[    3.14] [2.5     ]\n"});
 }
+// FEAT-STD-069：vector<std::string> 的 push_back 与带比较器 sort。
+CUPEL_TEST(container, vector_string_push_sort) {
+    auto r = run_source(R"(
+import std;
+cmp: (a: std::string, b: std::string) -> bool = { return a < b; }
+main: () -> int = {
+    v := std::vector<std::string>();
+    v.push_back("b");
+    v.push_back("a");
+    v.sort(cmp);
+    std::println("(v[0])$ (v[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a b\n"});
+}

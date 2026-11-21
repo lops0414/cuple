@@ -3517,7 +3517,8 @@ private:
                 const auto vargs = ast_.type_args_at(ast_.type(lt).args);
                 if (vargs.size() == 1 &&
                     !is_scalar_elem(ast_.type(vargs[0]).prim) &&
-                    ast_.type(vargs[0]).prim != Prim::pair_) {
+                    ast_.type(vargs[0]).prim != Prim::pair_ &&
+                    ast_.type(vargs[0]).prim != Prim::string_) {
                     error_at(ErrCode::low_unsupported, call,
                              "v0.1 的 sort 只支持标量或 std::pair 元素");
                 }
@@ -3536,7 +3537,8 @@ private:
                 // 但内层元素若有 dtor，销毁就得递归进两层，那套簿记还没做。
                 if (const auto ep = ast_.type(vargs[0]).prim;
                     ep != Prim::user && ep != Prim::unique_ptr_ &&
-                    ep != Prim::vector_ && ep != Prim::pair_ && !is_scalar_elem(ep)) {
+                    ep != Prim::vector_ && ep != Prim::pair_ && ep != Prim::string_ &&
+                    !is_scalar_elem(ep)) {
                     error_at(ErrCode::low_unsupported, call,
                              std::format("std::vector<T> 的元素类型 {} 暂不支持"
                                          "（用户类型 / unique_ptr / 数值标量 / 嵌套容器之外，"

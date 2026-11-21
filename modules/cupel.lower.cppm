@@ -1298,6 +1298,7 @@ private:
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                         out.push_back(ValType::i64);
                         out.push_back(ValType::f64);
+                        out.push_back(ValType::i32);
                     }
                 }
             } else if (cn.kind == NodeKind::make_unique) {
@@ -1987,7 +1988,10 @@ private:
         const auto iv = scratch_local(ValType::i32);
         const auto jv = scratch_local(ValType::i32);
         const auto av = scratch_local(ValType::i32);  // elem[j] 地址
-        const auto tv = scratch_local(eprim == Prim::float64 ? ValType::f64 : ValType::i64);
+        const auto tv = scratch_local(
+            eprim == Prim::pair_ || esize == 8
+                ? (eprim == Prim::float64 ? ValType::f64 : ValType::i64)
+                : (eprim == Prim::float64 ? ValType::f64 : ValType::i32));
         if (va == kNoSlot || iv == kNoSlot || jv == kNoSlot || av == kNoSlot ||
             tv == kNoSlot) {
             error(ErrCode::low_unsupported, call,

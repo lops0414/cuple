@@ -81,12 +81,12 @@
 - [x] **F2** GOGC 触发（`goal = max(64 KiB, live×2)`）+ 分配者/安全点 assist
 - [x] `cupel.gcmap` 自定义节：对象字段位图 + vector<managed> 递归 trace（对象/容器已精确）
 - [x] **F3** 根集合精确：对象/容器/全局/局部 + 操作数栈动态句柄标记（栈位图不再保守）
-- [ ] GC assist（分配者分摊标记）
+- [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore（当前为登记的性能边界）
 - [ ] Mark termination / Sweep termination 的 STW 收尾（目标各 < 0.5ms）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
-- [ ] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口）
+- [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [ ] GC stress 模式 `CUPEL_GC_STRESS` 与 pinned/escape 测试
 
 ## 5. 并发（§6）

@@ -1544,3 +1544,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[ab   ][   cd][ ef  ]\n"});
 }
+// FEAT-STD-042：vector.reverse。
+CUPEL_TEST(container, vector_reverse) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    v.push_back(3);
+    v.reverse();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 2 1\n"});
+}

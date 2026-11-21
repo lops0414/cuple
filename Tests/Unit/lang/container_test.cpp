@@ -1785,3 +1785,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[x  ][  x][x]\n"});
 }
+// FEAT-STD-054：string.count(needle)（非重叠匹配数）。
+CUPEL_TEST(container, string_count) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "abababa".count("ab");
+    b := "abc".count("z");
+    c := "aaa".count("aa");
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 0 1\n"});
+}

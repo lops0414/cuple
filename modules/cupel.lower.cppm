@@ -657,8 +657,10 @@ private:
                     const auto bi = static_cast<sema::Builtin>(sema_.symbols[callee].index);
                     if (bi == sema::Builtin::vector_index_of) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_index_of)] = true;
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_index_of_str)] = true;
                     } else if (bi == sema::Builtin::vector_contains) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_contains)] = true;
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_contains_str)] = true;
                     } else if (bi == sema::Builtin::vector_reserve) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_reserve)] = true;
                     } else if (bi == sema::Builtin::vector_insert) {
@@ -7194,6 +7196,19 @@ private:
                 const auto lt = ast_.type(ast_.node(cal.first_child).type);
                 const auto args = ast_.type_args_at(lt.args);
                 const auto elem = args.empty() ? TypeId{0} : args[0];
+                if (ast_.type(elem).prim == Prim::string_) {
+                    (void)lower_expr(cal.first_child, ValType::i32);
+                    if (cs.size() > 1) {
+                        const auto got = lower_expr(cs[1], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                    const bool want_index = bi == sema::Builtin::vector_index_of;
+                    cb_->call(rt_index(want_index ? abi::Rt::vector_index_of_str
+                                                  : abi::Rt::vector_contains_str));
+                    return want_index ? ValType::i64 : ValType::i32;
+                }
                 const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
                 (void)lower_expr(cal.first_child, ValType::i32);
                 if (cs.size() > 1) {

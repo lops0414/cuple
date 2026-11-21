@@ -2109,3 +2109,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a b c\n"});
 }
+// FEAT-STD-073：vector<string>.contains/index_of 按内容比较。
+CUPEL_TEST(container, vector_string_contains) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<std::string>();
+    v.push_back("a");
+    v.push_back("b");
+    c1 := v.contains("a");
+    c2 := v.contains("z");
+    i1 := v.index_of("b");
+    i2 := v.index_of("z");
+    std::println("(c1)$ (c2)$ (i1)$ (i2)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false 1 -1\n"});
+}

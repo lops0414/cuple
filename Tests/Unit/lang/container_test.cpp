@@ -2866,3 +2866,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-112：std::fs_is_file(path)。
+CUPEL_TEST(container, fs_is_file) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_isfile_test.txt";
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "x";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    a := std::fs_is_file("{}");
+    b := std::fs_is_file("{}");
+    std::println("(a)$ (b)$");
+    return 0;
+}}
+)",
+                           path.generic_string(), path.parent_path().generic_string());
+    auto r = run_source(src);
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

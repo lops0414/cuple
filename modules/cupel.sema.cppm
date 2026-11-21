@@ -147,6 +147,7 @@ enum class Builtin : std::uint8_t {
     fs_rename,
     fs_copy_file,
     env_get,
+    env_set,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3229,6 +3230,7 @@ private:
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
+            case Builtin::env_set: return {2, 2};
             case Builtin::set_values: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::optional_has_value: return {0, 0};
@@ -3379,6 +3381,7 @@ private:
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
+            case Builtin::env_set: return t_bool();
             case Builtin::vector_resize:
             case Builtin::vector_pop:
             case Builtin::str_split_ws:
@@ -3873,6 +3876,16 @@ private:
                          "该内建只能以成员调用形式使用（obj.method(...)）");
                 return kInvalidTypeId;
             case Builtin::none: break;
+            case Builtin::env_set: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::env_set 需要 变量名 + 值 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                (void)analyze_expr(cs[2], t_prim(Prim::string_));
+                return t_bool();
+            }
             case Builtin::env_get: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4002,6 +4015,7 @@ private:
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;
+        if (name == "std::env_set") return Builtin::env_set;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

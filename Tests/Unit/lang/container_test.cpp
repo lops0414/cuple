@@ -2664,3 +2664,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"hello []\n"});
 }
+// FEAT-STD-100：std::env_set(name, value)。
+CUPEL_TEST(container, env_set) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    ok := std::env_set("CUPEL_ENV_SET_TEST", "world");
+    v := std::env_get("CUPEL_ENV_SET_TEST");
+    std::println("(ok)$ (v)$");
+    return 0;
+}
+)");
+    auto clear = std::format(R"(
+import std;
+main: () -> int = {{
+    _ := std::env_set("CUPEL_ENV_SET_TEST", "");
+    return 0;
+}}
+)");
+    auto c = run_source(clear);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(c.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true world\n"});
+}

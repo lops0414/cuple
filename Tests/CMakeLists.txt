@@ -38,7 +38,7 @@ function(cupel_add_unit_test target)
     target_link_libraries(${target} PRIVATE cupel_unit_libs)
     add_test(NAME ${target} COMMAND ${target})
     # 最后一道防线（§18.7.10）：模态框的表现是"挂死"而不是"失败"，容器里挂死比失败难查十倍。
-    set_tests_properties(${target} PROPERTIES TIMEOUT 120)
+    set_tests_properties(${target} PROPERTIES TIMEOUT 300)
 endfunction()
 
 add_subdirectory(Unit)

@@ -2837,3 +2837,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{".txt []\n"});
 }
+// FEAT-STD-110：std::fs_stem(path)。
+CUPEL_TEST(container, fs_stem) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_stem("a/b.txt");
+    std::println("(p)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"b\n"});
+}

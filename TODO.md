@@ -174,6 +174,7 @@
 - [x] `std::fs_parent(path)`
 - [x] `std::fs_filename(path)`
 - [x] `std::fs_extension(path)`
+- [x] `std::fs_stem(path)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

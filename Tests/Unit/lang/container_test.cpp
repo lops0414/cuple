@@ -1888,3 +1888,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"+5 -7 +0\n"});
 }
+// FEAT-STD-061：std::format 的 {:#x} 十六进制前缀说明符。
+CUPEL_TEST(container, std_format_hex_prefix_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:#x} {:#x}", 255, 0);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"0xff 0x0\n"});
+}

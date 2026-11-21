@@ -2382,3 +2382,17 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output,
                    std::string{"true false\na=[none] b=[bad]\n"});
 }
+// FEAT-STD-087：std::format 组合宽度+字符（{:>3c}）。
+CUPEL_TEST(container, std_format_char_width) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("[{:>3c}]", 65);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[  A]\n"});
+}

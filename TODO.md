@@ -178,7 +178,8 @@
 - [x] 稳定错误码 `E_SYN_*`/`E_SEM_*`/`E_LINK_*`/`E_LOW_*`/`E_WASM_*`/`E_RT_*`
 - [x] `throw`/`catch`/`rethrow`、字符串/用户类型载荷、未捕获异常诊断
 - [x] `expected` 双通道；trap 与异常分离
-- [ ] `panic()` 与致命断言/符号化完整流程（§18.7）
+- [x] `panic([msg])` 基本终止流程
+- [ ] panic 符号化/回溯完整流程（§18.7）
 - [ ] `--checked-bounds` 可恢复越界模式
 - [ ] 宿主异常穿越边界的统一转换
 

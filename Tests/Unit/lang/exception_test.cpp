@@ -663,3 +663,17 @@ main: () -> int = {
     CUPEL_CHECK(bad.compiled);
     CUPEL_CHECK(!bad.ran);
 }
+// FEAT-PANIC-001：panic([msg]) 打印消息后终止（运行时失败）。
+CUPEL_TEST(exc, panic_terminates) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::println("before");
+    panic("boom");
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+}

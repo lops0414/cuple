@@ -91,7 +91,8 @@ enum class Builtin : std::uint8_t {
     cv_notify_one,     // cv.notify_one() -> void
     thread_spawn,      // thread::spawn(f, args...) -> thread
     thread_join,       // t.join() -> void
-    check_assert,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
+    check_assert,
+    panic_fatal,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
     // —— 通道（§6.3）——
     chan_close,        // ch.close() -> void（关闭后仍可把残值读完）
     chan_len,          // ch.len() -> int
@@ -3266,6 +3267,7 @@ private:
             case Builtin::atomic_notify_one:
             case Builtin::atomic_notify_all:
             case Builtin::check_assert: return t_void();
+            case Builtin::panic_fatal: return t_void();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
             case Builtin::lock_new: return t_prim(Prim::lock_);
@@ -3735,6 +3737,7 @@ private:
         if (name == "thread::spawn") return Builtin::thread_spawn;
         if (name == "std::after") return Builtin::timer_after;
         if (name == "check") return Builtin::check_assert;
+        if (name == "panic" || name == "std::panic") return Builtin::panic_fatal;
         return std::nullopt;
     }
 

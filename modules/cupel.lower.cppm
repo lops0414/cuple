@@ -1030,6 +1030,7 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_notify)] = true;
                             break;
                         case sema::Builtin::check_assert:
+                        case sema::Builtin::panic_fatal:
                             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
                             break;
@@ -5829,6 +5830,24 @@ private:
                 cb_->call(rt_index(abi::Rt::trap));
                 cb_->end();
                 pop_ctrl();
+                return ValType::empty;
+            }
+            case sema::Builtin::panic_fatal: {
+                // panic([msg])：打印可选消息后终止（退出码 1）。
+                if (cs.size() > 1) {
+                    const auto& mn = ast_.node(cs[1]);
+                    if (mn.kind == NodeKind::string_lit) {
+                        emit_print_str(ast_.string_at(mn.a));
+                    } else {
+                        const auto m = lower_expr(cs[1], ValType::i32);
+                        coerce(*cb_, m, ValType::i32);
+                        cb_->call(rt_index(abi::Rt::print_str));
+                    }
+                } else {
+                    emit_print_str("panic");
+                }
+                cb_->i32_const(1);
+                cb_->call(rt_index(abi::Rt::trap));
                 return ValType::empty;
             }
             case sema::Builtin::format_call: {

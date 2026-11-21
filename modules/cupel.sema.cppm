@@ -3145,12 +3145,12 @@ private:
         switch (b) {
             case Builtin::file_write:
             case Builtin::vector_push:
-            case Builtin::vector_sort:
             case Builtin::vector_resize:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_fetch_sub: return {1, 1};
             case Builtin::atomic_load: return {0, 1};
+            case Builtin::vector_sort: return {0, 1};
             case Builtin::atomic_wait: return {1, 2};
             case Builtin::atomic_notify_one: return {0, 0};
             case Builtin::atomic_notify_all: return {0, 0};

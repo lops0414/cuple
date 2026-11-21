@@ -1906,16 +1906,27 @@ private:
         const auto elem = vector_elem(vec_type);
         const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         const auto eprim = ast_.type(elem).prim;
-        if (cmp_expr == kNoNode || sema_.symbols[cmp_expr].kind != sema::SymKind::func) {
+        if (cmp_expr == kNoNode) {
+            // 无比较器：标量元素按升序直接比较；聚合元素必须提供比较器。
+            if (eprim == Prim::pair_ || eprim == Prim::user || eprim == Prim::string_ ||
+                eprim == Prim::float32 || eprim == Prim::float64) {
+                error(ErrCode::low_unsupported, call,
+                      "sort 无比较器时只支持整数/布尔标量元素（浮点请传比较器）");
+                return;
+            }
+        } else if (sema_.symbols[cmp_expr].kind != sema::SymKind::func) {
             error(ErrCode::low_unsupported, call, "内部错误：sort 缺少比较器");
             return;
         }
-        auto fit = func_index_.find(sema_.symbols[cmp_expr].index);
-        if (fit == func_index_.end()) {
-            error(ErrCode::low_unsupported, call, "内部错误：比较器函数索引缺失");
-            return;
+        std::uint32_t cmp_fn = 0xFFFF'FFFFu;
+        if (cmp_expr != kNoNode) {
+            auto fit = func_index_.find(sema_.symbols[cmp_expr].index);
+            if (fit == func_index_.end()) {
+                error(ErrCode::low_unsupported, call, "内部错误：比较器函数索引缺失");
+                return;
+            }
+            cmp_fn = fit->second;
         }
-        const auto cmp_fn = fit->second;
         const auto va = scratch_local(ValType::i32);
         const auto iv = scratch_local(ValType::i32);
         const auto jv = scratch_local(ValType::i32);
@@ -2002,7 +2013,18 @@ private:
             push_elem_addr(jv, esize);
             cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
         }
-        cb_->call(cmp_fn);
+        if (cmp_expr != kNoNode) {
+            cb_->call(cmp_fn);
+        } else {
+            switch (eprim) {
+                case Prim::int64: cb_->op(WOp::i64_lt_s); break;
+                case Prim::uint64: cb_->op(WOp::i64_lt_u); break;
+                case Prim::float64: cb_->op(WOp::f64_lt); break;
+                case Prim::float32: cb_->op(WOp::f32_lt); break;
+                case Prim::uint32: cb_->op(WOp::i32_lt_u); break;
+                default: cb_->op(WOp::i32_lt_s); break;
+            }
+        }
         cb_->op(WOp::i32_eqz);
         cb_->if_(ValType::empty);
         push_ctrl();

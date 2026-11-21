@@ -1577,3 +1577,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"2 -1\n"});
 }
+// FEAT-STD-044：vector.sort() 无比较器默认升序（整数/布尔元素）。
+CUPEL_TEST(container, vector_sort_default) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(3);
+    v.push_back(1);
+    v.push_back(2);
+    v.sort();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2 3\n"});
+}

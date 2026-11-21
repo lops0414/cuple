@@ -79,4 +79,4 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - `Tests/Unit/lang/chan_test.cpp`：fiber 交错、select 等待、通道满/空让出。
 - `Tests/Unit/lang/thread_test.cpp`：spawn/join、shared vs thread-local、atomic。
 - 示例 08（原子/锁/条件变量/线程局部）、示例 09（fiber + chan + select）全绿。
-- 主构建 / `ctest --preset ci` / `ctest --preset asan` 均 21/21。
+- 主构建 / `ctest --preset ci` / `ctest --preset asan` 均 22/22。

@@ -13,7 +13,7 @@
 | CLI 契约 | 1 项 / 11 个断言 | 退出码 0/1/2/65 与 `stdout` 纯净 | `ctest -R cli` |
 | 静态门禁 | 5 项（include / deps / feature_map / hygiene / feature_links）| 纪律问题（见 §7）| `ctest -R "ci\|feature_links"` |
 
-合计 21 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：
+合计 22 项 CTest。所有单元测试都是**进程内**跑（不需要起子进程），只有两类例外需要子进程：
 `cupel_unit_harness`（验尸自测）与 `cupel_host_demo`（真宿主程序）。
 
 ## 2. 单元测试

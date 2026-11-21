@@ -177,6 +177,7 @@ enum class Builtin : std::uint8_t {
     env_get,
     env_names,
     env_remove,
+    env_has,
     env_set,
     process_id,
     process_sleep_ms,
@@ -3301,6 +3302,7 @@ private:
             case Builtin::env_get: return {1, 1};
             case Builtin::env_names: return {0, 0};
             case Builtin::env_remove: return {1, 1};
+            case Builtin::env_has: return {1, 1};
             case Builtin::env_set: return {2, 2};
             case Builtin::process_id: return {0, 0};
             case Builtin::process_sleep_ms: return {1, 1};
@@ -3489,6 +3491,7 @@ private:
             case Builtin::env_get: return t_prim(Prim::string_);
             case Builtin::env_names: return t_vector_of(t_prim(Prim::string_));
             case Builtin::env_remove: return t_bool();
+            case Builtin::env_has: return t_bool();
             case Builtin::env_set: return t_bool();
             case Builtin::process_id: return t_prim(Prim::int64);
             case Builtin::process_sleep_ms: return t_void();
@@ -4021,6 +4024,15 @@ private:
                 }
                 return t_prim(Prim::int64);
             }
+            case Builtin::env_has: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::env_has 需要 1 个变量名实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_bool();
+            }
             case Builtin::env_remove: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4434,6 +4446,7 @@ private:
         if (name == "std::env_get") return Builtin::env_get;
         if (name == "std::env_names") return Builtin::env_names;
         if (name == "std::env_remove") return Builtin::env_remove;
+        if (name == "std::env_has") return Builtin::env_has;
         if (name == "std::env_set") return Builtin::env_set;
         if (name == "std::process_id") return Builtin::process_id;
         if (name == "std::process_sleep_ms") return Builtin::process_sleep_ms;

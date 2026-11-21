@@ -3398,3 +3398,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true []\n"});
 }
+// FEAT-STD-135：std::env_has(name)。
+CUPEL_TEST(container, env_has) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::env_set("CUPEL_ENV_HAS_TEST", "1");
+    a := std::env_has("CUPEL_ENV_HAS_TEST");
+    b := std::env_has("CUPEL_ENV_HAS_MISSING");
+    std::env_remove("CUPEL_ENV_HAS_TEST");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

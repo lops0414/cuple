@@ -1902,3 +1902,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"0xff 0x0\n"});
 }
+// FEAT-STD-062：std::format 的 {:e} 科学计数法说明符。
+CUPEL_TEST(container, std_format_scientific_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:e}", 1234.5);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.234500e+03\n"});
+}

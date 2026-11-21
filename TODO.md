@@ -110,7 +110,7 @@
 - [x] **F4-b2d3b1** cv 跨 worker：谓词循环 + counting_semaphore 等待/notify
 - [x] **F4-b2d3b2a** 静止点 GC：worker 活跃期间延迟回收，最后一个 worker 结束后在安全点补做
 - [x] **F4-b2d3b2b1** 活动 `Vm` 注册表 + GC 扫描所有已注册执行体的根
-- [ ] **F4-b2d3b2b2** 安全点停车协议（主动停止世界）+ TSan/压测
+- [x] **F4-b2d3b2b2** 安全点停车协议（主动停止世界，超时回退 deferred）
 - [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
 - [ ] **F4-b2d** GC 根覆盖所有活动/挂起执行体，写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试

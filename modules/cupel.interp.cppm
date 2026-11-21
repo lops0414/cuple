@@ -195,6 +195,13 @@ private:
     /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
     void gc_safe_point();
     void gc_mark_roots_of(Vm& v);
+    /// 停止世界：在解释器安全点检查 GC 请求并停车。
+    void gc_poll_stop();
+    /// 主动停止世界回收（只在主执行体上发起；超时回退为 deferred）。
+    void gc_stw_collect();
+    std::unique_ptr<std::binary_semaphore> gc_park_sem_{
+        std::make_unique<std::binary_semaphore>(0)};
+    bool stw_owner_{false};
     /// 宿主→脚本回调队列（§9.5）：宿主 thunk 投递，解释器在安全点执行。
     struct PendingCallback {
         std::uint32_t func{};
@@ -346,6 +353,9 @@ private:
         std::atomic<int> threads_pending{0};
         /// worker 活跃期间被推迟的 GC 请求：等最后一个 worker 结束后补做。
         std::atomic<bool> gc_deferred{false};
+        /// 停止世界（b2d3b2b2）：请求、已停车数。
+        std::atomic<bool> gc_stop_request{false};
+        std::atomic<int> gc_parked{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
         /// 当前在 exec 中的 Vm（停止世界 GC 的根集来源；b2d3b2b 用）。
@@ -1271,11 +1281,18 @@ void Vm::gc_mark_roots_of(Vm& v) {
 }
 
 void Vm::gc_start_async() {
+    if (!stw_owner_ && shared_->workers_active.load(std::memory_order_acquire) > 0 &&
+        !t_on_worker) {
+        gc_stw_collect();
+        return;
+    }
     // b2d3b2：worker 活跃时不做并发回收，记为 deferred，最后一个 worker 结束后补做。
     if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
         shared_->threads_pending.load(std::memory_order_acquire) > 0) {
-        shared_->gc_deferred.store(true, std::memory_order_release);
-        return;
+        if (!stw_owner_) {
+            shared_->gc_deferred.store(true, std::memory_order_release);
+            return;
+        }
     }
     {
         std::lock_guard lk(gc_thread_->mu);
@@ -1497,6 +1514,50 @@ void Vm::gc_release_block(std::uint32_t offset) {
     o.pending_final = false;
     o.marked = false;
     shared_->gc_free.push_back(it->second);
+}
+
+void Vm::gc_poll_stop() {
+    if (!shared_->gc_stop_request.load(std::memory_order_acquire)) return;
+    if (stw_owner_) return;
+    shared_->gc_parked.fetch_add(1, std::memory_order_acq_rel);
+    gc_park_sem_->acquire();
+    shared_->gc_parked.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void Vm::gc_stw_collect() {
+    if (stw_owner_) return;
+    stw_owner_ = true;
+    shared_->gc_stop_request.store(true, std::memory_order_release);
+    std::size_t expected = 0;
+    {
+        while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        expected = shared_->vms.size();
+        shared_->vm_lock.clear(std::memory_order_release);
+    }
+    bool stopped = false;
+    for (int i = 0; i < 200; ++i) {
+        if (static_cast<std::size_t>(shared_->gc_parked.load(std::memory_order_acquire)) + 1 >=
+            expected) {
+            stopped = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (stopped) {
+        gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记
+        gc_join();
+    } else {
+        shared_->gc_deferred.store(true, std::memory_order_release);
+    }
+    shared_->gc_stop_request.store(false, std::memory_order_release);
+    {
+        while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        for (auto* v : shared_->vms) {
+            if (v != nullptr) v->gc_park_sem_->release();
+        }
+        shared_->vm_lock.clear(std::memory_order_release);
+    }
+    stw_owner_ = false;
 }
 
 void Vm::gc_safe_point() {
@@ -2405,6 +2466,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // 安全点（§5.1）：刚被判定不可达的托管对象的 finalizer 在这里执行。
         // 用"压一个普通调用帧"的方式跑，而不是重入 exec —— 解释器的状态只有一套，
         // 重入会让外层 exec 持有的 ctx_.frames 引用失效（曾经在别处踩过同样的坑）。
+        gc_poll_stop();
         gc_safe_point();
         if (ctx_.frames.empty()) break;
         if (ctx_.host_callback_base == kNoCallback && !ctx_.pending_callbacks.empty()) {

@@ -308,3 +308,26 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"woke=1\n"});
 }
+// FEAT-THR-008：worker 运行期间主动停止世界 GC（主线程 debug_gc）。
+CUPEL_TEST(thread, stop_the_world_gc_while_worker_runs) {
+    auto r = run_source(R"(
+import std;
+shared started: std::atomic<i64> = 0;
+shared hits: std::atomic<i64> = 0;
+worker: () = {
+    started.store(1);
+    for 0 ..< 2000000 do (_) { hits.fetch_add(1); }
+}
+main: () -> int = {
+    t := thread::spawn(worker);
+    while started.load() == 0 { }
+    runtime.debug_gc();       // worker 仍在跑：停在安全点后扫描它的根
+    t.join();
+    std::println("hits=(hits.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"hits=2000000\n"});
+}

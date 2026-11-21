@@ -19,6 +19,7 @@ struct Options {
     bool dump_wasm{false};
     bool check_only{false};
     bool opt{false};
+    bool opt_stats{false};
     cupel::interp::RunOptions run{};
     std::vector<std::string> script_args{};
 };
@@ -32,6 +33,7 @@ void usage(std::ostream& os) {
     std::println(os, "选项：");
     std::println(os, "  --check           只做词法/语法/语义/校验，不执行");
     std::println(os, "  --opt             常量折叠（快速优化路径的最小实现）");
+    std::println(os, "  --opt-stats       同 --opt，并把折叠次数打到 stderr");
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
@@ -66,6 +68,11 @@ int main(int argc, char** argv) {
         }
         if (a == "--opt") {
             opt.opt = true;
+            continue;
+        }
+        if (a == "--opt-stats") {
+            opt.opt = true;
+            opt.opt_stats = true;
             continue;
         }
         if (a.starts_with("--max-steps=")) {
@@ -116,6 +123,9 @@ int main(int argc, char** argv) {
         std::println(std::cerr, "cupel: {} 通过检查（{} 字节 wasm）", opt.input,
                      compiled.wasm.size());
         return 0;
+    }
+    if (opt.opt_stats) {
+        std::println(std::cerr, "[cupel] opt folds = {}", compiled.opt_folds);
     }
 
     if (opt.dump_wasm) {

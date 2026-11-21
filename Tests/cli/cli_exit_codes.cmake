@@ -76,6 +76,8 @@ cli_expect("run --stats" 0 STDOUT "cli ok\n" STDERR_HAS "[cupel]" CMD ok.cc2 --s
 cli_expect("--check" 0 STDOUT "" STDERR_HAS "wasm" CMD --check ok.cc2)
 # ③b --opt：常量折叠后行为不变
 cli_expect("--opt" 0 STDOUT "cli ok\n" CMD ok.cc2 --opt)
+# ③c --opt-stats：折叠次数走 stderr，stdout 仍只有程序输出
+cli_expect("--opt-stats" 0 STDOUT "cli ok\n" STDERR_HAS "opt folds" CMD ok.cc2 --opt-stats)
 # ④ 语法错：编译期诊断 = 65
 cli_expect("语法错" 65 STDERR_HAS "E_SYN_" CMD syntax_error.cc2)
 # ⑤ 运行时 trap：= 1（不是 65——编译是过的）

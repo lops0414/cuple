@@ -28,6 +28,8 @@ struct LowerResult {
     std::vector<std::byte> wasm{};
     std::vector<Diagnostic> diagnostics{};
     bool has_start{false};
+    /// `--opt` 折叠次数（--opt-stats 用）。
+    std::size_t opt_folds{0};
 
     [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
 };
@@ -72,6 +74,7 @@ public:
                 const auto v = ast_.int_at(ast_.node(c).a);
                 n.kind = NodeKind::int_lit;
                 n.a = ast_.add_int(-v);
+                ++fold_count_;
             }
             return;
         }
@@ -85,6 +88,7 @@ public:
                 const bool b = ast_.node(rb).a != 0;
                 n.kind = NodeKind::bool_lit;
                 n.a = (n.op == Op::logical_and ? (a && b) : (a || b)) ? 1u : 0u;
+                ++fold_count_;
                 return;
             }
         }
@@ -92,6 +96,7 @@ public:
             n.first_child != kNoNode && ast_.node(n.first_child).kind == NodeKind::bool_lit) {
             n.kind = NodeKind::bool_lit;
             n.a = ast_.node(n.first_child).a == 0 ? 1u : 0u;
+            ++fold_count_;
             return;
         }
         if (n.kind != NodeKind::binary) return;
@@ -114,16 +119,17 @@ public:
                                                        static_cast<std::uint64_t>(b)); break;
             case Op::div: if (b == 0) return; v = a / b; break;
             case Op::mod: if (b == 0) return; v = a % b; break;
-            case Op::eq: n.kind = NodeKind::bool_lit; n.a = a == b ? 1u : 0u; return;
-            case Op::ne: n.kind = NodeKind::bool_lit; n.a = a != b ? 1u : 0u; return;
-            case Op::lt: n.kind = NodeKind::bool_lit; n.a = a < b ? 1u : 0u; return;
-            case Op::le: n.kind = NodeKind::bool_lit; n.a = a <= b ? 1u : 0u; return;
-            case Op::gt: n.kind = NodeKind::bool_lit; n.a = a > b ? 1u : 0u; return;
-            case Op::ge: n.kind = NodeKind::bool_lit; n.a = a >= b ? 1u : 0u; return;
+            case Op::eq: n.kind = NodeKind::bool_lit; n.a = a == b ? 1u : 0u; ++fold_count_; return;
+            case Op::ne: n.kind = NodeKind::bool_lit; n.a = a != b ? 1u : 0u; ++fold_count_; return;
+            case Op::lt: n.kind = NodeKind::bool_lit; n.a = a < b ? 1u : 0u; ++fold_count_; return;
+            case Op::le: n.kind = NodeKind::bool_lit; n.a = a <= b ? 1u : 0u; ++fold_count_; return;
+            case Op::gt: n.kind = NodeKind::bool_lit; n.a = a > b ? 1u : 0u; ++fold_count_; return;
+            case Op::ge: n.kind = NodeKind::bool_lit; n.a = a >= b ? 1u : 0u; ++fold_count_; return;
             default: return;
         }
         n.kind = NodeKind::int_lit;
         n.a = ast_.add_int(v);
+        ++fold_count_;
     }
 
     auto run() -> LowerResult {
@@ -249,6 +255,7 @@ public:
 
         result_.wasm = mb_.finish();
         result_.diagnostics = std::move(diags_);
+        result_.opt_folds = fold_count_;
         return result_;
     }
 
@@ -6952,6 +6959,7 @@ private:
     Ast& ast_;
     const sema::SemaResult& sema_;
     LowerOptions opt_{};
+    std::size_t fold_count_{};
     LowerResult result_{};
     std::vector<Diagnostic> diags_{};
     ModuleBuilder mb_{};

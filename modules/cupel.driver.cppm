@@ -30,6 +30,7 @@ struct CompileResult {
     std::vector<Diagnostic> diagnostics{};
     std::vector<std::byte> wasm{};
     bool has_main{false};
+    std::size_t opt_folds{0};
 
     [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
 };
@@ -101,6 +102,7 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
     for (const auto& d : lowered.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
     r.wasm = std::move(lowered.wasm);
+    r.opt_folds = lowered.opt_folds;
 
     // 自校验：流水线自身产出的模块必须是合法 wasm（§18.5 CI 不变式）。
     if (opt.self_check) {

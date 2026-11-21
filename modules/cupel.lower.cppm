@@ -5983,6 +5983,7 @@ private:
                         auto spec = fmt.substr(pos + 1, close - pos - 1);
                         if (!spec.empty() && spec.front() == ':') spec.remove_prefix(1);
                         const bool spec_x = spec == "x";
+                        const bool spec_d = spec == "d";
                         const bool spec_f = spec.size() >= 3 && spec.front() == '.' &&
                                             spec.back() == 'f';
                         bool spec_pad = false;
@@ -6001,9 +6002,9 @@ private:
                                 spec_pad = digits;
                             }
                         }
-                        if (!spec.empty() && !spec_x && !spec_f && !spec_pad) {
+                        if (!spec.empty() && !spec_x && !spec_d && !spec_f && !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
-                                  "std::format：目前只支持 {}、{:x}、{:.Nf}、{:N}/{:!N}");
+                                  "std::format：目前只支持 {}、{:d}、{:x}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
                             return ValType::empty;
                         }
@@ -6054,6 +6055,10 @@ private:
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
                         cb_->call(rt_index(abi::Rt::str_from_i64_hex));
+                    } else if (sp == "d") {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        cb_->call(rt_index(abi::Rt::str_from_i64));
                     } else if (!sp.empty() && sp.front() == '.') {
                         const auto got = lower_expr(arg, ValType::f64);
                         coerce(*cb_, got, ValType::f64);

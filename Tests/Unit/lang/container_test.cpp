@@ -1816,3 +1816,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"baa abc\n"});
 }
+// FEAT-STD-056：std::format 的 {:d} 显式十进制说明符。
+CUPEL_TEST(container, std_format_decimal_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:d} {:d}", 42, -7);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 -7\n"});
+}

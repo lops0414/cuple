@@ -88,6 +88,8 @@ enum class Builtin : std::uint8_t {
     set_insert,
     set_contains,
     set_size,
+    set_erase,
+    set_clear,
     /// `string.split_whitespace()`：按空白切分成 `std::vector<std::string>`
     str_split_ws,
     /// `File.read_all()`
@@ -2812,6 +2814,8 @@ private:
             case Prim::set_:
                 if (name == "insert") return Builtin::set_insert;
                 if (name == "contains") return Builtin::set_contains;
+                if (name == "erase") return Builtin::set_erase;
+                if (name == "clear") return Builtin::set_clear;
                 if (name == "size" || name == "length") return Builtin::set_size;
                 return std::nullopt;
             case Prim::expected_:
@@ -2854,6 +2858,8 @@ private:
             case Builtin::string_find: return {1, 1};
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
+            case Builtin::set_erase: return {1, 1};
+            case Builtin::set_clear: return {0, 0};
             case Builtin::set_size: return {0, 0};
             case Builtin::vector_clear: return {0, 0};
             case Builtin::vector_empty: return {0, 0};
@@ -2900,6 +2906,8 @@ private:
             case Builtin::set_size: return t_i32();
             case Builtin::set_insert: return t_void();
             case Builtin::set_contains: return t_bool();
+            case Builtin::set_erase: return t_void();
+            case Builtin::set_clear: return t_void();
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::vector_resize:
             case Builtin::vector_pop:

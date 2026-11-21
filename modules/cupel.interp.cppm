@@ -1689,7 +1689,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2035,6 +2035,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto v = as_i64(pop());
                 const auto h = as_u32(pop());
                 push(h != 0 && h <= sets_.size() && sets_[h - 1].contains(v) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::set_erase: {
+                const auto v = as_i64(pop());
+                const auto h = as_u32(pop());
+                if (h != 0 && h <= sets_.size()) sets_[h - 1].erase(v);
+                return std::nullopt;
+            }
+            case abi::Rt::set_clear: {
+                const auto h = as_u32(pop());
+                if (h != 0 && h <= sets_.size()) sets_[h - 1].clear();
                 return std::nullopt;
             }
             case abi::Rt::set_size: {

@@ -676,3 +676,24 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=false b=true n=0\n"});
 }
+// FEAT-STD-015：set.erase / set.clear。
+CUPEL_TEST(container, set_erase_and_clear) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::set<i64>();
+    s.insert(1);
+    s.insert(2);
+    s.erase(1);
+    a := s.size();
+    b := s.contains(1);
+    s.clear();
+    c := s.size();
+    std::println("a=(a)$ b=(b)$ c=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=false c=0\n"});
+}

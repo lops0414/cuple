@@ -249,6 +249,7 @@ FEAT-STD-011	§8	std::set<i64> 有序迭代：`for s do (v)` 按下标取 value_
 FEAT-STD-012	§8	std::map contains(key) / erase(key)（缺键 no-op）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-013	§8	std::map 下标直接赋值 `m[k] = v`（与 `+=` 并存）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-014	§8	vector.clear / vector.empty（直接读写 12 字节头的 len）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-015	§8	std::set erase(v) / clear()	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-006	§2.1	cpp2 lambda 前缀冒号形态 `:(...) -> T = { ... }`（无捕获列表；`[]` 保留兼容）	done	Tests/Unit/syntax/parse_function_test.cpp	1
 SYN-CTRL-005	§2.1	闭区间 `a ..= b` 与开区间 `a ..< b` 在 range_expr 标志位上区分	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-LOOP-004	§2.1	闭区间 `for 1 ..= 3` 含终点（降级把排他上界加一，与 `..<` 共用计数循环）	done	Tests/Unit/lang/loop_test.cpp	1

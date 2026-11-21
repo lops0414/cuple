@@ -135,7 +135,7 @@
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`
 - [ ] `std::string` 其余成员（insert/erase…）
-- [x] `std::set<i64>`：insert / contains / size
+- [x] `std::set<i64>`：insert / contains / size / erase / clear
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）

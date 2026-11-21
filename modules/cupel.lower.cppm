@@ -330,6 +330,8 @@ private:
             need(abi::Rt::set_contains);
             need(abi::Rt::set_size);
             need(abi::Rt::set_value_at);
+            need(abi::Rt::set_erase);
+            need(abi::Rt::set_clear);
         }
         if (u.split) need(abi::Rt::str_split_ws);
         if (u.read_all) need(abi::Rt::file_read_all);
@@ -5724,6 +5726,34 @@ private:
                 }
                 cb_->call(rt_index(abi::Rt::set_contains));
                 return ValType::i32;
+            }
+            case sema::Builtin::set_erase: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_erase));
+                return ValType::empty;
+            }
+            case sema::Builtin::set_clear: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_clear));
+                return ValType::empty;
             }
             case sema::Builtin::str_split_ws: {
                 // 结果 12 字节头写进帧内临时槽，表达式值是**头地址**（for 可直接消费）。

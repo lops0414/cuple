@@ -131,10 +131,12 @@ enum class Rt : std::uint8_t {
     map_set = 72,         // (i32 map, i32 key_hdr, i64 v) -> i64（返回写入值）
     vector_clear = 73,    // (i32 vec_hdr) -> ()
     vector_empty = 74,    // (i32 vec_hdr) -> i32
+    set_erase = 75,       // (i32 set, i64 v) -> ()
+    set_clear = 76,       // (i32 set) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_empty) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::set_clear) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -225,6 +227,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::map_set: return "map_set";
         case Rt::vector_clear: return "vector_clear";
         case Rt::vector_empty: return "vector_empty";
+        case Rt::set_erase: return "set_erase";
+        case Rt::set_clear: return "set_clear";
     }
     return "?";
 }
@@ -298,6 +302,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::map_set: return cupel::wasm::FuncType{{V::i32, V::i32, V::i64}, {V::i64}};
         case Rt::vector_clear: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::vector_empty: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::set_erase: return cupel::wasm::FuncType{{V::i32, V::i64}, {}};
+        case Rt::set_clear: return cupel::wasm::FuncType{{V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

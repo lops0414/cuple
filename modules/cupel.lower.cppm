@@ -671,6 +671,8 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_swap)] = true;
                     } else if (bi == sema::Builtin::vector_assign) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_assign)] = true;
+                    } else if (bi == sema::Builtin::vector_resize) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_grow)] = true;
                     }
                 }
             }
@@ -7160,35 +7162,22 @@ private:
                 return ValType::i32;
             }
             case sema::Builtin::vector_resize: {
-                // v0.3 只做截断：len = min(len, n)（放大需要逐元素默认构造，未交付）。
+                // 截断或零填充放大。
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
-                const auto va = scratch_local(ValType::i32);
-                const auto nv = scratch_local(ValType::i32);
-                if (recv == kNoNode || cs.size() < 2 || va == kNoSlot || nv == kNoSlot) {
-                    error(ErrCode::low_unsupported, e,
-                          "vector.resize 需要接收者与 2 个临时局部");
+                if (recv == kNoNode || cs.size() < 2) {
+                    error(ErrCode::low_unsupported, e, "vector.resize 需要接收者与长度");
                     return ValType::empty;
                 }
+                const auto lt = ast_.type(ast_.node(recv).type);
+                const auto args = ast_.type_args_at(lt.args);
+                const auto elem = args.empty() ? TypeId{0} : args[0];
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
                 (void)lower_expr(recv, ValType::i32);
-                cb_->local_set(va);
                 const auto got = lower_expr(cs[1], ValType::i32);
                 coerce(*cb_, got, ValType::i32);
-                cb_->local_set(nv);
-                cb_->local_get(nv);
-                cb_->local_get(va);
-                cb_->load(WOp::i32_load, 2, kVecLenOff);
-                cb_->op(WOp::i32_gt_s);
-                cb_->if_(ValType::empty);
-                push_ctrl();
-                cb_->local_get(va);
-                cb_->load(WOp::i32_load, 2, kVecLenOff);
-                cb_->local_set(nv);
-                cb_->end();
-                pop_ctrl();
-                cb_->local_get(va);
-                cb_->local_get(nv);
-                cb_->load(WOp::i32_store, 2, kVecLenOff);
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->call(rt_index(abi::Rt::vector_grow));
                 return ValType::empty;
             }
             case sema::Builtin::vector_pop: {

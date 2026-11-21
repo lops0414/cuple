@@ -2003,3 +2003,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"-1 1 0\n"});
 }
+// FEAT-STD-067：vector.resize 放大零填充 / 截断。
+CUPEL_TEST(container, vector_resize_growth) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    v.resize(5);
+    std::println("n=(v.size())$ (v[1])$ (v[4])$");
+    v.resize(1);
+    std::println("m=(v.size())$ (v[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=5 2 0\nm=1 1\n"});
+}

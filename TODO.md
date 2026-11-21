@@ -133,7 +133,7 @@
 - [x] `std::optional<T>`（仅 @managed）、`std::expected<T,E>`、`std::unexpected`
 - [x] `std::unique_ptr`、`chan<T>`、`thread`、`std::atomic`、`std::mutex`、`std::condition_variable`、`std::after`
 - [x] `std::format` 基础 `{}` 占位（字符串/整数）
-- [x] `std::format` 浮点/布尔实参
+- [x] `std::format` 浮点/布尔实参、`{{`/`}}` 转义
 - [ ] `std::format` 格式说明符（宽度/精度/对齐等）
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`

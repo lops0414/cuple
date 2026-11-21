@@ -5863,17 +5863,51 @@ private:
                     return ValType::empty;
                 }
                 const auto fmt = ast_.string_at(ast_.node(cs[1]).a);
-                std::vector<std::string_view> segs{};
+                std::vector<std::string> segs{};
+                std::string cur{};
                 std::size_t pos = 0;
-                while (true) {
-                    const auto hit = fmt.find("{}", pos);
-                    if (hit == std::string_view::npos) {
-                        segs.push_back(fmt.substr(pos));
-                        break;
+                while (pos < fmt.size()) {
+                    const char ch = fmt[pos];
+                    if (ch == '{') {
+                        if (pos + 1 < fmt.size() && fmt[pos + 1] == '{') {
+                            cur.push_back('{');
+                            pos += 2;
+                            continue;
+                        }
+                        const auto close = fmt.find('}', pos + 1);
+                        if (close == std::string_view::npos) {
+                            error(ErrCode::sema_type_mismatch, cs[1],
+                                  "std::format：未闭合的 '{'");
+                            emit_default(ValType::i32);
+                            return ValType::empty;
+                        }
+                        const auto spec = fmt.substr(pos + 1, close - pos - 1);
+                        if (!spec.empty()) {
+                            error(ErrCode::low_unsupported, cs[1],
+                                  "std::format：格式说明符尚未实现（当前只支持 {}）");
+                            emit_default(ValType::i32);
+                            return ValType::empty;
+                        }
+                        segs.push_back(std::move(cur));
+                        cur.clear();
+                        pos = close + 1;
+                        continue;
                     }
-                    segs.push_back(fmt.substr(pos, hit - pos));
-                    pos = hit + 2;
+                    if (ch == '}') {
+                        if (pos + 1 < fmt.size() && fmt[pos + 1] == '}') {
+                            cur.push_back('}');
+                            pos += 2;
+                            continue;
+                        }
+                        error(ErrCode::sema_type_mismatch, cs[1],
+                              "std::format：未匹配的 '}'");
+                        emit_default(ValType::i32);
+                        return ValType::empty;
+                    }
+                    cur.push_back(ch);
+                    ++pos;
                 }
+                segs.push_back(std::move(cur));
                 const auto nargs = cs.size() - 2;
                 if (segs.size() != nargs + 1) {
                     error(ErrCode::sema_arity_mismatch, cs[1],

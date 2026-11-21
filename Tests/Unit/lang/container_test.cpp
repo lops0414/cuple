@@ -1480,3 +1480,18 @@ main: () -> int = {
     CUPEL_CHECK(bad.compiled);
     CUPEL_CHECK(!bad.ran);
 }
+// FEAT-STD-038：std::format 的 {{ / }} 转义。
+CUPEL_TEST(container, std_format_escaped_braces) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{{x}} = {}", 7);
+    b := std::format("{{{}}}", "y");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"{x} = 7 {y}\n"});
+}

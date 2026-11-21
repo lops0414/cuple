@@ -616,3 +616,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1\n2\n3\n"});
 }
+// FEAT-STD-012：std::map contains / erase。
+CUPEL_TEST(container, map_contains_and_erase) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] += 1;
+    m["b"] += 2;
+    a := m.contains("a");
+    m.erase("a");
+    b := m.contains("a");
+    n := m.size();
+    std::println("a=(a)$ b=(b)$ size=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false size=1\n"});
+}

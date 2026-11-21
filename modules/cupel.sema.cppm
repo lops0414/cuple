@@ -82,6 +82,8 @@ enum class Builtin : std::uint8_t {
     timer_after,
     /// `std::map<K,V>` 的宿主侧操作（§8）
     map_size,
+    map_contains,
+    map_erase,
     /// `std::set<T>` 的宿主侧操作（§8）
     set_insert,
     set_contains,
@@ -2800,6 +2802,8 @@ private:
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
+                if (name == "contains") return Builtin::map_contains;
+                if (name == "erase") return Builtin::map_erase;
                 return std::nullopt;
             case Prim::set_:
                 if (name == "insert") return Builtin::set_insert;
@@ -2847,6 +2851,8 @@ private:
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
             case Builtin::set_size: return {0, 0};
+            case Builtin::map_contains: return {1, 1};
+            case Builtin::map_erase: return {1, 1};
             case Builtin::string_substr: return {2, 2};
             case Builtin::string_starts_with:
             case Builtin::string_ends_with:
@@ -2881,6 +2887,8 @@ private:
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();
             case Builtin::map_size: return t_i32();
+            case Builtin::map_contains: return t_bool();
+            case Builtin::map_erase: return t_void();
             case Builtin::set_size: return t_i32();
             case Builtin::set_insert: return t_void();
             case Builtin::set_contains: return t_bool();

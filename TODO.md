@@ -137,7 +137,8 @@
 - [ ] `std::string` 其余成员（insert/erase…）
 - [x] `std::set<i64>`：insert / contains / size
 - [x] `for s do (v)` 的 std::set 有序迭代
-- [ ] 更多 map 键值类型 / 下标之外的修改形态
+- [x] `std::map::contains` / `erase`
+- [ ] 更多 map 键值类型 / 下标直接赋值（当前只支持 `+=`）
 - [ ] 值类型 `std::optional<T>`（非 @managed）
 - [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）

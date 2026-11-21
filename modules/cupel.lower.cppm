@@ -320,6 +320,8 @@ private:
             need(abi::Rt::map_get);
             need(abi::Rt::map_key_at);
             need(abi::Rt::map_val_at);
+            need(abi::Rt::map_contains);
+            need(abi::Rt::map_erase);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -5624,6 +5626,25 @@ private:
                 }
                 cb_->call(rt_index(abi::Rt::map_size));
                 return ValType::i32;
+            }
+            case sema::Builtin::map_contains:
+            case sema::Builtin::map_erase: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(bi == sema::Builtin::map_contains ? abi::Rt::map_contains
+                                                                     : abi::Rt::map_erase));
+                return bi == sema::Builtin::map_contains ? ValType::i32 : ValType::empty;
             }
             case sema::Builtin::set_size: {
                 const auto& cal = ast_.node(cs[0]);

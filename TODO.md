@@ -21,7 +21,8 @@
 - [x] AGENTS.md 规则：初稿用户专有；偏差只进 `docs/deviations.md`
 - [x] TODO 账本（本文件）
 - [x] CI 流水线落仓库（`.github/workflows/ci.yml`）与 `cmake --preset ci` 本机绿灯
-- [ ] 覆盖率门槛（§18.5）与 ASan/TSan/UBSan 的 CI 绿灯
+- [x] ASan CI 绿灯（主/ci/asan + O1/O2 均 22/22）
+- [ ] TSan/UBSan/覆盖率门槛（Linux CI）
 - [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（21/21）
 - [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定
 

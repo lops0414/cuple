@@ -3250,3 +3250,27 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true 9\n"});
 }
+// FEAT-STD-128：std::fs_set_current_path(path)。
+CUPEL_TEST(container, fs_set_current_path) {
+    const auto old = std::filesystem::current_path();
+    const auto dir = std::filesystem::temp_directory_path() / "cupel_fs_chdir_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_set_current_path("{}");
+    p := std::fs_current_path();
+    std::println("(ok)$ (p)$");
+    return 0;
+}}
+)",
+                           dir.generic_string());
+    auto r = run_source(src);
+    std::filesystem::current_path(old, ec);
+    std::filesystem::remove_all(dir, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::format("true {}\n", dir.string()));
+}

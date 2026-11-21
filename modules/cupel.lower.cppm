@@ -425,6 +425,7 @@ private:
         bool fs_is_symlink{false};
         bool fs_read_symlink{false};
         bool fs_is_empty{false};
+        bool fs_set_current_path{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -503,6 +504,7 @@ private:
                     case sema::Builtin::fs_is_symlink: u.fs_is_symlink = true; break;
                     case sema::Builtin::fs_read_symlink: u.fs_read_symlink = true; break;
                     case sema::Builtin::fs_is_empty: u.fs_is_empty = true; break;
+                    case sema::Builtin::fs_set_current_path: u.fs_set_current_path = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -584,6 +586,7 @@ private:
         if (u.fs_is_symlink) need(abi::Rt::fs_is_symlink);
         if (u.fs_read_symlink) need(abi::Rt::fs_read_symlink);
         if (u.fs_is_empty) need(abi::Rt::fs_is_empty);
+        if (u.fs_set_current_path) need(abi::Rt::fs_set_current_path);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -8212,6 +8215,16 @@ private:
                 cb_->local_get(addr);
                 cb_->call(rt_index(abi::Rt::fs_read_dir));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_set_current_path: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::fs_set_current_path));
                 return ValType::i32;
             }
             case sema::Builtin::fs_is_empty: {

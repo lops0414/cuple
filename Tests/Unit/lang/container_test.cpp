@@ -2793,3 +2793,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-107：std::fs_parent(path)。
+CUPEL_TEST(container, fs_parent) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_parent("a/b");
+    std::println("(p)$");
+    return 0;
+}
+)");
+    const auto expected = std::filesystem::path{"a/b"}.parent_path().string() + "\n";
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

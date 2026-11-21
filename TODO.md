@@ -171,6 +171,7 @@
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
 - [x] `std::fs_read_dir(path)` -> `vector<string>`
 - [x] `std::fs_join(a, b)`
+- [x] `std::fs_parent(path)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

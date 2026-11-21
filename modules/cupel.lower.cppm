@@ -376,6 +376,7 @@ private:
         bool fs_write_text{false};
         bool fs_read_dir{false};
         bool fs_join{false};
+        bool fs_parent{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -436,6 +437,7 @@ private:
                     case sema::Builtin::fs_write_text: u.fs_write_text = true; break;
                     case sema::Builtin::fs_read_dir: u.fs_read_dir = true; break;
                     case sema::Builtin::fs_join: u.fs_join = true; break;
+                    case sema::Builtin::fs_parent: u.fs_parent = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -499,6 +501,7 @@ private:
         if (u.fs_write_text) need(abi::Rt::fs_write_text);
         if (u.fs_read_dir) need(abi::Rt::fs_read_dir);
         if (u.fs_join) need(abi::Rt::fs_join);
+        if (u.fs_parent) need(abi::Rt::fs_parent);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -8062,6 +8065,16 @@ private:
                 cb_->local_get(addr);
                 cb_->call(rt_index(abi::Rt::fs_read_dir));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_parent: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::fs_parent));
                 return ValType::i32;
             }
             case sema::Builtin::fs_join: {

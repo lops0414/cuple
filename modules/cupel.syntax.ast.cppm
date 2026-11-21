@@ -18,8 +18,6 @@ enum class NodeKind : std::uint8_t {
     type_param,
     decl,        // 局部变量声明
     return_stmt,
-    /// `defer { ... }`：函数退出时逆序执行（child0 = block）
-    defer_stmt,
     break_stmt,
     continue_stmt,
     expr_stmt,

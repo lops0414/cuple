@@ -41,7 +41,7 @@
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
 - [ ] `is` 的动态向下类型判断（基类/接口 → 派生类）
 - [ ] `new T` / `delete p`（v0.4 走 `unique_ptr`/`make_unique`）
-- [x] `defer { ... }`（函数退出时逆序执行）
+- [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [ ] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（别名/using/namespace/template/concept/…）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
 

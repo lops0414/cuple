@@ -42,6 +42,26 @@
 - 一旦发现弹窗：立即关闭并改用静默方式，不得重复。
 - 这条规则优先级高于"方便调试"；任何测试/示例都必须支持无窗口运行。
 
+## 0.3 Sanitizer：PATH 必须先就绪（禁止弹窗）
+
+- 在任何 `ctest --preset asan|asan-strict|ubsan`、或直接运行 sanitizer 构建出的
+  `*.exe` **之前**，必须在**同一个 pwsh 会话**里先执行：
+  ```powershell
+  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+  . tools/ci/sanitizer_env.ps1
+  ```
+  它把 MSVC `bin\Hostx64\x64` 与 Windows SDK `bin\10.0.26100.0\x64` 放进
+  `$env:PATH`，并检查 `clang_rt.asan_dynamic-x86_64.dll` 存在；缺任何一个立即
+  `exit 1`，**不得**再启动测试二进制。`Set-ExecutionPolicy` 只改当前进程，
+  不碰机器/用户策略。
+- 每个 `pwsh` 调用都是新进程，父会话的 PATH 不会自动继承；**每次**跑 sanitizer
+  都要重新 dot-source，不能假设“上次设过了”。
+- 不允许通过弹窗/对话框补 DLL；缺运行库时只允许静默失败并报告路径。
+- Windows/MSVC **没有 TSan**；`tsan` preset 在 Windows 上是 disabled（见
+  CMakePresets 条件）。Windows 本机不得尝试运行 TSan；TSan 验收只走 Linux CI。
+- 若已经出现系统弹窗：立即关闭，停止该命令，先修 PATH/脚本，再重跑；
+  禁止重复触发。
+
 ## 1. 初稿只由用户修订（硬规则）
 
 - `draft/Cupel设计初稿.md` **只能由用户本人修订**。任何 agent **不得**编辑、格式化、

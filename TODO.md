@@ -179,6 +179,7 @@
 - [x] `std::fs_is_file(path)`
 - [x] `std::fs_relative(path, base)`
 - [x] `std::fs_canonical(path)`
+- [x] `std::fs_temp_directory()`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

@@ -2940,3 +2940,19 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-115：std::fs_temp_directory()。
+CUPEL_TEST(container, fs_temp_directory) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    p := std::fs_temp_directory();
+    std::println("(p)$");
+    return 0;
+}
+)");
+    std::error_code ec{};
+    const auto expected = std::filesystem::temp_directory_path(ec).string() + "\n";
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

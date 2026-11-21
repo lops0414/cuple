@@ -384,6 +384,7 @@ private:
         bool fs_is_file{false};
         bool fs_relative{false};
         bool fs_canonical{false};
+        bool fs_temp_directory{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -452,6 +453,7 @@ private:
                     case sema::Builtin::fs_is_file: u.fs_is_file = true; break;
                     case sema::Builtin::fs_relative: u.fs_relative = true; break;
                     case sema::Builtin::fs_canonical: u.fs_canonical = true; break;
+                    case sema::Builtin::fs_temp_directory: u.fs_temp_directory = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -523,6 +525,7 @@ private:
         if (u.fs_is_file) need(abi::Rt::fs_is_file);
         if (u.fs_relative) need(abi::Rt::fs_relative);
         if (u.fs_canonical) need(abi::Rt::fs_canonical);
+        if (u.fs_temp_directory) need(abi::Rt::fs_temp_directory);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -8086,6 +8089,10 @@ private:
                 cb_->local_get(addr);
                 cb_->call(rt_index(abi::Rt::fs_read_dir));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_temp_directory: {
+                cb_->call(rt_index(abi::Rt::fs_temp_directory));
                 return ValType::i32;
             }
             case sema::Builtin::fs_canonical: {

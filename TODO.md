@@ -272,7 +272,8 @@
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
 - [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）
 - [ ] `cupelc` 模块编译/链接
-- [ ] `wasm-tools validate` 集成与产物签名/校验
+- [x] 产物自校验（lower 后 decode + validate + golden 快照）
+- [ ] `wasm-tools` 外部集成与签名
 
 ## 11. 文档与示例（§20 / §25）
 

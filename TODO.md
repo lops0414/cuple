@@ -185,5 +185,4 @@
 | F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | 实现调度器或用户豁免 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | 实现快速路径 |
 | F6 | §9.2 宿主侧 `CUPEL_HOST_MODULE` 宏唯一入口 | `struct X { register_into }` 形态 | `modules/cupel.interop.cppm` 注释 | 模块化下实现等价宏/头 |
-| F7 | §22.11 容器整体拷贝是深拷贝 | `w := v` 报 `E_LOW_0300` 拒绝 | `Tests/Unit/lang/gc_test.cpp`/vector tests | 实现深拷贝 |
 | F8 | §9.6 宿主持有脚本对象需 root/generation | 宿主句柄不 root、对象只增不减 | `docs/deviations.md` | 实现 root/generation |

@@ -180,6 +180,9 @@ private:
     void gc_mark_object(std::uint32_t idx);
     /// 释放一个对象块（进入 free 列表，供后续分配复用）。
     void gc_release_block(std::uint32_t offset);
+    /// 容器深拷贝（§22.11）：把 src 的 12 字节头与元素缓冲复制到 dst（递归嵌套容器）。
+    auto vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t esize,
+                           std::uint32_t nesting, std::uint32_t scalar_size, int depth) -> bool;
     /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
     void gc_safe_point();
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
@@ -935,6 +938,41 @@ void Vm::gc_mark_worker() {
     }
 }
 
+auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t esize,
+                           std::uint32_t nesting, std::uint32_t scalar_size, int depth) -> bool {
+    if (depth > 8 || esize == 0) {
+        trap_ = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                           "容器深拷贝：嵌套层数/元素大小非法"};
+        return false;
+    }
+    const auto ptr = static_cast<std::uint32_t>(load_mem(src, 0, 4));
+    const auto len = static_cast<std::uint32_t>(load_mem(src, 4, 4));
+    if (len == 0) {
+        memory_.write(dst, 4, 0);
+        memory_.write(dst + 4, 4, 0);
+        memory_.write(dst + 8, 4, 0);
+        return true;
+    }
+    const auto bytes = static_cast<std::uint64_t>(len) * esize;
+    if (!check_range(ptr, static_cast<std::uint32_t>(bytes))) return false;
+    const auto buf = host_alloc(static_cast<std::uint32_t>(bytes));
+    if (trap_) return false;
+    auto mem = memory_.bytes();
+    std::memcpy(mem.data() + buf, mem.data() + ptr, static_cast<std::size_t>(bytes));
+    if (nesting > 1) {
+        for (std::uint32_t i = 0; i < len; ++i) {
+            const auto inner = buf + i * 12u;
+            if (!vector_clone_into(inner, ptr + i * 12u, 12, nesting - 1, scalar_size, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    memory_.write(dst, 4, buf);
+    memory_.write(dst + 4, 4, len);
+    memory_.write(dst + 8, 4, len);
+    return true;
+}
+
 void Vm::gc_release_block(std::uint32_t offset) {
     std::lock_guard lk(gc_thread_->mu);
     const auto it = gc_index_.find(offset);
@@ -1035,7 +1073,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1158,6 +1196,18 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 auto buf = memory_.bytes();
                 std::memmove(buf.data() + dst, buf.data() + src, n);
                 if (marking) gc_barrier_range(dst, n);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_clone: {
+                const auto scalar = as_u32(pop());
+                const auto nesting = as_u32(pop());
+                const auto esize = as_u32(pop());
+                const auto src = as_u32(pop());
+                const auto dst = as_u32(pop());
+                if (!vector_clone_into(dst, src, esize, nesting, scalar, 0)) {
+                    return failure(ErrCode::rt_oob, SourcePos{},
+                                   std::format("vector_clone 失败：dst={} src={}", dst, src));
+                }
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {

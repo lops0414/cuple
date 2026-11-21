@@ -97,10 +97,14 @@ enum class Rt : std::uint8_t {
     gc_phase = 50,             // () -> i32
     /// 已完成且确实与 mutator 重叠执行的回收轮数（异步行为的可观测证据）。
     gc_concurrent_cycles = 51, // () -> i32
+    /// 容器深拷贝（§22.11）：dst/src 是 12 字节 vector 头地址。
+    /// elem_size 外层元素字节数，nesting 容器嵌套层数（1 = vector<标量>），
+    /// scalar_size 最内层标量字节数。
+    vector_clone = 52,  // (i32 dst, i32 src, i32 elem_size, i32 nesting, i32 scalar_size) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::gc_concurrent_cycles) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_clone) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -168,6 +172,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_cmp: return "str_cmp";
         case Rt::gc_phase: return "gc_phase";
         case Rt::gc_concurrent_cycles: return "gc_concurrent_cycles";
+        case Rt::vector_clone: return "vector_clone";
     }
     return "?";
 }
@@ -217,6 +222,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_cmp: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::gc_phase: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::gc_concurrent_cycles: return cupel::wasm::FuncType{{}, {V::i32}};
+        case Rt::vector_clone:
+            return cupel::wasm::FuncType{{V::i32, V::i32, V::i32, V::i32, V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

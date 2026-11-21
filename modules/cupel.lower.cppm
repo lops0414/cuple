@@ -355,6 +355,36 @@ private:
         return false;
     }
 
+    /// 是否有"容器整体拷贝"（需要在声明函数前登记 vector_clone 导入）。
+    [[nodiscard]] auto needs_vector_clone(NodeId id) const -> bool {
+        const auto& n = ast_.node(id);
+        if (n.kind == NodeKind::decl && ast_.type(n.b).prim == Prim::vector_) {
+            for (auto c : ast_.children(id)) {
+                if (ast_.node(c).kind == NodeKind::name &&
+                    sema_.symbols[c].kind == sema::SymKind::local &&
+                    ast_.type(ast_.node(c).type).prim == Prim::vector_) {
+                    return true;
+                }
+            }
+        }
+        if (n.kind == NodeKind::assign) {
+            const auto lhs = n.first_child;
+            const auto rhs = ast_.node(lhs).next_sibling;
+            const bool lhs_vec =
+                (ast_.node(lhs).kind == NodeKind::name ||
+                 ast_.node(lhs).kind == NodeKind::member) &&
+                ast_.type(ast_.node(lhs).type).prim == Prim::vector_;
+            if (lhs_vec && ast_.node(rhs).kind == NodeKind::name &&
+                ast_.type(ast_.node(rhs).type).prim == Prim::vector_) {
+                return true;
+            }
+        }
+        for (auto c : ast_.children(id)) {
+            if (needs_vector_clone(c)) return true;
+        }
+        return false;
+    }
+
     void prescan_imports() {
         needed_.fill(false);
         walk_calls(ast_.root());
@@ -370,6 +400,9 @@ private:
         if (uses_vector(ast_.root())) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
+        }
+        if (needs_vector_clone(ast_.root())) {
+            needed_[static_cast<std::size_t>(abi::Rt::vector_clone)] = true;
         }
         // std::make_unique<T> 只要 alloc（对象在堆上就地构造，没有搬移）
         if (uses_kind(ast_.root(), NodeKind::make_unique)) {
@@ -1046,8 +1079,50 @@ private:
         }
     }
 
-    /// 元素在表达式里是"对象地址"而非可 `load` 的标量：用户类型（元素块里是对象本体）
-    /// 与嵌套容器（12 字节头）。对它们 `xs[i]` 压地址，不再读值。
+    /// 容器深拷贝的参数形状（§22.11）：外层元素大小 / 嵌套层数 / 最内层标量大小。
+    struct VecCloneShape {
+        std::uint32_t elem_size{};
+        std::uint32_t nesting{};
+        std::uint32_t scalar_size{};
+        bool ok{};
+    };
+    [[nodiscard]] auto vec_clone_shape(TypeId vec_type) const -> VecCloneShape {
+        VecCloneShape s{};
+        if (ast_.type(vec_type).prim != Prim::vector_) return s;
+        auto cur = vector_elem(vec_type);
+        if (cur == kInvalidType) return s;
+        s.elem_size = vector_elem_size(cur);
+        s.nesting = 1;
+        while (ast_.type(cur).prim == Prim::vector_) {
+            s.nesting += 1;
+            if (s.nesting > 8) return s;
+            cur = vector_elem(cur);
+            if (cur == kInvalidType) return s;
+        }
+        s.scalar_size = vector_elem_size(cur);
+        // 最内层若是带 vector 成员的用户值类型，按位拷贝会共享内层缓冲——暂不支持。
+        if (const auto* ti = type_info(cur); ti != nullptr && !ti->is_managed) {
+            for (const auto& m : ti->members) {
+                if (ast_.type(m.type).prim == Prim::vector_) return s;
+            }
+        }
+        s.ok = true;
+        return s;
+    }
+    /// 调用 vector_clone：调用方已压入 dst/src 两个地址。
+    auto emit_vector_clone_call(TypeId vec_type, NodeId at) -> bool {
+        const auto s = vec_clone_shape(vec_type);
+        if (!s.ok) {
+            error(ErrCode::low_unsupported, at,
+                  "容器深拷贝暂不支持该元素类型（元素内含 vector 的值类型）");
+            return false;
+        }
+        cb_->i32_const(static_cast<std::int32_t>(s.elem_size));
+        cb_->i32_const(static_cast<std::int32_t>(s.nesting));
+        cb_->i32_const(static_cast<std::int32_t>(s.scalar_size));
+        cb_->call(rt_index(abi::Rt::vector_clone));
+        return true;
+    }
     [[nodiscard]] auto is_addr_elem(TypeId elem) const -> bool {
         const auto p = ast_.type(elem).prim;
         if (p == Prim::vector_) return true;
@@ -2334,11 +2409,12 @@ private:
             // `g := other`：成员逐一复制（@value 值语义；对象本体仍是各自独立存储）
             const auto src = sema_.symbols[init].index;
             if (ast_.type(ast_.node(init).type).prim == Prim::vector_) {
-                // 容器整体拷贝没有定义好的语义：浅拷贝 = 两个句柄指同一份头（谁释放？），
-                // 深拷贝 = 逐元素复制（用户类型元素要拷构造）。
-                // v0.1 两者都不做——但**必须报错**：静默得到一个空容器，是"数据凭空消失"。
-                error(ErrCode::low_unsupported, init,
-                      "容器不能整体拷贝（v0.1）：请新建一个 std::vector 并逐个 push_back");
+                // 容器整体拷贝 = 深拷贝（§22.11）：新分配元素缓冲并逐层复制。
+                cb_->local_get(o.ptr_slot);
+                cb_->local_get(src);
+                if (!emit_vector_clone_call(ast_.node(init).type, init)) {
+                    return;
+                }
             } else if (ti != nullptr) {
                 for (const auto& m : ti->members) {
                     const auto prim = ast_.type(m.type).prim;
@@ -4202,6 +4278,18 @@ private:
             cb_->global_get(gi);
             return t;
         }
+        if (n.op == Op::assign && ast_.type(ast_.node(lhs).type).prim == Prim::vector_) {
+            // `v = w`：深拷贝到 v 自己的缓冲（§22.11），不共享 ptr。
+            cb_->local_get(sym.index);
+            const auto got = lower_expr(rhs, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            if (!emit_vector_clone_call(ast_.node(lhs).type, e)) return ValType::empty;
+            if (want != ValType::empty) {
+                cb_->local_get(sym.index);
+                return ValType::i32;
+            }
+            return ValType::empty;
+        }
         if (n.op == Op::assign) {
             const auto got = lower_expr(rhs, t);
             coerce(*cb_, got, t);
@@ -4278,6 +4366,22 @@ private:
         const bool agg_member = prim == Prim::vector_ || prim == Prim::pair_ ||
                                 (prim == Prim::user && !is_managed(ln.type));
 
+        if (n.op == Op::assign && prim == Prim::vector_) {
+            // 成员容器的整体赋值同样是深拷贝（§22.11）。
+            push_addr();
+            cb_->i32_const(static_cast<std::int32_t>(offset));
+            cb_->op(WOp::i32_add);
+            const auto got = lower_expr(rhs, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            if (!emit_vector_clone_call(ln.type, e)) return ValType::empty;
+            if (want != ValType::empty) {
+                push_addr();
+                cb_->i32_const(static_cast<std::int32_t>(offset));
+                cb_->op(WOp::i32_add);
+                return ValType::i32;
+            }
+            return ValType::empty;
+        }
         if (n.op == Op::assign && agg_member) {
             // 聚合成员赋值 = 按 sizeof 整块搬（server 临时对象的地址 → 成员存储）
             push_addr();

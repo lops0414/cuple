@@ -484,25 +484,40 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"code = 7\n"});
 }
 
-// 容器整体拷贝必须**报错**，不能给一个空容器：
-// `w := v` 曾经静默产出一个 size = 0 的 vector（元素"凭空消失"）。
-CUPEL_TEST(exc, vector_whole_copy_is_rejected) {
+// §22.11：容器整体拷贝是**深拷贝**，不是共享同一份元素缓冲。
+CUPEL_TEST(exc, vector_whole_copy_is_deep) {
     auto r = run_source(R"(
 import std;
 main: () -> int = {
     v := std::vector<i64>{ 1, 2, 3 };
     w := v;
-    std::println("(w.size())$");
+    v[0] = 9;
+    std::println("w0=(w[0])$ wsize=(w.size())$ v0=(v[0])$");
     return 0;
 }
 )");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
-    bool said{false};
-    for (const auto& d : r.diagnostics) {
-        if (d.message.find("容器不能整体拷贝") != std::string::npos) said = true;
-    }
-    CUPEL_CHECK(said);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"w0=1 wsize=3 v0=9\n"});
+}
+
+// 嵌套容器的整体拷贝要递归克隆内层缓冲，不能只搬 12 字节头。
+CUPEL_TEST(exc, nested_vector_whole_copy_is_deep) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    inner := std::vector<i64>{ 1, 2 };
+    a: std::vector<std::vector<i64>> = ();
+    a.push_back(inner);
+    b := a;
+    a[0][0] = 9;
+    std::println("b00=(b[0][0])$ a00=(a[0][0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"b00=1 a00=9\n"});
 }
 
 // §23.4 try 体**自己**作用域里的对象：异常跳进 handler 时没有作用域出口可走，

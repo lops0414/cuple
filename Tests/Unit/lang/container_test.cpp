@@ -2190,3 +2190,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[   ab] [cd   ] [ ef  ]\n"});
 }
+// FEAT-STD-078：空 map 的 keys()/values() 快照。
+CUPEL_TEST(container, map_empty_snapshots) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    ks := m.keys();
+    vs := m.values();
+    std::println("(ks.size())$ (vs.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"0 0\n"});
+}

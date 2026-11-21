@@ -74,6 +74,8 @@ cli_expect("run ok.cc2" 0 STDOUT "cli ok\n" CMD ok.cc2)
 cli_expect("run --stats" 0 STDOUT "cli ok\n" STDERR_HAS "[cupel]" CMD ok.cc2 --stats)
 # ③ --check：只检查不执行 → stdout 必须为空（去掉尾换行后是空串）
 cli_expect("--check" 0 STDOUT "" STDERR_HAS "wasm" CMD --check ok.cc2)
+# ③b --opt：常量折叠后行为不变
+cli_expect("--opt" 0 STDOUT "cli ok\n" CMD ok.cc2 --opt)
 # ④ 语法错：编译期诊断 = 65
 cli_expect("语法错" 65 STDERR_HAS "E_SYN_" CMD syntax_error.cc2)
 # ⑤ 运行时 trap：= 1（不是 65——编译是过的）

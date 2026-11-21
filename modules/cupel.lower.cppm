@@ -17,6 +17,8 @@ struct LowerOptions {
     std::uint32_t memory_pages = 1;
     /// 是否写入合法的自定义节 cupel.gcmap（v0.1 为空节，证明机制通）。
     bool emit_gcmap{true};
+    /// 常量折叠（快速优化路径；默认关，CLI `--opt` 打开）。
+    bool fold_constants{false};
     /// 宿主注册表（§9）：有它才能为 `mod::f(...)` 发 import。
     /// 为空而脚本里用了宿主符号 → sema 已经报过错，这里只会遇到内部不一致。
     const cupel::abi::HostSchema* host{nullptr};
@@ -60,7 +62,47 @@ public:
     Lowerer(Ast& ast, const sema::SemaResult& sema, LowerOptions opt, const SourceFile* src)
         : ast_(ast), sema_(sema), opt_(opt), src_(src) {}
 
+    /// 常量折叠（`--opt`）：只折叠字面量算术，保持节点类型不变。
+    void fold_constants(NodeId id) {
+        for (auto c : ast_.children(id)) fold_constants(c);
+        auto& n = ast_.node(id);
+        if (n.kind == NodeKind::unary && n.op == Op::neg) {
+            const auto c = n.first_child;
+            if (c != kNoNode && ast_.node(c).kind == NodeKind::int_lit) {
+                const auto v = ast_.int_at(ast_.node(c).a);
+                n.kind = NodeKind::int_lit;
+                n.a = ast_.add_int(-v);
+            }
+            return;
+        }
+        if (n.kind != NodeKind::binary) return;
+        const auto l = n.first_child;
+        if (l == kNoNode) return;
+        const auto r = ast_.node(l).next_sibling;
+        if (r == kNoNode) return;
+        const auto& ln = ast_.node(l);
+        const auto& rn = ast_.node(r);
+        if (ln.kind != NodeKind::int_lit || rn.kind != NodeKind::int_lit) return;
+        const auto a = ast_.int_at(ln.a);
+        const auto b = ast_.int_at(rn.a);
+        std::int64_t v = 0;
+        switch (n.op) {
+            case Op::add: v = static_cast<std::int64_t>(static_cast<std::uint64_t>(a) +
+                                                       static_cast<std::uint64_t>(b)); break;
+            case Op::sub: v = static_cast<std::int64_t>(static_cast<std::uint64_t>(a) -
+                                                       static_cast<std::uint64_t>(b)); break;
+            case Op::mul: v = static_cast<std::int64_t>(static_cast<std::uint64_t>(a) *
+                                                       static_cast<std::uint64_t>(b)); break;
+            case Op::div: if (b == 0) return; v = a / b; break;
+            case Op::mod: if (b == 0) return; v = a % b; break;
+            default: return;
+        }
+        n.kind = NodeKind::int_lit;
+        n.a = ast_.add_int(v);
+    }
+
     auto run() -> LowerResult {
+        if (opt_.fold_constants) fold_constants(ast_.root());
         prescan_imports();
 
         for (const auto& info : sema_.funcs) {

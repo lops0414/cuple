@@ -1378,3 +1378,28 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output,
                    std::string{"10 20 30 70 n=3\n-3=30\n1=10\n2=20\n"});
 }
+// FEAT-OPT-001：--opt 常量折叠（表达式中字面量算术折叠，产物更小、行为不变）。
+CUPEL_TEST(container, constant_folding_opt) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    x := 1 + 2 * 3 + (10 - 4);
+    std::println("(x)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"13\n"});
+}

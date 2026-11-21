@@ -187,7 +187,8 @@
 - [ ] **F5** 快速路径：Parser 单遍直发、不物化 AST（初稿默认路径）
 - [ ] HIR / MIR / SSA 与 pass 管线
 - [ ] 优化器全集：死代码/常量折叠/内联/超指令/逃逸分析（§26）
-- [ ] `--opt` / `--opt-stats` / `--emit=mir` / `--verify-ir`
+- [x] `--opt` 常量折叠（字面量算术/一元负号）
+- [ ] `--opt-stats` / `--emit=mir` / `--verify-ir` 与其余优化
 - [ ] 优化正确性：差分测试、IR 不变式、反证用例、golden
 - [ ] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms）
 

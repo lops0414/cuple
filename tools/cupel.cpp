@@ -18,6 +18,7 @@ struct Options {
     bool stats{false};
     bool dump_wasm{false};
     bool check_only{false};
+    bool opt{false};
     cupel::interp::RunOptions run{};
     std::vector<std::string> script_args{};
 };
@@ -30,6 +31,7 @@ void usage(std::ostream& os) {
     std::println(os, "");
     std::println(os, "选项：");
     std::println(os, "  --check           只做词法/语法/语义/校验，不执行");
+    std::println(os, "  --opt             常量折叠（快速优化路径的最小实现）");
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
@@ -60,6 +62,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--check") {
             opt.check_only = true;
+            continue;
+        }
+        if (a == "--opt") {
+            opt.opt = true;
             continue;
         }
         if (a.starts_with("--max-steps=")) {
@@ -96,7 +102,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    auto compiled = cupel::driver::compile_file(opt.input);
+    auto compiled = cupel::driver::compile_file(opt.input, [&] {
+        cupel::driver::CompileOptions co{};
+        co.lower.fold_constants = opt.opt;
+        return co;
+    }());
     if (!compiled.ok()) {
         cupel::driver::print_diagnostics(compiled.diagnostics, *compiled.source);
         std::println(std::cerr, "cupel: 编译失败（{} 条诊断）", compiled.diagnostics.size());

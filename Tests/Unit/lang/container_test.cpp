@@ -1595,3 +1595,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 2 3\n"});
 }
+// FEAT-STD-045：vector<f64>.sort() 默认升序。
+CUPEL_TEST(container, vector_sort_float) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<f64>();
+    v.push_back(3.5);
+    v.push_back(1.5);
+    v.push_back(2.5);
+    v.sort();
+    std::println("(v[0])$ (v[1])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 3.5\n"});
+}

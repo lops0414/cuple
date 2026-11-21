@@ -1241,6 +1241,7 @@ private:
                         // 冒泡排序：va / i / j / 换位地址 4 个 i32 + 换位暂存 1 个 i64
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                         out.push_back(ValType::i64);
+                        out.push_back(ValType::f64);
                     }
                 }
             } else if (cn.kind == NodeKind::make_unique) {
@@ -1908,10 +1909,9 @@ private:
         const auto eprim = ast_.type(elem).prim;
         if (cmp_expr == kNoNode) {
             // 无比较器：标量元素按升序直接比较；聚合元素必须提供比较器。
-            if (eprim == Prim::pair_ || eprim == Prim::user || eprim == Prim::string_ ||
-                eprim == Prim::float32 || eprim == Prim::float64) {
+            if (eprim == Prim::pair_ || eprim == Prim::user || eprim == Prim::string_) {
                 error(ErrCode::low_unsupported, call,
-                      "sort 无比较器时只支持整数/布尔标量元素（浮点请传比较器）");
+                      "sort 无比较器时只支持数值/布尔标量元素");
                 return;
             }
         } else if (sema_.symbols[cmp_expr].kind != sema::SymKind::func) {
@@ -1931,7 +1931,7 @@ private:
         const auto iv = scratch_local(ValType::i32);
         const auto jv = scratch_local(ValType::i32);
         const auto av = scratch_local(ValType::i32);  // elem[j] 地址
-        const auto tv = scratch_local(ValType::i64);  // 换位暂存
+        const auto tv = scratch_local(eprim == Prim::float64 ? ValType::f64 : ValType::i64);
         if (va == kNoSlot || iv == kNoSlot || jv == kNoSlot || av == kNoSlot ||
             tv == kNoSlot) {
             error(ErrCode::low_unsupported, call,

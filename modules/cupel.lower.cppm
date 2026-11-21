@@ -376,6 +376,7 @@ private:
         bool fs_write_text{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
+        bool env_get{false};
         bool str_cmp{false};
     };
     void scan_aux_uses(NodeId id, AuxUses& u) const {
@@ -428,6 +429,7 @@ private:
                     case sema::Builtin::fs_write_text: u.fs_write_text = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
+                    case sema::Builtin::env_get: u.env_get = true; break;
                     default: break;
                 }
             }
@@ -483,6 +485,7 @@ private:
         if (u.fs_write_text) need(abi::Rt::fs_write_text);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
+        if (u.env_get) need(abi::Rt::env_get);
         if (u.str_cmp) need(abi::Rt::str_cmp);
     }
 
@@ -7965,6 +7968,16 @@ private:
                 cb_->call(rt_index(has_limit ? abi::Rt::str_split_limit
                                              : abi::Rt::str_split_sep));
                 cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::env_get: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::env_get));
                 return ValType::i32;
             }
             case sema::Builtin::fs_copy_file: {

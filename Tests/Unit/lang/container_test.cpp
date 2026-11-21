@@ -8,6 +8,10 @@ import cupel.interp;
 import cupel.test;
 #include "framework.hpp"
 
+#ifdef _WIN32
+extern "C" int _putenv(const char*);
+#endif
+
 using namespace cupel;
 
 namespace {
@@ -2634,4 +2638,29 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(content, std::string{"hello"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}
+// FEAT-STD-099：std::env_get(name)。
+CUPEL_TEST(container, env_get) {
+#ifdef _WIN32
+    _putenv("CUPEL_ENV_TEST=hello");
+#else
+    setenv("CUPEL_ENV_TEST", "hello", 1);
+#endif
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::env_get("CUPEL_ENV_TEST");
+    b := std::env_get("CUPEL_ENV_DEFINITELY_MISSING");
+    std::println("(a)$ [(b)$]");
+    return 0;
+}
+)");
+#ifdef _WIN32
+    _putenv("CUPEL_ENV_TEST=");
+#else
+    unsetenv("CUPEL_ENV_TEST");
+#endif
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"hello []\n"});
 }

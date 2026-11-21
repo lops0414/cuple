@@ -228,6 +228,7 @@
 - [x] 同步关键章节：02/09/14/15/16、internals/gc、reference/builtins·errors、examples README 到当前调度/互操作状态
 - [x] 同步测试计数（22 项）与 CLI argv 用法（guide 13 / internals）
 - [x] `docs/internals/scheduler.md` 与实现同步（wait_idle/析构、无缓冲通道、GC stress、atomic）
+- [x] `docs/internals/gc.md` 与实现同步（stress / pinned / escape）
 - [ ] 其余章节的文档与实现同步审计
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
 - [ ] 压力/互操作/并发示例语料扩展

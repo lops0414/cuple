@@ -71,6 +71,10 @@ idle --(分配超阈值，自动)--> marking --(标记栈+屏障队列全空)-->
 - **触发是后台无感的**：分配累计超过阈值就在分配路径里启动后台标记，脚本不需要、
   也没有显式的"启动异步回收"API；`runtime.debug_gc()` 是唯一调试入口（同步跑完一轮，
 不属于生产 API）。
+- **压力模式**：`CUPEL_GC_STRESS=1` 时每 64 次分配在**分配之前**启动一轮异步回收。
+  不能放在分配返回前——新对象还没被调用方存入根，同步回收会把它当白对象清掉；
+  `stress_mode_forces_collections` 覆盖该路径。ASan 预设设置此变量，
+  因此整套测试都在压力模式下跑。
 
 ### 4.2 根集合
 
@@ -129,6 +133,12 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | `.phase` / `.concurrent_cycles` | 单测/工具 | 相位 / 与 mutator 实际重叠的轮数 |
 | `.assist_marks` / `.assist_calls` | 单测/工具 | 分配者/安全点分摊的标记工作量 |
 
+另外提供 **pinned/escape 反证测试**：宿主 `gc::root<script_ref>` 固定对象后
+`debug_gc` 仍存活；释放 root 后同一对象死亡。函数返回的 `@managed` 对象逃逸到
+调用者后，在 `CUPEL_GC_STRESS=1` 下仍存活。测试见 `interop_test.cpp` /
+`gc_test.cpp` 的 `host_root_pin_needed_under_stress` 与
+`escaped_return_survives_stress`。
+
 示例 `07_managed_graph.cc2` 用 `runtime.debug_gc()` 触发 finalizer，再以 finalizer 输出
 作为可观察证据；GC 统计由 `gc_test` 通过 `Vm::gc_stats()` 断言。
 
@@ -139,7 +149,8 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | RAII | 普通对象**永远**不进 GC；`@managed` 对象内的普通成员随对象体一起被扫描/释放 |
 | 异常 | 活动异常载荷是根（`exns_`），展开中途的东西不会被回收 |
 | 通道 | 通道元素是 8 字节标量槽，不持有托管引用（所以通道发对象引用需要句柄，§6.6 待定）|
-| 宿主互操作 | `cpp.<mod>` 函数拿到的是标量，不持有句柄；`alloc` 得到的是线性内存偏移，不是托管对象 |
+| 宿主互操作 | `cpp.<mod>` 函数拿到的是标量，不持有句柄；`alloc` 得到的是线性内存偏移，不是托管对象。宿主用 `gc::root<script_ref>` 保活脚本对象；裸句柄是弱引用 |
+| GC stress | `CUPEL_GC_STRESS=1` 每 64 次分配在分配前启动异步标记；ASan 预设默认开启 |
 | 线程 | fiber 为协作式 `ExecCtx`；`thread::spawn` 跑在 `min(hardware,4)` worker 上；GC 在无 worker 时异步标记/清扫，worker 活跃时延迟到静止点或由主执行体发起停止世界（[scheduler.md](scheduler.md)）|
 
 ## 7. 已知限制（照实写）
@@ -151,7 +162,8 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 4. **finalizer 只跑一次**：对象复活（finalizer 里重新挂到全局）后再不可达时不会被再次回收——
    与"resurrect 一次"的常见约定一致，但没有额外保护。
 5. **`cupel.rt:object` 的三色/epoch/pinned 位尚未接入**：当前用单个 mark 位 +
-   SATB 屏障；多色位图与 pinned 语义随 JIT/精确 gcmap 一起接。
+   SATB 屏障；多色位图与 pinned 语义随 JIT/精确 gcmap 一起接。宿主 root 只做
+   "句柄集合保活"，不是 pin（对象仍可能被移动——当前回收器不移动对象）。
 
 ## 8. 相关文档
 

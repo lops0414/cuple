@@ -1722,3 +1722,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=2 b=1 a0=9\n"});
 }
+// FEAT-STD-050：vector.assign(n, value)。
+CUPEL_TEST(container, vector_assign) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.assign(4, 7);
+    std::println("n=(v.size())$ (v[0])$ (v[3])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=4 7 7\n"});
+}

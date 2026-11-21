@@ -1071,3 +1071,20 @@ main: () -> int = {
 )");
     CUPEL_CHECK(!bad.compiled);
 }
+// FEAT-STD-028：map.get_or(key, default)。
+CUPEL_TEST(container, map_get_or) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] = 7;
+    a := m.get_or("a", 0);
+    b := m.get_or("b", 42);
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=7 b=42\n"});
+}

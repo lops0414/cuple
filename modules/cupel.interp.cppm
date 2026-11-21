@@ -1699,7 +1699,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2177,6 +2177,24 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 store_mem(hdr, 8, 4, n);
                 argv_header_ = hdr;
                 push(hdr);
+                return std::nullopt;
+            }
+            case abi::Rt::map_get_or: {
+                const auto def = as_i64(pop());
+                const auto key = as_u32(pop());
+                const auto h = as_u32(pop());
+                if (h == 0 || h > maps_.size()) {
+                    push(static_cast<std::uint64_t>(def));
+                    return std::nullopt;
+                }
+                std::string_view k{};
+                if (!str_view(key, k)) return ctx_.trap;
+                auto& m = maps_[h - 1];
+                if (auto it = m.find(std::string{k}); it != m.end()) {
+                    push(static_cast<std::uint64_t>(it->second));
+                } else {
+                    push(static_cast<std::uint64_t>(def));
+                }
                 return std::nullopt;
             }
             case abi::Rt::map_clone: {

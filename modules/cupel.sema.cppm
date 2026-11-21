@@ -93,6 +93,7 @@ enum class Builtin : std::uint8_t {
     /// `std::map<K,V>` 的宿主侧操作（§8）
     map_size,
     map_contains,
+    map_get_or,
     map_erase,
     map_clear,
     map_empty,
@@ -2910,6 +2911,7 @@ private:
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
                 if (name == "contains") return Builtin::map_contains;
+                if (name == "get_or") return Builtin::map_get_or;
                 if (name == "erase") return Builtin::map_erase;
                 if (name == "clear") return Builtin::map_clear;
                 if (name == "empty") return Builtin::map_empty;
@@ -2982,6 +2984,7 @@ private:
             case Builtin::vector_capacity: return {0, 0};
             case Builtin::vector_reserve: return {1, 1};
             case Builtin::map_contains: return {1, 1};
+            case Builtin::map_get_or: return {2, 2};
             case Builtin::map_erase: return {1, 1};
             case Builtin::map_clear: return {0, 0};
             case Builtin::map_empty: return {0, 0};
@@ -3041,6 +3044,7 @@ private:
             case Builtin::chan_cap: return t_i32();
             case Builtin::map_size: return t_i32();
             case Builtin::map_contains: return t_bool();
+            case Builtin::map_get_or: return kInvalidTypeId;
             case Builtin::map_erase: return t_void();
             case Builtin::map_clear: return t_void();
             case Builtin::map_empty: return t_bool();
@@ -3335,6 +3339,9 @@ private:
             } else if (*bi == Builtin::vector_first || *bi == Builtin::vector_last) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];
+            } else if (*bi == Builtin::map_get_or) {
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() == 2) t = args[1];
             } else {
                 t = builtin_type(*bi);
             }

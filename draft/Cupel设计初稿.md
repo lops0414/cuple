@@ -9,34 +9,11 @@
 > **标识符约定**（全文与后续代码一律遵守）：仓库名 / CMake project / 模块前缀 = `cupel`
 > （如 `export module cupel.syntax:parser;`）；CLI = `cupel`（运行器）、`cupelc`（编译器）、
 > `cupel-wat`（反汇编）、`cupel-golden`（快照工具）；宏与自定义节前缀 = `CUPEL_` / `cupel.gcmap`；
-> 源码扩展名 = `.cp2`（声明 cppfront 语法血统）；字节码 = `.wasm`（1:1 承诺）。
+> 源码扩展名 = `.cc2`（cpp2 语法血统 + Cupel 的 C）；字节码 = `.wasm`（1:1 承诺）。
 > 名字与扩展名刻意解耦，将来改名不动任何文件后缀。
 >
-> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.11**（2026-11-18）
+> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.18**（2026-11-21）；修订记录见文末附录 A
 >
-> 修订记录：v0.1 初稿 → v0.2 增补 ①手写 tokenizer/parser 强约束（§2.4）；②`ref/` 施工参照基线（§15）；
-> ③宿主互操作 Facade（§9）→ v0.3 增补 ④工程组织：Git + CMake + C++20 模块逐功能分区 + `import std;`（§17）；
-> ⑤测试体系：每个语言特性必备 `Tests/Unit/` 用例与特性映射门禁（§18）→ v0.4 把并发升级为基底章节：
-> ⑥双层模型（`go` + `thread::spawn` 真线程）+ 完整同步原语 + futex + wasm threads 原子指令映射 + 多线程 GC（§6）
-> → v0.5 增补 ⑦性能硬指标：解释执行看齐 Wren（§19）；⑧文档体系：使用指南按章落入 `docs/`（§20）
-> → v0.6 增补 ⑨前端实现形态强制为**对称协程 + Pratt**（§2.4.6）：极深嵌套不爆栈、原型缺陷修正清单
-> → v0.7 **定名 Cupel**（原暂定名 cpps 全文替换）：补充命名释义与标识符约定，源码扩展名统一为 `.cp2`
-> → v0.8 增补 ⑩**内存正确性硬约束**（§21）：ASan/LSan 零报告零泄漏、自研堆 poison 协议、
-> quarantine、协程帧自证、线性内存三层防御、GC 与 poison 时序、检测有效性反证用例、抑制白名单必须为空
-> → v0.9 增补 ⑪**销毁模型定为 cppfront 原样的零开销 RAII**（§22）：RAII 是唯一销毁机制、
-> `@managed` 为 GC 的显式 opt-in、托管对象不得持有资源类型；
-> ⑫**异常模型**（§23）：`throw(x)`/`catch(e: T)`/`catch(_)`/`rethrow()`、wasm `try_table` 零成本落地、
-> 异常/`expected`/trap/panic 四通道分工；⑬**REPL 与 CLI**（§24）：`cupel x.cp2` 直跑、无参数进交互、
-> 会话模块 + 保留线性内存 + REPL frame；⑭**示例语料库 `examples/`**（§25）作为可执行规范
-> → **v0.10 勘误与优化器**：⑮`defer` 是臆造，cppfront 没有它（证据见 §22.7），已删除；
-> `@resource` 同样虚构，已改为"写移动构造不写拷贝"；新增 §2.5 **语法增补登记表**（6 项扩展全部登记，
-> 未登记即 bug）；⑯新增 §26 **优化器**：优化做在非结构化 SSA MIR 上而非栈式字节码上，
-> `-O2` 为默认档、无用变量与永不执行语句必须被看穿、九条合法性规则 + 差分测试 + 反证用例
-> → **v0.11 测试可自动化**：⑰新增 §18.7 **致命断言设施**——测试里任何致命路径（`CUPEL_CHECK` 失败、
-> `assert`/`_STL_VERIFY`、purecall、`std::terminate`、访问冲突）一律「写现场 → 立即退出 → 码 3/4」，
-> **杜绝 MSVC Debug CRT 模态框把进程挂死**；退出码即判据，`fatal_trap.txt` 就地符号化到 `文件:行`；
-> 连带修订 §10（第五条通道）、§18.1/18.4/18.5（`Tests/support/` 与 harness 自测、门禁三行）、
-> §21.9（ASan 退出码对齐）、§16 风险 20、§13 v0.0 骨架验收
 
 ---
 
@@ -50,12 +27,12 @@
 
 | 维度 | 决策 |
 |---|---|
-| 语法 | 完全复刻 cppfront/Cpp2：类型右置、表达式导向、`:=`、`is/as`、unsafe 块；**扩展项全部登记在 §2.5**（含"cppfront 没有 defer"的核查结论，未登记即 bug）|
+| 语法 | 完全复刻 cppfront/Cpp2：类型右置、表达式导向、`:=`、`is/as`、unsafe 块、**泛型（§2.9）**；**扩展项全部登记在 §2.5**（含"cppfront 没有 defer"的核查结论，未登记即 bug）|
 | 字节码 | 完全 1:1 复刻 WASM Core 1.0/2.0 规范（二进制格式 + 校验规则 + 执行语义）|
 | GC | Go 风格三色并发标记-清除 + 混合写屏障，STW 目标 < 1ms |
 | 对象模型 | 所有标量/聚合对象布局与 C++ 基本类型完全一致，通过 `std::start_lifetime_as` 在 `std::byte` 存储上隐式开启生存期 |
 | 实现语言 | C++23（start_lifetime_as / std::byte / span / expected / mdspan / coroutines 等）|
-| 并发（基底） | **双层模型**：`go` 绿色协程 + `thread::spawn` 真并行（独占 OS 线程）；完整同步原语（mutex/rwlock/condvar/semaphore/barrier/latch/once/atomic/thread_local/chan）、C++ 内存模型语义、futex 实现、GC 多线程 STW < 1ms（§6）|
+| 并发（基底） | **双层模型**：`fiber` 纤程 + `thread::spawn` 真并行（独占 OS 线程）；完整同步原语（mutex/rwlock/condvar/semaphore/barrier/latch/once/atomic/thread_local/chan）、C++ 内存模型语义、futex 实现、GC 多线程 STW < 1ms（§6）|
 | 前端解析 | **全部手写 tokenizer + parser，禁止任何外部解析器/扫描器依赖**（见 §2.4）|
 | 宿主互操作 | 声明式 Facade 注册（类型/函数/枚举/运算符/属性），三级映射（inline 零封送 / handle / gc::root），双向调用（§9）|
 | 施工参照 | 语法以 `ref/cppfront` 为准，字节码以 `ref/wasm-spec` 为准，逐文件对照清单见 §15 |
@@ -66,9 +43,10 @@
 | 内存正确性 | **ASan / LSan 下 0 报告、0 泄漏（0 UAF）**；自研堆须实现 poison 协议让 ASan 看得见内部边界；**不接受任何抑制白名单**（§21）|
 | 销毁模型 | **cppfront 原样的零开销 RAII：RAII 是唯一销毁机制**；值/资源类型确定销毁、无对象头无屏障；GC 仅服务显式标注的 `@managed` 图结构（§22）|
 | 异常 | **保留 cppfront 的原生异常**：`throw(x)` / `catch(e: T)` / `catch(_)` / `rethrow()`；不抛时零开销（wasm `try_table`）；异常与 `expected` 分层使用（§23）|
-| REPL / CLI | `cupel x.cp2` 直接运行；`cupel` 无参数进交互 REPL；**REPL 与编译器共用唯一执行路径**，中断走正常展开（§24）|
-| 示例 | `examples/` 是**可执行规范**：每个语言特性有对应 `.cp2`，输出即断言，与 `feature_map` / `docs/guide` 三向绑定（§25）|
-| 优化 | **被执行的那份字节码必须是优化过的**：`-O2` 为 `cupel run`/`cupelc` 默认，REPL `-O1`；优化做在非结构化 SSA MIR 上（不是栈式字节码上）；无用变量/永不执行语句必须被看穿，并有反证用例（§26）|
+| REPL / CLI | `cupel x.cc2` 直接运行；`cupel` 无参数进交互 REPL；**REPL 与编译器共用唯一执行路径**，中断走正常展开（§24）|
+| 示例 | `examples/` 是**可执行规范**：每个语言特性有对应 `.cc2`，输出即断言，与 `feature_map` / `docs/guide` 三向绑定（§25）|
+| 前端流水线 | **默认快速路径：Parser 单遍直发字节码，不物化 AST**；AST/HIR/MIR/优化器只在慢速路径中存在，必须经编译期模板参数显式配置才实例化（§12）|
+| 优化 | **发布产物（`cupelc` / `--opt=O2`）的字节码必须是优化过的**：优化做在非结构化 SSA MIR 上（不是栈式字节码上），走慢速路径；无用变量/永不执行语句必须被看穿，并有反证用例；快速路径 ↔ 慢速路径双实现差分互证（§12、§26）|
 
 ---
 
@@ -78,25 +56,23 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                        cupel 源码 (.cp2)                     │
+│                        cupel 源码 (.cc2)                     │
 └──────────────────────────────┬──────────────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│ ① 前端 (前端编译器 host 端，纯 C++23)                                │
-│   Lexer ──► Parser (cppfront 语法 1:1 文法) ──► AST                  │
-│      │                                                              │
-│      └──► Semantic: 类型检查 / 生命周期 / move 分析 / unsafe 隔离    │
-│              │                                                      │
-│              ▼                                                      │
-│ ② Lowering：AST ──► HIR ──► MIR（SSA+CFG，非结构化）              │
-│       │ 优化器 §26：SCCP / 死分支 / DCE / 无用变量 / 复制传播       │
-│       ▼ 结构化重建（CFG → block/loop/if）                          │
-│         ──► wasm 栈式发射 ──► 字节码发射器                         │
-│ ③ 模块产物：标准 .wasm 二进制（可用 wat2wasm/wasm-tools 直接反汇编） │
+│ ① 前端 (前端编译器 host 端，纯 C++23)——两条通路，默认快速：          │
+│   ── 快速路径（默认，§12.1）：Lexer ──► Parser 单遍直发 ──► wasm     │
+│   │      字节码。不物化 AST；发射层内联窥孔/超指令融合（§19.5）       │
+│   ── 慢速路径（模板显式配置 compile<pipeline::full>，§12.2/12.3）：   │
+│   │      Lexer ──► Parser ──► AST ──► HIR ──► MIR（SSA+CFG）         │
+│   │      优化器 §26：SCCP / 死分支 / DCE / 无用变量 / 复制传播        │
+│   │      ▼ 结构化重建（CFG → block/loop/if）──► wasm 栈式发射        │
+│   两路编译同一语言，输出互为差分基线（§26.6-1 双实现互证）           │
+│ ② 模块产物：标准 .wasm 二进制（可用 wat2wasm/wasm-tools 直接反汇编） │
 └──────────────────────────────┬──────────────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│ ④ 执行运行时 (cupel VM，纯 C++23)                                     │
+│ ③ 执行运行时 (cupel VM，纯 C++23)                                     │
 │                                                                     │
 │  ┌─────────────┐  ┌──────────────────┐  ┌────────────────────────┐  │
 │  │ wasm 校验器 │─►│ 解释器 (stack    │─►│ 可选 Baseline JIT      │  │
@@ -104,7 +80,7 @@
 │  └─────────────┘  └────────┬─────────┘  └────────────────────────┘  │
 │                            │                                        │
 │  ┌─────────────────────────▼──────────────────────────────────────┐ │
-│  │ ⑤ 执行引擎设施                                                  │ │
+│  │ ④ 执行引擎设施                                                  │ │
 │  │  ┌────────────┐ ┌───────────────┐ ┌──────────────────────────┐ │ │
 │  │  │ 线性内存   │ │ 对象堆 (std:: │ │ GC：三色并发标记清除     │ │ │
 │  │  │ (wasm mem) │ │ byte 粒 +     │ │ 混合写屏障 + GC assist   │ │ │
@@ -112,14 +88,14 @@
 │  │  │            │ │ lifetime_as)  │ │                          │ │ │
 │  │  └────────────┘ └───────────────┘ └──────────────────────────┘ │ │
 │  │  ┌────────────────────┐ ┌───────────────────────────────────┐ │ │
-│  │  │ 调度器 G-M-P +     │ │ 线程/同步原语：futex(memory.atomic │ │ │
-│  │  │ dedicated T(真线程)│ │ .wait/notify) / mutex / condvar /  │ │ │
-│  │  │ work stealing      │ │ atomic<T> / thread_local（§6）     │ │ │
+│  │  │ 调度器 F-M-P       │ │ 线程/同步原语：futex(memory.atomic │ │ │
+│  │  │ （只跑 F；T 真线程 │ │ .wait/notify) / mutex / condvar /  │ │ │
+│  │  │ = std::thread 投影）│ │ atomic<T> / thread_local（§6）     │ │ │
 │  │  └────────────────────┘ └───────────────────────────────────┘ │ │
 │  └────────────────────────────────────────────────────────────────┘ │
 │                                                                     │
 │  ┌────────────────────────────────────────────────────────────────┐ │
-│  │ ⑥ 宿主互操作 Facade（§9）：HostModule 注册表 / extern "C" thunk │ │
+│  │ ⑤ 宿主互操作 Facade（§9）：HostModule 注册表 / extern "C" thunk │ │
 │  │     / handle 表(带 generation) / gc::root / 异常屏障            │ │
 │  └───────────────────────────────┬────────────────────────────────┘ │
 └──────────────────────────────────┼──────────────────────────────────┘
@@ -145,19 +121,19 @@ cupel/                                  # Git 仓库根，CMake 工程根
 │   ├── cupel.syntax.lex.cppm           # export module cupel.syntax:lex;      （手写 tokenizer）
 │   ├── cupel.syntax.parser.cppm        # export module cupel.syntax:parser;   （手写递归下降+Pratt，协程形态）
 │   ├── cupel.syntax.coro.cppm          # export module cupel.syntax:coro;     （Arena/Task/Generator，不对外导出）
-│   ├── cupel.syntax.ast.cppm           # export module cupel.syntax:ast;
+│   ├── cupel.syntax.ast.cppm           # export module cupel.syntax:ast;   （AST 定义，仅慢速路径）
 │   ├── cupel.sema.cppm                 # export module cupel.sema;
 │   ├── cupel.wasm.cppm                 # export module cupel.wasm;
 │   ├── cupel.wasm.binary.cppm          # export module cupel.wasm:binary;     （LEB128/section 编码）
 │   ├── cupel.wasm.validate.cppm        # export module cupel.wasm:validate;
-│   ├── cupel.lower.cppm                # export module cupel.lower;
+│   ├── cupel.lower.cppm                # export module cupel.lower;        （HIR/MIR lowering，仅慢速路径）
 │   ├── cupel.rt.cppm                   # export module cupel.rt;
 │   ├── cupel.rt.heap.cppm              # export module cupel.rt:heap;         （std::byte Slab）
 │   ├── cupel.gc.cppm                   # export module cupel.gc;
 │   ├── cupel.sched.cppm                # export module cupel.sched;
 │   ├── cupel.interp.cppm               # export module cupel.interp;
 │   ├── cupel.interop.cppm              # export module cupel.interop;         （§9 Facade）
-│   ├── cupel.opt.cppm                  # export module cupel.opt;          （§26 优化器，分区见 §26.8）
+│   ├── cupel.opt.cppm                  # export module cupel.opt;          （§26 优化器，仅慢速路径；分区见 §26.8）
 │   ├── cupel.stdlib.cppm               # export module cupel.stdlib;
 │   ├── cupel.cli.cppm                  # export module cupel.cli;          （参数解析/退出码/诊断渲染）
 │   ├── cupel.cli.repl.cppm             # export module cupel.cli:repl;     （会话模块 + REPL frame，§24）
@@ -171,9 +147,10 @@ cupel/                                  # Git 仓库根，CMake 工程根
 │   ├── Golden/                        # 源码→token/AST/字节码 快照
 │   └── Integration/                   # 端到端（含宿主嵌入场景）
 ├── ref/                               # 参照仓库（git submodule，§17.1）
-├── examples/                          # ★ 可执行规范：每个特性一个 .cp2（§25）
+├── examples/                          # ★ 可执行规范：每个特性一个 .cc2（§25）
 │   ├── README.md                      # 索引 + 门禁 + stdlib 表面契约
-│   ├── 01_hello.cp2 … 10_interop.cp2  # 编号 = 阅读顺序 = 学习顺序（01–06 零 GC）
+│   ├── 01_hello.cc2 … 10_interop.cc2（另有 `11_operators.cc2`、`12_generics.cc2`，§2.6/§2.9）
+│   │                                  # 编号 = 阅读顺序 = 学习顺序（01–06 无 @managed，§8 分配口径）
 │   ├── data/words.txt                 # 06 的输入样本
 │   └── host/host_demo.cpp             # 10 的宿主侧（CUPEL_HOST_MODULE 示例）
 └── docs/                              # 使用指南（§20）、参考手册、内部设计
@@ -181,9 +158,9 @@ cupel/                                  # Git 仓库根，CMake 工程根
 
 ### 1.3 四条执行通路
 
-1. **AOT 编译通路**：`cupelc foo.cp2 -o foo.wasm` → 产出**标准 WASM 模块**。
+1. **AOT 编译通路**：`cupelc foo.cc2 -o foo.wasm` → 产出**标准 WASM 模块**（默认 `-O2` 慢速路径，§12.2）。
    该文件在字节层面 100% 符合 WASM 规范——任何符合规范的校验器（wabt、wasm-tools、浏览器）都应接受它。
-2. **解释通路**：`cupel foo.cp2` = 编译 + 立即加载进内置 VM 执行（脚本语言的常规形态）。
+2. **解释通路**：`cupel foo.cc2` = 编译 + 立即加载进内置 VM 执行（脚本语言的常规形态；**默认快速路径单遍直发，无 AST**，§12.1）。
 3. **嵌入通路**：宿主 C++ 程序链接 `libcupel`，先注册符号（§9 的 `CUPEL_HOST_MODULE`）再执行脚本，
    并可反向调用脚本函数——这是把 cupel 当"可编程插件层"用的形态。
 4. **交互通路（REPL）**：`cupel` 无参数进交互模式，**复用第 2 条的全部流水线**，
@@ -212,21 +189,20 @@ add_one: (inout x: int) = { x += 1; }
 // ==== 声明与初始化：类型右置 ====
 x: int    = 42;      // 显式类型
 y := 42;             // 类型推导（推断为 int）
-z: = 42;             // 显式要求推导，同样推断 int
+z: _ = 42;           // `_` 显式要求推导，同样推断 int
 p: *int = &x;        // unsafe 指针（只能在 unsafe 块中使用解引用）
 r := &x;             // 指针推导
 
-// ==== 类 ====
-class Point {
-    protected x: int = 0;
-    protected y: int = 0;
-public
-    this: (x_: int, y_: int) = { x = x_; y = y_; }   // 构造函数 = operator=(out this, ...)
-    dist: (this, o: Point) -> f64 = {
+// ==== 类（cpp2 没有 class 关键字：类型声明就是 name: type = { ... }）====
+Point: type = {
+    protected x: int = 0;              // 访问控制是"每个声明的前缀关键字"（types.md:8），
+    protected y: int = 0;              // 不是 Cpp1 的 "public:" 段标签
+    public operator=: (out this, x_: int, y_: int) = { x = x_; y = y_; }  // 构造函数
+    public dist: (this, o: Point) -> double = {
         return std::sqrt( (x-o.x)^2.0 + (y-o.y)^2.0 );
     }
-    operator= : (inout this, that: Point) = { ... }  // 赋值
-    operator= : (move this) = { ... }                // ★ 析构（cpp2 唯一写法，见 §22）
+    public operator=: (inout this, that: Point) = { ... }  // 赋值
+    public operator=: (move this) = { ... }                // ★ 析构（cpp2 唯一写法，见 §22）
 }
 
 // ==== 销毁与异常（cppfront 原样，§22 / §23）====
@@ -251,13 +227,14 @@ n := s as int;            // 显式转换，失败即异常
 
 // ==== unsafe 块（raw 指针能力被完全隔离）====
 unsafe {
-    q := new int;         // 堆分配 → **托管对象**（GC 管理，§22.2）；离开 unsafe 即无此能力
+    q := new int;         // **线性内存原始分配**（cupel.alloc，无对象头、不进 GC——unsafe 的
+                          // 语义就是自担风险的手动管理，§22 的 I1/I2 不因 unsafe 松动）
     *q = 10;
     raw := std::addressof(x);
 }
 
-// ==== 并发（go / channel，§6）====
-go worker(i);                       // 启动绿色协程
+// ==== 并发（fiber / channel，§6）====
+fiber worker(i);                       // 启动纤程
 ch := chan<int>(8);                 // 带缓冲 channel
 ch <- 1;                            // 发送
 v <- ch;                            // 接收（表达式形式）
@@ -277,8 +254,9 @@ parameter      ::= param-modifier? identifier ":" type
 param-modifier ::= "in" | "inout" | "move" | "out" | "forward" | "copy"
 type           ::= builtin-type | identifier | "*" type | "[" type "]" 
                  | "(" parameter ("," parameter)* ")" "->" type   // 函数类型
-builtin-type   ::= "int8".."int64" | "uint8".."uint64" | "float32" | "float64"
-                 | "bool" | "char8" | "char16" | "string" | "void" | "type"
+builtin-type   ::= Cpp1 基本类型名（common.md「Fundamental data types」全表：int/short/long/
+                 float/double/bool/char/…）| 定宽别名 i8|i16|i32|i64|u8|u16|u32|u64
+                 | 变宽名 uint|ulong|longlong|… | "void" | "type"
 ```
 
 **语义规则（逐条对应 cppfront）：**
@@ -287,24 +265,21 @@ builtin-type   ::= "int8".."int64" | "uint8".."uint64" | "float32" | "float64"
 - `:=` 初始化语句是表达式，其值为右侧值。
 - 每个函数的最后一个语句必须是表达式或 `return`；函数调用本身是表达式。
 - `unsafe` 之外禁止：解引用 `*`、`std::addressof`、指针算术、`union`、裸 `new/delete`。
-- 类型系统为结构化 + 名义混合：内建标量为结构化等价，class 为名义等价。
+- 类型系统为结构化 + 名义混合：内建标量为结构化等价，用户定义 `type` 为名义等价。
 
 ### 2.3 内建类型 → C++ 类型 → wasm 类型 三方对齐表（核心设计）
 
-| cupel 类型 | C++23 类型 | 内存布局 | wasm 类型 |
+| cupel 类型（cpp2 权威名。v0.17 勘误：`int8`/`float32`/`f64` 等曾为臆造名，已按 common.md「Fundamental data types」修正）| C++23 类型 | 内存布局 | wasm 类型 |
 |---|---|---|---|
-| `int8`  | `std::int8_t`  | 1B | `i8`（经 i32 截断存储）|
-| `int16` | `std::int16_t` | 2B | i32 截断 |
-| `int32` | `std::int32_t` | 4B | `i32` |
-| `int64` | `std::int64_t` | 8B | `i64` |
-| `uint8..uint64` | `std::uintN_t` | 同上 | 同上（无符号指令）|
-| `float32` | `float` | 4B IEEE754 | `f32` |
-| `float64` | `double` | 8B IEEE754 | `f64` |
+| `i8` / `i16` / `i32` / `i64` | `std::int8_t`…`std::int64_t` | 1/2/4/8B | 窄于 32 位经 i32 截断存储；`i32` / `i64` |
+| `u8` / `u16` / `u32` / `u64` | `std::uint8_t`…`std::uint64_t` | 同上 | 同上（无符号指令）|
+| Cpp1 名 `int` / `short` / `long` / `longlong` / `uint` / `ulong`… | 与 C++ 同名类型（`int` = 目标 ABI 的 `std::int32_t`）| 与 C++ 一致 | 按实际宽度映射 |
+| `float` / `double` | `float` / `double` | 4/8B IEEE754 | `f32` / `f64` |
 | `bool` | `bool` | 1B | i32（0/1）|
-| `char8/char16` | `char` / `char16_t` | 1B/2B | i32 |
+| `char` / `char8_t` / `char16_t` | C++ 同名类型 | 1B/1B/2B | i32 |
 | `*T` | `T*`（受 GC 管辖的受控指针）| 4B 或 8B（见 §4.3）| i32（wasm32 内存模型）|
-| `string` | 自定义 SLAB 引用（堆内只读 span）| 4B 句柄 | i32 |
-| `class C` | 与 C++ `struct` 相同布局的聚合 | sizeof(C) | （以 i32/i64/f32/f64 打包的多值返回 + 内存对象）|
+| `std::string`（**stdlib 类型，不是内建**）| 自定义 SLAB 引用（堆内只读 span）| 4B 句柄 | i32 |
+| `T: type` 聚合（用户类型）| 与 C++ `struct` 相同布局的聚合 | sizeof(T) | （以 i32/i64/f32/f64 打包的多值返回 + 内存对象）|
 | `chan<T>` | 运行时句柄 | 4B | i32 |
 | `type` | 编译期概念，无运行时表示 | — | — |
 
@@ -352,7 +327,7 @@ private:
 
 1. **最长 munch（maximal munch）**：标点符号表按长度降序手工排序匹配，`:=`、`->`、`<=>`、`&&` 优先于单字符。
 2. **关键字表**：编译期 `constexpr` 完美哈希（手写 FNV-1a + 静态表），识别 `if/else/is/as/inout/unsafe/...`。
-3. **零堆分配热路径**：Token 只持 `span<const char>` + kind + 位置，字符串 intern 延迟到 AST 构建期。
+3. **零堆分配热路径**：Token 只持 `span<const char>` + kind + 位置，字符串 intern 延迟到符号表期（快速路径无 AST，intern 在发射/符号表阶段完成，§12.1）。
 4. **位置追踪**：line/col 由扫描器维护，`SyntaxError` 携带精确位置（供 IDE/诊断）。
 5. **错误恢复**：扫描器遇到非法字符不中断——产出 `ErrorToken` 并跳过，由 parser 统一报告。
 
@@ -373,7 +348,10 @@ cpp2 文法经 cppfront 验证是 **LL 可处理为主 + 表达式优先级**的
   - lambda 与括号表达式、`is/as` 尾缀、成员访问链均走 Pratt 尾缀循环。
 - **错误恢复（panic-mode + 同步集）**：每个语句级函数声明同步集（`;`、`}`、`::`、声明关键字），
   报错后跳到同步点继续解析——一次编译输出多个独立错误，不级联刷屏。
-- **AST 构建零冗余**：手写 arena 分配 AST 节点（`std::vector` 索引而非指针），编译器内部遍历零 new。
+- **双模式发射端（§12）**：parser 的产生式函数对动作接口做**编译期多态**——
+  **直发模式（默认）**：解析即 `emit_*` 到 wasm 栈式字节码，全程不建节点（§12.1）；
+  **AST 模式（慢速路径）**：才构建节点——手写 arena 分配（`std::vector` 索引而非指针），
+  编译器内部遍历零 new（§12.2）。两个输出端共享同一套文法函数，不是运行时分支。
 
 #### 2.4.4 为什么强约束手写（决策记录）
 
@@ -390,7 +368,7 @@ cpp2 文法经 cppfront 验证是 **LL 可处理为主 + 表达式优先级**的
 
 - **`Tests/Unit/syntax/` 为唯一落点**（§18）：每个语法产生式至少 1 条正向 + 1 条负向（断言错误码与位置）
   + 1 条快照用例；`Tests/Unit/feature_map.tsv` 登记 `SYN-*` 特性编号，缺一即 CI fail。
-- 与 cppfront 交叉验证：对同一 cpp2 源文件，cupel 的 AST 结构（脱糖后语义等价层面）与 cppfront 输出一致。
+- 与 cppfront 交叉验证：对同一 cpp2 源文件，cupel 的 AST 结构（脱糖后语义等价层面）与 cppfront 输出一致（AST 模式 = 慢速路径，§12.2）。
 - 依赖审计：CI 中以 `#include` 白名单 + 构建脚本检查强制执行 2.4.1 禁止清单（发现即 fail）。
 
 #### 2.4.6 对称协程式前端（强制实现形态：tokenizer + parser + Pratt）
@@ -545,16 +523,17 @@ Task<Node*> Parser::parse_expression(int min_bp) {
 | `defer stmt;` | `ref/cppfront/source/lex.h:1142-1161` 关键字表无 `defer`；`source/` 零命中 | **删除**。清理只由析构承担（§22.7）|
 | `@resource type` | `docs/cpp2/metafunctions.md` 内建清单无 `@resource` | **删除**。move-only 用"写移动构造、不写拷贝"表达（§22.2）|
 
-**保留的语法增补（6 项，逐条给出缺证与理由）**：
+**保留的语法增补（7 项，逐条给出缺证与理由）**：
 
 | # | 元素 | cppfront 是否有 | cupel 为什么加 | 施工约束 |
 |---|---|---|---|---|
-| 1 | `go expr;` 语句 | 无（关键字表无 `go`）| Go 式轻量并发是项目基底（§6）| 新增关键字 `go`；仅语句位置；`go` 后必须是可调用表达式 |
+| 1 | `fiber expr;` 语句 | 无（关键字表无 `fiber`）| 纤程级轻量并发是项目基底（§6）| 新增关键字 `fiber`；仅语句位置；`fiber` 后必须是可调用表达式 |
 | 2 | `chan<T>(cap)` 类型 | 无 | channel 是一等同步原语（§6.3）| 类型构造子，走 `type` 语法位，不新增关键字 |
 | 3 | `ch <- v` / `v <- ch` | 无（`<-` 不在运算符表）| 收发语法比 `ch.send(v)` 更能表达阻塞语义 | **唯一新增运算符**；进 Pratt 表，左结合，优先级低于赋值、高于比较（详见 §2.4.6 D）|
 | 4 | `select { case ... }` | 无 | 多路复用是 Go 并发的必要部分 | 语句形式；`case <- ch:` / `case v <- ch:` / `case ch <- x:` / `case default:` |
 | 5 | `shared` 声明修饰符 | **无**（`lex.h:853` 只把 `shared.new` 当作 `std::make_shared` 的语法糖，不是修饰符）| §6.3：普通全局默认线程局部，跨线程共享必须显式 | 仅可用于 `namespace` 作用域变量与类成员；与 `thread_local` 互斥 |
 | 6 | `@managed` / `@deferred_release` 元函数 | 无 | GC 托管类型（§22.6）与"托管持有资源"的显式逃生口 | 元函数属于 AST 层，不动词法；`@deferred_release` 只允许与 `@managed` 同用 |
+| 7 | 泛型类型 `name: <T: type> type = {…}` | **无**（当前版 cppfront 泛型只覆盖函数/lambda：`functions.md:52/123`、`declarations.md:32`；泛型类型未进 docs/cpp2）| `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型，stdlib 无法没有它；语法沿用函数的同一形态，不另造文法 | 仅 `type` 声明位允许 `<T: type>` 参数表；实例化 = 编译期单态化（§2.9）；v1 不做特化/偏特化 |
 
 **不是语法的两项，别混进上表**：
 
@@ -571,6 +550,174 @@ Task<Node*> Parser::parse_expression(int min_bp) {
 `<-` 在 Pratt 表中的表项同理（缺表项 = 运算符解析不到）。
 
 ---
+
+### 2.6 类的运算符重载（必须支持；cpp2 原生形态，不是扩展）
+
+> **决议（不可回退）**：类必须支持运算符重载，形态与 cppfront 完全一致——运算符是
+> **名字为 `operator@` 的普通函数**，不是 VM 特权。`a + b` 在调用点按运算符记法派发到该函数
+> （`expressions.md:12`："An operator notation call like `a + b` will call an overloaded
+> operator function if one is available, as usual in C++"），lowering 产物就是一次普通 `call`，
+> 解释器/JIT 无任何"运算符魔法"。
+
+声明形态（成员函数，`ref/cppfront` 证据齐全）：
+
+``` cpp
+Vec2: type = {
+    x: double = 0.0;  y: double = 0.0;
+
+    operator=:  (out this, x_: double, y_: double) = { x = x_; y = y_; }
+    operator+:  (this, that: Vec2) -> Vec2   = { return Vec2(x + that.x, y + that.y); }
+    operator+=: (inout this, that: Vec2)     = { x += that.x; y += that.y; }
+    operator[]: (this, i: int) -> double     = { if i == 0 { return x; } return y; }
+    operator<=>:(this, that: Vec2) -> std::strong_ordering;   // 无体 ⇒ memberwise 生成
+    operator==: (this, that: Vec2) -> bool;                   // <=> 无体时随之自动生成（types.md:242）
+    operator++: (inout this)                 = { x += 1.0; y += 1.0; }
+}
+```
+
+规则六条（每条有出处，不许自创）：
+
+1. **词法**：`operator` 是关键字（`lex.h:1154`），与紧随的运算符符号在词法层**合并为单个
+   标识符**（`lex.h:768–824`）。tokenizer 必须 1:1 实现该合并，包括 `operator>` / `operator>=`
+   / `operator=` 的 `>` 后缀歧义特判（`lex.h:776–783`，合并只在"无空白相邻"时成立）。
+2. **可重载集合 = C++ 可重载集**。后缀形态按 `common.md:194`：`*` `&` `~` `++` `--` `()` `[]`
+   恒为后缀；`.` `..` `$` 是语言自身语法、不是可调用实体，**不可重载**。
+3. **优先级/结合性与 Cpp1 完全一致**（`common.md:176/232`）——Pratt 表每一级都在
+   `parse_expr_precedence_test.cpp` 逐级断言，不许 cupel 自造优先级。
+4. **比较两条特殊规则**（`types.md:238–244`）：`operator<=>` 返回
+   `std::strong/partial/weak_ordering`，给 `< <= > >=`；省略函数体 ⇒ **memberwise 生成**，
+   且 `==` 随之自动生成；`operator==` 必须返回 `bool`，给 `== !=`。同优先级比较可链式，
+   必须有传递意义，否则编译期拒绝（`types.md:267`）。
+5. **`++`/`--` 恒为就地更新语义**（`common.md:227`）：cppfront 会为可拷贝类型额外生成
+   "拷贝旧值"重载——脚本层 `x++` 求值为旧值即由此而来，不是我们另立的规则。
+6. **保留名**：应用了元函数的类型不得手写 `operator=` / `operator<=>`
+   （`metafunctions.md:207/262`）→ sema 编译期报错。
+
+查找规则与 UFCS 同一套（§2.8 expressions.md 行）：成员命中即用，未命中找自由函数。
+运算符查找在 sema 完成、编译期定案——无运行期分发成本（虚函数走 §4 的表分发，与运算符无关）。
+
+验收：`Tests/Unit/syntax/parse_operator_test.cpp`（声明/词法合并/歧义特判）+
+`Tests/Unit/lang/operator_semantics_test.cpp`（派发、memberwise 生成、`==` 推导、`++` 旧值、
+链式比较；neg：重载 `.`、元函数类型手写 `operator=`、参数数量错误）+ 示例 `11_operators.cc2`（§25）。
+
+### 2.7 契约（contracts：`docs/cpp2/contracts.md` 全量，不是扩展）
+
+cpp2 三类契约（`contracts.md` Overview），语法 1:1：
+
+``` cpp
+insert_at: (container, where: int, val: int)
+    pre<bounds_safety>( 0 <= where <= container.ssize(), "position (where)$ is outside 'container'" )
+    post              ( container.ssize() == container.ssize()$ + 1 )
+= { _ = container.insert(container.begin() + where, val); }
+```
+
+- **pre/post**：写在 `= 函数体` 之前。进入函数体前 pre 全部求值；post 是函数表达式，
+  **进入时捕获**（`ssize()$` 的 `$` 捕获发生在入口），正常返回前才求值——**异常退出不求值**
+  （`Tests/Unit/lang/post_not_on_exception_test.cpp` 已登记）。
+- **assert**：函数体内语句 `assert(cond[, "msg"])`，控制流经过时求值。
+- **契约组**：`<group>` 可选，缺省为 `default` 组（Cpp1 侧拼写 `cpp2_default`）。**组就是带
+  `.report_violation` 成员的普通对象**——局部/全局/`new` 堆上皆可（`contracts.md` Groups）；
+  类层级里用 `<this>` 以基类为组。组对象提供 `grp.is_active()` 与 `grp.report_violation([msg])`。
+
+**求值顺序五步，1:1 照抄文档**：组为 `unevaluated` ⇒ 整体跳过（连条件都不求值，供静态分析）；
+谓词按序求值，遇假即停；`group.is_active()` 为假即停；条件为真即停；否则调
+`group.report_violation()`。
+
+lowering：pre 内联在函数入口（检查 + 违约路径调 report_violation）；post 在入口生成快照捕获、
+每个正常返回点求值；违约 = 组对象的 `report_violation`——**默认组行为是抛 `ContractViolation` 异常**（可 `catch`，
+未捕获按 §24 退出码 `70`；与 §23.5 的 `--contracts=throw` 默认档一致，v0.17 消除两处口径分歧）；
+`--contracts=abort` 时默认组改为打印 `文件:行 契约文本 [message]` 后终止进程；
+脚本可自定义组对象覆盖。
+契约检查不引入 safepoint、不分配。
+
+验收：`Tests/Unit/syntax/parse_contract_test.cpp` + `Tests/Unit/lang/contract_group_test.cpp`
+（组开关、`unevaluated`、`<this>` 组、自定义 handler）。
+
+### 2.8 `ref/cppfront/docs/cpp2` 全量覆盖矩阵（十个 md，缺一项 = 施工遗漏）
+
+> **硬规则**：下表是 `ref/cppfront/docs/cpp2` 十个 md 的逐特性映射。文档描述的**每一条语法、
+> 语义、生成规则都必须实现**；出现"文档有、矩阵无"的特征 = 按 bug 处理。
+> 本表与 §2.5 方向相反、互不重叠：§2.5 登记我们**加了什么**，本表保证 cppfront 有的
+> **一样不少**。`ref/cppfront` 升级（`ref/INDEX.md` commit 变更）时 CI 必须跑
+> `tools/gate/docs_matrix_diff` 比对文档差异并要求本表同步。
+
+| 文档 | 必须实现的特性（全量） | 落点 | 版本 |
+|---|---|---|---|
+| `common.md` | `main`；注释；列表与尾逗号；上下文关键字；基本类型表；类型限定符；字面量（转义/raw string/数字分隔符）；前缀/后缀一元运算符；二元优先级表 | §2.1–2.3、§2.6 | v0.1 |
+| `declarations.md` | 统一声明 `name: type = value` / `name := value`；类型别名 `name :== ...`；对象别名 `name : type == ...` | §2.1 | 声明 v0.1；别名 v0.2 |
+| `expressions.md` | UFCS：`f(x)` 仅自由 / `x.f()` 先成员后自由 / `x..f()` 仅成员；`_` 通配与显式丢弃；`is` 类型/值查询（静态+动态）；`as` 安全转换；`inspect` 模式匹配（catchall `is _` 必需）；`..<` / `..=`；`$` 捕获与字符串插值 | §2.4 | 插值/`_`/range v0.1；UFCS/is/as/inspect v0.2 |
+| `functions.md` | 参数 `in/copy/inout/out/move`/`forward`；**泛型**：deduced 参数 `(x)`/`(x: _)`、约束 `(x: _ is C)`、显式类型表 `<T: type, U: type>`、返回类型推导 `-> _`/`-> forward _`/`-> forward_ref _`、泛型 lambda；返回 `->` 与语句函数；函数类型；控制流全集；definite last-use 自动 `move` | §2.1、§2.2、§22.8、**§2.9** | v0.1（非泛型部分）；泛型 v0.2（函数）/v0.4（类型） |
+| `types.md` | `this` 参数；`this: Base` 继承；`virtual`/`override`/`final`；`implicit` 转换控制；`operator=` 三形态与生成规则；`operator<=>`/`operator==` | §22、§2.6 | operator= v0.1；virtual/implicit v0.2 |
+| `objects.md` | 保证初始化（无未初始化对象）；`new` 堆对象 | §4 | v0.2 |
+| `namespaces.md` | `namespace` 嵌套与限定；`using` | §2.1 | v0.2 |
+| `contracts.md` | pre/post/assert、契约组、谓词、violation handler | §2.7 | v0.2 |
+| `safety.md` | 整数混合符号比较编译期拒绝；除零/空解引用运行期检查；`unchecked_cmp_*` / `unchecked_div` / `unchecked_dereference` 显式逃逸阀 | §10、§22 | 检查 v0.1；unchecked v0.4（随 unsafe 块） |
+| `metafunctions.md` | `@` 应用机制；编译期生成；内建元函数全集 | §22.5 | v0.2 起，随 §22.5 表 |
+
+矩阵、§2.5 登记表与 `Tests/Unit/feature_map.tsv` 三方对齐：矩阵有 → tsv 必须有对应特性行；
+tsv 有 → 必须能对上归属（cppfront 原生 or cupel 扩展）。
+
+### 2.9 泛型（cpp2 的瑰宝，必须支持；函数形态 1:1，类型形态登记 §2.5）
+
+> **决议（不可回退）**：泛型是一等能力，不是 stdlib 的私有权。cpp2 的三种函数级泛型形态
+> **1:1 复刻**（`functions.md:49–57/116–123`、`declarations.md:32`），全部**编译期单态化**实现——
+> cupel 的后端是 wasm，没有 C++ 模板编译器兜底，所以"模板"必须由 cupel 编译器自己实现。
+> 实例化后类型完全具体：无 type erasure、无运行期分发、无装箱——值类型布局逐位一致（§2.3）
+> 在泛型下照样成立，这就是"零成本瑰宝"的含义。
+
+三种声明形态（证据行号即 cppfront 文档行号）：
+
+``` cpp
+//  形态一：deduced 参数 —— 参数类型缺省即 "_"，每个使用点按实参类型实例化（functions.md:52-54）
+print: (x)    = { std::println("(x)$"); }
+print: (x: _) = { std::println("(x)$"); }     // 同上，显式写出 _
+
+//  形态二：deduced + is 约束 —— 用了约束则 "_" 必须写（functions.md:57）
+calc: (number: _ is std::integral) = { /*…*/ }
+
+//  形态三：显式类型参数表（functions.md:116-118）
+add: <T: type, U: type> (a: T, b: U) -> forward _ = { return a + b; }
+
+//  泛型 lambda（declarations.md:32；functions.md:123）
+v.sort( :(x: _, y: _) -> forward _ = { return y < x; } );
+
+//  返回类型推导：-> _ / -> forward _ / -> forward_ref _（functions.md:107-110）
+```
+
+**泛型类型（§2.5 第 7 项登记的工程扩展）**：cppfront 当前版本的泛型只覆盖函数/lambda；
+但 `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型——**stdlib 无法没有它**，
+用户自定义同理。语法沿用函数的同一形态，不另造文法：
+
+``` cpp
+Stack: <T: type> type = {
+    v: std::vector<T> = ();
+    push: (inout this, x: T) = { v.push_back(x); }
+    pop:  (inout this) -> T  = { t := v[v.size()-1]; v.pop_back(); return t; }
+    size: (this) -> int      = { return v.size(); }
+}
+```
+
+实现契约（编译期单态化，六条）：
+
+1. **时机**：慢速路径在 AST → HIR 之后、MIR 之前（§12.2）：对每个「泛型实体 × 具体类型
+   参数组合」生成一份类型代入后的 HIR 克隆，随后做完整 sema；快速路径（§12.1）在实例化点
+   按代入类型**重发泛型体**，单遍直发即可单态化。两路产物语义一致（§26.6-1）。
+   声明点只查文法与结构，实例化点查全部语义（两阶段，与 C++ 模板同理）。
+2. **约束检查**：`is` 约束（§2.8 expressions.md 行）在实例化点求值；违约 → 编译期错误，
+   **同时报实例化点与泛型声明点两处位置**（§18.2 格式）。
+3. **产物**：每份实例化 = 独立 wasm 函数/类型，符号按参数编码（如 `add$i32$f64`）；
+   **未被调用的实例化由优化器 DCE 删除，不进产物**（§26.2，与"未用函数"同一条规则）。
+4. **GC 协同**：实例化后写屏障、gcmap、对象头按具体类型生成——泛型代码不付运行期泛型税，
+   也不产生 GC 盲区（指针槽在实例化后完全可知）。
+5. **防膨胀**：递归实例化深度上限 **512**（超限编译期报错）；`--inst-stats` 报告
+   实例化总数、最大深度、每实例化代码体积；CI 对 `examples/` 产物体积设回归阈值（§16 风险 21）。
+6. **v1 范围外**（登记，防止施工时"顺手实现"）：显式特化/偏特化、运行期反射式泛型、
+   C++ 模板全语义（ADL、SFINAE）。cpp2 的约束机制靠 `is` 概念表达，不引入 `requires` 关键字。
+
+stdlib 联动（§8）：**容器就是这套机制的第一个用户**——`vector<T>`/`map<K,V>`/`chan<T>`
+不是内建魔法，而是用 cupel 泛型写成的 stdlib 代码（v0.4 与泛型类型机制同版交付）。
+验收：`Tests/Unit/lang/generic_deduced_test.cpp` / `generic_mono_test.cpp`（两实例代码独立、
+约束违约双点报错、深度上限）/ `generic_type_test.cpp` + 示例 `12_generics.cc2`（§25）。
 
 ## 3. 字节码层（1:1 复刻 WASM Core 规范）
 
@@ -603,16 +750,16 @@ Section 顺序（规范固定，不可交换）：
 
 | cupel 语言构造 | Lowering 产物（wasm 指令）|
 |---|---|
-| `x + y`（int32）| `local.get x; local.get y; i32.add` |
-| `x * 2.0`（f64）| `f64.const 2.0; local.get x; f64.mul`（常量前置便于折叠）|
+| `x + y`（i32）| `local.get x; local.get y; i32.add` |
+| `x * 2.0`（double）| `f64.const 2.0; local.get x; f64.mul`（常量前置便于折叠）|
 | `if c {} else {}` | `block; block; local.get c; br_if 1; ... else 分支 ...; br 0; end; ...; end`（或 `if/else/end` 结构指令）|
 | `while` / `for` | `loop; block; 条件判断; br_if 退出; 体; br 0; end; end`（结构化循环，无 goto）|
 | 函数调用 | `call $fidx` |
 | 虚函数 / 函数值 | `table.set/get` + `call_indirect (type $t)` |
 | `p.*`（unsafe 解引用）| `i32.load offset=N align=4` / `i32.store` |
 | 聚合访问 `p.x` | 地址算术 + `i32.load offset=offsetof(C,x)` |
-| `int32 = int64`（截断）| `i32.wrap_i64` |
-| `float64 → int32` | `i32.trunc_f64_s`（溢出即 trap：运行时异常 → 脚本异常）|
+| `i32 = i64`（截断）| `i32.wrap_i64` |
+| `double → i32` | `i32.trunc_f64_s`（溢出即 trap：运行时异常 → 脚本异常）|
 | 无符号除法 | `i32.div_u`（除 0 trap）|
 | 字符串字面量 | `Data` 段 + `i32.const offset` |
 | 栈上临时聚合 | 依赖 wasm 栈值传递；多值返回 `(i32,i32)`（wasm 2.0 multi-value）|
@@ -629,8 +776,10 @@ VM 在加载模块时执行与规范完全一致的类型栈校验：
 
 - **wasm32 内存模型**：cupel 所有指针/引用/句柄 = 32 位偏移量（i32），指向 VM 的线性内存或对象堆。
 - **线性内存**（`memory` 段）承载：静态数据、字符串、unsafe 指针可达区域（`std` 缓冲区）。
-- **对象堆**（GC 管辖）承载：所有 `go`/new 出来的聚合对象、闭包、channel、slice——见 §4。
-- 两个空间统一编址：wasm 指针空间的高位段保留给 GC 堆映射（避免与线性内存冲突）。
+- **对象堆**（GC 管辖）承载：所有 `fiber`/new 出来的聚合对象、闭包、channel、slice——见 §4。
+- 两个空间统一**句柄空间**（i32 值按区间区分：线性内存偏移 / GC 堆压缩句柄）；
+  GC 堆物理上在宿主侧 64 位内存，**不占 wasm 线性内存页**——REPL 重建实例、data 段写入
+  都不会触碰 GC 堆（§24.3 的坑 1 因此只关乎线性内存常量区）。
 
 ---
 
@@ -644,13 +793,13 @@ struct alignas(16) Slab {
     std::byte storage[64 * 1024];
 };
 
-template <class T>
-[[nodiscard]] auto heap_emplace(RuntimeHeap& h, std::same_as<T auto>... args)
+template <class T, class... Args>
+[[nodiscard]] auto heap_emplace(RuntimeHeap& h, Args&&... args)
     -> T* {
     void* raw = h.allocate(sizeof(T), alignof(T));   // bump + 线程本地缓存(TLC)
     // C++23：在 std::byte 存储上隐式创建 T 的生存期（对平凡可拷贝类型）
     T* obj = std::start_lifetime_as<T>(raw);
-    std::construct_at(obj, std::forward<decltype(args)>(args)...);
+    std::construct_at(obj, std::forward<Args>(args)...);
     h.register_object(raw, layout_of<T>());          // 注册到 GC 元数据
     return obj;
 }
@@ -680,8 +829,9 @@ template <class T>
 ### 4.3 指针宽度
 
 - wasm32 线性内存内指针：4B。
-- GC 堆句柄：4B 偏移（堆上限 4GiB，与 wasm32 一致——这是"1:1 复刻 wasm"的代价与收益：
-  无 64 位指针，换取指针压缩、快 GC、快比较）。
+- GC 堆句柄：**4B 压缩指针**（GC 堆基址 + i32 偏移；堆本体在宿主 64 位地址空间，
+  单堆上限 4GiB，与 wasm32 一致——这是"1:1 复刻 wasm"的代价与收益：
+  无 64 位指针，换取指针压缩、快 GC、快比较。多 VM 实例各有独立 GC 堆，可超 4GiB 总量）。
 
 ---
 
@@ -695,9 +845,11 @@ template <class T>
 - **写屏障 = 混合屏障**（Yuasa 删除屏障 + Dijkstra 插入屏障）：
   对任何指针写入 `*dst = src`，lowering 阶段插入：
   ```
-  ;; 混合写屏障伪代码（由 lowering 自动插桩，在 mutator 线程内执行）
-  shading := *(dst_shadow);              ;; 读旧值的 shadow 标记
-  if is_black(current_goroutine_stack) or shading { shade(old_value) }
+  ;; 混合写屏障（Go 1.8 形态；v0.17 修正旧伪代码；由发射器自动插桩，在 mutator 线程内执行）
+  shade(*(dst));                         ;; Yuasa 删除屏障：先标被覆盖的旧值
+  if current_context_is_grey() {         ;; Dijkstra 插入屏障：执行上下文（栈/F）尚灰时
+      shade(new_value);                  ;;   新值也标灰，防黑→白漏标
+  }
   *(dst) = new_value;                    ;; 真正写入
   ```
   混合屏障的关键性质：**标记期间删除或插入的指针都会被扫描**，mutator 无需 STW 重扫栈。
@@ -717,7 +869,7 @@ template <class T>
 
 - 全局变量段（Global section 中 mut 类型）；**多线程下**：每个线程实例的 globals（含其 `thread_local`）
   都是独立根集合，标记时并行扫描。
-- 每个线程/G 的**操作数栈 + 调用栈局部变量**（wasm 栈帧中的指针槽位）——线程数增加时按线程并行扫描。
+- 每个线程/F 的**操作数栈 + 调用栈局部变量**（wasm 栈帧中的指针槽位）——线程数增加时按线程并行扫描。
 - 每个线程的 **TLAB 已分配区间** `[tlab_start, tlab_end)`（多线程分配器必需，见 §6.7）。
 - 线程/锁/chan 等运行时对象内部的指针字（等待队列、句柄表）：由运行时提供 `trace()` 显式声明。
 - unsafe 块中逃逸的 `*T`（由编译器标注为 pinned roots）。
@@ -743,23 +895,28 @@ template <class T>
 
 ### 6.1 双层并发模型：一个运行时，两种执行策略
 
-| 维度 | `go`（绿色协程 G） | `thread::spawn`（真线程 T） | 宿主 `std::thread` |
-|---|---|---|---|
-| 本质 | 用户态协程，调度器切换 | G + **独占 M（OS 线程）** | OS 线程 |
-| 并行性 | 并发，非必然并行 | **真并行**（多核同时执行） | 真并行 |
-| 栈 | 8KiB 起，可增长，堆上分配 | 同 G，但栈固定不搬迁 | OS 栈 |
-| 创建开销 | < 1 µs | < 25 µs | ~20–30 µs |
-| 阻塞语义 | 任何阻塞原语都 park，M 复用 | 阻塞即该 OS 线程阻塞（与 C++ 一致） | 阻塞 OS 线程 |
-| 数量上限 | 10⁵–10⁶ | 默认 256（可配 `CUPEL_MAX_THREADS`）| OS 限制 |
-| 典型用途 | IO 密集、海量任务 | CPU 密集、需要真并行/绑核 | 宿主既有线程 |
+| 维度 | `fiber`（纤程 F） | `thread::spawn`（真线程 T） |
+|---|---|---|
+| 本质 | 用户态协程，调度器切换 | **宿主 `std::thread` 的投影**：`thread::spawn(f, args...)` 就是 `std::thread` 构造函数的语法糖——一个 spawn = 一个真 OS 线程 |
+| 并行性 | 并发，非必然并行 | **真并行**（多核同时执行，语义与 C++ 完全一致） |
+| 栈 | 8KiB 起，可增长，堆上分配 | OS 原生栈（不协程化、不搬迁） |
+| 创建开销 | < 1 µs | ~20–30 µs（`std::thread` 构造的真实成本） |
+| 阻塞语义 | 任何阻塞原语都 park，M 复用 | 阻塞即该 OS 线程阻塞（与 C++ 一致） |
+| 数量上限 | 10⁵–10⁶ | 默认 256（可配 `CUPEL_MAX_THREADS`） |
+| GC 参与 | safepoint + gcmap + park | **同一套协议**：safepoint 检查 + `cupel.gcmap` 栈图 + TLAB 根；但**表示不同**（不是 F） |
+| 典型用途 | IO 密集、海量任务 | CPU 密集、需要真并行/绑核 |
 
-**统一实现**：两者都是 `G`，区别只在调度属性 `affinity = dedicated`。
-`thread::spawn` = 分配一个 G + 标记独占 M + 为该 G 创建/绑定一个 OS 线程；
-GC、堆、异常、调试器、互操作**只认 G**，因此两套模型共享同一套基础设施（这是能同时做到
-"Go 式轻量" 与 "C++ 式真线程" 的关键）。
+**投影关系（v0.13 定型，废除旧"dedicated F"不变式）**：脚本 `thread` 就是宿主 C++ 线程的投影——
+`thread::spawn(f, 1)` lowering 直接落成一次宿主 `std::thread` 构造，`join()` 就是 `join()`，
+`detach()` 就是 `detach()`，`native_handle()` 直通。宿主代码自己 `std::thread` 起线程、回调进脚本时，
+**与脚本 spawn 的 T 是同一种东西**（§9 不做区分）。
+`F` 只属于 `fiber`。旧设计"thread 也是 F（`affinity = dedicated`）"作废——那是把两种表示硬焊在一起；
+正确做法是统一 **GC 参与协议**而不是统一**表示**：T 不进 F-M-P 池、不占 P、不参与 work stealing，
+与 F 共享的只有 safepoint 约定（T 的脚本代码也必须在调用点/循环回边响应 `gc_request`，否则 GC 无法 STW）、
+`cupel.gcmap` 栈图、TLAB 根登记与写屏障。调试器、互操作对 T 直接用宿主线程身份（native handle）。
 
 ```
-        ┌───────────── Scheduler ─────────────┐
+        ┌──────────── Scheduler（只服务 F）──────┐
         │  P0        P1        P2     ... Pn  │   P = 逻辑处理器（= 并行度）
         └──┬─────────┬─────────┬──────────────┘
            │         │         │
@@ -767,14 +924,18 @@ GC、堆、异常、调试器、互操作**只认 G**，因此两套模型共享
         │ M0  │   │ M1  │   │ M2  │   M = OS 线程（std::jthread）
         └──┬──┘   └──┬──┘   └──┬──┘
       ┌────▼───┐ ┌───▼────┐ ┌──▼─────┐
-      │ G G G  │ │ G G G  │ │ G(ded) │  ← dedicated G 独占 M，等价 std::thread
+      │ F F F  │ │ F F F  │ │ F F F  │
       └────────┘ └────────┘ └────────┘
+
+      T T T  ← thread::spawn 的真线程：std::thread 投影，池外运行
+               不占 P、不被偷取；与 F 只共享 GC 参与协议
+               （safepoint / cupel.gcmap / TLAB / 写屏障）
 ```
 
 ### 6.2 脚本侧 API（cpp2 语法，与 std 同名同义）
 
 ```cpp2
-import std.thread;
+import std;                     // thread 是 std 内的命名空间，cpp2 没有 std.thread 模块
 
 // —— 真线程 ——
 worker: (id: int) -> void = {
@@ -783,7 +944,7 @@ worker: (id: int) -> void = {
 }
 
 main: () -> int = {
-    t := thread::spawn(worker, 1);        // 真并行：独立 OS 线程
+    t := thread::spawn(worker, 1);        // ≙ std::thread(worker, 1)：真并行 OS 线程（§6.1）
     t2 := thread::spawn(worker, 2);
     t.join();                             // 阻塞直到结束（结果可 expected 化）
     t2.join();
@@ -798,11 +959,11 @@ main: () -> int = {
 
     cv: std::condition_variable = ();
     ready: std::atomic<bool> = false;
-    waiter := thread::spawn([&]() {
-        g := std::unique_lock(m);         // wait 需要可解锁/重锁的锁类型
-        cv.wait(g, []() -> bool { return ready.load(std::memory_order::acquire); });
+    waiter := thread::spawn( :() -> void = {        // cpp2 lambda：`:(...) -> ... = {...}`，
+        g := std::unique_lock(m);                    // 无 Cpp1 的 [] 捕获列表，捕获按词法隐式
+        cv.wait(g, :() -> bool = { return ready.load(std::memory_order::acquire); });
         // 被唤醒后继续
-    });
+    } );                                             // Sendable 检查在 spawn 点审捕获集（§6.3-3）
     ready.store(true, std::memory_order::release);
     cv.notify_one();
     waiter.join();
@@ -825,23 +986,27 @@ main: () -> int = {
 | `counting_semaphore` / `binary_semaphore` | 计数 + `acquire/release/try_acquire_for` |
 | `barrier` / `latch` | 相位栅栏 / 一次性倒计数 |
 | `once_flag` + `call_once` | 幂等初始化 |
-| `atomic<T>` | `load/store/exchange/compare_exchange_weak/strong/fetch_add/sub/and/or/xor`；`T ∈ {i8..i64, u8..u64, bool, f32, f64, *T}` |
+| `atomic<T>` | `load/store/exchange/compare_exchange_weak/strong/fetch_add/sub/and/or/xor`；**`T ∈ {i8..i64, u8..u64, bool, *T}`**——wasm 原子指令只有 i32/i64，**不含浮点**，`atomic<f64>` 编译期报错（1:1 复刻 wasm 的又一硬代价，与 trap 不可捕获同类，v0.17 定死）|
 | `atomic_ref<T>` | 对线性内存中既有对象的原子视图（对应 wasm 原子指令的直接包装）|
 | `thread_local` | 线程局部存储（**降级为 per-instance global**，见 §6.4）|
 | `chan<T>` | MPMC 有界/无界通道 + `select`（Go 风格，跨线程安全）|
-| `thread` | `spawn / join / detach / joinable / id / name / park / unpark / cancel` |
+| `thread` | `spawn / join / detach / joinable / id / name / park / unpark / cancel`；**`spawn` = 宿主 `std::thread` 构造的语法糖**（T 池外运行，§6.1）|
 
 ### 6.3 共享与隔离规则（类型系统强制，防数据竞争）
 
 多线程的第一杀手是数据竞争。cupel 采取"**默认隔离 + 显式共享**"：
 
-1. **普通全局变量是线程局部的**：`x: int = 0;` 在模块作用域 → 每个线程一份副本
-   （映射到 wasm per-instance global，天然线程私有，零成本）。
+1. **普通全局变量是执行上下文局部的（v0.17 裁决，修正旧表述"映射到 per-instance global"）**：
+   `x: int = 0;` 在模块作用域 → **每个执行上下文（F 或 T）一份副本**。旧表述只在 T
+   （独立实例，§6.4）成立；F 会被调度器在 M 之间迁移，若载体挂在实例上，F 换 M 后
+   "全局变量突然变值"——语义崩坏。正确载体是 **per-context global 区**：调度器在
+   F 切换时换一次基址指针（成本与寄存器保存同量级），T 的实例天然独立。
+   要跨上下文共享必须显式 `shared`（见下条）。
 2. **跨线程共享必须显式声明**：`shared x: atomic<int> = 0;` 或 `shared cfg: Config = {...};`，
    存放于**共享线性内存**，访问需经锁或原子。
 3. **可发送性（Sendable）检查**：`thread::spawn(f, args...)` 的参数与闭包捕获必须 `Sendable`：
    - 允许：内建标量、`atomic<T>`、不可变 `string`、`shared<T>`、`mutex` 等的句柄；
-   - 禁止：`*T` 裸指针、`slice<T>` 的可变视图、非 Sendable 的 class 实例（编译期报错）。
+   - 禁止：`*T` 裸指针、`slice<T>` 的可变视图、非 Sendable 的用户类型实例（编译期报错）。
 4. **锁与数据绑定（可选强约束）**：`shared<T, guarded_by<M>>` 形式，编译器要求访问前
    必须持有对应 `M` 的 guard——把"忘记加锁"变成编译错误（v0.5 引入）。
 5. **数据竞争仍是 UB**：类型系统只能拦住常见错误；调试构建提供竞争检测（§6.8）。
@@ -849,7 +1014,7 @@ main: () -> int = {
 ```cpp2
 shared counter: atomic<int> = 0;         // 显式共享，原子
 shared table: HashMap<string, int> = {}; // 显式共享，需配合锁使用
-cache: int = 0;                          // 线程局部（每线程独立）
+cache: int = 0;                          // 执行上下文局部（每 F/T 独立，v0.17 §6.3-1）
 ```
 
 ### 6.4 字节码层映射（与 wasm threads 提案 1:1）
@@ -868,12 +1033,13 @@ cache: int = 0;                          // 线程局部（每线程独立）
 | mutex/condvar/semaphore 阻塞 | `memory.atomic.wait32/64` + `memory.atomic.notify`（futex 原语）|
 | `thread::spawn` | 导入函数 `cupel.thread.spawn(funcidx, arg_ptr, arg_len) -> i32`（返回 thread id）|
 | `join` | 导入 `cupel.thread.join(tid)`（内部在 T 的退出字上 wait）|
-| `thread_local` | **wasm global（per-instance）**：threads 提案中 global 是实例私有的，正好等价 |
+| `thread_local` | per-执行上下文 global 区（T = per-instance global；F = 调度器管理的 per-F 副本、随迁移携带，§6.3-1）|
 | `shared` 变量 | 线性内存中的固定地址单元（原子或锁保护），**不是** wasm global |
 | `chan<T>` | 运行时句柄 + 线性内存环形缓冲 + futex 唤醒 |
 
 **关键架构决策**：脚本 `thread::spawn` = 创建**新的 wasm 实例**（共享 memory/table，独立 globals 与栈），
-这正是 threads 提案的实例模型。因此"每个线程拥有自己的 `thread_local`"不是模拟，而是规范语义。
+这正是 threads 提案的实例模型。因此 T 的 `thread_local` "每线程独立"不是模拟，而是规范语义。
+但 **F 不创建新实例**——F 的全局副本由调度器管理并随迁移携带（§6.3-1 v0.17 裁决），不能挂在实例上。
 
 原子指令编码（0xFE 前缀，完整表以 `ref/wasm-spec` / threads 提案文档为准）：
 
@@ -921,8 +1087,8 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 为什么不用宿主 mutex：
 
 1. **不能让 M 阻塞**：脚本 mutex 争用若直接阻塞 OS 线程，会把 P 拖死（§6.6）；
-   futex 让 G park、M 立刻去跑别的 G。
-2. **GC 可感知**：等待队列在 VM 内，标记期可识别"park 在锁上的 G"并安全跳过栈扫描。
+   futex 让 F park、M 立刻去跑别的 F。
+2. **GC 可感知**：等待队列在 VM 内，标记期可识别"park 在锁上的 F"并安全跳过栈扫描。
 3. **可调试**：等待图、持锁者、超时诊断全部可见；宿主 mutex 内部队列不可观测。
 4. **跨宿主嵌入**：宿主线程 attach（§9.5）后同样走 futex，不需要两套锁语义。
 
@@ -930,26 +1096,27 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 `rwlock` = 读计数 + 写者等待位（写者优先）；`barrier/latch` = 计数 + 相位号；
 `chan` = 环形缓冲 + 两个等待队列。
 
-### 6.6 调度器与真线程的协作（G-M-P 细化）
+### 6.6 调度器与真线程的协作（F-M-P 细化）
 
-- **M**：OS 线程（`std::jthread`），数量动态（`min(需要的并行度, 上限)`）。
-- **P**：逻辑处理器，默认 `std::hardware_concurrency()`，决定**同时执行 G 的上限**。
-- **dedicated G（thread）独占 M**：该 M 退出 P 池，不再服务其他 G；因此
-  `thread::spawn` 的并行度**不受 P 数量限制**，上限为 `CUPEL_MAX_THREADS`（默认 256）——
-  真线程不应因为 GOMAXPROCS 设小了而被饿死。
+- **M**：OS 线程（`std::jthread`），数量动态（`min(需要的并行度, 上限)`），**只服务 F**。
+- **P**：逻辑处理器，默认 `std::hardware_concurrency()`，决定**同时执行 F 的上限**。
+- **T（`thread::spawn`）在池外**：spawn 直接构造 `std::thread`，不占 P、不进 work stealing，
+  并行度不受 P 数量限制，上限为 `CUPEL_MAX_THREADS`（默认 256）——真线程不会因为
+  GOMAXPROCS 设小了而被饿死。T 的行为就是 `std::thread` 的行为，这是"与 C++ 对等"的根源。
 - **阻塞分级**：
 
 | 阻塞源 | 处理 |
 |---|---|
-| mutex / condvar / semaphore / channel | G park（futex wait），M 复用 |
-| `thread.join()` | G park 在目标 T 的退出字上 |
-| 网络 IO | netpoller（epoll/kqueue/IOCP），G park |
+| mutex / condvar / semaphore / channel | F park（futex wait），M 复用 |
+| `thread.join()` | 就是宿主 `std::thread::join`（阻塞调用线程直到 T 退出；结果可 expected 化） |
+| 网络 IO | netpoller（epoll/kqueue/IOCP），F park |
 | 宿主 `.blocking()` 调用 | `entersyscall`：M 脱离 P，返回时 `exitsyscall` 抢回 P 或新建 M |
 | 真线程内的 CPU 长循环 | 该 M 被独占（预期行为，与 C++ 一致）|
 
-- **抢占**：每个函数调用点 + 循环回边 + 每 10 µs 时间片检查 `preempt_requested`；
-  dedicated G 同样可被抢占（否则一个死循环 T 会让 GC 无法 STW）。
-- **work stealing**：仅对非 dedicated G 生效；dedicated G 不参与偷取（否则并行语义被破坏）。
+- **GC 义务（T 与 F 唯一共享的东西）**：T 里的**脚本代码**同样在每个函数调用点、循环回边、
+  每 10 µs 时间片检查 `preempt_requested` / `gc_request`——否则一个死循环 T 会让 GC 无法 STW。
+  这是脚本代码与纯 C++ 的唯一差别；宿主 C++ 代码不受约束，靠 `entersyscall` 申报阻塞（§9.6）。
+- **work stealing**：仅对 F 生效；T 在池外，不存在被偷取的问题。
 
 ### 6.7 GC 与多线程（本设计最大的技术难点）
 
@@ -961,14 +1128,14 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 | 多个 mutator 并发改指针 | 混合写屏障（§5.1）在多线程下必须**原子化**：shade 入队用 CAS 或 per-P 无锁缓冲，标记位用原子位操作 |
 | 分配竞争 | **TLAB**（每线程 64KiB bump 区）零锁分配；TLAB 用尽才向全局堆申请 |
 | TLAB 是根 | 每个线程的 `[tlab_start, tlab_end)` 区间登记到 GC，标记时扫描其中已分配对象 |
-| 栈扫描 | 每个 G/T 的栈帧指针图（`cupel.gcmap` custom section）精确扫描；park 中的 G 跳过 |
+| 栈扫描 | 每个 F/T 的栈帧指针图（`cupel.gcmap` custom section）精确扫描；park 中的 F 跳过 |
 | 让所有线程停下 | 抢占式 safe-point：置全局 `gc_request`，各 M 在下一个 safe-point 检查并 park；**park 在锁/IO 上的线程天然安全**，不计入延迟 |
 | 暂停时长分解 | `pause = max_i(到达 safe-point 延迟) + 根扫描(并行) + 标记终止收尾`；目标：前者 ≤ 300 µs，后者 ≤ 200 µs |
 | GC assist | 按各线程分配字节数分摊标记工作，避免分配快的线程把 GC 拖垮 |
 | 原子指针写 | `atomic<*T>` 的 store 也需屏障（特殊处理：先 shade 再原子存），否则并发标记会漏对象 |
 | 线程退出 | 线程结束前必须 safepoint 并注销 TLAB/栈根，防止残留指针 |
 
-**预算示例**（32 线程、8 GiB 堆）：根扫描 32 × ~50 µs 并行 → ~60 µs；到达安全点 p99 ≤ 300 µs；
+**预算示例**（32 线程、4 GiB 堆——wasm32 压缩句柄的单堆上限，§4.3）：根扫描 32 × ~50 µs 并行 → ~60 µs；到达安全点 p99 ≤ 300 µs；
 标记终止收尾 ≤ 200 µs → 总 p99 ≈ **0.56 ms**，满足 < 1 ms。若线程数暴涨（> 128），
 则按 P 数量并行扫描 + 分批停线程（分批 STW，每批 < 1ms），仍可守住预算。
 
@@ -992,8 +1159,8 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 | `detach()` | 允许，线程结束自动回收；进程退出时等待所有 detach 线程（可配 `abort_on_exit`）|
 | 取消 | `t.cancel()` 置取消标志，线程在 safe-point/阻塞点抛 `cancelled`（协作式，强制终止不安全）|
 | 未捕获异常 | 默认：打印该线程栈 + 全进程 abort（与 C++ `std::terminate` 同义）；可配 `thread_abort_only` |
-| 死锁 | 调试构建维护等待图，检测到环 → 打印环上每个 G/T 的持锁栈与等待点 |
-| 可观测性 | `thread::list()` 枚举所有 G/T（id、name、状态、持锁、当前 wasm pc）供调试器/`cupel-top` 使用 |
+| 死锁 | 调试构建维护等待图，检测到环 → 打印环上每个 F/T 的持锁栈与等待点 |
+| 可观测性 | `thread::list()` 枚举所有 F/T（id、name、状态、持锁、当前 wasm pc）供调试器/`cupel-top` 使用 |
 | 与宿主线程互操作 | 宿主线程 `vm.attach_thread()` 后可作为 T 执行脚本（§9.5），`thread::current_id()` 返回宿主 tid 映射值 |
 
 ### 6.10 性能目标（验收指标）
@@ -1001,12 +1168,12 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 | 指标 | 目标 |
 |---|---|
 | `thread::spawn` / `join` | < 25 µs / < 5 µs（已结束线程）|
-| `go` 创建 | < 1 µs |
+| `fiber` 创建 | < 1 µs |
 | uncontended `mutex.lock/unlock` | < 20 ns |
 | contended 唤醒延迟 | p99 < 10 µs |
 | `atomic.fetch_add(relaxed)` | < 10 ns（与 C++ 同量级）|
 | `chan` 无竞争往返 | < 200 ns |
-| STW 暂停 | **p99 < 1 ms @ 32 线程 / 8 GiB 堆** |
+| STW 暂停 | **p99 < 1 ms @ 32 线程 / 4 GiB 堆**（单堆句柄上限，§4.3）|
 | 线性扩展 | 8 核纯计算负载并行效率 ≥ 6.5× |
 
 ### 6.11 检查点清单（评审时逐条核对）
@@ -1017,9 +1184,9 @@ memory.atomic.notify(&state, 1);                      // 有等待者才唤醒
 4. 共享内存带 shared 标志且声明 max；非共享模块遇原子指令必须校验失败。
 5. `shared` 与线程局部变量语义严格区分；跨线程共享必须显式声明（编译期强制）。
 6. 数据竞争在调试构建可检出；TSAN 下 `Tests/Unit/thread/` 零告警。
-7. GC 在多线程 mutator 下 STW p99 < 1ms（含 dedicated 线程场景），写屏障原子化正确。
-8. dedicated G 不被 P 数量限制，且能被抢占（GC 请求可及时送达）。
-9. 阻塞原语 park G 而非阻塞 M；宿主 `.blocking()` 调用走 entersyscall。
+7. GC 在多线程 mutator 下 STW p99 < 1ms（含 T 真线程场景），写屏障原子化正确。
+8. T 不进 P 池（并行度不受 P 限制），且脚本代码在 safe-point 响应 GC 请求（§6.6）。
+9. 阻塞原语 park F 而非阻塞 M；宿主 `.blocking()` 调用走 entersyscall。
 10. 死锁可诊断、取消可协作、未捕获异常有明确策略。
 
 ---
@@ -1039,8 +1206,8 @@ for (;;) {
         case Op::call:     if (auto g = gc_request.load(acquire)) enter_safepoint(g);
                            push_call(/*funcidx*/ *pc++); break;
         case Op::i32_load: { auto a = pop<i32>(); trap_if_oob(a);
-                             push(std::start_lifetime_as<const i32>(mem_at(a))->*0); }
-                           // 线性内存读取直接以 start_lifetime_as 开生存期，无 memcpy
+                             push(*std::start_lifetime_as<const i32>(mem_at(a))); }
+                           // 在字节存储上开生存期以合法化直接读取：无拷贝、无额外指令（契约 §21.4）
         // ... 约 200 条核心指令（Core 1.0 全集 + multi-value + bulk-memory）
     }
 }
@@ -1053,7 +1220,9 @@ for (;;) {
 - v0.3：Baseline JIT——把 wasm 指令序列一对一模板拼装为 x64/A64 机器码
   （栈式字节码天然适合一次性展开为寄存器代码）。
 - **编译期优化见 §26**：常量折叠、死分支、无用变量、标量替换等全部在 MIR（SSA）上完成，
-  `cupel run` 默认 `-O2`——被解释的那份字节码本来就是优化过的，不是"边跑边优化"。
+  `cupelc` 默认 `-O2`——**发布产物**的那份字节码本来就是优化过的，不是"边跑边优化"；
+  `cupel run`/REPL 默认走 §12.1 快速路径直发（启动延迟优先），要优化产物时 `--opt=O2`
+  显式选择慢速路径。
 
 > **性能约束**：上述路线不是"可选优化"，而是 §19 达标线的必经步骤——
 > 逐条优化的收益预估与验收方式见 §19.5，指标见 §19.3。
@@ -1065,18 +1234,24 @@ for (;;) {
 | cupel API | 底层 |
 |---|---|
 | `std::println / print` | 写 stdout，行缓冲 |
-| `std::vector<T>` / `vector2d<T>` | GC 堆托管连续 buffer（start_lifetime_as 开生存期）|
-| `std::string` / `string8`/`string16` | UTF-8/16 SLAB |
-| `std::slice<T>` | `{ptr: i32, len: i32, cap: i32}` 三值结构 |
-| `std::map<K,V>` / `set<K>` | Swisstable 风格哈希表（GC 感知）|
+| `std::vector<T>` / `vector2d<T>` | GC 堆托管连续 buffer（start_lifetime_as 开生存期）；**拷贝 = 整体深拷贝**（§22.11）|
+| `std::string` / `string8`/`string16` | UTF-8/16 SLAB；拷贝 = 深拷贝（同 vector，§22.11）|
+| `std::slice<T>` | `{ptr: i32, len: i32, cap: i32}` 三值结构；**视图**：拷贝 slice 只拷三值、不拷数据（§22.11）|
+| `std::map<K,V>` / `set<K>` | Swisstable 风格哈希表（GC 感知）；拷贝 = 整体深拷贝（§22.11）|
 | `std::expected<T,E>` | C++23 `std::expected` 直通；与异常分层使用（§23.5）|
-| `std::unique_ptr<T>` / `std::make_unique<T>(...)` | 独占所有权的 RAII 句柄（§22 FEAT-VAL-005）：4 字节指针，析构走**虚析构**方法表槽，因此「通过基类指针销毁派生对象」成立。move-only（拷贝即类型错误）。**cupel stdlib 的语义子集**：不归还线性堆（见 §15.4），只保证析构语义 |
 | `std::chrono` / `time` | C++ chrono 直通 |
 | `std::fs::File` | **cupel stdlib 的 API（C++ 没有这个类型，对应物是 `std::fstream`）**：`open`/`is_open`/`read_all`/`read_line`/`write`/`close`，析构必关 |
 | `std::after(ms)` | **cupel stdlib**：一次性超时通道，`select` 的超时惯用法（§6.3）|
 | `gc::collect` / `gc::stats` | **cupel stdlib**：显式回收与统计；`gc::root` 见 §9.6（宿主侧）|
-| `check(cond, msg)` | **编译器注入的 prelude 函数**（不是 stdlib 模块成员）：失败打印 `file:line: check failed: msg` 并以退出码 1 结束（trap 语义），示例用它做断言（§25.3）|
+| `check(cond, msg)` | **编译器注入的 prelude 函数**（不是 stdlib 模块成员）：失败**抛 `CheckFailed` 异常**（可 `catch`，§23），未捕获时打印 `file:line: check failed: msg` 后以退出码 `70` 退出（§24.1）——与 §18.7.1 的"脚本级异常"通道同一条，**不是 trap、也不是退出码 1**（v0.17 修正 §8 旧表述）；示例用它做断言（§25.3）|
 | `std.thread`（`thread`/`mutex`/`rwlock`/`condvar`/`semaphore`/`barrier`/`atomic`/`thread_local`/`chan`） | **内建原语**，由 VM 直接实现（futex + 原子指令），非 stdlib 模拟；详见 §6.2–§6.5 |
+
+> **分配口径（v0.12 裁决）**：容器/字符串的 buffer 走 GC 堆的 `cupel.alloc`（原始存储，
+> **无对象头**）；`@managed` 实例化才走 `cupel.alloc_managed`（对象头 + finalizer 注册 +
+> 托管登记）。二者分开 import、分开计数：用了容器 ≠ 选了 GC 语义。
+> §22.4 的"零开销"门禁只看 `alloc_managed`。
+> **泛型归属**：容器不是内建魔法——`vector<T>` 等全部用 §2.9 的泛型机制写成
+> （stdlib 本身就是普通 cupel 泛型代码），v0.4 与泛型类型机制同版交付。
 
 **命名与 cppfront 一致**：默认 `import std;`，模块系统映射 wasm import/export section
 （跨模块调用 = wasm `import` 函数 + 运行时链接器）。
@@ -1178,11 +1353,11 @@ import cpp.host_demo;
 
 main: () -> int = {
     p := Point(3.0, 4.0);
-    std::println("norm = {}", p.norm());       // 5.0
+    std::println("norm = (p.norm())$");        // 5.0（cpp2 插值是 (expr)$，不是 format 的 {}）
 
     c := Counter();
     c.inc(); c.inc();
-    std::println("n = {}", c.n);               // 属性语法直接可用
+    std::println("n = (c.n)$");               // 属性语法直接可用
 
     if Color::Red is Color { std::println("enum ok"); }
     return 0;
@@ -1227,16 +1402,16 @@ extern "C" auto cupel_thunk_host_demo_Point_norm(Interp& in) -> void {
    （若 T 为 Inline 则传入栈上临时并回写）；`std::span<T>`→`(ptr,len)` 双值。
 3. **异常屏障**：thunk 边界禁止 C++ 异常逃逸（`noexcept` 语义），全部转为 wasm trap，
    由 VM 转成脚本 `std::error`，与 §10 错误模型一致。
-4. **阻塞调用**：注册时标注 `.blocking()` 的函数，进入时执行 `entersyscall`（G 挂起、M 交还 P），
+4. **阻塞调用**：注册时标注 `.blocking()` 的函数，进入时执行 `entersyscall`（F 挂起、M 交还 P），
    返回时 `exitsyscall`；避免宿主 IO 堵死调度器（§6.1）。
-5. **线程亲和**：默认在调用方 G 的 M 上直接执行；标注 `.host_thread()` 的函数投递到宿主线程池，
-   调用方 G park 等待（用于只能在特定线程运行的宿主 API，如 UI/OpenGL）。
+5. **线程亲和**：默认在调用方 F 的 M 上直接执行；标注 `.host_thread()` 的函数投递到宿主线程池，
+   调用方 F park 等待（用于只能在特定线程运行的宿主 API，如 UI/OpenGL）。
 
 ### 9.5 宿主 → 脚本方向
 
 ```cpp
 cupel::Vm vm;
-auto mod = vm.load_module("app.cp2");                 // 返回 std::expected<Module, Error>
+auto mod = vm.load_module("app.cc2");                 // 返回 std::expected<Module, Error>
 
 // 1) 调用脚本函数（类型在模板上静态给出）
 auto fib = mod.function<int(int)>("fib");              // 不存在或签名不符 → 加载期错误
@@ -1294,7 +1469,7 @@ button.set_handler([on_click](int id) { (void)on_click(id); });
 | 脚本加载报 "unknown symbol" | 未注册 / 模块名不匹配 | 加载期 `expected` 报错，含候选名建议 |
 | 调用即 trap `bad_handle` | 宿主对象已析构 / generation 过期 | 脚本侧 `is` 检查或捕获 `std::error` |
 | 脚本对象被提前回收 | 宿主持有裸 `script_ref` 未 root | 调试构建开启 `CUPEL_GC_STRESS` 复现 |
-| 死锁 | 宿主在 `.blocking()` 函数内回调脚本 | 文档禁止重入；运行时检测到同 G 重入即 trap |
+| 死锁 | 宿主在 `.blocking()` 函数内回调脚本 | 文档禁止重入；运行时检测到同 F 重入即 trap |
 
 ---
 
@@ -1352,9 +1527,52 @@ button.set_handler([on_click](int id) { (void)on_click(id); });
 
 ---
 
-## 12. 编译器 lowering 流水线细节
+## 12. 编译器流水线：快速路径（默认直发）与慢速路径（模板显式配置才生成 AST）
 
-> 前置说明：Lexer 与 Parser 全部手写（强约束见 §2.4），本节流水线自 AST 起。
+> 前置说明：Lexer 与 Parser 全部手写（强约束见 §2.4）。**默认不生成 AST**——
+> AST/HIR/MIR/优化器只存在于慢速路径，且必须经编译期模板参数显式配置才被实例化（§12.3）。
+
+### 12.1 快速路径（默认）：Parser 单遍直发，不物化 AST
+
+```
+Lexer ──► Parser（单遍直发模式：解析即发射）──► wasm 栈式字节码
+    发射层内联：窥孔 + 超指令融合（§19.5）+ gcmap 同步登记
+```
+
+- **单遍编译器形态**（Wren/Lua 同族）：parser 每个产生式直接 `emit_*`；
+  Pratt 归约顺序 = 栈式字节码求值顺序；作用域闭合即发射 local 区段。
+- **无 AST、无 HIR、无 MIR**——不是"先建树再遍历"。推论：代码已发射即不可回删，
+  **快速路径不做 DCE**（§26.3"无用变量/死语句被看穿"由慢速路径兑现）；
+  它的第一指标是启动延迟（§19.3 ≤ 3 ms）与 REPL 每片段 1 ms 预算（§24.5）。
+- 泛型（§2.9）：在实例化点按代入类型**重发泛型体**，单遍即可完成单态化。
+- **写屏障与 gcmap（v0.17 补）**：快速路径没有独立插桩 pass——屏障序列（§5.1）与
+  gcmap bitmap 在发射器内**边发射边登记**，契约与 §12.2 第 7/8 步完全相同，
+  双路产物一致性由差分测试（§26.6-1）保证。
+- **前向引用（v0.17 登记、v0.18 裁决：槽位预留 + 惰性签名收集）**：cpp2 允许调用后文
+  定义的模块级名字，而 wasm `call` 需要函数索引。两级机制：
+  ① **索引层——槽位预留（占位免补丁）**：名字 → 槽表；引用未定义名字时在函数索引空间
+  **开占位槽**，`call` 直接用槽索引一次成型。这比传统"占位字节 + 回填补丁"更优——
+  wasm 的两个特性使占位天然安全：`call` 指令**不编码签名**（签名在 type/function
+  section，指令只带索引）；`br`/`br_if` 操作数是**标签深度而非字节偏移**（全 wasm
+  无字节相对跳转），索引 LEB128 宽度即使变化也不破坏任何跳转。槽索引一经分配永不
+  变更，**无回填 pass、无字节补丁**；模块收尾断言所有槽已填（未填 = `E_SEM_0002`
+  未定义符号）。
+  ② **签名层——惰性签名收集（v0.17 无条件预扫描的降级）**：占位解决了索引，但快速
+  路径自维护的 value stack 类型栈在 `call` 处需弹出 N 个参数/压入 M 个返回值——
+  callee 签名未知则类型栈断链，**这是占位无法解决的类型信息问题**（除非挂起整个
+  函数体的校验等定义解析，复杂度远超收益）。做法：**编译到第一个未解析前向引用时
+  才触发**一次 token 级顶层签名收集（只收 `名字: 签名` 头，扫到 `= {` 即跳过函数体，
+  不建 AST、不做 sema）；收集按源文件顺序枚举，与"定义出现顺序分配索引"天然一致，
+  已发射部分的索引不变。**无前向引用的文件零额外开销**——默认路径不为罕见场景买单。
+  类体内方法互相同理：未解析引用触发**该类体范围**的收集。（cppfront 生成 C++ 前
+  也先收集签名发前向声明——签名先行是 cpp2 生态既有做法，此处仅将其惰性化。）
+  **已知限制（编译期报错，不静默）**：返回类型推导（`-> _` / `-> forward _`）的函数被
+  **前向引用**时，签名收集也拿不到返回类型（它由函数体推导，函数体尚未编译）——报
+  `E_SEM_0008: deduced-return function must be defined before use`，修法二选一：
+  调整定义顺序 / 写显式返回类型；负向用例进 CI。
+- 服务对象：`cupel x.cc2` 直跑（§1.3 通路 2）、REPL（§24）、嵌入默认（§9）。
+
+### 12.2 慢速路径：AST ──► HIR ──► MIR ──► 优化 ──► 发射
 
 ```
 AST
@@ -1377,6 +1595,29 @@ MIR（**SSA + CFG，非结构化**：三地址指令、显式 EH 边与清理边
 二进制发射器（LEB128 + section 顺序校验 + 自校验回读 + wasm-tools validate）
 ```
 
+### 12.3 选择权在编译期模板参数，不在运行时开关
+
+``` cpp
+import cupel;
+
+cupel::compile<cupel::pipeline::fast>(src);   // 默认：单遍直发（compile<> 的默认实参）
+cupel::compile<cupel::pipeline::full>(src);   // 慢速路径：AST→HIR→MIR→§26 优化→发射
+```
+
+- `pipeline::fast` / `pipeline::full` 是**空标记类型（tag type）**，选择发生在编译期：
+  `compile<fast>` 的实例化中，AST builder、HIR、MIR、优化器**根本不出现在调用图里**
+  （模板未实例化 = 零代码、零 BMI 依赖），而不是"运行时 if 把优化器关掉"。
+  **诚实边界**：该收益对**嵌入方**成立（只实例化 `fast` 的宿主程序不拉入慢速路径代码）；
+  cupel CLI 单二进制包含两条通路（差分测试与 `:ast` 需要慢速路径），"零代码"不适用于它。
+- CLI 映射（§24.1）：无 `--opt` 或 `--opt=O0|O1` → `fast`；`--opt=O2|Os`、`cupelc`、
+  `--emit=ast|mir` → `full`。REPL 的 `:ast` 命令对单个片段临时实例化慢速路径做 AST dump。
+- **双实现互证**：两条路径是同一语言的两次独立编译实现，对同一程序必须输出逐字节一致
+  （§26.6-1）。这比"单一实现 + 优化开关"更硬：任何一条单方面腐化都会被另一条抓住。
+
+> 容器整体拷贝（`w := v`）的 lowering 按元素类别分派，契约见 §22.11 末表；
+> sema 阶段就拒绝不可拷贝元素，lowering **不存在**"容器拷贝"错误码。
+> 泛型单态化在 HIR 层完成（§2.9）：每份实例化独立进入 MIR 流水线。
+
 > **与 v0.9 的差异**：原流水线在"wasm IR（栈式伪指令）"里顺手做常量折叠与窥孔。
 > 那是错的层级——栈式结构化字节码无法做跨块数据流，删不掉 `local.get/local.set` 往返，
 > 也看不见跨块常量条件。现改为先到非结构化 SSA MIR 上做优化（§26），
@@ -1388,17 +1629,17 @@ MIR（**SSA + CFG，非结构化**：三地址指令、显式 EH 边与清理边
 
 | 版本 | 交付 |
 |---|---|
-| v0.1 | **全手写** Lexer/Tokenizer + 递归下降/Pratt Parser（**对称协程形态**：`Task`/`Generator`/分段 `Arena`，§2.4.6；cpp2 文法核心子集，含 golden 测试、深度压测与依赖审计）→ 校验器 → 解释器，标量算术 + 函数 + 结构化控制流，单线程，bump 分配器 + start_lifetime_as，无 GC（泄漏式 arena）；**销毁与异常同步落地**（§22/§23：`operator=(move this)` 逆序析构、`try_table` 展开、`throw(x)`/`catch`/`rethrow()`）；**CLI 双形态**（`cupel x.cp2` 直跑 + `cupel` 进 REPL 基础版，§24）；本版只有 `-O0`（无 MIR 优化，§26 从 v0.2.5 起）；示例 `01`–`04` 全绿 |
+| v0.1 | **全手写** Lexer/Tokenizer + 递归下降/Pratt Parser（**对称协程形态**：`Task`/`Generator`/分段 `Arena`，§2.4.6；cpp2 文法核心子集，含 golden 测试、深度压测与依赖审计）→ 校验器 → 解释器，标量算术 + 函数 + 结构化控制流，单线程，bump 分配器 + start_lifetime_as，无 GC（泄漏式 arena）；**销毁与异常同步落地**（§22/§23：`operator=(move this)` 逆序析构、`try_table` 展开、`throw(x)`/`catch`/`rethrow()`）；**CLI 双形态**（`cupel x.cc2` 直跑 + `cupel` 进 REPL 基础版，§24）；本版即 §12.1 快速路径（单遍直发，无 AST/MIR；§26 从 v0.2.5 起）；`_` 丢弃与 `..<`/`..=` 范围运算符（§2.8）；示例 `01`–`04` 全绿 |
 | v0.1 前置（v0.0 骨架） | Git 仓库 + CMake(≥3.30) + `CMakePresets.json` + **C++20 模块骨架**（core/syntax/sema/wasm 空模块可编译）+ `import std;` 工具链实测 + 自研 `cupel.test` + **致命路径设施**（§18.7：零弹窗、`exit 3/4`、`fatal_trap.txt` 就地符号化，含子进程自测）+ `Tests/Unit/feature_map.tsv` 与 CI 门禁（§17、§18）|
-| v0.2 | 聚合对象 + 堆 + 三色并发 GC（含混合屏障、gcmap）+ STW 统计上报；**`@managed` 与 finalizer 语义**（§22.6）；**REPL 声明重建**（会话模块 + 保留线性内存 + `:save`，§24.3）；示例 `05`–`07` 全绿 |
-| v0.2.5 | **优化器 v1（§26）**：HIR→MIR（SSA+CFG）完整改造 + Pass 3/4/5/6/7/8/9（常量折叠、SCCP、死分支、GVN、DCE、无用变量、复制传播）+ 结构化重建 + `--opt-stats` / `--verify-ir` / `-O0/-O1/-O2` 三档；`opt/` 反证用例全套；差分测试（`-O0` vs `-O2` 逐字节一致）进 CI |
-| v0.3 | **多线程地基（第一优先级，§6）**：G-M-P 调度器 + `go` + channel + GC assist；`thread::spawn/join/detach`（dedicated G + 独占 M）；futex（`memory.atomic.wait/notify`）+ `mutex` + `condition_variable` + `atomic<T>`；共享内存（shared 标志 + max）；`Tests/Unit/thread/` 全套 + TSAN 零告警 |
+| v0.2 | 聚合对象 + 堆 + 三色并发 GC（含混合屏障、gcmap）+ STW 统计上报；**`@managed` 与 finalizer 语义**（§22.6）；**REPL 声明重建**（会话模块 + 保留线性内存 + `:save`，§24.3）；**类运算符重载（§2.6）**；**契约 pre/post/assert + 契约组（§2.7）**；UFCS/is/as/inspect/别名/using/virtual/implicit（§2.8 矩阵 v0.2 项）；**泛型函数/lambda/`forward`/约束/返回推导（§2.9）**；示例 `05`–`07` 全绿 |
+| v0.2.5 | **优化器 v1（§26；慢速路径贯通，§12.2/§12.3）**：HIR→MIR（SSA+CFG）完整改造 + Pass 3/4/5/6/7/8/9（常量折叠、SCCP、死分支、GVN、DCE、无用变量、复制传播）+ 结构化重建 + `--opt-stats` / `--verify-ir` / `-O0/-O1/-O2` 三档；`opt/` 反证用例全套；差分测试（快速 vs 慢速路径逐字节一致，§26.6-1）进 CI |
+| v0.3 | **多线程地基（第一优先级，§6）**：F-M-P 调度器 + `fiber` + channel + GC assist；`thread::spawn/join/detach`（**= `std::thread` 构造的语法糖，T 池外运行，不进 F-M-P**，§6.1）；futex（`memory.atomic.wait/notify`）+ `mutex` + `condition_variable` + `atomic<T>`；共享内存（shared 标志 + max）；`Tests/Unit/thread/` 全套 + TSAN 零告警 |
 | v0.3.1 | 同步原语补全：`shared_mutex` / `semaphore` / `barrier` / `latch` / `once` / `atomic_ref` / `thread_local` 语义校验；`Sendable` 编译期检查；死锁检测（等待图）|
 | v0.3.2 | 多线程 GC 加固：写屏障原子化、TLAB 根扫描、原子指针屏障、分批 STW；STW p99 < 1ms @ 32 线程达标；happens-before 竞争检测（可选）|
-| v0.4 | unsafe 块 + 线性内存直通 + stdlib 主力容器 + **宿主互操作 Facade v1**（`HostModule` 注册自由函数/平凡类型/枚举，host→script 调用）；示例 `08`–`09` 全绿 |
+| v0.4 | unsafe 块 + 线性内存直通 + `unchecked_*` 逃逸阀（§2.8，safety.md）+ **泛型类型与单态化（§2.9，stdlib 容器即其第一个用户）** + stdlib 主力容器（**容器整体深拷贝同版交付，不许先禁后补**，§22.11）+ **宿主互操作 Facade v1**（`HostModule` 注册自由函数/平凡类型/枚举，host→script 调用）；示例 `08`–`09` 全绿 |
 | v0.5 | **互操作 v2**（非平凡类型 handle 表 + generation、属性/运算符、`gc::root`、阻塞调用 entersyscall）+ wasm import/export 跨模块链接 + wat 反汇编工具 + 与 wabt 互操作测试；示例 `10` 全绿（含宿主 target）|
 | v0.6 | Baseline JIT |
-| 横切验收（每版） | 生成物过 `wasm-tools validate`；**`-O0` 与 `-O2` 输出逐字节一致 + `--verify-ir` 无告警**（§26.6）；`ref/wasm-spec/test/core/` 相关用例通过；语法行为与 `ref/cppfront` 对齐（§15.3）；**性能比值不劣化超过 5%**（§19.3）；**已交付特性必须有对应 `docs/guide/` 章节**（§20.4）；**`asan` / `asan-strict` / `tsan` 三构建全绿**（§21.12）；**`examples/` 中标记为该版本覆盖的示例必须全绿且输出与注释一致**（§25.3）；**REPL 与文件模式输出逐字节一致**（§24.2）|
+| 横切验收（每版） | 生成物过 `wasm-tools validate`；**快速路径与慢速路径（`-O2`）输出逐字节一致（§26.6-1 双路差分）+ `--verify-ir` 无告警**（`--verify-ir` 仅慢速路径有意义）；`ref/wasm-spec/test/core/` 相关用例通过；语法行为与 `ref/cppfront` 对齐（§15.3）；**性能比值不劣化超过 5%**（§19.3）；**已交付特性必须有对应 `docs/guide/` 章节**（§20.4）；**`asan` / `asan-strict` / `tsan` 三构建全绿**（§21.12）；**`examples/` 中标记为该版本覆盖的示例必须全绿且输出与注释一致**（§25.3）；**REPL 与文件模式输出逐字节一致**（§24.2）|
 
 各版本性能门槛（对应 §19.3 阶段目标，**v0.6 前综合分必须 ≤ 1.00×**）：
 
@@ -1414,14 +1655,14 @@ MIR（**SSA + CFG，非结构化**：三地址指令、显式 EH 边与清理边
 
 ## 14. 端到端示例
 
-### 脚本（.cp2）
+### 脚本（.cc2）
 
 ```cpp2
 main: () -> int = {
     fib: (n: int) -> int = {
         return if n < 2 { n } else { fib(n-1) + fib(n-2); };
     };
-    std::println("fib(10) = {}", fib(10));
+    std::println("fib(10) = (fib(10))$");   // cpp2 插值：(expr)$，不是 format 的 {}
     return 0;
 }
 ```
@@ -1476,7 +1717,7 @@ main: () -> int = {
 | §2.2 文法（EBNF） | `cppfront/source/parse.h`（10995 行） | EBNF 由实现反推核对；每个产生式对应一个 `parse_*` 函数 |
 | §2.4.2 tokenizer | `cppfront/source/lex.h`（2133 行） | token 类别、最长 munch、字面量扫描逐项对齐 |
 | §2.4.3 parser | `cppfront/source/parse.h`，尤其 `expression(precedence)`（约 7573 行）| 优先级爬升表与结合性逐级对齐 |
-| §2.5 语义检查 | `cppfront/source/sema.h`（2943 行） | 类型检查、参数修饰符、move/forward 语义 |
+| §2.2/§2.4 语义 | `cppfront/source/sema.h`（2943 行） | 类型检查、参数修饰符、move/forward 语义 |
 | §3.1 模块结构 | `wasm-spec/document/core/binary/modules.rst` | section 顺序、id、长度编码 |
 | §3.1 LEB128 | `wasm-spec/document/core/binary/values.rst`、`appendix/` | 有无符号 LEB128 边界与冗余编码规则 |
 | §3.2 指令集 | `wasm-spec/document/core/binary/instructions.rst` + `syntax/instructions.rst` | 每条指令的 opcode 与立即数编码 |
@@ -1484,11 +1725,11 @@ main: () -> int = {
 | §7 解释器语义 | `wasm-spec/document/core/exec/*.rst`（numerics / instructions / runtime）| 数值边界（NaN、溢出、除零 trap）以本文件为准 |
 | §7 行为仲裁 | `wasm-spec/interpreter/`（OCaml 参考解释器） | 与本文档不一致时以参考解释器输出为准 |
 | §7 验收测试 | `wasm-spec/test/core/*.wast` | 直接接入 CI，跑官方一致性测试 |
-| §11/§12 lowering | `cppfront/source/to_cpp1.h` | 参考其 AST 遍历与语义脱糖顺序 |
+| §11 / §12.2 慢速路径 lowering | `cppfront/source/to_cpp1.h` | 参考其 AST 遍历与语义脱糖顺序（**仅慢速路径**——快速路径无 AST，§12.1）|
 | §2.4.5 golden 测试 | `cppfront/regression-tests/` | 可作为语法回归用例素材（需裁剪为 cupel 子集）|
 | §5 GC / §6 并发 | 无外部参照（自研，Go 论文为理论依据）| 见 §5 引用的 Go 1.8 混合屏障方案 |
 | §6.4 原子指令 / 共享内存 | `wasm-threads/`（**待补**）；`wasm-spec/document/core/binary/instructions.rst` 中 0xFE 前缀部分若有收录则以其为准 | 原子指令 opcode、memarg 对齐规则、shared limits 编码 |
-| §6.7 多线程 GC | 无外部参照（自研）；Go runtime `mgcmark.go` 设计思路 + `std::atomic` 语义 | 屏障原子化、TLAB 根、分批 STW |
+| §6.7 多线程 GC | 无外部参照（自研）；Go runtime `mgcmark.fiber` 设计思路 + `std::atomic` 语义 | 屏障原子化、TLAB 根、分批 STW |
 | §22 销毁模型（RAII）| `cppfront/docs/cpp2/types.md`（`operator=` 三形态、`move this` 即析构、成员逆序销毁、`this: Base` 基类写法）、`metafunctions.md`（`@value` / `@interface` 生成什么）| **逐一对照**：cupel 的 `operator=(move this)` 必须是 cppfront 那个语义，不许自创 `~T()` |
 | §22.7 没有 `defer` | `source/lex.h:1142-1161` 关键字表（无此项）、`docs/cpp2/types.md:39`（清理只有析构）| 核查结论与替代写法（作用域/已有 RAII 类型/自定义守卫）|
 | §22.5/§22.6 GC 边界与 finalizer | 无外部参照（自研）| 三条不变式（§22.1）+ 五条 finalizer 约束（§22.6）即规范 |
@@ -1517,56 +1758,7 @@ main: () -> int = {
 
 | 日期 | 参照文件 | 章节/行 | 偏差描述 | 决策 |
 |---|---|---|---|---|
-| 2026-11-18 | — | §18.7 | 致命设施落在 `modules/cupel.core.fatal.cppm`，设计稿写在 `Tests/support/cupel.test.fatal.cppm` | 工具侧同样会触发 CRT 弹窗（实测 `std::array::operator[]` 越界把 `cupel.exe` 弹框挂死），设施必须产品侧可用；`cupel.test` 与全部 `tools/*.cpp` 都 import 同一模块，测试侧行为不变 |
-| 2026-11-18 | — | §18.7.8 | 新增 `Tests/support/cupel.test.child.cppm`（子进程夹具） | 平台头只许出现在全局模块片段（§17.5），把 `CreateProcess`/`fork` 关进支持模块，测试 TU 只见 std 类型 API |
-| 2026-11-18 | — | §18.4 | `cupel.test` 落在 `Tests/support/` 而非 `modules/` | 测试框架不是产品域：放 `modules/` 会被 `check_deps` 算进依赖图，也会诱使业务代码依赖它 |
-| 2026-11-19 | wasm-spec `valid/instructions.rst`（`try_table`） | §23.4 | 校验器对 `try_table` 采用「body 终点按 bt 检查 + catch 分支按目标标签 bt 补形」，不逐条重建 catch 分支的类型栈 | 单遍类型栈校验器无法表达「catch 是一个额外入口」；lowering 生成的形态是 body 以 `br` 跳出、catch 落点为目标 block 的 end，补形等价于规范的多入口规则。代价：body 内部若在 `br` 之前留下多余值不会被发现（lowering 已保证栈平衡） |
-| 2026-11-19 | — | §23.4 | v0.1 的展开保护是**函数级**（有清理责任且可能抛的函数整体套 `catch_all_ref`），不是设计稿示例的「按作用域嵌套」 | 按作用域嵌套需要 lowering 精确知道每个作用域的清理边界与 catch 目标深度，先把语义跑通（正确性优先）；优化到作用域粒度列入 §26 的 HIR→MIR 阶段，代码体积代价登记在 §23.7 的 +8–15% 预算内 |
-| 2026-11-20 | — | §23.2 | `throw` 的用户类型载荷落地为**按值装箱**：`alloc` 出 `size` 字节、成员逐个拷进箱子，tag 参数是箱地址（i32）；`catch(e: T)` 从箱里拷回本地对象槽 | 用户类型是帧内引用语义，不能直接进 tag 参数；装箱后 `throw(ParseError{...})` 与标量载荷共用同一条编解码/校验路径（tag 参数只有 `i32` 一种形态）。箱子不回收，与 expected 同策略（见下行） |
-| 2026-11-20 | — | §23.5 | `std::expected<T,E>` 落地为**宿主堆上的 24 字节箱子**（`{flag, value, error}`），脚本侧只持有 i32 句柄，箱子不回收 | wasm MVP 只有单返回值，按值返回聚合要么 sret、要么装箱。装箱让 expected 退化成标量句柄，`return`/赋值/传参/`has_value()` 全部复用既有标量通路，不必引入 sret ABI。回收交给 §17.2 的 `cupel.gc` 域；在此之前 expected 箱子与异常箱子的生命周期等于进程 |
-| 2026-11-20 | — | §23.1 | `catch(e: T)` 按 **tag 精确匹配**，不做隐式转换（`throw(42)` 是 i32 tag，`catch(e: i64)` 接不到） | tag 是静态分配的类型标识，抛出方无法枚举接收方的可转换类型；cpp2 的「按第一个可转换类型匹配」在 1:1 wasm 字节码上无法表达。已在 `Tests/Unit/lang/exception_test.cpp` 注明：catch 的类型必须与抛出表达式同一静态类型 |
-| 2026-11-20 | — | §2.4 | `as` 转换失败（`"abc" as i64`）走**运行时错误**，不进可捕获异常通道 | v0.1 的 `as` 只允许「标量↔标量」与「string→整数」，失败即契约违反（与 `trap` 同级）；要可恢复请用 `std::expected`。这是 §23.5 四通道分工的直接结果：`as` 本身不是错误通道 |
-| 2026-11-20 | — | §15.4 | 按值返回**用户类型**走 sret：参数列表末尾追加一个隐藏的 `i32`（返回地址），函数本身的 wasm 返回值是 `void`；调用点是 `x := f()` 时把 `x` 的存储直接交给 `f`（NRVO），其它位置退回一个帧内临时槽 | wasm MVP 只有一个返回值，聚合按值返回只能靠"调用者提供目的地址"。隐藏形参放**末尾**而不是最前：既不影响"`this` 必须是第一个参数"的判定，也不打乱既有形参的槽号（槽号 = 形参下标，callee 与调用点天然一致）。`expected<T,E>` 不走这条路（它本来就是 i32 句柄） |
-| 2026-11-20 | — | §8 | `std::vector<T>` 落地为**帧内 `{ptr,len,cap}` 三格（12 字节）+ 宿主堆上的元素块**；扩容翻倍、`alloc` + `mem_copy` 搬旧元素，逐元素的拷贝构造/析构是**生成的 wasm 代码**（宿主不认识用户类型） | 元素构造/析构必须能被观测（`04_value_types` 的 `ctor_count == dtor_count`），所以不能交给宿主。v0.1 只支持用户类型元素（标量元素随 §17.2 的 `cupel.stdlib` 交付，`push_back` 会报 `E_LOW_0300`）；容器不缩容、不归还内存——等 `cupel.gc` |
-| 2026-11-20 | — | §22.7 | 表达式位置的**临时对象**（`f(T{...})`、`xs.push_back(T())`）生命周期**跟随所在作用域**，而不是"语句结束就析构" | 语句级临时析构需要在每条语句后插一段析构序列，而 cpp2 的表达式是值导向的（一个语句可能产生多个临时）。作用域级已经能保证"构造数 == 析构数"这条可观测不变量；语句级收紧留给 §22 的正式生命周期分析 |
-| 2026-11-20 | — | §25.3 | `CUPEL_EXAMPLES` 扩到 `01,02,03,04`（04 全绿） | 04 依赖的两件事同批交付：sret ABI（`make_vec`）与容器运行时（`std::vector<Tracked>`） |
-| 2026-11-20 | — | §18.5 | 新增调试开关 `CUPEL_DUMP_ON_ERROR=1`：自校验失败时把（非法）产物以 wat 打到 stdout | "pc=N 栈不符"这类消息没有上下文无法定位；有了转储就能直接看到生成的指令序列。默认关闭，不改变正常路径行为 |
-| 2026-11-20 | — | §2.1 | `this: Base` 这条成员声明**占 4 字节对象头**（vptr），派生类成员从 offset 4 之后排；此前只登记基类关系、不占位，导致首个成员与 vptr 抢 offset 0（表现为「构造完字段，虚派发读到的是字段位模式」）| vptr 必须固定在 offset 0，这是 `@interface` 派发的前提；基类子对象在本模型里没有独立数据（接口禁止数据成员），所以「继承」= 共享同一份 vptr。已有 `Tests/Unit/lang/interface_test.cpp` 覆盖 |
-| 2026-11-20 | — | §22 | `std::unique_ptr<T>` 落地为**帧内一格 i32**：声明位置是「格」（析构负责清空），表达式位置是「值」（指针本身，`p->m` 直接取该指针作 `this`）。`std::make_unique<T>(a...)` = `alloc` + 零初始化 + 写 vptr + 成员默认值 + 构造函数，返回指针| 与 `std::vector<T>` 同构（帧内固定存储 + 宿主堆放本体），但语义是**值**而不是「对象地址」：把 `unique_ptr` 当对象地址会让 `push_back` 把对象头当指针搬（实测踩过）。拷贝被 `assignable` 拒绝（move-only），只有「派生 → 基类」上转放行 |
-| 2026-11-20 | — | §22.7 | `delete`（`unique_ptr` 析构）**只跑析构，不把存储还给分配器**：线性堆是单调 bump 分配器，从不复用 | 析构语义（资源释放、计数平衡）已经完整且可观测（`05_interfaces` 打印 `destroyed = 2`）；回收要等 §5 的 GC 域或 §17.2 的 `cupel.stdlib` 分配器。这是「无 GC 的多态」在 v0.1 的诚实边界 |
-| 2026-11-20 | — | §2.4 | 嵌套泛型实参的收尾 `>>` 由**语法层**把一个 `shr` 记号就地拆成两个 `>`；词法层仍产单个右移记号 | 词法不感知模板上下文（与 cppfront 的 scanner 一致），拆在语法层能让「`a >> b` 右移」与「`vector<vector<T>>` 收尾」共存，不必在词法里做上下文回退；`looks_like_type_start` 的配平扫描同步按 `shr` 减 2 层 |
-| 2026-11-20 | — | §2.1 | `for range do (i) { }` 的循环变量是**元素引用**（每轮把元素地址写进它的槽），不参与析构；v0.1 只接受 `std::vector<T>`（范围表达式，`0 ..< n` 随 §26.3 的优化用例再补）| 引用绑定让 `for xs do (s) { sum += s->area(); }` 不产生拷贝、不产生多余的 ctor/dtor 计数（否则 `05` 的 `destroyed = 2` 会变成 4）。迭代期间不改容器，所以下标法安全，不必引入迭代器失效规则 |
-| 2026-11-20 | — | §2.2 | 子类型：`assignable(接口, 派生)` 为真（`in s: Shape` 可以收 `Circle`），而 `assignable(具体类, 派生)` 为假 | 接口只有 vptr、没有数据成员，「切成基类」在这个模型里不丢任何东西（实现上也确实只传地址）；具体类作基类会真的切片，必须显式转换 —— 与其给出一个假的可转换性，不如拒绝 |
-| 2026-11-20 | — | §15.4 | wat 转储补齐三类可观测信息：访存指令的静态 `offset=`、`table`/`elem` 段（槽 → funcidx）、以及**存在方法表时**数据段头部 8 个 u32 | 「字段错位」「槽号错位」这类降级期 bug，只看指令序列里裸的 `i32.load` 根本读不出来。数据段头部只在有方法表时打印，避免把普通模块的 golden 快照全部搅动 |
-| 2026-11-20 | — | §18.5 | `CUPEL_EXAMPLES` 扩到 `01,02,03,04,05`（05 全绿）| 05 依赖的三件事同批交付：`@interface` 方法表与 `call_indirect` 派发、`std::unique_ptr` 虚析构、范围 for；示例同时把「虚析构确实跑了」变成可执行断言（末尾 `destroyed = 2`） |
-| 2026-11-20 | — | §2.1 | 契约落地为 `pre(条件)` / `post(条件)` / `post(r: 条件)` 三种形态：pre 在体前求值；post 在每条 return 路径检查（值 tee 进 r 的槽）；违反 = 打印 `contract pre/post violated: <名>` + 陷阱 | 「可恢复（抛 ContractViolation）」的完整形态需要异常载荷与运行时策略配置（§17.2），v0.1 的可观测行为是「消息 + 陷阱」，示例与测试都按此断言。异常退出不查 post：异常走 throw_ref 直接穿越，天然到不了检查点 |
-| 2026-11-20 | — | §2.1 | 无捕获 lambda 以 **λ-lifting** 落地：语法层把 `[](params) -> T = {...}` 造成合成函数 `_lambda_N`（挂在外层函数的子声明里，后序登记——内层先拿到 FuncInfo），表达式处留一个函数名节点 | 捕获列表（`[&]`/`[=]`）需要闭包环境，随 §17.2 交付；无捕获 = 函数指针语义，零开销。`sort` 的比较器校验因此要求 lambda 已分析：collect_functions_in 改为后序 |
-| 2026-11-20 | — | §8 | `vector.sort(cmp)` 以标量元素冒泡排序交付（O(n²) 是 v0.1 的诚实边界）；比较器必须 `(T, T) -> bool`，语义「x 应排在 y 之前」，升序写 `x < y` | 用户类型元素的比较需要 `<=>` 与元素交换的拷贝/移动语义（§26.3 ranges 里程碑一起做）；O(n log n) 的实现同样推迟到那时 |
-| 2026-11-20 | — | §8 | vector 元素宽度定版：用户类型取 sizeof；64 位标量 8 字节、其余 4 字节（bool 按 4）；push_back 的标量元素**在写入处求值**（64 位值进不了 i32 暂存槽）| 曾把 i64 元素值存进 i32 局部，栈校验当场抓住——顺带把「额外局部按真实类型声明」定版（此前所有 scratch 一律 i32）|
-| 2026-11-20 | — | §18.5 | `CUPEL_EXAMPLES` 扩到 `01,02,03,04,05,06`（06 全绿）| 06 交付三件事：契约（pre/post/r 绑定）、无捕获 lambda + sort、标量容器 + 两种 for。原稿里的 `std::map` / `std::pair` / `std::fs::File.read_all` / `split_whitespace` 依赖字符串元素与文件读运行时，随 §17.2 的 cupel.stdlib 域交付（示例已按可实现子集重写，特性表如实登记 vector 子集） |
-| 2026-11-20 | — | §5.3 | `@managed` 的 GC 根集合在 v0.2 是**保守扫描**（全局/局部/操作数栈里任何等于对象载荷偏移的 32 位值都当引用），不是 §5.3 的精确 gcmap | 精确 gcmap 需要每个函数每个槽的「是否句柄」位图，那要 HIR 类型信息（§26 的第一步）。保守扫描在本项目里是**安全**的（只会少回收、不会错回收），代价是「假根」：句柄离开作用域时必须显式清零（lowering 已对托管声明与构造暂存槽插桩），否则对象永远可达。已用 `gc_test` 的「环回收」用例把这条约束钉住 |
-| 2026-11-20 | — | §4.2 | 托管对象头是 **16 字节** `{size, mark, finalizer, reserved}`，载荷 8 字节对齐；句柄 = 载荷偏移（不是对象头偏移） | 句柄直接可与既有对象模型（帧内地址、`this` 指针、成员偏移）复用同一套算术；对象头只在回收期被读取，脚本侧永远看不到。`finalizer` 存 wasm 函数索引，0 表示没有 |
-| 2026-11-20 | — | §6.7 | finalizer 在**安全点**执行（解释器主循环顶部压一个普通调用帧），不重入 `exec`；带 finalizer 的对象分两轮回收：本轮排队、等 finalizer 返回后才释放 | 重入 `exec` 会让外层持有的 `frames_` 引用失效（解释器状态只有一套）。两轮回收保证 finalizer 运行期间对象内存不会被复用，同时不必引入「finalizer 线程」 |
-| 2026-11-20 | — | §5.2 | GC 自动触发阈值固定 64 KiB（`Vm::gc_threshold_`），不是 §5.2 的「上次存活 × GOGC」自适应 | 自适应需要稳定的存活量统计与调参数据；v0.2 的目标是「不手动调也能收敛」，固定阈值已经满足（`gc_test` 的压力用例覆盖 2 万次分配）。自适应随 §6.7 的多线程 GC 一起做 |
-| 2026-11-20 | — | §8 | `gc::stats()` 落地为四个独立查询 `gc::collect()` / `live_bytes()` / `total_bytes()` / `num_collections()`，而不是返回聚合体 | 导入 ABI 只有标量返回值，聚合要么装箱要么新增类型系统支持；四个查询在示例里读起来更直接（`(gc::live_bytes())$`），也避免「stats 对象的生命周期」这类无谓问题 |
-| 2026-11-20 | — | §18.5 | `CUPEL_EXAMPLES` 扩到 `01,02,03,04,05,06,07`（07 全绿）| 07 交付 `@managed` + 标记-清除 + finalizer + `gc::` 统计；原稿里的 `std::optional<Node>` / `std::vector<Node>` 成员改写成「托管句柄成员 + 显式 `link(p, c)`」——句柄成员本身就是可空引用（0 = 空），容器存句柄要等「托管元素容器」这一步（与 vector 的字符串元素同批，§17.2） |
-| 2026-11-21 | — | §6.6 | v0.3 的执行体是**确定性顺序调度**：`thread::spawn` 与 `go f(args)` 都在调用点进入新执行体并**当场跑完**（`join` 因此是 no-op），`cv.wait` 谓词为假即陷阱。语言表面（`shared`/`thread_local`/`atomic`/`mutex`/锁守卫/`condition_variable`/`chan`）已完整可用 | G-M-P 调度 + futex 唤醒是独立的一大块工程（§6.5/§6.6），没有它就只能顺序执行；先把语言表面交付，脚本才可写可测，执行体后续替换**不改变语言表面**。副作用是示例/测试的断言比真并发**更强**（没有竞态也能过），代价是"交错"这件事没有被覆盖——TSAN/竞争用例随真调度器补 |
-| 2026-11-21 | — | §6.3 | 未标 `shared` 的全局在 `thread_begin` 被重置为初值、`thread_end` 按令牌恢复（快照栈，支持嵌套 spawn）；`shared` 全局名单进自定义节 `cupel.threads` | wasm global 本身是实例私有，而 v0.3 只有一个实例（顺序执行体），所以「每线程一份」由 VM 显式保存/恢复模拟；名单进自定义节是因为 `Global` 段没有「共享标志」位可用，而 VM 需要静态知道哪些不能重置 |
-| 2026-11-21 | — | §6.3 | `chan<T>` 落地为**宿主侧句柄 + C++ `deque`**，不是 §6.4 的「线性内存环形缓冲 + futex 唤醒」 | 环形缓冲与等待队列的唯一意义是「能挂起的一方在 futex 上排队」，而 v0.3 不允许挂起（见上一行），此时环形缓冲只是把 deque 用 wasm 指令重写一遍。句柄语义（4 字节、引用类型、可跨执行体传递）与设计稿一致，换成环形缓冲时只有 VM 内部变化 |
-| 2026-11-21 | — | §2.4.6-D | `<-` 的绑定力实际是 `{kAssignBp+1, kAssignBp+2}`（**高于**赋值、低于 `||`），不是草案写的「低于赋值、高于比较」 | 草案那句话在自身上就不自洽（赋值是最低档，比它还低就只能低于全表）。落地口径按实际需要选：`ch <- v + 1` 要吃下右侧算术，`v := <-ch` 要吃前缀形态，两者都成立的最简选择是「略高于赋值、左结合」。`<-` 的结果不是左值，放进赋值右侧本身也没有意义 |
-| 2026-11-21 | — | §6.3 | 草案的 `v <- ch`（**后缀**接收）不实现：`<-` 只有「左侧是通道 = 发送」与「前缀 = 接收」两个方向；`v <- ch` 报 `E_SEMA_0201` 并提示改写成 `v := <-ch` | 一条运算符两个方向已经需要类型判定（哪一侧是 `chan<T>`），再让「右侧是通道」也成立，`ch1 <- ch2` 的语义就没法就地解释（到底是发还是收？）。前缀接收同时给了 `select` 分支所需的「只有通道」的形态，表达力没损失 |
-| 2026-11-21 | — | §6.3 | 通道只支持**带缓冲**（`cap > 0`）：`chan<T>(0)` 报运行时错误；发送满、接收空且未关闭同样是运行时错误（消息里写明原因与建议） | 无缓冲通道的语义就是「发送方与接收方在同一时刻会合」，没有可挂起的调度器时它必然死锁。与其静默丢值/静默返回零值，不如把「这里需要调度器」直接说出来——五条边界（容量 0 / 满 / 空 / 已关闭再发 / 未 close 就想排空）都有对应测试 |
-| 2026-11-21 | — | §6.4 | 通道元素槽固定 **8 字节**，元素类型限整数与 `bool`（`chan<std::string>` 报 `E_LOW_0300`） | 导入 ABI 只有标量返回值，槽必须定宽，否则每次收发都要多带一个宽度参数——等于把类型信息搬到运行期。句柄元素（`chan<vector<T>>`）要等「可发送性（Sendable）检查」与容器元素的托管化（§17.2） |
-| 2026-11-21 | — | §6.3 | `select` 语义定为**按书写顺序取第一个就绪分支**（不是随机），`case` 体必须写成块 `{ ... }`，`default` 写在哪一行都最后发射；都不就绪且无 `default` 时打印原因并陷阱 | 随机就绪选择的前提是「有多个执行体真的在跑」，v0.3 顺序执行体下随机化只会让输出不可复现、把示例门禁变成掷骰子。`{ }` 是本项目一贯的体形态（`if`/`while`/`for` 都要块），只有 `select` 破例会让「体在哪结束」重新变成缩进问题 |
-| 2026-11-21 | — | §18.5 | `CUPEL_EXAMPLES` 从 CACHE 变量改为**普通变量** | 用 CACHE 时第一次 configure 的值会被永久记住：实测 `build/CMakeCache.txt` 里一直停着 `CUPEL_EXAMPLES=01,02`，而 `Tests/CMakeLists.txt` 的默认值早已写到 `08`——也就是说 03–08 的示例门禁**从来没在 ctest 里跑过**，ctest 却是全绿。默认值现在只有一处事实来源 |
-| 2026-11-21 | — | §18.5 | `CUPEL_EXAMPLES` 扩到 `01..09`（09 全绿）| 09 交付 `chan<T>` + `<-` + `close` + `for ch do` + `select` + `go`；示例输出在确定性执行体下完全可复现，因此仍按「逐字节比对」入档（08 仍走「以断言为准」）|
-| 2026-11-21 | — | §9.2 | 注册入口从宏 `CUPEL_HOST_MODULE(name, m) { ... }` 改成 `struct name { static void register_into(HostRegistry&); }` | **C++20 模块不导出宏**：宏在模块接口单元的 TU 内有效，import 方（宿主程序）看不到它。要让它工作只有一条路——宿主 `#include` 一个头文件，而这恰好违背 §9.2「宿主侧唯一入口、禁止 include 本项目头」。换成带静态成员函数的类型后，`m.register_module<host_demo>()` 的调用形态与设计稿完全一致，宏里那个 `m` 由 `ModuleBuilder` 实例承担 |
-| 2026-11-21 | — | §9.2 | v1 只落地**自由函数 + 常量 + 标量参数**（`bool`/`int`/`long long`/`double`）；宿主类型（class/struct 实例）、枚举、属性、宿主 → 脚本回调随 §9.3/§9.6 的 handle 路径交付 | 类型实例跨边界需要「宿主对象在脚本侧的生命期由谁负责」的答案，那是 §9.3/§9.6 handle + GC 根登记的整套机制；先把"能证明安全"的那部分（标量、值语义、无别名）交付，脚本才能开始调用宿主，而后续扩展不改变已交付的语言表面 |
-| 2026-11-21 | — | §9.4 | 新增错误号段 `E_LINK_05xx`，首个成员 `E_LINK_0500 = link_missing_host`：编译期带注册表（`import cpp.<mod>` 能过）、执行期没 `bind_host` → 链接错误 | 「宿主没接这一棒」既不是脚本写错（`E_SEMA_02xx`），也不是解释器坏（`E_RT_04xx`）。混进 `E_RT_04xx` 会把人的注意力引向脚本，而正确修法在宿主的 `register_into` 里。前缀即判据：`cupel` 模块缺失是 `E_RT_0404`，`cpp.<mod>` 缺失是 `E_LINK_0500` |
-| 2026-11-21 | — | §9.5 | 伞模块 `cupel` **不转出口** `std`：宿主程序要自己写一次 `import std;` | 转出口会让「谁提供了 `std::`」变成两处事实来源，且与 §17.2 第 5 条「伞模块只做转发」的定位冲突。代价是宿主多一行 import——实测漏写时的报错是 `error C2039: "sqrt": 不是 "std" 的成员`，可读性可以接受 |
-| 2026-11-21 | — | §25.3 | 示例门禁新增 `docexec --host=<名字>`：10_interop 这类脚本 `import` 了 `cpp.*`，进程内解释器没有注册表，由工具自己绑一份示例宿主；宿主程序本体另有一条门禁 `cupel_host_demo`（`ctest -L examples`） | 起子进程抓 stdout 需要 `popen`/`_spawnv`，而 CRT 这几个入口只能从系统头拿，`tools/*.cpp` 不是模块单元开不了全局模块片段（§17.5 的 include 禁令）。在进程内绑注册表既不破门禁也不破 include 规则；判据仍是**同一套「期望输出」逐字节比对**，没有为 10 放宽标准 |
-| 2026-11-21 | — | §9.2 | 宿主函数实参在降级点**按形参宽度显式转换**（`i32 → f64` 插 `f64_convert_i32_s` 等），不是"按值硬塞" | 语义层允许 `assignable` 的隐式转换（`host_demo::sqrt(4)` 合法），降级侧若原样上栈就会与 import 签名不符，产物在加载期被校验打回——那等于"编译通过、装载失败"，比在降级点插一条转换指令难查得多 |
-| 2026-11-21 | — | §3.2 | `rt_index_` 的初值必须是 `kNoImport`（0xFFFFFFFF），不能是 0；同时"导入是否需要"的预扫描必须穷尽（新增 `throw` 用户类型载荷 → `alloc`） | 这是两条**同源**的静默错位：0 是合法 funcidx（`print_str`），于是"没预扫描到的导入"会安静地调到别的函数，产物在几十行之外报一句"栈类型不符"，根因与症状隔着一整个函数。填满 `kNoImport` 后，同一种漏登记当场变成一条可读的内部错误；预扫描补齐后，"throw 用户类型 / 函数返回用户类型当实参"这两条路径才真正跑通（回归见 EXC-PAYLOAD-001 / VAL-SRET-002） |
+| — | — | — | （暂无，随施工填充）| — |
 
 ---
 
@@ -1598,7 +1790,9 @@ main: () -> int = {
 11. **多线程是本项目最大风险面（§6）**：
     - 数据竞争仍是 UB，类型系统只能挡住常见情况 → 依赖 `guarded_by` + 竞争检测 + TSAN 三重防线；
     - 多线程 GC 的暂停预算与线程数正相关，线程数暴涨（>128）需分批 STW，可能牺牲吞吐换暂停；
-    - `thread` 与 G-M-P 共存容易实现成两套调度器（架构腐化风险）→ 强制"thread 就是 dedicated G"这一不变式；
+    - `thread` 与 F-M-P 共存容易实现成两套调度器（架构腐化风险）→ 已定型：**T = `std::thread` 投影、
+      池外运行、禁止进 F-M-P，也不许为它造第二套调度器**；与 F 只共享 GC 参与协议
+      （safepoint/gcmap/TLAB/屏障），不共享表示（§6.1）；
     - `thread_local` 依赖 per-instance global，若未来引入多实例共享 global（wasm 后续提案）需重新审视。
 12. **threads 提案的参照缺口**：`ref/wasm-spec` 主仓库当前未包含 threads 章节，
     需补 `https://github.com/WebAssembly/threads`（原子指令与共享内存的权威文本），
@@ -1646,6 +1840,16 @@ main: () -> int = {
     缓解手段——七条路径全部接管（§18.7.3）、`SYMOPT_NO_PROMPTS`、清 `_CALL_REPORTFAULT`，
     并用**子进程自测**证明"5 秒内必然退出且退出码正确"（§18.7.8）。
     残余风险：第三方库自己弹框管不了，只能在 `Tests/` 的依赖白名单里拒绝这类库。
+21. **泛型实例化膨胀**（§2.9）：单态化为每个具体类型组合生成一份代码，`N×M` 组合可把
+    产物体积与编译时间放大到不可用（C++ 模板同病，但我们没有编译器兜底）。缓解手段——
+    递归实例化深度上限 512 + `--inst-stats` 报告实例化数与最大深度 + DCE 删除未调用实例化 +
+    CI 对 `examples/` 产物体积设回归阈值；交付节奏上泛型函数先进（v0.2），泛型类型随后
+    （v0.4，stdlib 容器即其第一个用户）。
+22. **单遍直发的前向引用与推导耦合（§12.1，v0.17 登记、v0.18 裁决）**：快速路径靠"槽位
+    预留 + 惰性签名收集"（首个前向引用触发 O(token) 顶层签名收集，无前向引用零开销）解决
+    模块级前向引用，但返回类型推导（`-> _`）的函数被前向引用时单遍无解——已定为编译期
+    报错（要求先定义后用或写显式返回类型）。风险是用户把"偶发的顺序要求"体验成语言不一致；
+    缓解手段——错误信息同时给出两种修法 + 负向用例进 CI + `docs/guide/04` 章明示。
 
 ---
 
@@ -1806,6 +2010,13 @@ Tests/
 │   ├── core/
 │   │   ├── leb128_test.cpp        # 边界：0、127、128、INT64_MIN、冗余编码
 │   │   └── byte_test.cpp
+│   ├── pipeline/                  # ★ 前端双通路（§12）
+│   │   ├── fast_direct_test.cpp       # 快速路径：解析即发射、全程无 AST 物化（§12.1）
+│   │   ├── fast_forward_ref_test.cpp  # 槽位预留 + 惰性签名收集：前向引用一次成型无回填、
+│   │   │                              #   无前向引用文件不触发收集（计数器断言）、
+│   │   │                              #   未填槽 = E_SEM_0002、`-> _` 前向引用 = E_SEM_0008（§12.1）
+│   │   ├── fast_full_equiv_test.cpp   # 双路差分：fast vs full 输出逐字节一致（§12.3/§26.6-1）
+│   │   └── full_tag_dispatch_test.cpp # compile<pipeline::full> 模板分派与 CLI 映射（§12.3）
 │   ├── syntax/                    # 语法特性测试的主要战场
 │   │   ├── coro_arena_test.cpp        # 分段 arena：LIFO 快路径 / 非 LIFO graveyard / reset 零驻留
 │   │   ├── coro_leak_test.cpp         # 10 万次小文件解析，RSS 不增长（ASan 下）
@@ -1820,6 +2031,8 @@ Tests/
 │   │   ├── parse_class_test.cpp       # class/this/operator=/protected
 │   │   ├── parse_expr_precedence_test.cpp  # 优先级与结合性逐级断言
 │   │   ├── parse_control_flow_test.cpp     # if 表达式、while、is/as
+│   │   ├── parse_operator_test.cpp    # operator@ 声明/词法合并/`>` 歧义特判（§2.6）
+│   │   ├── parse_contract_test.cpp    # pre/post/assert、契约组语法（§2.7）
 │   │   ├── parse_unsafe_test.cpp      # unsafe 块边界（含"块外解引用必须报错"）
 │   │   └── parse_error_recovery_test.cpp   # 一次编译多个错误、同步集
 │   ├── sema/
@@ -1840,6 +2053,12 @@ Tests/
 │   │   ├── rethrow_identity_test.cpp  # rethrow() 不拷贝、异常对象地址不变
 │   │   ├── post_not_on_exception_test.cpp # post 在异常退出时不求值
 │   │   ├── contract_violation_test.cpp
+│   │   ├── contract_group_test.cpp    # 组开关/unevaluated/<this>/自定义 handler（§2.7）
+│   │   ├── operator_semantics_test.cpp # 派发、memberwise <=>/==、++ 旧值、链式比较（§2.6）
+│   │   ├── inspect_semantics_test.cpp # inspect/is/as 求值序、catchall 必需（§2.8）
+│   │   ├── generic_deduced_test.cpp   # (x) / (x: _) / (x: _ is C) 三形态（§2.9）
+│   │   ├── generic_mono_test.cpp      # 单态化：两实例代码独立、约束违约双点报错、深度 512
+│   │   ├── generic_type_test.cpp      # 泛型类型 Stack<T>、成员泛型函数（§2.9）
 │   │   ├── thread_uncaught_test.cpp   # 线程未捕获异常必须落进 join 结果
 │   │   └── eh_codesize_test.cpp       # 异常密集代码体积回归 ≤ 15%
 │   ├── cli/                       # ★ 命令行与 REPL（§24）
@@ -1866,7 +2085,7 @@ Tests/
 │   │   ├── keep_dtor_test.cpp         # 未使用但非平凡析构 ⇒ 析构调用必须仍在
 │   │   ├── safepoint_test.cpp         # for(;;) 内抢占检查不可删（GC stress 下有超时断言）
 │   │   ├── trap_order_test.cpp        # 除零先于日志，优化后顺序不变
-│   │   ├── escape_test.cpp            # 不逃逸 @managed ⇒ GC alloc import 计数 0
+│   │   ├── escape_test.cpp            # 不逃逸 @managed ⇒ alloc_managed import 计数 0（§8 分配口径）
 │   │   ├── gvn_inline_test.cpp        # 重复计算/内联阈值边界
 │   │   ├── structurize_test.cpp       # CFG→block/loop/if，含 try_table 边界
 │   │   ├── unreachable_replace_test.cpp # 死区整段替换为单条 unreachable
@@ -1906,7 +2125,10 @@ Tests/
 │   │   ├── write_barrier_neg_test.cpp# 9 注释一条写屏障 → GC stress 必须崩（检测自证）
 │   │   ├── tlab_swap_test.cpp        # 10 TLAB 换出后访问旧对象
 │   │   └── double_free_test.cpp      # 12 双重释放必须被 redzone/magic 挡住
-│   ├── stdlib/
+│   ├── stdlib/                        # §8 stdlib 语义
+│   │   ├── container_copy_test.cpp    # w := v 深拷贝独立性 + 嵌套容器递归（§22.11）
+│   │   ├── slice_view_test.cpp        # slice 拷贝 = 视图三值拷贝、不拷数据、无释放责任
+│   │   └── container_copy_neg_test.cpp # vector<资源类型> 整体拷贝 → E_SEM 编译错（码+位置）
 │   └── harness/                       # ★ 设施自测（§18.7），不是语言特性测试
 │       ├── fatal_trap_test.cpp        # 子进程 × 5 类致命路径：退出码 3/4 + 现场文件内容
 │       └── exit_code_test.cpp         # 0/3/4/70 契约逐条（含 --collect 与 --filter 的交互）
@@ -1935,7 +2157,7 @@ Tests/
 ```tsv
 feature_id	章节	特性	状态	测试文件	用例数
 SYN-LEX-001	§2.1	整数字面量（含 '_' 分隔）	done	Tests/Unit/syntax/lex_number_test.cpp	12
-SYN-LEX-002	§2.1	浮点字面量后缀 f32/f64	done	Tests/Unit/syntax/lex_number_test.cpp	8
+SYN-LEX-002	§2.1	浮点字面量与后缀（按 common.md 字面量表，Cpp1 形态）	done	Tests/Unit/syntax/lex_number_test.cpp	8
 SYN-DECL-001	§2.1	类型右置声明 x: int = 42	done	Tests/Unit/syntax/parse_decl_test.cpp	6
 SYN-DECL-002	§2.1	类型推导 x := 42	done	Tests/Unit/syntax/parse_decl_test.cpp	5
 SYN-FUNC-001	§2.1	参数修饰符 in/inout/move/out	done	Tests/Unit/syntax/parse_function_test.cpp	10
@@ -1966,7 +2188,7 @@ CUPEL_CHECK_EQ(ast.dump(), "func(fib) -> block(local n) ...");  // 快照断言�
 
 - 每个模块域一个测试可执行文件（`cupel_unit_syntax`、`cupel_unit_wasm` …），CMake 注册为 CTest 用例；
 - `--filter=<regex>`、`--list` 支持；失败输出含文件:行 + 期望/实际差异；
-- Golden 测试通过 `Tests/Golden/run_golden.cmake` 驱动：输入 `*.cp2` → 输出规范化文本 → 与 `*.expected` diff；
+- Golden 测试通过 `Tests/Golden/run_golden.cmake` 驱动：输入 `*.cc2` → 输出规范化文本 → 与 `*.expected` diff；
 - 并发相关（GC/调度）用 `CUPEL_GC_STRESS=1` 在 CI 的 `tsan` 预设下额外跑一遍。
 - `CUPEL_CHECK*` 失败 = **致命**：立即写现场并 `exit(3)`，不进入下一个用例（§18.7）。
   默认 fail-fast 换来两件事——**返回值就能判断是否触发了断言**，`where:` 直接给出文件:行，
@@ -2240,6 +2462,14 @@ set_tests_properties(unit_syntax PROPERTIES
 | 内存峰值 | RSS 对比（binary_trees 场景） | ≤ 1.2× wren | ≤ 1.2× |
 | 启动时间 | hello world 到首行输出 | ≤ 3 ms | ≤ 3 ms |
 | 回归门禁 | 与上一 tag 相比 | 单项劣化 ≤ 5% | 同 |
+| **快速路径衰减**（v0.17 新增）| 同批基准在默认 `-O1` 快速路径下相对 `-O2` 的耗时比 | **≤ 1.35×** | 同 |
+
+> **档位口径（v0.16/v0.17 裁决）**：吞吐基准以 **`-O2` 慢速路径产物**为唯一合法档位；
+> 同时**快速路径不得无限劣化**——`cupel run` 是默认形态，若放任它比优化产物慢任意倍，
+> "日常直跑"与"发布形态"就判若两门语言，故设 ≤ 1.35× 衰减上限（约等于 §13 v0.5
+> 预警线 1.25× 的宽容版：允许为启动延迟牺牲部分稳态性能，但不许牺牲到不可用）。
+> **启动时间 ≤ 3 ms 只对快速路径承诺**——`-O2` 编译 1 MB 源码预算 400 ms，
+> 物理上不可能 3 ms 启动；启动门禁与吞吐门禁因此分属两条通路。
 
 阶段目标（诚实排期，允许逐版收敛，但 **v0.6 前必须达到 1.00×**）：
 
@@ -2349,7 +2579,7 @@ docs/
 │   ├── 06-control-flow.md             # if/while/for/is/as、表达式化控制流
 │   ├── 07-errors-and-safety.md        # expected、四通道错误模型、unsafe 块边界
 │   ├── 08-collections-and-stdlib.md   # vector/map/string/slice、std 模块
-│   ├── 09-concurrency.md              # go/thread/mutex/condvar/atomic/chan（对应 §6）
+│   ├── 09-concurrency.md              # fiber/thread/mutex/condvar/atomic/chan（对应 §6）
 │   ├── 10-host-interop.md             # 宿主注册类型与函数、双向调用（对应 §9）
 │   ├── 11-ownership-and-raii.md       # ★ RAII 是唯一销毁机制、三类对象、GC 边界（§22）
 │   ├── 12-exceptions.md               # ★ throw/try/catch/rethrow、异常安全、trap 不可捕获（§23）
@@ -2395,7 +2625,7 @@ docs/
 | 新增内建原语/类型 | `docs/reference/builtins.md` + 相关指南章 |
 | 字节码指令/编码调整 | `docs/reference/bytecode.md`（含规范章节引用）|
 | 并发原语语义变化 | `docs/guide/09-concurrency.md`（**基线特性，改动需评审**）|
-| 性能策略/达标线变化 | `docs/guide/13-performance-tuning.md` + §19 |
+| 性能策略/达标线变化 | `docs/guide/16-performance-tuning.md` + §19 |
 
 > 文档优先级等同代码：**没有文档的特性视为未交付**（与 §18"没有测试的特性不存在"同构）。
 
@@ -2658,10 +2888,17 @@ CI 用「退出码 + 文件是否存在」两列就能分流，不必人读日�
 | **I2** | 只有 `@managed` 类型的对象可以没有确定销毁时刻 | 默认 `type` 无此豁免，写不出来 |
 | **I3** | **不存在第二种清理机制** | 没有 `defer`（§22.7 核实结论）；finalizer 就是托管对象的析构（§22.6）|
 
-"零开销"的第一含义不是"快"，而是**你不为不用的东西付费**。校验方式很硬：
-`examples/01`–`06`、`08`–`10` 里没有任何 `@managed`，因此这些程序的产物里
-**不含 GC 分配调用、不含写屏障、栈图（`cupel.gcmap`）为空且 GC 从不启动**——
-这一点可以 dump 出 wasm 逐条核对（§22.4），不是口头承诺。
+"零开销"的第一含义不是"快"，而是**你不为不用的东西付费**。校验口径（v0.12 裁决，
+消灭"容器 buffer 在 GC 堆（§8）"与旧门禁"零 GC import"的自相矛盾）分**两本账**：
+
+- **用户语义账**：`@managed` 是唯一的 opt-in 开关。`examples/01`–`06`、`08`–`10` 没有任何
+  `@managed`，因此产物中**无 `alloc_managed` 调用、无对象头写入、无 finalizer 注册、
+  无托管登记**——dump 出 wasm 逐条核对（§22.4），不是口头承诺。
+- **stdlib 存储账**：容器/字符串的 buffer 在 GC 堆（§8），用了容器就有 `cupel.alloc` 调用、
+  `cupel.gcmap` 非空、GC 会运行——这是存储需求，与"用户选了 GC 语义"正交，不进 §22.4 门禁。
+  旧表述"零 GC 分配、无写屏障、空栈图"既不符合事实（容器在分配），还漏掉真正的危险：
+  **buffer 被 GC 漏扫 = UAF**，恰恰必须靠 gcmap 把容器指针登记成根来防（§5.3）。
+  两本账分开计数，各自机器可查。
 
 ### 22.2 三类对象（语法上就能分清）
 
@@ -2700,9 +2937,9 @@ CI 用「退出码 + 文件是否存在」两列就能分流，不必人读日�
 | 断言 | 验证手段 | 落点 |
 |---|---|---|
 | 值类型无对象头 | `sizeof(Vec2) == 16`，与 C++ 逐字节相同；`offsetof` 对齐一致 | `Tests/Unit/lang/layout_test.cpp` |
-| 无 GC 分配 | 扫描产物：`examples/01`–`06` 的 wasm 中 `import "cupel" "alloc"` 计数为 0 | `tools/gate/no_gc_imports` |
-| 无写屏障 | 扫描产物：无对 `cupel.wb_*` 的 `call` | 同上 |
-| 空栈图 | `cupel.gcmap` 节所有帧 bitmap 全 0 或节缺失 | `Tools/Golden` |
+| 无 `@managed` 对象头 | 扫描产物：`examples/01`–`06`、`08`–`10` 中 `import "cupel" "alloc_managed"` 计数为 0（容器/字符串 buffer 走 `cupel.alloc`，**允许存在**——stdlib 存储成本 ≠ 用户选了 GC，§8 分配口径）| `tools/gate/no_managed_allocs` |
+| 值类型 store 无屏障 | `cupel.wb_*` 只允许出现在「含 GC 指针的堆对象」的指针 store（容器 buffer 元素、托管字段）；用户值类型（栈槽/内联成员）的 store 无屏障——按 gcmap bitmap + 类型描述符逐位核对 | 同上 |
+| 栈图精确 | `cupel.gcmap` 每帧 bitmap 与「该帧实际存活的 GC 指针槽」逐位一致——容器/字符串指针计入，所以**不要求为空，但必须准**：多标浪费 GC 时间，漏标即 UAF | `Tests/Golden` |
 | 析构内联 | 循环体内无额外 bookkeeping 指令（对比 C++ 编译同构代码的指令数，差 ≤ 5%）| `tools/bench/raii_vs_cpp` |
 | 无运行时析构队列 | 不存在 finalizer 队列 / 引用计数表（对比 JVM/Go 的 finalizer registry）| 代码评审 + 符号扫描 |
 
@@ -2799,7 +3036,7 @@ cpp2 的 `move` 参数接受右值，并且**在实参的"确定最后一次使�
 调用点因此不需要 `std::move`（`ref/cppfront/docs/cpp2/functions.md` 参数表原文：
 "automatically moves from every definite last use"）。由此得到两条对我们极有价值的性质：
 
-- **移动后使用是编译错误**（不是 UB）：`02_raii.cp2` 里被注释掉的那一行就是它。
+- **移动后使用是编译错误**（不是 UB）：`02_raii.cc2` 里被注释掉的那一行就是它。
 - **移动后源对象必须处于"可析构"状态**：析构函数必须能安全处理"已被移空"的对象
   （句柄置 `-1` / 指针置空），否则等于把 UB 从使用点挪到析构点。
 
@@ -2810,7 +3047,7 @@ cpp2 的 `move` 参数接受右值，并且**在实参的"确定最后一次使�
 | 1 | 把 `File` 放进 `@managed` 对象，等 GC 关 | 销毁时刻不确定 → 句柄泄漏窗口不可控 | 通道 A（作用域持有）|
 | 2 | 用 GC 兜底"忘了 delete" | 违反 I3，且掩盖所有权设计缺陷 | 值语义 + 作用域 |
 | 3 | `dtor` 里 `throw` | 析构为 `noexcept`，展开中再抛 = terminate | 记录错误状态，由显式 `close()` 返回 `expected` |
-| 4 | 循环引用 + 值语义（`vector<Node>` 互相持有）| 值语义表达不了环 | 环必须用 `@managed`（§7）|
+| 4 | 循环引用 + 值语义（`vector<Node>` 互相持有）| 值语义表达不了环 | 环必须用 `@managed`（§22.6）|
 | 5 | 自己写的守卫里放会失败的动作（I/O、`throw`）| 析构是 `noexcept`，失败即 `terminate` | 守卫只做不会失败的事：解锁、关句柄、计数 |
 | 6 | 手工 `close()` 后又依赖析构 | 双重释放风险 | 析构里 `if (valid) close();` 幂等 |
 | 7 | 把 `out` 参数当返回值用（不构造就返回）| 违反"保证初始化" | 每条路径都 `=` 赋值，或 `throw` |
@@ -2824,10 +3061,62 @@ cpp2 的 `move` 参数接受右值，并且**在实参的"确定最后一次使�
 4. 全仓库无 `defer`（grep 应为 0 命中）；清理点全部是析构或作用域边界。
 5. 析构全部 `noexcept`；无析构抛出的静态检查告警。
 6. 移动后对象状态合法（`Tests/Unit/lang/moved_from_test.cpp`）。
-7. 示例 `02_raii.cp2` / `04_value_types.cp2` 输出与注释逐字节一致。
-8. `examples/01`–`06` 的产物中 GC import 计数为 0（§22.4 门禁）。
+7. 示例 `02_raii.cc2` / `04_value_types.cc2` 输出与注释逐字节一致。
+8. `examples/01`–`06`、`08`–`10` 产物中 `alloc_managed` 与 finalizer 注册计数为 0（§22.4 门禁；容器/字符串的 `cupel.alloc` 允许存在，§8 分配口径）。
+9. **每个 stdlib 容器 `w := v` 都能整体拷贝**（`Tests/Unit/stdlib/container_copy_test.cpp` 全绿）；
+   全仓库不存在"容器不能整体拷贝"类错误码——出现即视为回归（§22.11）。
 
 ---
+
+### 22.11 容器的拷贝语义：整体拷贝必须可用（对"v0.1 禁止整体拷贝"提议的否决）
+
+> **决议（不可回退）**：`w := v`（`v` 为任何 stdlib 容器：`vector` / `string` / `map` / `set`）
+> **必须整体拷贝成功**，且与容器同版交付（§13 v0.4）——不允许"先禁止、让用户逐元素
+> `push_back`"的降级路径。曾有一条提议：以"浅拷贝由谁释放、深拷贝要不要拷用户类型元素，
+> 两条语义未定"为由引入 `E_LOW_0300 容器不能整体拷贝`，让 `w := v` 直接报错。
+> **已否决。** 那"两条未定"的语义本节定死（下表）；禁止整体拷贝不是谨慎，是把 cppfront
+> 值语义砍成残废——`w := v` 报错的语言不是 cpp2 的子集。
+
+分层规则（一张表说完，两条"未定"语义都在里面）：
+
+| 层 | 规则 |
+|---|---|
+| 容器**变量** | 值类型（§22.2 第一类）：本体是 `{ptr, len, cap}`（`map`/`set` 是表描述符）。**拷贝变量 = 整体深拷贝**：分配新 buffer + 逐元素拷贝 |
+| 容器 **buffer** | 存储与释放归属按 §8（GC 堆托管；v0.1 是泄漏式 arena），责任唯一、无共享。拷贝必分配新 buffer，所以"浅拷贝该由谁释放"这个问题**没有实例**——不是被解决了，是被消灭了 |
+| **元素** | 按元素**自身**的拷贝语义逐个拷贝（递归）：值类型元素 → 拷贝本体（深）；托管类型元素 → 拷贝**句柄**（`@managed` 的定义就是引用语义，§22.2，这是规则不是漏洞）；**资源类型 / `@noncopyable` 元素 → 编译期错误**（sema 阶段 `E_SEM_*`，与 §22.5"资源不可复制"是同一条规则，不新设错误码） |
+| **别名** | 拷贝后 `w` 与 `v` 完全独立：改 `w` 不影响 `v`。要共享数据必须**显式**拿 `std::slice<T>` 视图——拷贝 slice 只拷 `{ptr,len,cap}` 三值、不拷数据，且 slice **无所有权、不参与释放**（悬垂由 §21.10 场景 6/7 的边界检查兜底） |
+| **成本** | 深拷贝 O(n)，如实计入 §19 性能账；拷贝时机由 cppfront 的既有规则控制——参数默认 `in`（廉价可拷贝按值、否则绑原值，`ref/cppfront/docs/cpp2/functions.md:357`），**拷贝只发生在显式 init / 按值传参 / 赋值处**；要转移用 `move`（§22.8），优化器可把"拷贝后源即死亡"的拷贝降级为移动（definite last use），这是既有规则的推论，不是为跑分开的特例 |
+
+为什么这是唯一正确的方向（证据，不许凭感觉）：
+
+1. **cpp2 的默认就是拷贝**。`ref/cppfront/docs/cpp2/types.md:181`："All copy/move/conversion
+   `operator=` functions are memberwise by default in Cpp2"；`metafunctions.md:114`：用户不写
+   拷贝/移动 `operator=` 时默认生成 memberwise 的 `operator=: (out this, that)`。
+   容器是 stdlib 类型，拷贝语义由 stdlib 定义——而 cupel stdlib 映射 C++ STL（§8），
+   **C++ `std::vector` 的拷贝就是深拷贝**，1:1 承诺在语义层同样成立。
+2. **禁止整体拷贝 = 砍掉值语义的一半**。cppfront 的核心卖点就是默认值语义；
+   "让用户逐元素 push_back"等于把 stdlib 的本职工作甩回给用户，
+   而且报错文案里"数据凭空消失"式的辩护（"给一个空容器"）是伪选项——正确实现根本不会给空容器。
+3. **"语义未定"不成立**：两条语义上表已定死，且各有既有章可循——释放归属走 §22.2 三类对象，
+   元素拷贝走元素自身语义。语义未定时的正确动作是**去定它**，不是禁止用户。
+
+lowering 契约（v0.17 补：**双路共享**——慢速路径在 `cupel.lower`（§12.2 第 3 步后）按元素类别分派，快速路径在发射器内联同一张分派表，`w := v` 在默认直跑下同样可编译；两路行为一致由 §26.6-1 差分保证）：
+
+| 元素类别 | `w := v` 的 lowering |
+|---|---|
+| trivially copyable（`vector<i64>` / `vector<Vec2>`）| 分配 + `memory.copy` 整块拷贝（线性内存内）|
+| 含托管元素（`vector<Node>`）| 分配 + 句柄拷贝循环 + 写屏障插桩（§5.1 序列）|
+| 其他可拷贝类型（含嵌套容器 `vector<vector<i64>>`）| 分配 + 逐元素调用元素拷贝构造，**递归**应用本表 |
+| 资源类型 / `@noncopyable` 元素 | **sema 阶段编译期报错**（`E_SEM_*`），lowering 收不到这种代码 |
+
+验收（`Tests/Unit/stdlib/`，§18.1）：
+
+- `container_copy_test.cpp`：`w := v` 后改 `w[0]` 不影响 `v[0]`；嵌套容器递归独立；
+  `vector<Node>` 拷贝后两容器共享元素对象（句柄语义，改 `Node` 字段双方可见——这是 `@managed` 的语义）；
+  `string` 拷贝独立。
+- `slice_view_test.cpp`：拷贝 slice 不拷数据（ptr 相同）、写穿透双方可见、slice 不负责释放。
+- `container_copy_neg_test.cpp`：`vector<std::fs::File>` 整体拷贝 → 编译错误，
+  断言错误码与位置（§18.2，只断言"编译失败"无效）。
 
 ## 23. 异常模型（cppfront 原样语义 + wasm EH 落地）
 
@@ -2843,7 +3132,7 @@ C++/cpp2 的构造函数没有返回值。cpp2 的构造是 `operator=(out this,
 | **构造失败即 `throw`** | 保持"构造成功 ⇒ 不变量成立"，且调用方无需写检查代码 |
 
 **结论**：RAII 与异常是同一个决定的两面。砍掉异常，`out` 参数与"保证初始化"就不成立，
-`02_raii.cp2` 里 `LogFile` 的构造函数也就无法表达失败。因此本项目**不做 `-fno-exceptions` 模式**
+`02_raii.cc2` 里 `LogFile` 的构造函数也就无法表达失败。因此本项目**不做 `-fno-exceptions` 模式**
 （cppfront 虽然提供该开关，但那是给 C++ 宿主代码用的；cupel 语义不支持它，见 §23.4 末尾）。
 
 ### 23.2 语法（与 cppfront 1:1，逐条对齐 `ref/cppfront`）
@@ -2882,10 +3171,10 @@ cupel 提供 **`rethrow()` 运行时内建函数**（是函数调用，不是新
    会被销毁，`this` 本身不算构造成功（调用方不会去销毁它）。
 3. **强保证随手可得**：`operator=(inout this, that)` 用 copy-and-swap 写，天然获得强异常安全。
 4. **析构不抛**：析构函数 `noexcept`（编译期强制），违反即编译错误。
-5. **未捕获 = 干净退出**：打印异常类型 + `what` + 逐帧逻辑栈（含协程链与 G 编号），
+5. **未捕获 = 干净退出**：打印异常类型 + `what` + 逐帧逻辑栈（含协程链与 F 编号），
    以退出码 `70`（`EX_SOFTWARE`）结束；不打印 C++ 的 `terminate called after throwing`。
 6. **不跨越边界**：异常不得穿越宿主 C++ 帧（§9.4 已规定转 trap），
-   也不得穿越 G 边界（一个 G 的未捕获异常只终止该 G，并把错误交给它的 join 点）。
+   也不得穿越 F 边界（一个 F 的未捕获异常只终止该 F，并把错误交给它的 join 点）。
 
 ### 23.4 零成本落地：映射到 wasm exception handling
 
@@ -2940,13 +3229,13 @@ end
 想要可恢复的越界检查，用 `--checked-bounds`（插桩版本，显式抛 `BoundsError`），
 **但它会改变语义与性能，只用于调试，不进入基准构建**。
 
-**契约违反**（`pre`/`post`，见 `06_containers.cp2`）默认抛 `ContractViolation`；
+**契约违反**（`pre`/`post`，见 `06_containers.cc2`）默认抛 `ContractViolation`；
 `--contracts=trap|abort|log` 可切换，与 cppfront 的契约处理口子一致。
 
 ### 23.6 与并发、协程、宿主的三处接缝
 
-1. **协程（G）**：协程体内 `throw` 时，先销毁该协程帧内的局部对象，再传播到 `co_await`
-   的恢复点；G 的未捕获异常记录在 G 结构上，由 `join` 点以 `expected` 形式交回。
+1. **协程（F）**：协程体内 `throw` 时，先销毁该协程帧内的局部对象，再传播到 `co_await`
+   的恢复点；F 的未捕获异常记录在 F 结构上，由 `join` 点以 `expected` 形式交回。
 2. **真线程**：`thread::spawn` 的函数体未捕获异常 → 该线程终止，异常存进 `join()` 结果；
    不允许"某个线程静默死掉而主线程不知道"。
 3. **宿主边界**：任何 C++ 异常穿越 thunk 立即转 trap（§9.4），因为 wasm 帧无法承载
@@ -2976,8 +3265,8 @@ end
 
 ```bash
 cupel                       # 无参数 + stdin 是终端 → 进入交互 REPL
-cupel path/to/x.cp2         # 有脚本路径 → 编译并直接运行（最常用形态）
-cupel x.cp2 a b c           # 脚本之后的位置参数原样传给 args（脚本内 args[1..]）
+cupel path/to/x.cc2         # 有脚本路径 → 编译并直接运行（最常用形态）
+cupel x.cc2 a b c           # 脚本之后的位置参数原样传给 args（脚本内 args[1..]）
 cupel -                     # 从 stdin 读整段脚本执行（支持管道）
 echo 'std::println("hi");' | cupel -    # 等价：stdin 非终端时自动按脚本模式
 cupel -e 'std::println(1+2);'           # 单表达式/单语句执行，不进 REPL
@@ -2986,8 +3275,8 @@ cupel -e 'std::println(1+2);'           # 单表达式/单语句执行，不进 
 | 选项 | 作用 |
 |---|---|
 | `--check` | 只做词法/语法/语义/校验，不执行（CI 与编辑器集成用）|
-| `--emit wasm\|wat\|ast\|tokens\|mir` | 输出中间产物（`wat` 走 §7 反汇编器；`mir` 是 §26 的优化后 IR，用于核对"没用的代码真被删了"）|
-| `--opt=O0\|O1\|O2\|Os` | 优化档位（默认 `-O2`；REPL 用 `-O1`，§26.5）|
+| `--emit wasm\|wat\|ast\|tokens\|mir` | 输出中间产物（`wat` 走 §7 反汇编器；`mir` 是 §26 的优化后 IR，用于核对"没用的代码真被删了"；`ast\|mir` 强制慢速路径，§12.3）|
+| `--opt=O0\|O1\|O2\|Os` | 优化档位（`cupel run` 默认 `-O1` 快速路径、`cupelc` 默认 `-O2`；`O2\|Os` 强制慢速路径 `compile<pipeline::full>`，§12.3）|
 | `--opt-stats` | 每个 pass 打印消除的指令/块/局部数量（§26.5 可观测出口）|
 | `--verify-ir` | 每个 pass 后校验 IR 不变量（Debug 构建默认开，§26.6）|
 | `--time` | 打印编译耗时 / 执行耗时 / GC 暂停统计 |
@@ -2999,19 +3288,19 @@ cupel -e 'std::println(1+2);'           # 单表达式/单语句执行，不进 
 | `--checked-bounds` | 调试用越界插桩（§23.5，不进基准构建）|
 | `--` | 之后的全部参数原样交给脚本，不再被 CLI 解析 |
 
-退出码约定：`0` 成功、`1` 未捕获异常/脚本返回非零、`2` 用法错误、
+退出码约定：`0` 成功、`1` **脚本 main 返回非零**（未捕获异常一律走 `70`，见下）、`2` 用法错误、
 `65` 编译期诊断（`EX_DATAERR`）、`70` 未捕获异常（`EX_SOFTWARE`）、
 `124` 被 Ctrl-C 中断的超时/死循环（与 `timeout(1)` 对齐）。
 
 ### 24.2 第一原则：REPL 不许有第二条执行路径
 
 REPL 最容易腐化的方式，是"为交互式单独写一套轻量解释器"。一旦如此，
-REPL 里能跑的语法与 `cupel file.cp2` 能跑的语法必然分叉，测试也只覆盖一边。
-因此定死：**REPL 复用同一条 `syntax → sema → lower → validate → interp` 流水线**，
+REPL 里能跑的语法与 `cupel file.cc2` 能跑的语法必然分叉，测试也只覆盖一边。
+因此定死：**REPL 与 `cupel file.cc2` 复用同一条快速路径流水线（§12.1 单遍直发）**，
 唯一差别是 lowering 的一个模式开关（顶层绑定落到内存槽而非栈槽，见 §24.3）。
 
-对应的验收是一条硬测试：同一段代码分别用 `cupel file.cp2` 与
-`cat file.cp2 | cupel -` 跑，**stdout 必须逐字节相同**；
+对应的验收是一条硬测试：同一段代码分别用 `cupel file.cc2` 与
+`cat file.cc2 | cupel -` 跑，**stdout 必须逐字节相同**；
 再把它逐行喂给 REPL，**最终状态与输出亦须相同**（`Tests/Unit/cli/repl_equivalence_test.cpp`）。
 
 ### 24.3 REPL 架构：会话模块 + 保留线性内存 + REPL frame
@@ -3085,17 +3374,17 @@ hello from cupel
 | `:help` | 命令列表 + 键位 |
 | `:quit` / `:q` | 退出（同 `Ctrl-D`）|
 | `:type <expr>` | 只做语义分析，打印表达式类型（不执行）|
-| `:tokens <line>` / `:ast <line>` | 打印 token 流 / AST dump（前端调试）|
+| `:tokens <line>` / `:ast <line>` | 打印 token 流 / AST dump（前端调试；`:ast` 对该片段临时实例化慢速路径，§12.3）|
 | `:wat` | 打印当前会话模块的反汇编（`--emit wat` 的交互版）|
 | `:gc` | GC 统计 + 立即 `gc::collect()` |
 | `:time on\|off` | 每条输入的编译/执行耗时 |
 | `:load <file>` | 读入脚本文件并按行执行（等价于粘贴）|
-| `:save <file>` | 把整个会话导出为合法 `.cp2`（声明 + 顶层绑定重放）|
+| `:save <file>` | 把整个会话导出为合法 `.cc2`（声明 + 顶层绑定重放）|
 | `:reset` | 清空会话（丢弃模块与内存，重新开始）|
 | `:history` | 打印历史（可配合 `:load` 存成脚本）|
 
 `:save` 是刻意设计的：**REPL 只是原型工具，产物必须能落成文件**。
-导出的 `.cp2` 必须能被 `cupel file.cp2` 直接跑通且输出一致（同 §24.2 的等价测试）。
+导出的 `.cc2` 必须能被 `cupel file.cc2` 直接跑通且输出一致（同 §24.2 的等价测试）。
 
 ### 24.7 中断与信号
 
@@ -3209,7 +3498,7 @@ auto run_repl(const ReplOptions& opt) -> int {
 
 ### 25.1 定位：示例是规范，不是宣传材料
 
-设计文档写"支持 RAII"是**主张**；`examples/02_raii.cp2` 头部的期望输出顺序才是**事实**。
+设计文档写"支持 RAII"是**主张**；`examples/02_raii.cc2` 头部的期望输出顺序才是**事实**。
 因此 `examples/` 在本项目里有一等公民地位：它同时是
 ①语言特性的最小完整用法；②CI 验收用例；③`docs/guide/` 各章的可执行附件；
 ④新贡献者理解设计取舍的最短路径。
@@ -3220,24 +3509,27 @@ auto run_repl(const ReplOptions& opt) -> int {
 
 | 文件 | 主题 | 是否引入 GC |
 |---|---|---|
-| `01_hello.cp2` | 最小程序、字符串插值、退出码 | 否 |
-| `02_raii.cp2` | **零开销 RAII**：逆序析构、栈展开、无 `defer`、`move` | 否 |
-| `03_exceptions.cp2` | `throw(x)` / `catch` / `rethrow()` / `expected` 分工 | 否 |
-| `04_value_types.cp2` | `@value`、手写 `operator=`、拷贝移动计数、按值返回 | 否 |
-| `05_interfaces.cp2` | `@interface` + 虚析构 + `unique_ptr`（无 GC 的多态）| 否 |
-| `06_containers.cp2` | vector/map/string、ranges 循环、`pre/post` 契约 | 否 |
-| `07_managed_graph.cp2` | **唯一**的 GC 示例：`@managed`、环回收、finalizer | **是** |
-| `08_threads.cp2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | 否 |
-| `09_channels.cp2` | `go` + `chan` + `select` 管道 | 否 |
-| `10_interop.cp2` | 宿主注册类型/函数/常量/回调（配 `host/host_demo.cpp`）| 否 |
+| `01_hello.cc2` | 最小程序、字符串插值、退出码 | 否 |
+| `02_raii.cc2` | **零开销 RAII**：逆序析构、栈展开、无 `defer`、`move` | 否 |
+| `03_exceptions.cc2` | `throw(x)` / `catch` / `rethrow()` / `expected` 分工 | 否 |
+| `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝移动计数、按值返回 | 否 |
+| `05_interfaces.cc2` | `@interface` + 虚析构 + `unique_ptr`（不用 `@managed` 的多态）| 否 |
+| `06_containers.cc2` | vector/map/string、ranges 循环、`pre/post` 契约 | 否 |
+| `07_managed_graph.cc2` | **唯一**的 GC 示例：`@managed`、环回收、finalizer | **是** |
+| `08_threads.cc2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | 否 |
+| `09_channels.cc2` | `fiber` + `chan` + `select` 管道 | 否 |
+| `10_interop.cc2` | 宿主注册类型/函数/常量/回调（配 `host/host_demo.cpp`）| 否 |
+| `11_operators.cc2` | 类运算符重载：`operator+/-/+=/[]`、memberwise `<=>`、`==` 自动推导（§2.6）| 否 |
+| `12_generics.cc2` | 泛型：deduced 参数、`<T: type>`、`is` 约束、泛型类型 `Stack<T>` 单态化（§2.9）| 否 |
 
-**编号顺序本身是设计主张**：`01`–`06` 全部零 GC，`07` 才出现托管对象，
-`08`–`09` 引入并发，`10` 跨出语言边界。这条阅读顺序等价于在告诉用户
-"GC 是 opt-in，默认路径与 C++ 一样零开销"（§22.4 的可验证断言）。
+**编号顺序本身是设计主张**：`01`–`06` 无任何 `@managed`（容器/字符串的 stdlib 存储分配
+不算"选了 GC"，§8 分配口径），`07` 才出现托管对象，`08`–`09` 引入并发，`10` 跨出语言边界。
+这条阅读顺序等价于在告诉用户
+"GC 语义是 opt-in，默认路径与 C++ 一样零开销"（§22.4 的可验证断言）。
 
 ### 25.3 三条门禁（缺一不可）
 
-1. **可执行**：`cupel examples/NN_*.cp2` 必须成功退出（`10` 需宿主 target）。
+1. **可执行**：`cupel examples/NN_*.cc2` 必须成功退出（`10` 需宿主 target）。
 2. **输出即断言**：文件头注释里的「期望输出」由 `tools/docexec` 抽取比对；
    偏离一个字符即 CI fail（与 §20.3 的文档示例门禁同一套工具）。
    **例外（必须显式声明）**：并发生序不确定的示例（`08`、`09`）不做逐字节比对，
@@ -3254,7 +3546,7 @@ CI 落地命令：
 ```bash
 tools/docexec --examples examples --check-header-output   # 门禁 1+2
 tools/gate/feature_links examples Tests/Unit/feature_map.tsv  # 门禁 3
-tools/gate/no_gc_imports examples/0[1-6]_*.cp2 examples/08_*.cp2 examples/09_*.cp2  # §22.4
+tools/gate/no_managed_allocs examples/0[1-6]_*.cc2 examples/08_*.cc2 examples/09_*.cc2  # §22.4：无 @managed 实例化（cupel.alloc 允许，§8）
 ```
 
 ### 25.4 示例即 stdlib 表面的契约
@@ -3267,7 +3559,7 @@ tools/gate/no_gc_imports examples/0[1-6]_*.cp2 examples/08_*.cp2 examples/09_*.c
 ### 25.5 三向绑定（示例 ↔ 特性 ↔ 文档）
 
 ```
-examples/NN_x.cp2  ──FEAT-id──►  Tests/Unit/feature_map.tsv  ──章节号──►  docs/guide/NN_*.md
+examples/NN_x.cc2  ──FEAT-id──►  Tests/Unit/feature_map.tsv  ──章节号──►  docs/guide/NN_*.md
         ▲                                    │                                      │
         └──────── tools/docexec 输出比对 ─────┴──── CI：三者任一缺失即 fail ─────────┘
 ```
@@ -3280,9 +3572,13 @@ examples/NN_x.cp2  ──FEAT-id──►  Tests/Unit/feature_map.tsv  ──章
 ## 26. 优化器：被执行的那份字节码，必须是优化过的
 
 > 硬要求（用户原话）：**"最终运行的字节码是优化过的"**。
-> 推论一：`cupel x.cp2`、REPL、`cupelc` 三条通路**默认都跑优化器**，不存在"只有 AOT 才优化"。
-> 推论二：用户写的大量没用到的变量、永远不执行的语句，**产物里就该不存在**——
-> 这不是"能删就删"的尽力而为，而是有反证用例的验收项（§26.6）。
+> **v0.16 裁决后的承诺落点（v0.17 措辞对齐）**：**发布产物**（`cupelc` / `--opt=O2`）的字节码
+> 必须是优化过的；默认快速路径（§12.1，`cupel run`/REPL）以启动延迟为先、**不做优化**，
+> 但与慢速路径构成双实现互证（§12.3）——"字节码是优化过的"由 `-O2` 产物兑现，
+> "默认路径的行为与优化产物一致"由差分测试兑现，两条都有独立验收（§26.6）。
+> 推论：用户写的大量没用到的变量、永远不执行的语句，**`-O2` 产物里就不该存在**——
+> 这不是"能删就删"的尽力而为，而是有反证用例的验收项（§26.6-4）；
+> 快速路径产物的验收是**行为等价**（§26.6-1），不是"代码消失"。
 
 ### 26.1 为什么必须在"结构化之前"优化（这是本节的架构决定）
 
@@ -3291,7 +3587,7 @@ wasm 的字节码是**结构化**的：没有 `goto`，只有嵌套的 `block`/`
 也不能在 `block` 边界随意重排；栈式表示还让"值从哪来"隐含在栈深里，删除一条指令会牵连一片。
 
 因此**不能"生成 wasm 再优化"**，必须把优化做在中间表示上。这是 LLVM / Binaryen / Cranelift
-的共识做法，我们的结论相同：
+的共识做法，我们的结论相同（本节整章属于**慢速路径**，§12.2/§12.3——快速路径直发不经过这里）：
 
 ```
 AST ──► HIR（有类型、cpp2 语义，仍是树）
@@ -3323,6 +3619,8 @@ AST ──► HIR（有类型、cpp2 语义，仍是树）
 
 ### 26.2 Pass 流水线（顺序固定，迭代到不动点，上限 4 轮）
 
+> **单态化的位置**：泛型在 HIR 层展开（§2.9，AST→HIR 之后、MIR 之前；慢速路径专用——快速路径在实例化点重发泛型体，§12.1），每份实例化独立进入本流水线，全部 pass 照常生效；未调用的实例化由 DCE 删除，不进产物。
+
 | # | Pass | 作用 | 吃掉的典型代码 |
 |---|---|---|---|
 | 1 | 内联 | 小函数（≤ 40 IR 指令）、单调用点、`@inline`、生命周期短的小 lambda | 跨函数后 DCE 才有意义 |
@@ -3335,7 +3633,7 @@ AST ──► HIR（有类型、cpp2 语义，仍是树）
 | 8 | 无用变量消除 + 局部重编号 | 删除从未被读的 local，重排索引 | 产物里不再有那个变量 |
 | 9 | 复制传播 + 局部合并 | 消除 `local.get/local.set` 往返 | **栈机最大的垃圾来源**，§19.4 的 1.5–2× 主要靠它 |
 | 10 | LICM + 强度削减 + 归纳变量 | 循环不变量提到循环外；乘法变加法 | `for i: a[i*4]` → 指针递增 |
-| 11 | 逃逸分析 + 栈上分配/标量替换 | 不逃逸的 `@managed` 对象拆成标量 | `v := Vec2(1,2)` 完全消失，且不产生 GC 分配 |
+| 11 | 逃逸分析 + 栈上分配/标量替换 | 不逃逸的 `@managed` 对象拆成标量 | `v := Vec2(1,2)` 完全消失，产物中 `alloc_managed` 调用计数 0 |
 | 12 | 未使用函数/全局/类型消除 | 全模块可达性（导出符号、import 保留）| 写了没用的辅助函数不进产物 |
 | 13 | 尾调用 | `return f(...)` → `return_call`（**tail-call 提案**，非 Core 1.0，需特性探测；不支持则保持普通调用）| 深递归不涨栈 |
 | 14 | 结构化重建 | CFG → `block/loop/if` | — |
@@ -3345,7 +3643,7 @@ AST ──► HIR（有类型、cpp2 语义，仍是树）
 SCCP 在死分支之前（它才产出"常量条件"这个事实）；DCE 放在传播之后（否则先删了后来才被证明可删的东西）；
 逃逸分析放在 DCE 之后（否则会为即将消失的对象白做分析）。
 
-### 26.3 "看穿"到什么程度（逐例，可当验收表）
+### 26.3 "看穿"到什么程度（逐例，可当验收表；**全部以 `-O2` 慢速路径产物为准**——快速路径直发不删代码，其验收是行为等价 §26.6-1）
 
 | 用户写的 | 期望产物 | 由谁完成 |
 |---|---|---|
@@ -3363,7 +3661,7 @@ SCCP 在死分支之前（它才产出"常量条件"这个事实）；DCE 放在
 | `t := tree(); tree = t;`（自赋值无观察）| 删除第二个 store | 6 + 7 |
 
 **反面要求同样重要**：不能为了"看起来优化得好"而删掉有副作用的东西——
-`opt/keep_dtor.cp2`、`opt/trap_order.cp2`、`opt/safepoint.cp2` 三个反证用例专门守这条线（§26.6-4）。
+`opt/keep_dtor.cc2`、`opt/trap_order.cc2`、`opt/safepoint.cc2` 三个反证用例专门守这条线（§26.6-4）。
 
 ### 26.4 合法性规则（RAII / 异常 / GC 下 DCE 会踩的雷）
 
@@ -3395,30 +3693,30 @@ SCCP 在死分支之前（它才产出"常量条件"这个事实）；DCE 放在
 
 | 档位 | 内容 | 谁用 |
 |---|---|---|
-| `-O0` | 不做 SSA、不做 DCE；仅 lowering 必需变换。变量全保留 | 调试、差分测试基线、`--emit=ir` 观察 |
-| `-O1` | Pass 1–8 + 15 | **REPL 默认**（每片段编译 ≤ 1 ms，见 §24.5）|
-| `-O2` | 全部（1–15，不含 `--fast-math`）| **`cupel run` 与 `cupelc` 默认** |
-| `-Os` | 关内联、关展开，Pass 12 加强 | 产物体积优先（嵌入场景）|
+| `-O0` | **快速路径直发**（§12.1）：单遍解析即发射，无 AST/HIR/MIR；发射层窥孔仍生效 | 调试、双路差分基线 |
+| `-O1` | 快速路径 + 发射层融合加强（超指令，§19.5）；无 SSA | **`cupel run` 与 REPL 默认**（每片段编译 ≤ 1 ms，见 §24.5）|
+| `-O2` | **慢速路径**（§12.2）：AST→HIR→MIR→全部 pass（1–15，不含 `--fast-math`）→结构化重建 | **`cupelc` 默认**；`cupel run --opt=O2` 显式选择 |
+| `-Os` | 慢速路径，关内联、关展开，Pass 12 加强 | 产物体积优先（嵌入场景）|
 
 配套 CLI（§24.1）：
 
 ```bash
-cupel --opt=O2 app.cp2          # 显式指定
-cupel --opt-stats app.cp2       # 每个 pass 打印：消除指令数 / 块数 / 局部数
-cupel --emit=mir app.cp2        # dump 优化前后 MIR（差分对比）
-cupel --verify-ir app.cp2       # 每个 pass 后跑 IR 不变量检查（Debug 默认开）
+cupel --opt=O2 app.cc2          # 显式指定
+cupel --opt-stats app.cc2       # 每个 pass 打印：消除指令数 / 块数 / 局部数
+cupel --emit=mir app.cc2        # dump 优化前后 MIR（差分对比）
+cupel --verify-ir app.cc2       # 每个 pass 后跑 IR 不变量检查（Debug 默认开）
 ```
 
 `--opt-stats` 是这条要求的**可观测出口**：用户想知道"我那些没用的变量真被删了吗"，
 看这份统计即可，不必读 wasm 反汇编。
 
-**编译时间预算**（否则优化器会毁掉脚本语言的启动体验）：1 MB 源码 `-O2` ≤ 400 ms、
-`-O1` ≤ 120 ms；不动点迭代上限 4 轮，超限即停（保留当前 MIR，不允许"为收敛而死循环"）。
-REPL 每片段有 1 ms 硬预算，超预算自动降级到 `-O1` 的 pass 子集并记录一次 `opt_degraded` 计数。
+**编译时间预算**（否则优化器会毁掉脚本语言的启动体验）：1 MB 源码 `-O2` ≤ 400 ms（慢速路径）、
+快速路径 `-O1` ≤ 120 ms；不动点迭代上限 4 轮，超限即停（保留当前 MIR，不允许"为收敛而死循环"）。
+REPL 每片段有 1 ms 硬预算，超预算自动降级到发射层 pass 子集并记录一次 `opt_degraded` 计数（REPL 在快速路径上，本就无 SSA 可降）。
 
 ### 26.6 正确性验证（优化器最容易被过度信任）
 
-1. **差分测试（最重要）**：同一程序在 `-O0` 与 `-O2` 下**输出逐字节一致**。
+1. **差分测试（最重要）**：同一程序在快速路径（直发 `-O1`）与慢速路径（`-O2`）下**输出逐字节一致**——两套前端实现（§12.1/§12.2）互证，任何一条单方面腐化都会被另一条抓住。
    语料 = `examples/` 全部 + `Tests/Unit/` 全部 + `ref/wasm-spec/test/core` 可运行子集。
    这条能一次性抓住绝大多数错误优化，且不需要写"预期输出"。
 2. **IR 不变量检查**：`--verify-ir`（Debug 默认开）——SSA 支配关系、φ 与入边一致、
@@ -3429,12 +3727,12 @@ REPL 每片段有 1 ms 硬预算，超预算自动降级到 `-O1` 的 pass 子�
 
 | 用例 | 断言 |
 |---|---|
-| `opt/dead_branch.cp2` | 产物中不含死块里任何可识别指令（dump 检索）|
-| `opt/unused_local.cp2` | 产物 local 数量**等于**期望值（精确相等，不是"更少"）|
-| `opt/keep_dtor.cp2` | 未使用但非平凡析构的变量，其析构调用**必须仍在** |
-| `opt/safepoint.cp2` | `for(;;)` 内抢占检查保留：GC stress 下能被中断（有超时断言）|
-| `opt/trap_order.cp2` | 先除零后写日志 → 优化后 trap 仍先发生（顺序不可换）|
-| `opt/escape.cp2` | 不逃逸的 `@managed` 对象：产物中 GC alloc import 调用计数 = 0 |
+| `opt/dead_branch.cc2` | 产物中不含死块里任何可识别指令（dump 检索）|
+| `opt/unused_local.cc2` | 产物 local 数量**等于**期望值（精确相等，不是"更少"）|
+| `opt/keep_dtor.cc2` | 未使用但非平凡析构的变量，其析构调用**必须仍在** |
+| `opt/safepoint.cc2` | `for(;;)` 内抢占检查保留：GC stress 下能被中断（有超时断言）|
+| `opt/trap_order.cc2` | 先除零后写日志 → 优化后 trap 仍先发生（顺序不可换）|
+| `opt/escape.cc2` | 不逃逸的 `@managed` 对象：产物中 `alloc_managed` import 调用计数 = 0（§8 分配口径）|
 
 5. **`-O2` 下 ASan/TSAN 仍须绿灯**（§21）。注意一个陷阱：若优化把访问整个删掉，
    ASan 会"假绿"——因此 ASan 套件固定跑 `-O1` 与 `-O2` 两档，并比对两次的**报告数**与
@@ -3455,7 +3753,7 @@ REPL 每片段有 1 ms 硬预算，超预算自动降级到 `-O1` 的 pass 子�
 | 超指令融合 | 分派次数 −15～25%（解释器路径）|
 
 验收：`-O2` 相对 `-O0` 指令数减少 **40–60%**；`fib(30)` 类基准提速 **1.6–2.2×**；
-`-O2` 是 §19 全部基准的唯一合法档位（与 §21.9 的 `bench` 预设一致：`-O2` + 无 sanitizer）。
+`-O2` 是 §19 **吞吐基准**的唯一合法档位（与 §21.9 的 `bench` 预设一致：`-O2` + 无 sanitizer）；快速路径另有 ≤ 1.35× 衰减门禁（§19.3）。
 
 ### 26.8 模块与测试落点
 
@@ -3484,8 +3782,123 @@ modules/cupel.opt.verify.cppm       # :verify
 
 ---
 
-*本文档为 cupel 设计基准（v0.10），后续实现必须遵守 §2.4 + §2.4.6（手写 + 对称协程 + Pratt 前端）、
+*本文档为 cupel 设计基准（v0.14），后续实现必须遵守 §2.4 + §2.4.6（手写 + 对称协程 + Pratt 前端）、
 §2.5（语法增补登记，含"cppfront 没有 defer"的核实结论）、§6（多线程基底）、§17（Git/CMake/模块）、
 §18（特性测试）、§19（Wren 性能线）、§20（分章文档）、§21（ASan 零 UAF）、
 §22–§23（RAII 与异常语义，cppfront 原样）、§24（REPL 单一执行路径）、
 §25（示例即规范）、§26（优化器：被执行的是优化后的字节码）。*
+---
+
+## 附录 A. 修订记录
+
+v0.1 初稿 → v0.2 增补 ①手写 tokenizer/parser 强约束（§2.4）；②`ref/` 施工参照基线（§15）；
+③宿主互操作 Facade（§9）→ v0.3 增补 ④工程组织：Git + CMake + C++20 模块逐功能分区 + `import std;`（§17）；
+⑤测试体系：每个语言特性必备 `Tests/Unit/` 用例与特性映射门禁（§18）→ v0.4 把并发升级为基底章节：
+⑥双层模型（`fiber` + `thread::spawn` 真线程）+ 完整同步原语 + futex + wasm threads 原子指令映射 + 多线程 GC（§6）
+→ v0.5 增补 ⑦性能硬指标：解释执行看齐 Wren（§19）；⑧文档体系：使用指南按章落入 `docs/`（§20）
+→ v0.6 增补 ⑨前端实现形态强制为**对称协程 + Pratt**（§2.4.6）：极深嵌套不爆栈、原型缺陷修正清单
+→ v0.7 **定名 Cupel**（原暂定名 cpps 全文替换）：补充命名释义与标识符约定，源码扩展名统一为 `.cp2`（v0.13 起改为 `.cc2`）
+→ v0.8 增补 ⑩**内存正确性硬约束**（§21）：ASan/LSan 零报告零泄漏、自研堆 poison 协议、
+quarantine、协程帧自证、线性内存三层防御、GC 与 poison 时序、检测有效性反证用例、抑制白名单必须为空
+→ v0.9 增补 ⑪**销毁模型定为 cppfront 原样的零开销 RAII**（§22）：RAII 是唯一销毁机制、
+`@managed` 为 GC 的显式 opt-in、托管对象不得持有资源类型；
+⑫**异常模型**（§23）：`throw(x)`/`catch(e: T)`/`catch(_)`/`rethrow()`、wasm `try_table` 零成本落地、
+异常/`expected`/trap/panic 四通道分工；⑬**REPL 与 CLI**（§24）：`cupel x.cc2` 直跑、无参数进交互、
+会话模块 + 保留线性内存 + REPL frame；⑭**示例语料库 `examples/`**（§25）作为可执行规范
+→ **v0.10 勘误与优化器**：⑮`defer` 是臆造，cppfront 没有它（证据见 §22.7），已删除；
+`@resource` 同样虚构，已改为"写移动构造不写拷贝"；新增 §2.5 **语法增补登记表**（6 项扩展全部登记，
+未登记即 bug）；⑯新增 §26 **优化器**：优化做在非结构化 SSA MIR 上而非栈式字节码上，
+`-O2` 为默认档、无用变量与永不执行语句必须被看穿、九条合法性规则 + 差分测试 + 反证用例
+→ **v0.11 测试可自动化**：⑰新增 §18.7 **致命断言设施**——测试里任何致命路径（`CUPEL_CHECK` 失败、
+`assert`/`_STL_VERIFY`、purecall、`std::terminate`、访问冲突）一律「写现场 → 立即退出 → 码 3/4」，
+**杜绝 MSVC Debug CRT 模态框把进程挂死**；退出码即判据，`fatal_trap.txt` 就地符号化到 `文件:行`；
+连带修订 §10（第五条通道）、§18.1/18.4/18.5（`Tests/support/` 与 harness 自测、门禁三行）、
+§21.9（ASan 退出码对齐）、§16 风险 20、§13 v0.0 骨架验收
+→ **v0.12 容器拷贝语义**：⑱新增 §22.11——`w := v` 对 stdlib 容器**必须整体深拷贝**，
+否决"E_LOW_0300 容器不能整体拷贝（v0.1 禁止）"提议：浅拷贝归属（消灭而非解决：
+拷贝必分配新 buffer）、元素拷贝（递归按元素自身语义；托管元素拷句柄、
+资源元素 sema 编译错）两条语义定死；§8 四行标注拷贝语义、§12 加 lowering 分派跨引、
+§13 v0.4 改"同版交付不许先禁后补"、§18.1 加 stdlib 三个测试、§22.10 加检查点 9；
+⑲**分配口径裁决（消灭 §8 ↔ §22.4 矛盾）**：容器/字符串 buffer 走 GC 堆 `cupel.alloc`
+（原始存储、无对象头），`@managed` 实例化才走 `alloc_managed`（对象头+finalizer+登记）；
+§22.4 门禁由"零 GC import / 无写屏障 / 空栈图"改为"**零 `alloc_managed` / 值类型 store
+无屏障 / 栈图精确**"，§22.1 校验口径改为两本账（用户语义账 + stdlib 存储账），
+`tools/gate/no_gc_imports` 更名 `no_managed_allocs`，逃逸分析三处对齐 `alloc_managed`
+→ **v0.13 扩展名与线程定型**：⑳源码扩展名 `.cp2` → **`.cc2`**（全文与 `examples/` 文件名同步改名，
+cpp2 血统 + Cupel 的 C；与语言名解耦的承诺不变）；㉑**`thread::spawn` 定型为宿主 `std::thread`
+构造的语法糖**（T = 宿主线程的投影：池外运行、不进 F-M-P、不参与 work stealing；
+废除"thread 就是 dedicated F"旧不变式，改为只统一 GC 参与协议 safepoint/gcmap/TLAB/屏障；
+§6.1 表与图重画、§1.2 架构图、§6.2 原语表、§6.6、§6.11、§13 v0.3、§16 风险 11 连带修订）
+→ **v0.14 cpp2 全量覆盖 + 运算符重载 + fiber**：㉒新增 **§2.6 类的运算符重载**（必须支持：
+`operator@` 是普通函数、词法合并 `lex.h:768–824`、可重载集/优先级/比较生成规则/`++` 旧值/
+保留名六条全有出处）；㉓新增 **§2.7 契约**（contracts.md 全量：pre/post/assert、契约组对象、
+五步求值序、异常退出不求值 post）；㉔新增 **§2.8 docs/cpp2 十个 md 全量覆盖矩阵**
+（缺一项 = bug；CI `docs_matrix_diff`；矩阵/§2.5/feature_map.tsv 三方对齐）；
+§13 v0.1/v0.2/v0.4 补交付项；§18.1 加 5 个测试；新增示例 `11_operators.cc2`
+（FEAT-OPS-001..003）；㉕**`go` 关键字更名 `fiber`**（WG21 纤程提案命名：G→F 记号、
+goroutine→fiber 标识符、"绿色协程"→"纤程"，全文含示例与文档同步）
+→ **v0.15 泛型**：㉖新增 **§2.9 泛型（cpp2 的瑰宝，必须支持）**——函数级三形态 1:1
+复刻（deduced `(x)`、约束 `(x: _ is C)`、显式 `<T: type>`，`functions.md:49–123`），
+实现为**编译期单态化**（HIR 层展开、约束违约双点报错、深度上限 512、DCE 删未调用实例化、
+实例化后零运行期泛型税）；泛型类型 `name: <T: type> type` 登记 §2.5 第 7 项（cppfront
+当前版只覆盖函数/lambda，`vector<T>` 等需要它）；§0 语法行、§2.8 矩阵 functions.md 行、
+§8/§12 跨引、§13 v0.2/v0.4、§16 风险 21（实例化膨胀）、§18.1 加 3 个测试、
+§26.2 单态化位置注、新增示例 `12_generics.cc2`（FEAT-GEN-001..003）
+→ **v0.16 前端双通路**：㉗**默认快速路径——Parser 单遍直发字节码，不物化 AST**（新增 §12.1：
+解析即发射、发射层内联窥孔/超指令融合、泛型在实例化点重发泛型体单态化、不做 DCE——
+代码已发射即不可回删）；㉘**AST/HIR/MIR/优化器降为慢速路径**，必须经**编译期模板参数**
+`cupel::compile<pipeline::full>` 显式配置才实例化（新增 §12.3：tag type，未实例化 = 零代码
+零 BMI 依赖，不是运行时 if；CLI 映射：run/REPL 默认快速，cupelc/`--opt=O2|Os`/`--emit=ast|mir`
+慢速）；§0 加"前端流水线"行并改"优化"行（优化承诺落点 = 发布产物）、§1.1 图重画双通路、
+§1.3 通路标注、§1.2 模块注释（ast/lower/opt 仅慢速路径）、§2.4.2 intern 时机、§2.4.3
+parser 双模式发射端、§2.4.5、§2.9 单态化时机、§7.2、§24.1/24.2/24.6、§26.5 档位表重排
+（`cupel run` 默认 `-O1` 快速、`cupelc` 默认 `-O2`）、§26.6-1 差分升级为双实现互证、
+§13 v0.1/v0.2.5、§18.1 加 `Tests/Unit/pipeline/` 三测试
+→ **v0.17 全文矛盾清理与可行性修订**（全文体检：逐条论证后落修，共 24 处）：
+㉙**承诺对齐**——§26 导语改写（"三条通路默认都跑优化器"与 §12 双通路正面冲突，改为
+"发布产物优化 + 默认路径行为等价"双承诺）；§19.3 加**快速路径衰减门禁**（`-O1` 相对 `-O2`
+≤ 1.35×，吞吐基准仍以 `-O2` 为准；启动 3ms 只对快速路径承诺——`-O2` 编译 1MB 要 400ms，
+物理上不可能 3ms）；§13 横切验收、§26.3 表头、§26.7 同步对齐；§12.3 加诚实边界
+（"零代码"只对嵌入方成立，CLI 双路都在）。
+㉚**地址空间裁决**——§4.3/§3.4：GC 堆在宿主 64 位地址空间 + 4B 压缩句柄，单堆上限 4GiB
+（消灭"8 GiB 堆 > 4GiB 句柄上限"自相矛盾，§6.7/§6.10 的 8GiB 改 4GiB）；句柄空间与线性
+内存按区间区分，GC 堆不占 wasm 页（REPL data 段坑因此只关乎线性内存）。
+㉛**全局变量语义裁决**——"per-instance global"只在 T 成立；F 会被调度器跨 M 迁移，载体
+挂实例会让全局变量换 M 后变值。改为 **per-执行上下文 global 区**（调度器随 F 切换换基址，
+T 实例天然独立），§6.3/§6.4 连带修订。
+㉜**unsafe `new` 语义修正**——不是"GC 托管对象"（否则 GC 不再纯 opt-in），是线性内存原始
+分配（cupel.alloc，无对象头不进 GC）；§22 I1/I2 不因 unsafe 松动。
+㉝**语义三处统一**——check() 失败 = 抛 CheckFailed、未捕获退出码 70（§8 旧"退出码 1"作废，
+§24.1 的 1 只留"main 返回非零"）；契约违约默认 = 抛 ContractViolation（§2.7 旧"终止进程"
+与 §23.5 冲突，`--contracts=abort` 才终止）；atomic<T> 支持集收敛为整数/bool/指针
+（wasm 原子只有 i32/i64，atomic<f64> 编译期报错——1:1 复刻的又一硬代价）。
+㉞**cpp2 语法失真修正（对照 ref 实测）**——类型名按 common.md「Fundamental data types」
+重写 §2.3/§2.2（`int8`/`float32`/`f64` 是臆造名；cpp2 = Cpp1 名 + i8..u64 + 变宽名；
+`string` 非内建；示例与 §2.6 的 f64→double，wasm 层 f32/f64 保留）；`class Point {...}`
++ `public` 段标签 → `Point: type = {...}` + 每声明前缀访问控制（types.md:8）；
+lambda `[&](){}`/`[]()->bool` → `:(...) -> ... = {...}`（cpp2 无捕获列表，§6.2 与示例
+06/08/10）；`import std.thread;` → `import std;`；插值 `{}` 占位符 → `(expr)$`
+（§14/§9.2，examples 早已统一）；`z: = 42` → `z: _ = 42`。
+㉟**可行性补强**——§12.1 新增"签名预扫描"设计（前向引用是单遍直发第一关卡：token 级
+顶层扫描拿函数表再直发；`-> _` 推导函数被前向引用 = 编译期报错 E_SEM_0008）+ 写屏障/gcmap
+在发射器内边发边登记；§5.1 混合屏障伪代码修正为 Go 1.8 标准形态（旧伪代码 shade 条件写错）；
+§16 新增风险 22；§22.11 lowering 契约改双路共享（快速路径同样要能编译 `w := v`）。
+㊱**散点修复**——§1.1 图编号重排 ①–⑤；§4.1/§7.1 代码示例语法修正
+（`same_as<T auto>`、`->*0` 均非合法 C++）；§15.2 章节引用漂移（§2.5→§2.2/§2.4、
+to_cpp1.h 仅慢速路径）；§20.4 的 13→16 章；§22.9 反例 4 引用 §7→§22.6；§18.3 SYN-LEX-002
+措辞。examples 连带：f64→double（04/05/11）、lambda 形态（06/08/10）
+
+### v0.18（2026-11-21）：前向引用机制重设计——槽位预留 + 惰性签名收集
+
+用户对 v0.17"无条件签名预扫描"的质疑：*可以发射字节码占位、后面打补丁*。裁决：占位思想
+正确且在 wasm 语境格外干净，但占位只解决索引、解决不了栈效应签名——融合为两级机制：
+
+㊲**§12.1 前向引用重写**——① 索引层：**槽位预留**（引用未定义名字即开占位槽，`call`
+用槽索引一次成型，无回填无字节补丁；wasm 两大特性背书：`call` 不编码签名、`br` 是标签
+深度而非字节偏移——全 wasm 无字节相对跳转，占位天然安全；收尾断言所有槽已填）；② 签名
+层：**惰性签名收集**（v0.17 无条件预扫描降级为按需触发：编译到第一个未解析前向引用才
+做 O(token) 顶层签名收集；无前向引用的文件零额外开销——默认路径不为罕见场景买单；类体
+内方法互调同理触发类体范围收集；收集顺序 = 定义出现顺序，与已分配索引天然一致）。类型
+栈在 `call` 处需弹 N 压 M、签名未知则断链，是占位无法解决的类型信息问题——这是保留
+签名收集的根因。`-> _` 推导函数被前向引用 = E_SEM_0008 不变（收集也拿不到推导返回型）。
+㊳**§16 风险 22 措辞同步**；版本行 v0.17→v0.18。

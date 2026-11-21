@@ -1723,7 +1723,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         const auto& ft = imp.type;
         std::vector<std::uint64_t> args(ft.params.size(), 0);
         for (std::size_t i = ft.params.size(); i-- > 0;) args[i] = pop();
-        const auto r = [&] {
+        std::uint64_t r{};
+        try {
+            r = [&]() -> std::uint64_t {
             abi::HostContext ctx{};
             ctx.read_string = [this](std::uint32_t hdr) -> std::string {
                 std::string_view v{};
@@ -1753,10 +1755,25 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             };
             auto* prev = abi::tls_host_ctx;
             abi::tls_host_ctx = &ctx;
-            const auto out = host_invoker_(mod, imp.name, args);
+            std::uint64_t out{};
+            try {
+                out = host_invoker_(mod, imp.name, args);
+            } catch (...) {
+                abi::tls_host_ctx = prev;
+                throw;
+            }
             abi::tls_host_ctx = prev;
             return out;
         }();
+        } catch (const std::exception& ex) {
+            abi::tls_host_ctx = nullptr;
+            return failure(ErrCode::rt_trap, SourcePos{},
+                           std::format("宿主函数 '{}' 抛出异常：{}", qualified, ex.what()));
+        } catch (...) {
+            abi::tls_host_ctx = nullptr;
+            return failure(ErrCode::rt_trap, SourcePos{},
+                           std::format("宿主函数 '{}' 抛出未知异常", qualified));
+        }
         if (!ft.results.empty()) push(r);
         return std::nullopt;
     }

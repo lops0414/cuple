@@ -56,6 +56,10 @@ void host_fire(std::string msg) {
 // 脚本对象 root（§9.6）：宿主用 gc::root<script_ref> 保活。
 std::optional<cupel::gc::root<cupel::script_ref>> g_obj_root{};
 void host_root_obj(cupel::script_ref r) { g_obj_root.emplace(r); }
+bool g_throw_enabled = true;
+void host_throw() {
+    if (g_throw_enabled) throw std::runtime_error("host boom");
+}
 bool host_rooted_live() {
     return g_obj_root && abi::tls_host_ctx != nullptr && abi::tls_host_ctx->is_live &&
            abi::tls_host_ctx->is_live(g_obj_root->handle());
@@ -83,6 +87,7 @@ struct test_host {
         m.function<&host_fire>("fire");
         m.function<&host_root_obj>("root_obj");
         m.function<&host_rooted_live>("rooted_live");
+        m.function<&host_throw>("throwing");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -480,4 +485,20 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"live=true\n"});
+}
+// FEAT-INT-012：宿主函数抛出 C++ 异常 → 脚本侧运行时陷阱（不穿越边界）。
+CUPEL_TEST(interop, host_exception_becomes_trap) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    std::println("before");
+    host_demo::throwing();
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.output.find("after") == std::string::npos);
 }

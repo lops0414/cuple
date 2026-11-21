@@ -171,7 +171,8 @@
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）
 - [x] `expected.error_or` + 直接初始化（T / unexpected）
-- [ ] `std::error` 错误类型体系与 `expected` 其余 API
+- [x] `expected` API 完整（has_value/value/error/value_or/error_or + 直接初始化）
+- [ ] `std::error` 错误类型体系
 
 ## 7. 宿主互操作（§9）
 

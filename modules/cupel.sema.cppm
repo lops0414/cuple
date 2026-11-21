@@ -3068,7 +3068,7 @@ private:
                 if (name == "unlock") return Builtin::mutex_unlock;
                 return std::nullopt;
             case Prim::vector_:
-                if (name == "push_back") return Builtin::vector_push;
+                if (name == "push_back" || name == "emplace_back") return Builtin::vector_push;
                 if (name == "size" || name == "length") return Builtin::vector_size;
                 if (name == "sort") return Builtin::vector_sort;
                 if (name == "resize") return Builtin::vector_resize;

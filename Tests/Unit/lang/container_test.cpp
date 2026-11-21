@@ -1613,3 +1613,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 3.5\n"});
 }
+// FEAT-STD-046：vector.emplace_back 作为 push_back 的别名。
+CUPEL_TEST(container, vector_emplace_back) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.emplace_back(9);
+    std::println("(v[0])$ n=(v.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"9 n=1\n"});
+}

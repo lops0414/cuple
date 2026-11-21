@@ -2224,3 +2224,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=3 8 8\n"});
 }
+// FEAT-STD-080：string.replace_last(from,to) 只替换最后一处。
+CUPEL_TEST(container, string_replace_last) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "aaa".replace_last("a", "b");
+    b := "abc".replace_last("z", "y");
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"aab abc\n"});
+}

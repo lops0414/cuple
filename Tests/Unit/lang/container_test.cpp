@@ -2918,3 +2918,25 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-114：std::fs_canonical(path)。
+CUPEL_TEST(container, fs_canonical) {
+    const auto root = std::filesystem::temp_directory_path() / "cupel_fs_canon_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    p := std::fs_canonical("{}");
+    std::println("(p)$");
+    return 0;
+}}
+)",
+                           root.generic_string());
+    auto r = run_source(src);
+    const auto expected = std::filesystem::canonical(root, ec).string() + "\n";
+    std::filesystem::remove_all(root, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, expected);
+}

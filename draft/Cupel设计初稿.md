@@ -12,7 +12,7 @@
 > 源码扩展名 = `.cc2`（cpp2 语法血统 + Cupel 的 C）；字节码 = `.wasm`（1:1 承诺）。
 > 名字与扩展名刻意解耦，将来改名不动任何文件后缀。
 >
-> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.19**（2026-11-21）；修订记录见文末附录 A
+> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.20**（2026-11-21）；修订记录见文末附录 A
 >
 
 ---
@@ -183,8 +183,32 @@ f: (x: int) -> int = { return x * 2; }
 // 表达式简写函数体
 g: (x: int) -> x * x;
 
-// 带参数修饰符（cppfront 语义：in/inout/move/out/forward）
+// 带参数修饰符（cppfront 语义：in/inout/move/out/forward；六 Kind 全保留）
 add_one: (inout x: int) = { x += 1; }
+
+// 参数修饰符的**后缀语法糖**（v0.20 裁决，两种写法完全等价，语义同 cppfront Kind）：
+//   (x: T')   = in       只读快照（编译器择值/const&）；T' 也是常量类型（见 §2.2 类型后缀）
+//   (x: T)    = copy     独立副本 —— **无修饰符默认 copy**（v0.20 裁决，偏离 cpp2 默认 in）
+//   (x: T&)   = inout    读写引用（out 与 inout 在糖中同形；纯 out 语义用前置写法）
+//   (x: T&&)  = move     移动吞噬（definite last-use 自动 move 语义不变）
+//   (x)       = forward  省略类型即万能转发
+scale: (x: i32')  = { print(x); }        // in：只读快照
+copy_it: (x: i32) = { x += 1; }          // copy：副本，不影响实参
+ref_it: (x: i32&) = { x += 1; }          // inout：写穿到实参
+eat:    (x: i32&&) = { }                // move：吞噬实参
+any_of: (x)        = { print(x); }       // forward：每个使用点按实参类型实例化
+
+// ==== 函数重载（同名不同参数，C++ 重载决议；cupel 按"参数类型序列"编码符号区分）====
+parse: (s: std::string') -> int   = { /*…*/ }
+parse: (b: std::string', base: int) -> int = { /*…*/ }   // 重载：参数个数不同
+
+// ==== 默认参数（cpp2 原生：declarations.md:48 `f:(x: int = init)`）====
+clamp: (v: int, lo: int = 0, hi: int = 100) -> int = { /*…*/ }
+
+// ==== elif：else if 的等价简写（v0.20 语法糖，展开为 else if，不新增语义）====
+if a == 1 { f(); }
+elif b == 2 { g(); }      // ≡ else if b == 2 { g(); }
+else { h(); }
 
 // ==== 声明与初始化：类型右置 ====
 x: int    = 42;      // 显式类型
@@ -250,18 +274,34 @@ v <- ch;                            // 接收（表达式形式）
 declaration    ::= identifier ":" [ param-modifier ]? type [ "=" expr ] ";"
                  | identifier ":" function-type [ "=" function-body ] ";"
 function-type  ::= "(" [ parameter ("," parameter)* ]? ")" [ "->" type ]?
-parameter      ::= param-modifier? identifier ":" type
+parameter      ::= param-modifier? identifier ":" type-suffix? [ "=" expr ]?   // "=" 即参数默认值（declarations.md:48）
+                 | identifier                        // 省略类型 = forward（v0.20 后缀糖）
 param-modifier ::= "in" | "inout" | "move" | "out" | "forward" | "copy"
 type           ::= builtin-type | identifier | "*" type | "[" type "]" 
                  | "(" parameter ("," parameter)* ")" "->" type   // 函数类型
+                 | "..."                                            // pack 展开（common.md:223）
+                 | type "'"                                         // ' 后缀 = in/常量修饰（v0.20，见下）
 builtin-type   ::= Cpp1 基本类型名（common.md「Fundamental data types」全表：int/short/long/
                  float/double/bool/char/…）| 定宽别名 i8|i16|i32|i64|u8|u16|u32|u64
                  | 变宽名 uint|ulong|longlong|… | "void" | "type"
 ```
 
-**语义规则（逐条对应 cppfront）：**
+**类型后缀 `'`（v0.20 新增，两种语境一个语义——只读）：**
 
-- 默认参数传递是 `in`（按值/按 const& 由编译器选择），`inout`/`move`/`out` 必须显式。
+- **参数语境**：`(x: T')` ≡ `(in x: T)`——只读快照，编译器择值/const&。
+- **变量声明语境**：`x: f32' = 3.14;` 声明**常量**（const，赋值即编译期错误）。
+- **词法注记**：`'` 仅在**类型语法位置**解析为后缀修饰符 token；字符字面量 `'a'` 的
+  `'` 在表达式/字面量位置，Pratt 上下文天然区分，无歧义冲突。
+
+**语义规则（逐条对应 cppfront；v0.20 裁决处已注明偏离）：**
+
+- **默认参数传递 = `copy`**（v0.20 裁决，**偏离 cpp2 默认 in**：`(x: T)` 无修饰符
+  = 独立副本，最贴近 C++ 传值直觉；需要只读借用/按引用传大对象时显式写
+  `in`/`in x: T'`/`x: T&`。cppfront 六 Kind 前置写法全部保留可用）。
+- 后缀糖与前置 Kind 完全等价、可混用；**同一函数内不许混写两种风格**（可读性，编译期报错）。
+- **函数重载**：同名函数按参数序列区分（C++ 重载决议投影）；重载决议在编译期完成，
+  cupel 符号按"参数类型序列"编码（如 `parse$s$i32`）保证 wasm 层一一对应。
+- **参数默认值**：cpp2 原生（`declarations.md:48`）；默认值表达式在调用点求值。
 - `:=` 初始化语句是表达式，其值为右侧值。
 - 每个函数的最后一个语句必须是表达式或 `return`；函数调用本身是表达式。
 - `unsafe` 之外禁止：解引用 `*`、`std::addressof`、指针算术、`union`、裸 `new/delete`。
@@ -533,12 +573,15 @@ Task<Node*> Parser::parse_expression(int min_bp) {
 | 4 | `select { case ... }` | 无 | 多路复用是 Go 并发的必要部分 | 语句形式；`case <- ch:` / `case v <- ch:` / `case ch <- x:` / `case default:` |
 | 5 | `shared` 声明修饰符 | **无**（`lex.h:853` 只把 `shared.new` 当作 `std::make_shared` 的语法糖，不是修饰符）| §6.3：普通全局默认线程局部，跨线程共享必须显式 | 仅可用于 `namespace` 作用域变量与类成员；与 `thread_local` 互斥 |
 | 6 | `@managed` / `@deferred_release` 元函数 | 无 | GC 托管类型（§22.6）与"托管持有资源"的显式逃生口 | 元函数属于 AST 层，不动词法；`@deferred_release` 只允许与 `@managed` 同用 |
-| 7 | 泛型类型 `name: <T: type> type = {…}` | **无**（当前版 cppfront 泛型只覆盖函数/lambda：`functions.md:52/123`、`declarations.md:32`；泛型类型未进 docs/cpp2）| `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型，stdlib 无法没有它；语法沿用函数的同一形态，不另造文法 | 仅 `type` 声明位允许 `<T: type>` 参数表；实例化 = 编译期单态化（§2.9）；v1 不做特化/偏特化 |
+| 7 | 泛型类型 `name: <T: type> type = {…}` | **无**（当前版 cppfront 泛型只覆盖函数/lambda：`functions.md:52/123`、`declarations.md:32`；泛型类型未进 docs/cpp2）| `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型，stdlib 无法没有它；语法沿用函数的同一形态，不另造文法 | 仅 `type` 声明位允许 `<T: type>` 参数表；实例化 = 编译期单态化（§2.9）；**特化/偏特化支持（v0.20 裁决）**：机制 = cpp2 原生 requires 尾随约束（`declarations.md:108-110`——条件为 false 的特化"如同未声明"），显式特化即写一个更受限的 requires 版本 |
+| 8 | `'` 类型后缀（参数 in 语义 / 常量类型）| 无 | C++ `const T` 的简写投影：参数写 `(x: T')` 比 `(in x: T)` 短，常量声明 `x: f32'` 一眼可辨（v0.20）| 仅类型语法位置生效（§2.2 词法注记）；与 `&`/`&&` 后缀糖构成完整参数形态 |
+| 9 | `elif` 关键字 | 无（关键字表无此项；生成代码里是 `else if`）| 深层嵌套条件下少一层缩进（v0.20）| 纯语法糖，展开为 `else if`，不新增语义；进关键字表 + 完美哈希表 |
+| 10 | `concept` 定义 `C: concept = {…}` | 无（cpp2 只**消费** C++ concept——`is` 约束里写 `std::integral` 等现成概念；concept 定义语法未进 docs/cpp2）| 自定义约束无法表达则 `is` 只能依赖 C++ 内建概念，泛型约束力残缺（v0.20 裁决：把 C++ concept 语法带过来）| 定义形态沿用 cpp2 统一声明投影；concept 体 = 编译期 bool 表达式（requires 子句 + is 判定），实例化点求值 |
 
 **不是语法的两项，别混进上表**：
 
 - **预置函数（prelude）**：`check(cond, msg)` 是编译器注入的符号（示例用它做断言，
-  失败打印 `file:line: check failed: msg` 并以退出码 1 结束），属于符号而非文法，
+  失败打印 `file:line: check failed: msg` 并以退出码 70 结束，§8/§24），属于符号而非文法，
   任何脚本都可直接调用，不需要 `import`。
 - **脚本侧的 `std::` 是 cupel 标准库命名空间，不是 C++ 标准库**。`std::fs::File`、
   `std::after(ms)`（`select` 超时用的一次性通道）是 cupel stdlib 的 API，C++ 里并没有
@@ -643,11 +686,11 @@ lowering：pre 内联在函数入口（检查 + 违约路径调 report_violation
 
 | 文档 | 必须实现的特性（全量） | 落点 | 版本 |
 |---|---|---|---|
-| `common.md` | `main`；注释；列表与尾逗号；上下文关键字；基本类型表；类型限定符；字面量（转义/raw string/数字分隔符）；前缀/后缀一元运算符；二元优先级表 | §2.1–2.3、§2.6 | v0.1 |
-| `declarations.md` | 统一声明 `name: type = value` / `name := value`；类型别名 `name :== ...`；对象别名 `name : type == ...` | §2.1 | 声明 v0.1；别名 v0.2 |
+| `common.md` | `main`；注释；列表与尾逗号；上下文关键字；基本类型表；类型限定符；字面量（转义/raw string/数字分隔符）；前缀/后缀一元运算符；二元优先级表；**三元条件 `?:`**（Cpp1 同优先级，Cpp2 保留——common.md:176"运算符与 Cpp1 同优先级结合性"的应有之义，Pratt 表单独处理中段）；`...` pack 展开（common.md:223） | §2.1–2.3、§2.4、§2.6 | v0.1；`?:`/pack v0.20 显式登记 |
+| `declarations.md` | 统一声明 `name: type = value` / `name := value`；类型别名 `name :== ...`；对象别名 `name : type == ...`；**参数默认值**（`declarations.md:48`，v0.20 显式登记）；**requires 尾随约束**（`declarations.md:108`，v0.20 显式登记）；**可变参数名字/模板参数**（`name...` / `Ts...: type`，`declarations.md:7/100`，v0.20 显式登记） | §2.1、**§2.9** | 声明 v0.1；别名 v0.2；默认值/requires/variadic v0.20 |
 | `expressions.md` | UFCS：`f(x)` 仅自由 / `x.f()` 先成员后自由 / `x..f()` 仅成员；`_` 通配与显式丢弃；`is` 类型/值查询（静态+动态）；`as` 安全转换；`inspect` 模式匹配（catchall `is _` 必需）；`..<` / `..=`；`$` 捕获与字符串插值 | §2.4 | 插值/`_`/range v0.1；UFCS/is/as/inspect v0.2 |
 | `functions.md` | 参数 `in/copy/inout/out/move`/`forward`；**泛型**：deduced 参数 `(x)`/`(x: _)`、约束 `(x: _ is C)`、显式类型表 `<T: type, U: type>`、返回类型推导 `-> _`/`-> forward _`/`-> forward_ref _`、泛型 lambda；返回 `->` 与语句函数；函数类型；控制流全集；definite last-use 自动 `move` | §2.1、§2.2、§22.8、**§2.9** | v0.1（非泛型部分）；泛型 v0.2（函数）/v0.4（类型） |
-| `types.md` | `this` 参数；`this: Base` 继承；`virtual`/`override`/`final`；`implicit` 转换控制；`operator=` 三形态与生成规则；`operator<=>`/`operator==` | §22、§2.6 | operator= v0.1；virtual/implicit v0.2 |
+| `types.md` | `this` 参数；`this: Base` 继承（**基类是任意类**——值/资源/托管类型皆可作基类，`@interface` 只是元函数、与继承无关，见 §22.2）；`virtual`/`override`/`final`；`implicit` 转换控制；`operator=` 三形态与生成规则；`operator<=>`/`operator==` | §22、§2.6 | operator= v0.1；virtual/implicit v0.2；基类规则 v0.20 明文 |
 | `objects.md` | 保证初始化（无未初始化对象）；`new` 堆对象 | §4 | v0.2 |
 | `namespaces.md` | `namespace` 嵌套与限定；`using` | §2.1 | v0.2 |
 | `contracts.md` | pre/post/assert、契约组、谓词、violation handler | §2.7 | v0.2 |
@@ -678,6 +721,20 @@ calc: (number: _ is std::integral) = { /*…*/ }
 //  形态三：显式类型参数表（functions.md:116-118）
 add: <T: type, U: type> (a: T, b: U) -> forward _ = { return a + b; }
 
+//  可变参数模板（cpp2 原生：declarations.md:100 `Ts...: type` + common.md:223 pack 展开）
+sum: <Args...: type> (args: Args...) -> i64 = { return (args + ...); }   // 折叠表达式
+tuple: <Ts...: type> type = { /*…*/ }        // cppfront 文档原生示例
+
+//  requires 尾随约束（cpp2 原生：declarations.md:108——条件为 false 的特化"如同未声明"，
+//  这正是特化/偏特化的 cpp2 机制：写一个更受限的版本即可）
+serialize: <T: type> (v: T) = { /*…*/ } requires (T is std::integral);
+serialize: <T: type> (v: T) = { /*…*/ } requires (T is ContiguousRange);   // 偏特化
+
+//  concept 定义（v0.20 裁决：cpp2 只消费现成 C++ concept，自定义约束语法未进 docs/cpp2，
+//  登记 §2.5 第 10 项扩展——统一声明投影，concept 体 = 编译期 bool 表达式）
+Numeric: concept = { requires (T is std::integral) || requires (T is std::floating_point); }
+dot: <T: Numeric> (a: T, b: T) -> T = { return a * b; }
+
 //  泛型 lambda（declarations.md:32；functions.md:123）
 v.sort( :(x: _, y: _) -> forward _ = { return y < x; } );
 
@@ -703,16 +760,22 @@ Stack: <T: type> type = {
    参数组合」生成一份类型代入后的 HIR 克隆，随后做完整 sema；快速路径（§12.1）在实例化点
    按代入类型**重发泛型体**，单遍直发即可单态化。两路产物语义一致（§26.6-1）。
    声明点只查文法与结构，实例化点查全部语义（两阶段，与 C++ 模板同理）。
-2. **约束检查**：`is` 约束（§2.8 expressions.md 行）在实例化点求值；违约 → 编译期错误，
-   **同时报实例化点与泛型声明点两处位置**（§18.2 格式）。
+2. **约束检查**：`is` 约束与 `requires` 尾随条件（v0.20：cpp2 原生，`declarations.md:108`）
+   在实例化点求值；自定义 `concept`（§2.5 第 10 项）同样实例化点展开；违约 → 编译期错误，
+   **同时报实例化点与泛型声明点两处位置**（§18.2 格式）。requires 条件为 false 的特化
+   "如同未声明"（declarations.md:110）——重载决议在存活特化间进行，全不满足才报错。
 3. **产物**：每份实例化 = 独立 wasm 函数/类型，符号按参数编码（如 `add$i32$f64`）；
    **未被调用的实例化由优化器 DCE 删除，不进产物**（§26.2，与"未用函数"同一条规则）。
 4. **GC 协同**：实例化后写屏障、gcmap、对象头按具体类型生成——泛型代码不付运行期泛型税，
    也不产生 GC 盲区（指针槽在实例化后完全可知）。
 5. **防膨胀**：递归实例化深度上限 **512**（超限编译期报错）；`--inst-stats` 报告
    实例化总数、最大深度、每实例化代码体积；CI 对 `examples/` 产物体积设回归阈值（§16 风险 21）。
-6. **v1 范围外**（登记，防止施工时"顺手实现"）：显式特化/偏特化、运行期反射式泛型、
-   C++ 模板全语义（ADL、SFINAE）。cpp2 的约束机制靠 `is` 概念表达，不引入 `requires` 关键字。
+6. **特化/偏特化（v0.20 裁决：支持）**：机制即 cpp2 requires——更受限的 requires 版本
+   覆盖一般版本（约束更严者胜出，多条满足时取最特化者；歧义 = 编译期报错）。
+   可变参数模板（`Ts...: type`）与 pack 展开（`...`，含折叠表达式 `(args + ...)`）
+   均为 cpp2 原生（`declarations.md:100`、`common.md:223`），单态化同样适用。
+7. **v1 范围外**（登记，防止施工时"顺手实现"）：运行期反射式泛型、C++ 模板全语义
+   （ADL、SFINAE——cupel 的约束体系是 `is`/`requires`/`concept`，不走 SFINAE 暗通道）。
 
 stdlib 联动（§8）：**容器就是这套机制的第一个用户**——`vector<T>`/`map<K,V>`/`chan<T>`
 不是内建魔法，而是用 cupel 泛型写成的 stdlib 代码（v0.4 与泛型类型机制同版交付）。
@@ -2243,6 +2306,14 @@ SYN-LEX-002	§2.1	浮点字面量与后缀（按 common.md 字面量表，Cpp1 �
 SYN-DECL-001	§2.1	类型右置声明 x: int = 42	done	Tests/Unit/syntax/parse_decl_test.cpp	6
 SYN-DECL-002	§2.1	类型推导 x := 42	done	Tests/Unit/syntax/parse_decl_test.cpp	5
 SYN-FUNC-001	§2.1	参数修饰符 in/inout/move/out	done	Tests/Unit/syntax/parse_function_test.cpp	10
+SYN-FUNC-002	§2.1	参数修饰符后缀糖 T'/T/T&/T&&/(x)（v0.20）	todo	Tests/Unit/syntax/parse_param_sugar_test.cpp	14
+SYN-FUNC-003	§2.1	函数重载（同名不同参数，决议+符号编码）	todo	Tests/Unit/syntax/parse_overload_test.cpp	8
+SYN-FUNC-004	§2.1	参数默认值（declarations.md:48）	todo	Tests/Unit/syntax/parse_default_arg_test.cpp	6
+SYN-EXPR-001	§2.4	三元条件 ?:（Cpp1 同优先级）	todo	Tests/Unit/syntax/parse_ternary_test.cpp	5
+SYN-STMT-001	§2.1	elif 语法糖（展开 else if）	todo	Tests/Unit/syntax/parse_elif_test.cpp	4
+SYN-GEN-001	§2.9	可变参数模板 Ts...: type + pack 展开	todo	Tests/Unit/lang/generic_variadic_test.cpp	8
+SYN-GEN-002	§2.9	requires 尾随约束 + 特化/偏特化决议	todo	Tests/Unit/lang/generic_requires_test.cpp	10
+SYN-GEN-003	§2.9	concept 定义 + 折叠表达式	todo	Tests/Unit/lang/generic_concept_test.cpp	7
 SYN-UNSAFE-001	§2.1	unsafe 块外禁止解引用	done	Tests/Unit/syntax/parse_unsafe_test.cpp	4
 WASM-BIN-001	§3.1	section 顺序与长度编码	pending	Tests/Unit/wasm/binary_section_test.cpp	0
 ```
@@ -2997,6 +3068,14 @@ CI 用「退出码 + 文件是否存在」两列就能分流，不必人读日�
 > `print`/`regex`/`name` 等），而且**也不需要**：cpp2 的类就是 C++ 的类，
 > 写了移动构造不写拷贝，类型自然就是 move-only，`File` 不会被误拷贝。
 > 所以 `@resource` 已删除，不再新增这个元函数。
+
+**继承规则（v0.20 明文，破除"只有接口可以当基类"的误读）**：cpp2 的继承就是 C++ 的
+继承——`this: Base` 的 **Base 是任意类**：值类型、资源类型、`@managed` 托管类型、
+`@interface` 接口、普通多态基类（`@polymorphic_base`）皆可。`@interface`
+（`metafunctions.md:170-174`）只是元函数：让函数默认纯虚、补虚析构，**它不进入语言
+文法、不产生任何继承限制**（cpp2 没有 C#/Java 式硬编码 interface——原文："Cpp2 has
+no `interface` feature hardwired into the language"）。多态布局：凡含虚函数的类
+对象加 vptr（走 wasm table `call_indirect` 分发，§3.1），与 C++ 对象模型一致。
 
 ### 22.3 销毁时机（六条规则，与 C++/cppfront 一致）
 
@@ -4006,3 +4085,35 @@ Facade 经它 export，内部类型不 export 故不可见）；运行期动态�
 `Fn(m)` 直接内联，机器码与手写 struct 等价。脚本侧 `import cpp.host_demo` 不变。
 ㊵散点——目录树 cupel.interop.cppm 注释（实现分区）、§1.1 嵌入通路措辞、版本行
 v0.18→v0.19；examples/host/host_demo.cpp 与 10_interop.cc2 连带改 Facade 形态。
+
+### v0.20（2026-11-21）：语法完备性补齐——参数糖 / 重载 / 默认值 / ?: / elif / 泛型全家桶 / 继承明文
+
+用户逐条命令（含一处中途撤销）：
+
+㊶**参数修饰符后缀糖（§2.1/§2.2）**——六 Kind（in/copy/inout/out/move/forward）前置
+写法全保留，同时新增等价后缀形态：`(x: T')`=in、`(x: T)`=copy（**v0.20 裁决：无修饰符
+默认 copy，偏离 cpp2 默认 in**——最贴近 C++ 传值直觉）、`(x: T&)`=inout（out 与 inout
+同形，纯 out 用前置）、`(x: T&&)`=move、`(x)`=forward（省类型即转发）。同一函数内禁混
+两种风格。**`'` 类型后缀**：参数语境=in，变量声明语境=常量类型（`x: f32'`）；词法注记：
+仅类型语法位置生效，字符字面量靠 Pratt 上下文区分。
+㊷**函数重载**（同名不同参数，C++ 重载决议投影，符号按参数类型序列编码）+ **参数默认值**
+（cpp2 原生 declarations.md:48，初稿此前漏登）+ **三元 `?:`**（Cpp1 同优先级，common.md:176
+应有之义 + lex.h QuestionMark token）+ **elif 语法糖**（展开 else if）。
+㊸**泛型全家桶（§2.9）**——可变参数模板 `Ts...: type` + `...` pack 展开 + 折叠表达式
+（cpp2 原生 declarations.md:100 / common.md:223，初稿此前漏登）；**requires 尾随约束**
+（cpp2 原生 declarations.md:108——v0.17 曾错误写"不引入 requires"，实测 cppfront 文档
+有此特性，勘误）；**特化/偏特化支持**（v0.17 曾列 v1 范围外，用户否决——机制即 requires
+false"如同未声明"，更特化者胜出）；**concept 定义**（`C: concept = {…}`，cpp2 只消费
+现成 C++ concept，定义语法登记 §2.5 第 10 项扩展）；返回推导/多参数已有。v1 范围外
+只剩运行期反射式泛型、ADL/SFINAE。
+㊹**继承规则明文（§22.2/§2.8 types.md 行）**——破除"只有接口可以当基类"误读：Base 是
+任意类（值/资源/托管/接口/普通多态基类皆可）；`@interface` 只是元函数
+（metafunctions.md:170-174："Cpp2 has no interface feature hardwired into the
+language"），不进入文法、不产生继承限制。
+㊺**散点**——§2.8 矩阵三行补登记（common.md `?:`+pack、declarations.md 默认值/requires/
+variadic、types.md 基类规则）；§18.3 feature_map.tsv 新增 9 行（SYN-FUNC-002..004、
+SYN-EXPR-001、SYN-STMT-001、SYN-GEN-001..003）；§2.5 prelude check() 退出码 1→70
+（v0.17 统一裁决的漏网）；版本行 v0.19→v0.20。
+㊻**中途撤销记录**——用户先令"去掉 shared、全局共享可见"，后撤销："保留 shared，
+手动写 shared 比 thread_local 少写几个字"。**§6.3 默认隔离 + shared 显式共享的 v0.17
+模型原样保留，本轮零改动**。

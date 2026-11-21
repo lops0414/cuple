@@ -12,6 +12,21 @@
   才能解除 FAIL。
 - 每一轮回复必须报告 FAIL 区数量；FAIL 未清零时，禁止说"目标完成"。
 
+## 0.1 同步原语：轻量优先（性能硬规则）
+
+- **默认禁止**在源码中无理由引入重量级同步原语：`std::mutex`、`std::recursive_mutex`、
+  `std::condition_variable`、`std::shared_mutex`、`std::future`/`promise` 等。
+- **优先使用**：`std::atomic`（明确 `memory_order`）、`std::counting_semaphore` /
+  `std::binary_semaphore`，以及在 wasm 线性内存上实现的 futex（wait/notify）；
+  调度器、通道、GC 屏障、宿主句柄表等热路径必须走轻量原语。
+- 只有在"跨线程共享的宿主表/GC 元数据"等确实无法用无锁结构安全表达时才允许 mutex，
+  且必须同时满足：
+  1. 临界区尽可能小，绝不在持锁时做解释器调用、分配或等待；
+  2. 代码处写明为何不能用 atomic/semaphore；
+  3. 在 `docs/deviations.md` 登记（性能边界），并在 `TODO.md` 有迁移项。
+- 新增/修改调度、并发、GC、互操作代码时，review 的第一条就是"这里为什么不是
+  atomic/semaphore/futex"。违反本条的改动视为性能缺陷，不得合入。
+
 ## 1. 初稿只由用户修订（硬规则）
 
 - `draft/Cupel设计初稿.md` **只能由用户本人修订**。任何 agent **不得**编辑、格式化、

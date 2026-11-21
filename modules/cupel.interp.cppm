@@ -332,6 +332,9 @@ private:
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
     struct GcThreadState {
+        /// AGENTS 0.1 例外：对象表/free 表/内存增长需要在同一临界区里保持一致，
+        /// 且临界区内会调用 host_alloc（递归）；尚无法用 atomic/semaphore 安全表达。
+        /// 已登记到 docs/deviations.md，并列为 TODO 迁移项（最小化/拆锁）。
         std::recursive_mutex mu{};       ///< 保护对象表 / free 表 / 屏障队列 / finalizer 队列 / 内存增长
         std::thread worker{};            ///< 标记线程（每轮一个，join 后复位）
         std::atomic<int> phase{0};       ///< 0 idle / 1 marking / 2 sweeping

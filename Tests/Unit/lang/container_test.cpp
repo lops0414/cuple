@@ -3218,3 +3218,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"false false\n"});
 }
+// FEAT-STD-126：std::optional<T>::emplace(v)。
+CUPEL_TEST(container, optional_emplace) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a: std::optional<i64> = std::optional<i64>();
+    b: std::optional<std::string> = std::optional<std::string>();
+    a.emplace(7);
+    b.emplace("x");
+    std::println("(a.has_value())$ (a.value_or(0))$ (b.has_value())$ (b.value_or(\"\"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true 7 true x\n"});
+}

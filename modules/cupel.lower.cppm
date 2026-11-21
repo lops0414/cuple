@@ -7366,6 +7366,35 @@ private:
                 pop_ctrl();
                 return ValType::i32;
             }
+            case sema::Builtin::optional_emplace: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member || cal.first_child == kNoNode) {
+                    error(ErrCode::low_unsupported, e, "optional.emplace 需要对象接收者");
+                    return ValType::empty;
+                }
+                const auto recv = cal.first_child;
+                const auto sym = sema_.symbols[recv];
+                if (sym.kind != sema::SymKind::local) {
+                    error(ErrCode::low_unsupported, e, "optional.emplace 目前只支持局部变量");
+                    return ValType::empty;
+                }
+                if (cs.size() > 1) {
+                    const auto at = ast_.type(ast_.node(cs[1]).type);
+                    if (at.prim == Prim::string_) {
+                        const auto got = lower_expr(cs[1], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                        cb_->op(WOp::i64_extend_i32_u);
+                    } else {
+                        const auto got = lower_expr(cs[1], ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                    }
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::optional_new));
+                cb_->local_set(sym.index);
+                return ValType::empty;
+            }
             case sema::Builtin::optional_reset: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind != NodeKind::member || cal.first_child == kNoNode) {

@@ -2956,3 +2956,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, expected);
 }
+// FEAT-STD-116：std::fs_remove_all(path)。
+CUPEL_TEST(container, fs_remove_all) {
+    const auto root = std::filesystem::temp_directory_path() / "cupel_fs_rmall_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "sub", ec);
+    {
+        std::ofstream a{root / "a.txt", std::ios::binary};
+        a << "a";
+        std::ofstream b{root / "sub" / "b.txt", std::ios::binary};
+        b << "b";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    n := std::fs_remove_all("{}");
+    std::println("(n)$");
+    return 0;
+}}
+)",
+                           root.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove_all(root, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4\n"});
+}

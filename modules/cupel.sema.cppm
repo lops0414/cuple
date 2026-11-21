@@ -155,6 +155,7 @@ enum class Builtin : std::uint8_t {
     fs_relative,
     fs_canonical,
     fs_temp_directory,
+    fs_remove_all,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -3260,6 +3261,7 @@ private:
             case Builtin::fs_relative: return {2, 2};
             case Builtin::fs_canonical: return {1, 1};
             case Builtin::fs_temp_directory: return {0, 0};
+            case Builtin::fs_remove_all: return {1, 1};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3426,6 +3428,7 @@ private:
             case Builtin::fs_relative: return t_prim(Prim::string_);
             case Builtin::fs_canonical: return t_prim(Prim::string_);
             case Builtin::fs_temp_directory: return t_prim(Prim::string_);
+            case Builtin::fs_remove_all: return t_prim(Prim::int64);
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -3999,6 +4002,15 @@ private:
                 (void)analyze_expr(cs[1], t_prim(Prim::string_));
                 return t_vector_of(t_prim(Prim::string_));
             }
+            case Builtin::fs_remove_all: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_remove_all 需要 1 个路径实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_prim(Prim::int64);
+            }
             case Builtin::fs_temp_directory: {
                 if (cs.size() != 1) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4208,6 +4220,7 @@ private:
         if (name == "std::fs_relative") return Builtin::fs_relative;
         if (name == "std::fs_canonical") return Builtin::fs_canonical;
         if (name == "std::fs_temp_directory") return Builtin::fs_temp_directory;
+        if (name == "std::fs_remove_all") return Builtin::fs_remove_all;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

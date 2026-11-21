@@ -194,6 +194,7 @@ private:
                            std::uint32_t nesting, std::uint32_t scalar_size, int depth) -> bool;
     /// 循环顶部的安全点：跑完一个 finalizer 再释放它保护的对象。
     void gc_safe_point();
+    void gc_mark_roots_of(Vm& v);
     /// 宿主→脚本回调队列（§9.5）：宿主 thunk 投递，解释器在安全点执行。
     struct PendingCallback {
         std::uint32_t func{};
@@ -347,6 +348,24 @@ private:
         std::atomic<bool> gc_deferred{false};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
+        /// 当前在 exec 中的 Vm（停止世界 GC 的根集来源；b2d3b2b 用）。
+        std::vector<Vm*> vms{};
+        std::atomic_flag vm_lock{};
+        void register_vm(Vm* vm) {
+            while (vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+            vms.push_back(vm);
+            vm_lock.clear(std::memory_order_release);
+        }
+        void unregister_vm(Vm* vm) {
+            while (vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+            for (auto it = vms.begin(); it != vms.end(); ++it) {
+                if (*it == vm) {
+                    vms.erase(it);
+                    break;
+                }
+            }
+            vm_lock.clear(std::memory_order_release);
+        }
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
         std::vector<bool> shared_global{};
         std::vector<std::uint64_t> shared_values{};
@@ -1199,6 +1218,58 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
     }
 }
 
+void Vm::gc_mark_roots_of(Vm& v) {
+        // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
+        // 全局：gcmap 给出句柄位图时只扫列出的槽；局部/操作数栈仍保守（F3 剩余）。
+        if (v.module_.gc_global_map) {
+            for (auto gi : v.module_.gc_global_handles) {
+                if (gi < v.globals_.size()) gc_mark_word(v.globals_[gi]);
+            }
+        } else {
+            for (auto w : v.globals_) gc_mark_word(w);
+        }
+        // 帧局部：有 gcmap 的函数只扫句柄局部槽；没有元数据的函数保守扫整段。
+        if (!v.module_.gc_func_locals.empty()) {
+            const auto imported = v.module_.imported_func_count();
+            for (std::size_t fi = 0; fi < v.ctx_.frames.size(); ++fi) {
+                const auto& fr = v.ctx_.frames[fi];
+                const auto start = fr.local_base;
+                const auto end = fi + 1 < v.ctx_.frames.size() ? v.ctx_.frames[fi + 1].local_base
+                                                          : static_cast<std::uint32_t>(v.ctx_.locals.size());
+                const auto func_index =
+                    static_cast<std::uint32_t>(fr.fn - v.module_.funcs.data()) + imported;
+                const wasm::GcFuncLocals* loc = nullptr;
+                for (const auto& e : v.module_.gc_func_locals) {
+                    if (e.func_index == func_index) {
+                        loc = &e;
+                        break;
+                    }
+                }
+                if (loc != nullptr) {
+                    for (auto slot : loc->slots) {
+                        const auto idx = start + slot;
+                        if (idx < end && idx < v.ctx_.locals.size()) gc_mark_word(v.ctx_.locals[idx]);
+                    }
+                } else {
+                    for (auto i = start; i < end && i < v.ctx_.locals.size(); ++i) {
+                        gc_mark_word(v.ctx_.locals[i]);
+                    }
+                }
+            }
+        } else {
+            for (auto w : v.ctx_.locals) gc_mark_word(w);
+        }
+        // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
+        for (auto h : shared_->gc_roots) gc_mark_word(h);
+        // shared 全局与普通全局都是根。
+        for (auto w : shared_->shared_values) gc_mark_word(w);
+        // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
+        for (std::size_t i = 0; i < v.ctx_.stack.size() && i < v.ctx_.stack_tags.size(); ++i) {
+            if (v.ctx_.stack_tags[i] != 0) gc_mark_word(v.ctx_.stack[i]);
+        }
+        for (const auto& e : v.ctx_.exns) gc_mark_word(e.payload);
+}
+
 void Vm::gc_start_async() {
     // b2d3b2：worker 活跃时不做并发回收，记为 deferred，最后一个 worker 结束后补做。
     if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
@@ -1215,55 +1286,9 @@ void Vm::gc_start_async() {
         gc_thread_->barrier.clear();
         gc_thread_->gray.clear();
         gc_thread_->assist_active = 0;
-        // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
-        // 全局：gcmap 给出句柄位图时只扫列出的槽；局部/操作数栈仍保守（F3 剩余）。
-        if (module_.gc_global_map) {
-            for (auto gi : module_.gc_global_handles) {
-                if (gi < globals_.size()) gc_mark_word(globals_[gi]);
-            }
-        } else {
-            for (auto w : globals_) gc_mark_word(w);
+        for (Vm* v : shared_->vms) {
+            if (v != nullptr) gc_mark_roots_of(*v);
         }
-        // 帧局部：有 gcmap 的函数只扫句柄局部槽；没有元数据的函数保守扫整段。
-        if (!module_.gc_func_locals.empty()) {
-            const auto imported = module_.imported_func_count();
-            for (std::size_t fi = 0; fi < ctx_.frames.size(); ++fi) {
-                const auto& fr = ctx_.frames[fi];
-                const auto start = fr.local_base;
-                const auto end = fi + 1 < ctx_.frames.size() ? ctx_.frames[fi + 1].local_base
-                                                          : static_cast<std::uint32_t>(ctx_.locals.size());
-                const auto func_index =
-                    static_cast<std::uint32_t>(fr.fn - module_.funcs.data()) + imported;
-                const wasm::GcFuncLocals* loc = nullptr;
-                for (const auto& e : module_.gc_func_locals) {
-                    if (e.func_index == func_index) {
-                        loc = &e;
-                        break;
-                    }
-                }
-                if (loc != nullptr) {
-                    for (auto slot : loc->slots) {
-                        const auto idx = start + slot;
-                        if (idx < end && idx < ctx_.locals.size()) gc_mark_word(ctx_.locals[idx]);
-                    }
-                } else {
-                    for (auto i = start; i < end && i < ctx_.locals.size(); ++i) {
-                        gc_mark_word(ctx_.locals[i]);
-                    }
-                }
-            }
-        } else {
-            for (auto w : ctx_.locals) gc_mark_word(w);
-        }
-        // 宿主 root（§9.6）：宿主持有的脚本对象句柄也必须是强根。
-        for (auto h : shared_->gc_roots) gc_mark_word(h);
-        // shared 全局与普通全局都是根。
-        for (auto w : shared_->shared_values) gc_mark_word(w);
-        // 操作数栈：只扫描动态标记为"可能是句柄"的槽（F3 栈位图）。
-        for (std::size_t i = 0; i < ctx_.stack.size() && i < ctx_.stack_tags.size(); ++i) {
-            if (ctx_.stack_tags[i] != 0) gc_mark_word(ctx_.stack[i]);
-        }
-        for (const auto& e : ctx_.exns) gc_mark_word(e.payload);
         gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);
         gc_thread_->phase.store(1, std::memory_order_release);
     }
@@ -2325,6 +2350,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     stats_ = {};
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
     gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
+    struct VmScope {
+        SharedState* shared;
+        Vm* vm;
+        ~VmScope() { shared->unregister_vm(vm); }
+    } vm_scope{shared_.get(), this};
+    shared_->register_vm(this);
     {
         std::lock_guard lk(gc_thread_->mu);
         shared_->gc_jobs.clear();

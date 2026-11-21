@@ -66,7 +66,8 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 3. **futex**：线性内存 4 字节字 + 每字等待队列；`wait(addr, expected)` 在值不匹配时
    立即返回，否则挂起；`notify` 用 atomic 发布 + 信号量唤醒。替换现有的
    “睡到截止点/自旋”实现。
-4. **GC 协同**：所有活动/挂起 `ExecCtx` 的栈、局部、全局、`shared_values_` 都是根；
+4. **GC 协同**：`SharedState::vms` 登记所有在 `exec` 中的 Vm；GC 扫描每个 Vm 的
+   栈、局部、全局、`shared_values_` 根；
    写屏障用原子发布；安全点由量子 + 分配触发；标记线程与 worker 并行。
 5. **抢占**：worker 在安全点（循环回边、调用、分配）检查时间片；不让出时由
    futex/信号量唤醒其它 worker。

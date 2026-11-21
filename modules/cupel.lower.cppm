@@ -674,6 +674,8 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_swap)] = true;
                     } else if (bi == sema::Builtin::vector_assign) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_assign)] = true;
+                    } else if (bi == sema::Builtin::vector_fill) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_fill)] = true;
                     } else if (bi == sema::Builtin::vector_resize) {
                         needed_[static_cast<std::size_t>(abi::Rt::vector_grow)] = true;
                     } else if (bi == sema::Builtin::vector_sort) {
@@ -7199,6 +7201,30 @@ private:
                 }
                 cb_->i32_const(static_cast<std::int32_t>(esize));
                 cb_->call(rt_index(abi::Rt::vector_erase));
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_fill: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member) return ValType::empty;
+                const auto lt = ast_.type(ast_.node(cal.first_child).type);
+                const auto args = ast_.type_args_at(lt.args);
+                const auto elem = args.empty() ? TypeId{0} : args[0];
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
+                (void)lower_expr(cal.first_child, ValType::i32);
+                if (cs.size() > 1) {
+                    if (ast_.type(elem).prim == Prim::float64) {
+                        const auto v = lower_expr(cs[1], ValType::f64);
+                        coerce(*cb_, v, ValType::f64);
+                        cb_->op(WOp::i64_reinterpret_f64);
+                    } else {
+                        const auto v = lower_expr(cs[1], ValType::i64);
+                        coerce(*cb_, v, ValType::i64);
+                    }
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->call(rt_index(abi::Rt::vector_fill));
                 return ValType::empty;
             }
             case sema::Builtin::vector_assign: {

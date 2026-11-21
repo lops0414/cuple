@@ -159,7 +159,8 @@
 - [x] `optional.value()`（空则 trap）
 - [x] `vector.index_of` / `vector.contains`（线性扫描）
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）
-- [ ] 其余范围算法、迭代器/views、ranges 管道
+- [x] `vector.fill(value)` 全区间填充
+- [ ] 迭代器/views/ranges 管道等其余算法
 - [ ] 文件系统、网络、进程等其余 stdlib 映射（按初稿 §8 清单）
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）

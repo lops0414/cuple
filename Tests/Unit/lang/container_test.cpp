@@ -2206,3 +2206,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"0 0\n"});
 }
+// FEAT-STD-079：vector.fill(value) 全区间填充。
+CUPEL_TEST(container, vector_fill) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    v.push_back(2);
+    v.push_back(3);
+    v.fill(8);
+    std::println("n=(v.size())$ (v[0])$ (v[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=3 8 8\n"});
+}

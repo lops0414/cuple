@@ -131,6 +131,9 @@ private:
     auto host_print_str(std::uint32_t hdr) -> Status;
     /// 宿主资源表（§8 标准库映射的 v0.1 子集）：句柄 = 表下标 + 1，0 表示无效。
     auto host_file_open(std::uint32_t path_hdr) -> std::uint32_t;
+    auto host_file_read_all(std::uint32_t handle) -> std::uint32_t;
+    /// 把一段字节写成运行时的字符串（长度前缀 + 内容 + NUL），返回头部偏移。
+    auto alloc_string(std::string_view s) -> std::uint32_t;
     void host_file_write(std::uint32_t handle, std::uint32_t str_hdr);
     void host_file_close(std::uint32_t handle);
     [[nodiscard]] auto host_file_is_open(std::uint32_t handle) const -> bool;
@@ -184,7 +187,9 @@ private:
     RunStats stats_{};
 
     // —— 执行期状态（run 开始时清空）——
-    std::vector<std::unique_ptr<std::ofstream>> files_{};
+    std::vector<std::unique_ptr<std::fstream>> files_{};
+    /// 宿主侧有序表（std::map<K,V> 的句柄是 1 起的下标；v0.3 键限 string、值限 i64）。
+    std::vector<std::map<std::string, std::int64_t>> maps_{};
     std::vector<std::unique_ptr<std::mutex>> mutexes_{};
     /// 全局资源（§6.2）：带 0x40000000 标记的句柄按全局下标懒创建。
     std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes_{};
@@ -545,7 +550,12 @@ auto Vm::host_file_open(std::uint32_t path_hdr) -> std::uint32_t {
     const auto begin = static_cast<std::uint64_t>(path_hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return 0;
     std::string path{reinterpret_cast<const char*>(memory_.bytes().data() + begin), len};
-    auto f = std::make_unique<std::ofstream>(path, std::ios::out | std::ios::trunc);
+    // 先按"读写"打开（read_all 需要读）；文件不存在时退回"截断创建"（写用例）。
+    auto f = std::make_unique<std::fstream>(path, std::ios::in | std::ios::out);
+    if (!f->is_open()) {
+        f->clear();
+        f->open(path, std::ios::out | std::ios::trunc);
+    }
     if (!f->is_open()) return 0;
     files_.push_back(std::move(f));
     return static_cast<std::uint32_t>(files_.size());
@@ -572,6 +582,38 @@ auto Vm::host_file_is_open(std::uint32_t handle) const -> bool {
     if (handle == 0 || handle > files_.size()) return false;
     const auto& f = files_[handle - 1];
     return f && f->is_open();
+}
+
+auto Vm::host_file_read_all(std::uint32_t handle) -> std::uint32_t {
+    if (handle == 0 || handle > files_.size()) return 0;
+    auto& f = files_[handle - 1];
+    if (!f || !f->is_open()) return 0;
+    f->clear();
+    f->seekg(0, std::ios::beg);
+    std::stringstream ss{};
+    ss << f->rdbuf();
+    const auto text = ss.str();
+    const auto n = static_cast<std::uint32_t>(text.size());
+    const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+    if (trap_) return 0;
+    store_mem(dst, 0, abi::kStringLenBytes, n);
+    if (trap_) return 0;
+    auto buf = memory_.bytes();
+    std::memcpy(buf.data() + dst + abi::kStringLenBytes, text.data(), n);
+    buf[dst + abi::kStringLenBytes + n] = 0;
+    return dst;
+}
+
+auto Vm::alloc_string(std::string_view s) -> std::uint32_t {
+    const auto n = static_cast<std::uint32_t>(s.size());
+    const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+    if (trap_) return 0;
+    store_mem(dst, 0, abi::kStringLenBytes, n);
+    if (trap_) return 0;
+    auto buf = memory_.bytes();
+    std::memcpy(buf.data() + dst + abi::kStringLenBytes, s.data(), n);
+    buf[dst + abi::kStringLenBytes + n] = 0;
+    return dst;
 }
 
 auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
@@ -801,6 +843,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
                           abi::Rt::str_from_i64,
+                          abi::Rt::map_new, abi::Rt::map_size, abi::Rt::map_add,
+                          abi::Rt::map_get, abi::Rt::map_key_at, abi::Rt::map_val_at,
+                          abi::Rt::str_split_ws, abi::Rt::file_read_all, abi::Rt::str_cmp,
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
@@ -967,6 +1012,101 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 std::memcpy(buf.data() + dst + abi::kStringLenBytes, tmp, n);
                 buf[dst + abi::kStringLenBytes + n] = 0;
                 push(dst);
+                return std::nullopt;
+            }
+            case abi::Rt::map_new: {
+                maps_.emplace_back();
+                push(maps_.size());
+                return std::nullopt;
+            }
+            case abi::Rt::map_size: {
+                const auto h = as_u32(pop());
+                push(h != 0 && h <= maps_.size() ? maps_[h - 1].size() : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::map_add: {
+                const auto delta = as_i64(pop());
+                const auto key = as_u32(pop());
+                const auto h = as_u32(pop());
+                std::string_view k{};
+                if (h == 0 || h > maps_.size() || !str_view(key, k)) return trap_;
+                auto& v = maps_[h - 1][std::string{k}];
+                v += delta;
+                push(static_cast<std::uint64_t>(v));
+                return std::nullopt;
+            }
+            case abi::Rt::map_get: {
+                const auto key = as_u32(pop());
+                const auto h = as_u32(pop());
+                std::string_view k{};
+                if (h == 0 || h > maps_.size() || !str_view(key, k)) return trap_;
+                push(static_cast<std::uint64_t>(maps_[h - 1][std::string{k}]));
+                return std::nullopt;
+            }
+            case abi::Rt::map_key_at: {
+                const auto i = as_i32(pop());
+                const auto h = as_u32(pop());
+                if (h == 0 || h > maps_.size() || i < 0 ||
+                    static_cast<std::size_t>(i) >= maps_[h - 1].size()) {
+                    push(0u);
+                    return std::nullopt;
+                }
+                auto it = maps_[h - 1].begin();
+                std::advance(it, i);
+                push(alloc_string(it->first));
+                return std::nullopt;
+            }
+            case abi::Rt::map_val_at: {
+                const auto i = as_i32(pop());
+                const auto h = as_u32(pop());
+                if (h == 0 || h > maps_.size() || i < 0 ||
+                    static_cast<std::size_t>(i) >= maps_[h - 1].size()) {
+                    push(0);
+                    return std::nullopt;
+                }
+                auto it = maps_[h - 1].begin();
+                std::advance(it, i);
+                push(static_cast<std::uint64_t>(it->second));
+                return std::nullopt;
+            }
+            case abi::Rt::str_split_ws: {
+                const auto addr = as_u32(pop());
+                const auto text = as_u32(pop());
+                std::string_view s{};
+                if (!str_view(text, s)) return trap_;
+                std::vector<std::string> words{};
+                std::size_t i = 0;
+                while (i < s.size()) {
+                    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+                    const auto start = i;
+                    while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+                    if (i > start) words.emplace_back(s.substr(start, i - start));
+                }
+                const auto n = static_cast<std::uint32_t>(words.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                if (trap_) return trap_;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    const auto handle = alloc_string(words[k]);
+                    store_mem(buf + k * 4, 0, 4, handle);
+                    if (trap_) return trap_;
+                }
+                store_mem(addr, 0, 4, buf);
+                store_mem(addr, 4, 4, n);
+                store_mem(addr, 8, 4, n);
+                return std::nullopt;
+            }
+            case abi::Rt::file_read_all: {
+                push(host_file_read_all(as_u32(pop())));
+                return std::nullopt;
+            }
+            case abi::Rt::str_cmp: {
+                const auto hb = as_u32(pop());
+                const auto ha = as_u32(pop());
+                std::string_view a{};
+                std::string_view b{};
+                if (!str_view(ha, a) || !str_view(hb, b)) return trap_;
+                const auto c = a.compare(b);
+                push(static_cast<std::uint64_t>(c < 0 ? -1 : (c > 0 ? 1 : 0)));
                 return std::nullopt;
             }
             case abi::Rt::mutex_new: {

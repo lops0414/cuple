@@ -79,10 +79,24 @@ enum class Rt : std::uint8_t {
     timer_after = 39,    // (i32 ms) -> i32 handle
     /// 整数字符串化（字符串插值 `(x)$` 的非 print 上下文）：分配新串。
     str_from_i64 = 40,   // (i64 v) -> i32 新串头部
+    // —— std::map / 字符串切分 / 文件读取（§8：宿主侧有序表与标准库辅助）——
+    map_new = 41,        // () -> i32 句柄
+    map_size = 42,       // (i32 h) -> i32
+    map_add = 43,        // (i32 h, i32 key, i64 delta) -> i64 新值（缺失键先插 0）
+    map_get = 44,        // (i32 h, i32 key) -> i64（缺失键先插 0）
+    map_key_at = 45,     // (i32 h, i32 i) -> i32 键字符串句柄（按索引顺序）
+    map_val_at = 46,     // (i32 h, i32 i) -> i64
+    /// `text.split_whitespace()`：把结果 12 字节头（ptr/len/cap）写到给定地址，
+    /// 缓冲里是 string 句柄（每个 4 字节）。
+    str_split_ws = 47,   // (i32 text, i32 header_addr) -> ()
+    /// `File.read_all()`：把整个文件读成新字符串（调用后文件位置回到开头）。
+    file_read_all = 48,  // (i32 file) -> i32 string
+    /// 字符串三路比较（`< <= > >=`）：-1 / 0 / 1。
+    str_cmp = 49,        // (i32 a, i32 b) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_from_i64) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_cmp) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -139,6 +153,15 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::chan_done: return "chan_done";
         case Rt::timer_after: return "timer_after";
         case Rt::str_from_i64: return "str_from_i64";
+        case Rt::map_new: return "map_new";
+        case Rt::map_size: return "map_size";
+        case Rt::map_add: return "map_add";
+        case Rt::map_get: return "map_get";
+        case Rt::map_key_at: return "map_key_at";
+        case Rt::map_val_at: return "map_val_at";
+        case Rt::str_split_ws: return "str_split_ws";
+        case Rt::file_read_all: return "file_read_all";
+        case Rt::str_cmp: return "str_cmp";
     }
     return "?";
 }
@@ -177,6 +200,15 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::chan_done: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::timer_after: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::str_from_i64: return cupel::wasm::FuncType{{V::i64}, {V::i32}};
+        case Rt::map_new: return cupel::wasm::FuncType{{}, {V::i32}};
+        case Rt::map_size: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::map_add: return cupel::wasm::FuncType{{V::i32, V::i32, V::i64}, {V::i64}};
+        case Rt::map_get: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i64}};
+        case Rt::map_key_at: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::map_val_at: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i64}};
+        case Rt::str_split_ws: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
+        case Rt::file_read_all: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::str_cmp: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

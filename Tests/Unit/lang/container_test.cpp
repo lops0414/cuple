@@ -468,3 +468,61 @@ main: () -> int = {
     }
     CUPEL_CHECK(said);
 }
+
+// std::map<std::string, i64>：operator[] 计数（缺失键从 0 起）、size、按索引迭代出 pair。
+CUPEL_TEST(container, map_index_count_and_iterate) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    counts := std::map<std::string, i64>();
+    k := "the";
+    counts[k] += 2;
+    counts["fox"] += 1;
+    counts[k] += 1;
+    std::println("size=(counts.size())$ the=(counts[k])$");
+    for counts do (kv) {
+        std::println("(kv.first)$=(kv.second)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"size=2 the=3\nfox=1\nthe=3\n"});
+}
+
+// string.split_whitespace()：返回 std::vector<std::string>（12 字节头落帧内临时槽），
+// 表达式位置可直接被 for 消费。
+CUPEL_TEST(container, split_whitespace_returns_vector) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    text := "  the quick   brown fox ";
+    words := text.split_whitespace();
+    std::println("n=(words.size())$ first=(words[0])$ last=(words[3])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=4 first=the last=fox\n"});
+}
+
+// vector.resize(n)：v0.3 只做截断（len = min(len, n)）。
+CUPEL_TEST(container, vector_resize_truncates) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<i64>{ 10, 20, 30, 40 };
+    v.resize(2);
+    std::println("size=(v.size())$ v0=(v[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"size=2 v0=10\n"});
+}

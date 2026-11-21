@@ -75,6 +75,14 @@ enum class Builtin : std::uint8_t {
     chan_cap,          // ch.cap() -> int
     /// `std::after(ms)`：到点后可接收一次的定时通道（select 超时惯用法）。
     timer_after,
+    /// `std::map<K,V>` 的宿主侧操作（§8）
+    map_size,
+    /// `string.split_whitespace()`：按空白切分成 `std::vector<std::string>`
+    str_split_ws,
+    /// `File.read_all()`
+    file_read_all,
+    /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
+    vector_resize,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -437,6 +445,16 @@ private:
                 if (args.size() != 1) return "std::optional<?>";
                 return std::format("std::optional<{}>", tname(args[0]));
             }
+            case Prim::pair_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 2) return "std::pair<?>";
+                return std::format("std::pair<{}, {}>", tname(args[0]), tname(args[1]));
+            }
+            case Prim::map_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 2) return "std::map<?>";
+                return std::format("std::map<{}, {}>", tname(args[0]), tname(args[1]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -625,6 +643,17 @@ private:
             return {result_.types[it->second].size, result_.types[it->second].align};
         }
         if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
+        if (r.prim == Prim::map_) return {4, 4};     // 宿主侧有序表的句柄
+        if (r.prim == Prim::pair_) {
+            const auto args = ast_.type_args_at(r.args);
+            if (args.size() != 2) return {4, 4};
+            const auto [s0, a0] = size_align_of(args[0]);
+            const auto [s1, a1] = size_align_of(args[1]);
+            const auto align = std::max(a0, a1);
+            const auto off1 = (s0 + a1 - 1) / a1 * a1;
+            const auto size = (off1 + s1 + align - 1) / align * align;
+            return {size, align};
+        }
         const auto sz = prim_size(r.prim);
         const auto al = std::max<std::uint32_t>(sz, 1);
         return {sz, al};
@@ -1065,7 +1094,10 @@ private:
 
         // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
         // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
-        if (ast_.type(current_return_).prim == Prim::user && !is_managed_type(current_return_)) {
+        // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
+        if ((ast_.type(current_return_).prim == Prim::user &&
+             !is_managed_type(current_return_)) ||
+            ast_.type(current_return_).prim == Prim::vector_) {
             current_func_->has_sret = true;
             current_func_->sret_type = current_return_;
             current_func_->sret_slot = current_func_->param_count;
@@ -1357,6 +1389,21 @@ private:
                         // 收口条件是"已关闭且缓冲已空"（lower 的循环条件据此生成）。
                         elem = chan_elem_of(rt);
                         n.flags |= kFlagChanRange;
+                    } else if (r.prim == Prim::map_) {
+                        // `for m do (kv)`：按索引顺序产出 std::pair<K, V>（值语义快照）。
+                        // 用 node.b = 1 标记"map 迭代"（flags 位已用尽）。
+                        const auto args = ast_.type_args_at(r.args);
+                        if (args.size() == 2 && ast_.type(args[0]).prim == Prim::string_ &&
+                            is_scalar_elem(ast_.type(args[1]).prim)) {
+                            TypeRef pr{};
+                            pr.prim = Prim::pair_;
+                            pr.args = ast_.add_type_args(args);
+                            elem = ast_.add_type(pr);
+                            n.b = 1;
+                        } else {
+                            error_at(ErrCode::low_unsupported, cs[0],
+                                     "map 迭代目前只支持 map<std::string, 标量>");
+                        }
                     } else {
                         error_at(ErrCode::low_unsupported, cs[0],
                                  std::format("for 的范围表达式必须是 std::vector<T> 或 chan<T>，"
@@ -1940,11 +1987,7 @@ private:
                     case Op::ge: {
                         // 字符串只支持相等性比较（顺序比较需要 locale 语义，v0.1 不做）
                         if (tl.prim == Prim::string_ && tr.prim == Prim::string_) {
-                            if (n.op != Op::eq && n.op != Op::ne) {
-                                error_at(ErrCode::sema_type_mismatch, e,
-                                         std::format("v0.1 只支持字符串的 ==/!=，不支持 '{}'",
-                                                     op_text(n.op)));
-                            }
+                            // 顺序比较按字节字典序（运行期 str_cmp），相等性同一条路径
                             n.type = t_bool();
                             break;
                         }
@@ -2177,6 +2220,20 @@ private:
                     }
                 }
                 const auto lt = receiver_type(e, analyze_expr(lhs, kInvalidTypeId));
+                // `std::pair<A, B>` 的 first / second：字段下标就是 0 / 1。
+                if (ast_.type(lt).prim == Prim::pair_) {
+                    const auto args = ast_.type_args_at(ast_.type(lt).args);
+                    const auto text = ast_.name_text(n.a);
+                    const auto idx = text == "first" ? 0u : (text == "second" ? 1u : 2u);
+                    if (args.size() == 2 && idx < 2) {
+                        result_.symbols[e] = Symbol{SymKind::member, idx};
+                        n.type = args[idx];
+                        return n.type;
+                    }
+                    error_at(ErrCode::sema_unknown_identifier, e,
+                             std::format("std::pair 没有成员 '{}'", text));
+                    return kInvalidTypeId;
+                }
                 const auto tidx = type_index_of(lt);
                 if (tidx != kNoType) {
                     if (const auto* m = find_member(tidx, n.a)) {
@@ -2252,12 +2309,27 @@ private:
                 auto cs = ast_.children(e);
                 const auto lt = analyze_expr(cs[0], kInvalidTypeId);
                 const auto it = analyze_expr(cs[1], kInvalidTypeId);
+                if (lt == kInvalidTypeId) return kInvalidTypeId;
+                const auto r = ast_.type(lt);
+                if (r.prim == Prim::map_) {
+                    // `m[key]`：键类型由 map<K,V> 的 K 决定，结果类型是 V（左值语义由 lower 处理）
+                    const auto args = ast_.type_args_at(r.args);
+                    if (args.size() != 2) {
+                        error_at(ErrCode::sema_type_mismatch, e, "std::map 缺少类型实参");
+                        return kInvalidTypeId;
+                    }
+                    if (it != kInvalidTypeId && !assignable(args[0], it)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 std::format("map 的键应为 {}，实际 {}", tname(args[0]),
+                                             tname(it)));
+                    }
+                    n.type = args[1];
+                    return args[1];
+                }
                 if (it != kInvalidTypeId && !is_integer_type(it)) {
                     error_at(ErrCode::sema_type_mismatch, cs[1],
                              std::format("下标必须是整数，实际 {}", tname(it)));
                 }
-                if (lt == kInvalidTypeId) return kInvalidTypeId;
-                const auto r = ast_.type(lt);
                 if (r.prim == Prim::user) {
                     // `a[i]` → 成员 `operator[]`（§2.6），返回类型由声明决定。
                     const auto tidx = type_index_of(lt);
@@ -2365,9 +2437,11 @@ private:
                 if (name == "write") return Builtin::file_write;
                 if (name == "close") return Builtin::file_close;
                 if (name == "is_open") return Builtin::file_is_open;
+                if (name == "read_all") return Builtin::file_read_all;
                 return std::nullopt;
             case Prim::string_:
                 if (name == "size" || name == "length") return Builtin::string_size;
+                if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
                 if (name == "lock") return Builtin::mutex_lock;
@@ -2377,6 +2451,10 @@ private:
                 if (name == "push_back") return Builtin::vector_push;
                 if (name == "size" || name == "length") return Builtin::vector_size;
                 if (name == "sort") return Builtin::vector_sort;
+                if (name == "resize") return Builtin::vector_resize;
+                return std::nullopt;
+            case Prim::map_:
+                if (name == "size" || name == "length") return Builtin::map_size;
                 return std::nullopt;
             case Prim::expected_:
                 if (name == "has_value") return Builtin::expected_has_value;
@@ -2411,6 +2489,7 @@ private:
             case Builtin::file_write:
             case Builtin::vector_push:
             case Builtin::vector_sort:
+            case Builtin::vector_resize:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_load: return {0, 1};
@@ -2435,6 +2514,18 @@ private:
             case Builtin::thread_spawn: return t_prim(Prim::thread_);
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();
+            case Builtin::map_size: return t_i32();
+            case Builtin::file_read_all: return t_prim(Prim::string_);
+            case Builtin::vector_resize:
+            case Builtin::str_split_ws: {
+                if (b == Builtin::str_split_ws) {
+                    TypeRef r{};
+                    r.prim = Prim::vector_;
+                    r.args = ast_.add_type_args(std::vector<TypeId>{t_prim(Prim::string_)});
+                    return ast_.add_type(r);
+                }
+                return t_void();
+            }
             case Builtin::chan_close:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
@@ -2576,9 +2667,10 @@ private:
                 }
                 const auto vargs = ast_.type_args_at(ast_.type(lt).args);
                 if (vargs.size() == 1 &&
-                    !is_scalar_elem(ast_.type(vargs[0]).prim)) {
+                    !is_scalar_elem(ast_.type(vargs[0]).prim) &&
+                    ast_.type(vargs[0]).prim != Prim::pair_) {
                     error_at(ErrCode::low_unsupported, call,
-                             "v0.1 的 sort 只支持标量元素（用户类型元素随 §17.2 交付）");
+                             "v0.1 的 sort 只支持标量或 std::pair 元素");
                 }
             }
             if (*bi == Builtin::vector_push && cs.size() > 1) {
@@ -2595,7 +2687,7 @@ private:
                 // 但内层元素若有 dtor，销毁就得递归进两层，那套簿记还没做。
                 if (const auto ep = ast_.type(vargs[0]).prim;
                     ep != Prim::user && ep != Prim::unique_ptr_ &&
-                    ep != Prim::vector_ && !is_scalar_elem(ep)) {
+                    ep != Prim::vector_ && ep != Prim::pair_ && !is_scalar_elem(ep)) {
                     error_at(ErrCode::low_unsupported, call,
                              std::format("std::vector<T> 的元素类型 {} 暂不支持"
                                          "（用户类型 / unique_ptr / 数值标量 / 嵌套容器之外，"

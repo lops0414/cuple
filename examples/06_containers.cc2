@@ -3,6 +3,17 @@
 // 特性：FEAT-STD-001（vector/map/string）/ FEAT-STD-002（ranges/for-do）
 //       FEAT-CONTRACT-001（pre/post）/ FEAT-LAMBDA-001
 // 运行：cupel examples/06_containers.cc2 examples/data/words.txt
+// 期望输出：
+//   distinct words = 15
+//    1. the -> 8
+//    2. fox -> 7
+//    3. dog -> 6
+//    4. quick -> 5
+//    5. a -> 3
+//   nums[0] = 5
+//   nums[1] = 3
+//   nums[2] = 9
+//   nums[3] = 1
 // ===========================================================================
 import std;
 
@@ -20,7 +31,7 @@ top_n: (counts: std::map<std::string, i64>, n: i64)
     for counts do (kv) { words.push_back(kv); }
 
     // 按频次降序，频次相同按字典序升序（比较器是普通 lambda）
-    words.sort(:(a, b) -> bool = {
+    words.sort(:(a: std::pair<std::string, i64>, b: std::pair<std::string, i64>) -> bool = {
         if a.second != b.second { return a.second > b.second; }
         return a.first < b.first;
     });
@@ -38,8 +49,8 @@ count_words: (text: std::string) -> std::map<std::string, i64> = {
     return counts;
 }
 
-main: (args: std::vector<std::string>) -> int = {
-    path := if args.size() > 1 { args[1]; } else { "examples/data/words.txt"; };
+main: () -> int = {
+    path: std::string = "examples/data/words.txt";   // 命令行实参随 §24 交付
 
     // RAII：File 在作用域结束时必定关闭，无论是正常返回还是中途 throw
     f := std::fs::File.open(path);

@@ -6,7 +6,7 @@
 
 cupel 是**一条直通 wasm 的编译流水线 + 一个 wasm 解释器**：没有自定义 IR，
 `lower` 直接产出符合规范的 wasm 字节，`interp` 逐条执行这些字节。
-"能不能跑"由 `wasm::validate`（类型栈校验）保证，"跑得对不对"由 432 条单元用例与 Golden 快照保证。
+"能不能跑"由 `wasm::validate`（类型栈校验）保证，"跑得对不对"由 612 条单元用例与 Golden 快照保证。
 
 ```
   源文件 .cpp2
@@ -27,31 +27,31 @@ cupel 是**一条直通 wasm 的编译流水线 + 一个 wasm 解释器**：没�
       └──► cupel.interp  装载并执行 _start
 ```
 
-## 2. 单元清单（26 个，18,300 行）
+## 2. 单元清单（26 个，25,868 行）
 
 | 文件 | 职责 | 行数 |
 |---|---|---|
-| `cupel.core.types` | `ErrCode`/`Diagnostic`/`SourceFile`/`Span`/`StringInterner` | 313 |
+| `cupel.core.types` | `ErrCode`/`Diagnostic`/`SourceFile`/`Span`/`StringInterner` | 269 |
 | `cupel.core.leb128` | 无符号/有符号 LEB128 编解码（wasm 的字节层）| 171 |
-| `cupel.core.sanitize` | 内部不变式检查（可关，默认开在 Debug）| 58 |
-| `cupel.core.fatal` | 致命断言设施（§18.7）：零弹窗、就地符号化、退出码 3/4 | 602 |
-| `cupel.syntax:lex` | 词法：token 流、关键字表、字符串插值切分 | 834 |
-| `cupel.syntax:ast` | `NodeKind`/`TypeRef`/Arena 版 AST | 519 |
-| `cupel.syntax:coro` | `Arena` / `Task<T>` / `Generator<T>`（对称协程）| 283 |
-| `cupel.syntax:parser` | 递归下降 + Pratt；panic-mode 恢复；λ-lifting | 1734 |
-| `cupel.sema` | 类型检查、作用域、契约、内建与宿主符号解析、容器/通道/GC 规则 | 2743 |
-| `cupel.abi` | 导入 ABI：`enum class Rt`（39 项）+ `HostSchema` 形状 | 289 |
-| `cupel.lower` | 降级：AST → wasm 指令；帧布局、sret、异常、循环、select | 4497 |
-| `cupel.wasm:types` | 类型/指令/节的数据模型（`Op` 全表）| 686 |
-| `cupel.wasm:binary` | 编码 + 解码 + 反汇编（wat 文本）| 1593 |
-| `cupel.wasm:validate` | 类型栈校验（逐条指令核对出入栈）| 482 |
-| `cupel.rt:memory` | 线性内存（页增长、越界检查）| 149 |
-| `cupel.rt:heap` | 64 KiB Slab + bump + quarantine + poison | 366 |
-| `cupel.rt:object` | 对象头位布局（8 字节字的位操作）| 116 |
-| `cupel.interp` | 执行器：分派循环、帧、异常、GC、通道、宿主调用 | 2223 |
-| `cupel.interop` | 宿主互操作：`HostRegistry` / `ModuleBuilder` / 标量封送 | 335 |
-| `cupel.driver` | 把四段串成 `compile_text` / `compile_file` + 诊断打印 | 159 |
-| `cupel.host` | 宿主门面 `cupel::VM` | 98 |
+| `cupel.core.sanitize` | 内部不变式检查（可关，默认开在 Debug）| 51 |
+| `cupel.core.fatal` | 致命断言设施（§18.7）：零弹窗、就地符号化、退出码 3/4 | 564 |
+| `cupel.syntax:lex` | 词法：token 流、关键字表、字符串插值切分 | 860 |
+| `cupel.syntax:ast` | `NodeKind`/`TypeRef`/Arena 版 AST | 465 |
+| `cupel.syntax:coro` | `Arena` / `Task<T>` / `Generator<T>`（对称协程）| 266 |
+| `cupel.syntax:parser` | 递归下降 + Pratt；panic-mode 恢复；λ-lifting | 2031 |
+| `cupel.sema` | 类型检查、作用域、契约、内建与宿主符号解析、容器/通道/GC 规则 | 3684 |
+| `cupel.abi` | 导入 ABI：`enum class Rt`（完整运行时导入表）+ `HostSchema` 形状 | 576 |
+| `cupel.lower` | 降级：AST → wasm 指令；帧布局、sret、异常、循环、select | 8036 |
+| `cupel.wasm:types` | 类型/指令/节的数据模型（`Op` 全表）| 704 |
+| `cupel.wasm:binary` | 编码 + 解码 + 反汇编（wat 文本）| 1622 |
+| `cupel.wasm:validate` | 类型栈校验（逐条指令核对出入栈）| 480 |
+| `cupel.rt:memory` | 线性内存（页增长、越界检查）| 134 |
+| `cupel.rt:heap` | 64 KiB Slab + bump + quarantine + poison | 317 |
+| `cupel.rt:object` | 对象头位布局（8 字节字的位操作）| 103 |
+| `cupel.interp` | 执行器：分派循环、帧、异常、GC、通道、宿主调用 | 4552 |
+| `cupel.interop` | 宿主互操作：`HostRegistry` / `ModuleBuilder` / 标量封送 | 707 |
+| `cupel.driver` | 把四段串成 `compile_text` / `compile_file` + 诊断打印 | 152 |
+| `cupel.host` | 宿主门面 `cupel::VM` | 88 |
 | `cupel.{core,syntax,rt,wasm}.cppm` | 各域的聚合模块（只 `export import` 分区）| 6–15 |
 | `cupel.cppm` | 伞模块（只给宿主用，内部代码禁止 import）| 15 |
 
@@ -71,8 +71,8 @@ cupel 是**一条直通 wasm 的编译流水线 + 一个 wasm 解释器**：没�
 
 看 `lower.cppm` 会看到 `ModuleBuilder`（攒节）与 `CodeBuilder`（攒指令）两个游标对象。
 `lower_expr` 返回的是**栈上的值类型**（`ValType`），调用方负责 `coerce`。
-没有 SSA、没有基本块图、也没有优化 pass——优化交给人（[指南 16](../guide/16-performance-tuning.md) 教的那些写法），
-编译器只保证"语义正确 + 产物合法"。
+没有 SSA、没有基本块图；优化只做到 `--opt` 的常量折叠/代数恒等式/常量分支与
+panic 后死代码消除这一档（默认路径仍是直接发字节，完整优化器见 F5/§26）。
 
 这么做换来三件事：产物可以直接喂任何 wasm 工具；编译器只有一条码路，bug 不会"只在优化后才出现"；
 `--dump-wasm` 看到的和真正执行的是同一份东西。
@@ -92,7 +92,7 @@ lower 产出 bytes → decode（结构合法）→ validate（类型栈合法）
 
 `interp` 只认字节：`(opcode, 立即数)` 的 switch 分派 + 三个栈（值栈、局部、控制帧）。
 所以 `cupel x.cc2` 与"别处编出的同语义 wasm"在执行层没有区别——`Vm::load(bytes)` 能吃任何合法模块
-（前提是实现那 39 个导入）。
+（前提是实现完整的运行时导入表）。
 
 ### 3.5 错误只有两类出口
 
@@ -138,10 +138,10 @@ decode(bytes) → validate();                       // 自检
 |---|---|
 | 模块单元 | 26 |
 | 合法依赖边 | 32 |
-| C++ 行数（模块）| 18,300 |
-| 特性条目（feature_map）| 200 |
-| 单元用例 | 432 |
-| CTest 条目 | 20 |
+| C++ 行数（模块）| 25,868 |
+| 特性条目（feature_map）| 371 |
+| 单元用例 | 612 |
+| CTest 条目 | 22 |
 | 文档可执行示例 | 57 |
 
 这些数字都可由门禁复算：`python tools/ci/check_deps.py .`、`python tools/ci/check_feature_map.py .`、

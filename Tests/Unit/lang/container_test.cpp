@@ -2721,3 +2721,19 @@ main: () -> int = {
     CUPEL_CHECK(elapsed >= 10);
     CUPEL_CHECK_EQ(r.output, std::string{"ok\n"});
 }
+// FEAT-STD-103：std::time_now_ms() 单调时钟。
+CUPEL_TEST(container, time_now_ms) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::time_now_ms();
+    std::process_sleep_ms(5);
+    b := std::time_now_ms();
+    std::println("ok=(b >= a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

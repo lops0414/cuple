@@ -6,7 +6,7 @@
 
 | 门禁 | 数量（v0.4）| 拦住什么 | 命令 |
 |---|---|---|---|
-| 单元测试 | 10 个可执行文件 / 610 个用例 / 44 个测试文件 | 语言与各域的行为 | `ctest` |
+| 单元测试 | 10 个可执行文件 / 610 个用例 / 45 个测试文件 | 语言与各域的行为 | `ctest` |
 | Golden 快照 | 1 项（token / AST / wat 三类）| 编译器**行为漂移**（产物变了）| `ctest -R golden` |
 | 文档示例 | 1 项 / 58 个 `cpp2 run` 块 | 文档腐烂（示例编不过、输出过期）| `ctest -R docs` |
 | 示例语料 | 3 项（01–09/11/12 经 docexec；10 经宿主；host_demo）| 端到端可运行 + 输出逐字节 | `ctest -R examples` |
@@ -57,7 +57,17 @@ build/Tests/Unit/cupel_unit_lang.exe --filter=interop      # 只跑一个子集
 build/Tests/Unit/cupel_unit_lang.exe --list                # 列出全部用例名
 ```
 
-### 2.4 `feature_map.tsv` 是"用例的账本"
+### 2.4 并发与 GC 压力用例
+
+- `thread_test.cpp` 覆盖 WorkerPool 的完成计数、`wait_idle` 重复使用、析构排空、
+  16 线程压力；这些用例曾抓住 `pending_++` 与入队顺序的竞态。
+- `chan_test.cpp` 覆盖无缓冲 `chan<T>(0)` 的发送/接收会合。
+- `gc_test.cpp` / `interop_test.cpp` 覆盖 `CUPEL_GC_STRESS=1` 下的强制回收、
+  宿主 root 保活/释放、返回值逃逸存活。
+- ASan 预设把 `CUPEL_GC_STRESS=1` 注入测试环境，因此 `ctest --preset asan`
+  同时是 GC 压力套件。
+
+### 2.5 `feature_map.tsv` 是"用例的账本"
 
 `Tests/Unit/feature_map.tsv` 一行一条特性：
 

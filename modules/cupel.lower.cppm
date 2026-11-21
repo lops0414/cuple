@@ -839,6 +839,7 @@ private:
                         case sema::Builtin::format_call:
                             needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
                             break;
                         case sema::Builtin::file_open:
@@ -5639,9 +5640,23 @@ private:
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
                         cb_->call(rt_index(abi::Rt::str_from_i64));
+                    } else if (t.prim == Prim::float32 || t.prim == Prim::float64) {
+                        const auto got = lower_expr(arg, ValType::f64);
+                        coerce(*cb_, got, ValType::f64);
+                        cb_->call(rt_index(abi::Rt::str_from_f64));
+                    } else if (t.prim == Prim::bool_) {
+                        const auto got = lower_expr(arg, ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                        cb_->if_(ValType::i32);
+                        push_ctrl();
+                        cb_->i32_const(static_cast<std::int32_t>(intern_string("true")));
+                        cb_->else_();
+                        cb_->i32_const(static_cast<std::int32_t>(intern_string("false")));
+                        cb_->end();
+                        pop_ctrl();
                     } else {
                         error(ErrCode::low_unsupported, arg,
-                              "std::format 目前只支持字符串与整数实参（浮点/布尔待补）");
+                              "std::format 目前只支持字符串/整数/浮点/布尔实参");
                         cb_->i32_const(static_cast<std::int32_t>(intern_string("")));
                     }
                     cb_->local_set(tmp);

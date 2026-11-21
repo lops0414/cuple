@@ -1262,3 +1262,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=x c=42\n"});
 }
+// FEAT-STD-031：std::format 浮点/布尔实参。
+CUPEL_TEST(container, std_format_float_bool) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::format("x={} b={} c={}", 3.5, true, 7);
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"x=3.5 b=true c=7\n"});
+}

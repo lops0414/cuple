@@ -2503,3 +2503,28 @@ main: () -> int = {{
     CUPEL_CHECK(made);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-094：std::fs_remove(path)。
+CUPEL_TEST(container, fs_remove) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_remove_test.txt";
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "x";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    a := std::fs_remove("{}");
+    b := std::fs_remove("__cupel_definitely_missing__");
+    std::println("(a)$ (b)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::error_code ec{};
+    const bool gone = !std::filesystem::exists(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(gone);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

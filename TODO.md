@@ -133,7 +133,8 @@
 - [ ] 完整 `std::format` 语法与浮点/布尔插值
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
-- [ ] `std::string` 其余成员（append/insert/trim…）
+- [x] `std::string::trim` / `append`
+- [ ] `std::string` 其余成员（insert/erase…）
 - [ ] `std::set` / 更多 map 键值类型 / 下标之外的修改形态
 - [ ] 值类型 `std::optional<T>`（非 @managed）
 - [ ] 范围算法（sort 之外）、迭代器/views、ranges 管道

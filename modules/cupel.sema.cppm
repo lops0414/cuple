@@ -46,6 +46,8 @@ enum class Builtin : std::uint8_t {
     string_ends_with,    // s.ends_with(suffix) -> bool
     string_contains,     // s.contains(needle) -> bool
     string_replace,      // s.replace(from,to) -> string（替换全部）
+    string_append,       // s.append(t) -> string（拼接，返回新串）
+    string_trim,         // s.trim() -> string（去首尾空白）
     mutex_new,     // std::mutex() -> mutex
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
@@ -2761,6 +2763,8 @@ private:
                 if (name == "ends_with") return Builtin::string_ends_with;
                 if (name == "contains") return Builtin::string_contains;
                 if (name == "replace") return Builtin::string_replace;
+                if (name == "append") return Builtin::string_append;
+                if (name == "trim") return Builtin::string_trim;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
@@ -2820,6 +2824,8 @@ private:
             case Builtin::string_ends_with:
             case Builtin::string_contains: return {1, 1};
             case Builtin::string_replace: return {2, 2};
+            case Builtin::string_append: return {1, 1};
+            case Builtin::string_trim: return {0, 0};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }
@@ -2836,6 +2842,8 @@ private:
             case Builtin::string_ends_with:
             case Builtin::string_contains: return t_bool();
             case Builtin::string_replace: return t_prim(Prim::string_);
+            case Builtin::string_append: return t_prim(Prim::string_);
+            case Builtin::string_trim: return t_prim(Prim::string_);
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();

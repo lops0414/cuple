@@ -563,3 +563,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true true true heLLo\n"});
 }
+// FEAT-STD-009：string.trim / string.append。
+CUPEL_TEST(container, string_trim_and_append) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "  hi  ";
+    t := s.trim();
+    u := t.append("!");
+    std::println("[(t)$] [(u)$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[hi] [hi!]\n"});
+}

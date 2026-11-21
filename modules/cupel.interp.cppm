@@ -1687,7 +1687,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1866,6 +1866,18 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     }
                 }
                 push(alloc_string(out));
+                return std::nullopt;
+            }
+            case abi::Rt::str_trim: {
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                if (!str_view(hdr, s)) return ctx_.trap;
+                std::size_t b = 0;
+                std::size_t e = s.size();
+                while (b < e && std::isspace(static_cast<unsigned char>(s[b])) != 0) ++b;
+                while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0) --e;
+                const std::string tmp{s.substr(b, e - b)};
+                push(alloc_string(tmp));
                 return std::nullopt;
             }
             case abi::Rt::alloc: {

@@ -374,6 +374,7 @@ private:
         bool fs_remove{false};
         bool fs_read_text{false};
         bool fs_write_text{false};
+        bool fs_read_dir{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -432,6 +433,7 @@ private:
                     case sema::Builtin::fs_remove: u.fs_remove = true; break;
                     case sema::Builtin::fs_read_text: u.fs_read_text = true; break;
                     case sema::Builtin::fs_write_text: u.fs_write_text = true; break;
+                    case sema::Builtin::fs_read_dir: u.fs_read_dir = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -493,6 +495,7 @@ private:
         if (u.fs_remove) need(abi::Rt::fs_remove);
         if (u.fs_read_text) need(abi::Rt::fs_read_text);
         if (u.fs_write_text) need(abi::Rt::fs_write_text);
+        if (u.fs_read_dir) need(abi::Rt::fs_read_dir);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -2376,7 +2379,9 @@ private:
                                (static_cast<sema::Builtin>(sym.index) ==
                                     sema::Builtin::str_split_ws ||
                                 static_cast<sema::Builtin>(sym.index) ==
-                                    sema::Builtin::string_split)) {
+                                    sema::Builtin::string_split ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::fs_read_dir)) {
                         add_temp_slot(c, n.type);  // 12 字节 vector 头
                     }
                 }
@@ -3032,6 +3037,8 @@ private:
                             sema::Builtin::str_split_ws ||
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::string_split ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::fs_read_dir ||
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::map_keys ||
                         static_cast<sema::Builtin>(sym.index) ==
@@ -8039,6 +8046,19 @@ private:
                     }
                 }
                 cb_->call(rt_index(abi::Rt::fs_copy_file));
+                return ValType::i32;
+            }
+            case sema::Builtin::fs_read_dir: {
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const auto addr = obj_slots_[oi].ptr_slot;
+                if (cs.size() > 1) {
+                    (void)lower_expr(cs[1], ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->local_get(addr);
+                cb_->call(rt_index(abi::Rt::fs_read_dir));
+                cb_->local_get(addr);
                 return ValType::i32;
             }
             case sema::Builtin::fs_rename: {

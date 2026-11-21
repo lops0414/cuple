@@ -144,6 +144,7 @@ enum class Builtin : std::uint8_t {
     fs_remove,
     fs_read_text,
     fs_write_text,
+    fs_read_dir,
     fs_rename,
     fs_copy_file,
     env_get,
@@ -1020,6 +1021,13 @@ private:
             case Prim::float32: case Prim::float64: case Prim::bool_: return true;
             default: return false;
         }
+    }
+
+    [[nodiscard]] auto t_vector_of(TypeId elem) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::vector_;
+        r.args = ast_.add_type_args(std::vector<TypeId>{elem});
+        return ast_.add_type(r);
     }
 
     [[nodiscard]] auto t_unique_ptr(TypeId elem) -> TypeId {
@@ -3231,6 +3239,7 @@ private:
             case Builtin::fs_remove: return {1, 1};
             case Builtin::fs_read_text: return {1, 1};
             case Builtin::fs_write_text: return {2, 2};
+            case Builtin::fs_read_dir: return {1, 1};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3386,6 +3395,7 @@ private:
             case Builtin::fs_remove: return t_bool();
             case Builtin::fs_read_text: return t_prim(Prim::string_);
             case Builtin::fs_write_text: return t_bool();
+            case Builtin::fs_read_dir: return t_vector_of(t_prim(Prim::string_));
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -3950,6 +3960,15 @@ private:
                 (void)analyze_expr(cs[2], t_prim(Prim::string_));
                 return t_bool();
             }
+            case Builtin::fs_read_dir: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::fs_read_dir 需要 1 个路径实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_vector_of(t_prim(Prim::string_));
+            }
             case Builtin::fs_rename: {
                 if (cs.size() != 3) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4057,6 +4076,7 @@ private:
         if (name == "std::fs_remove") return Builtin::fs_remove;
         if (name == "std::fs_read_text") return Builtin::fs_read_text;
         if (name == "std::fs_write_text") return Builtin::fs_write_text;
+        if (name == "std::fs_read_dir") return Builtin::fs_read_dir;
         if (name == "std::fs_rename") return Builtin::fs_rename;
         if (name == "std::fs_copy_file") return Builtin::fs_copy_file;
         if (name == "std::env_get") return Builtin::env_get;

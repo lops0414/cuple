@@ -2751,3 +2751,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-105：std::fs_read_dir(path) -> vector<string>。
+CUPEL_TEST(container, fs_read_dir) {
+    const auto dir = std::filesystem::temp_directory_path() / "cupel_fs_dir_test";
+    std::error_code ec{};
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    {
+        std::ofstream a{dir / "a.txt", std::ios::binary};
+        a << "a";
+        std::ofstream b{dir / "b.txt", std::ios::binary};
+        b << "b";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    v := std::fs_read_dir("{}");
+    std::println("n=(v.size())$");
+    return 0;
+}}
+)",
+                           dir.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove_all(dir, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=2\n"});
+}

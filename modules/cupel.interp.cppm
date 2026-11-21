@@ -1799,7 +1799,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_replace_last, abi::Rt::str_find_last_of, abi::Rt::str_find_first_of, abi::Rt::str_find_first_not_of, abi::Rt::str_find_last_not_of, abi::Rt::str_compare, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_split_limit, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_i64_bin_prefix, abi::Rt::str_from_i64_oct_prefix, abi::Rt::str_from_i64_char, abi::Rt::fs_exists, abi::Rt::fs_is_directory, abi::Rt::fs_current_path, abi::Rt::fs_file_size, abi::Rt::fs_create_directory, abi::Rt::fs_remove, abi::Rt::fs_read_text, abi::Rt::fs_write_text, abi::Rt::fs_rename, abi::Rt::fs_copy_file, abi::Rt::env_get, abi::Rt::env_set, abi::Rt::process_id, abi::Rt::process_sleep_ms, abi::Rt::time_now_ms, abi::Rt::time_unix_ms, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_contains_str, abi::Rt::vector_index_of_str, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::vector_fill, abi::Rt::vector_grow, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_replace_last, abi::Rt::str_find_last_of, abi::Rt::str_find_first_of, abi::Rt::str_find_first_not_of, abi::Rt::str_find_last_not_of, abi::Rt::str_compare, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_split_limit, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_i64_bin_prefix, abi::Rt::str_from_i64_oct_prefix, abi::Rt::str_from_i64_char, abi::Rt::fs_exists, abi::Rt::fs_is_directory, abi::Rt::fs_current_path, abi::Rt::fs_file_size, abi::Rt::fs_create_directory, abi::Rt::fs_remove, abi::Rt::fs_read_text, abi::Rt::fs_write_text, abi::Rt::fs_rename, abi::Rt::fs_copy_file, abi::Rt::env_get, abi::Rt::env_set, abi::Rt::process_id, abi::Rt::process_sleep_ms, abi::Rt::time_now_ms, abi::Rt::time_unix_ms, abi::Rt::fs_read_dir, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_contains_str, abi::Rt::vector_index_of_str, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::vector_fill, abi::Rt::vector_grow, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2983,6 +2983,31 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto h = alloc_string(std::format("{:e}", v));
                 if (ctx_.trap) return ctx_.trap;
                 push(h);
+                return std::nullopt;
+            }
+            case abi::Rt::fs_read_dir: {
+                const auto addr = as_u32(pop());
+                const auto path_h = as_u32(pop());
+                std::string_view path{};
+                if (!str_view(path_h, path)) return ctx_.trap;
+                std::vector<std::string> names{};
+                std::error_code ec{};
+                for (std::filesystem::directory_iterator it{std::filesystem::path{path}, ec}, end;
+                     !ec && it != end; it.increment(ec)) {
+                    names.push_back(it->path().filename().string());
+                }
+                std::ranges::sort(names);
+                const auto n = static_cast<std::uint32_t>(names.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    const auto handle = alloc_string(names[k]);
+                    store_mem(buf + k * 4, 0, 4, handle);
+                    if (ctx_.trap) return ctx_.trap;
+                }
+                store_mem(addr, 0, 4, buf);
+                store_mem(addr, 4, 4, n);
+                store_mem(addr, 8, 4, n);
                 return std::nullopt;
             }
             case abi::Rt::time_unix_ms: {

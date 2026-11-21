@@ -51,9 +51,9 @@
   . tools/ci/sanitizer_env.ps1
   ```
   它把 MSVC `bin\Hostx64\x64` 与 Windows SDK `bin\10.0.26100.0\x64` 放进
-  `$env:PATH`，并检查 `clang_rt.asan_dynamic-x86_64.dll` 存在；缺任何一个立即
-  `exit 1`，**不得**再启动测试二进制。`Set-ExecutionPolicy` 只改当前进程，
-  不碰机器/用户策略。
+  `$env:PATH`，同时设置 `LIB`/`INCLUDE`（link 需要 `dbghelp.lib` 等），并检查
+  `clang_rt.asan_dynamic-x86_64.dll` 存在；缺任何一个立即 `exit 1`，**不得**再启动
+  测试二进制。`Set-ExecutionPolicy` 只改当前进程，不碰机器/用户策略。
 - 第二道防线：ASan 构建的 `cupel_asan_runtime` 目标会把 ASan DLL 与
   `Microsoft.VC*.DebugCRT` 的全部 DLL 复制到各可执行文件目录（`tools`、`Tests/Unit`、
   `examples`、构建根），Windows 加载器会优先在 exe 同目录找到它们。即使 PATH 没设，

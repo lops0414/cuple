@@ -3070,3 +3070,29 @@ main: () -> int = {{
     CUPEL_CHECK_EQ(content, std::string{"hello"});
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-120：std::fs_resize_file(path, size)。
+CUPEL_TEST(container, fs_resize_file) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_resize_test.txt";
+    std::error_code ec{};
+    std::filesystem::remove(path, ec);
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "abc";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    ok := std::fs_resize_file("{}", 5);
+    std::println("ok=(ok)$");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    const auto size = std::filesystem::file_size(path, ec);
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(size, static_cast<std::uintmax_t>(5));
+    CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
+}

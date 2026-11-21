@@ -229,10 +229,11 @@ enum class Rt : std::uint8_t {
     fs_copy_directory = 167,   // (i32 from, i32 to) -> i32
     fs_create_directories = 168, // (i32 path) -> i32
     fs_hard_link = 169,        // (i32 from, i32 to) -> i32
+    fs_resize_file = 170,      // (i32 path, i64 size) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_hard_link) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_resize_file) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -418,6 +419,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_copy_directory: return "fs_copy_directory";
         case Rt::fs_create_directories: return "fs_create_directories";
         case Rt::fs_hard_link: return "fs_hard_link";
+        case Rt::fs_resize_file: return "fs_resize_file";
     }
     return "?";
 }
@@ -586,6 +588,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_copy_directory: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::fs_create_directories: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::fs_hard_link: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::fs_resize_file: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

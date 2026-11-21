@@ -24,6 +24,7 @@
 - [x] ASan CI 绿灯（主/ci/asan + O1/O2 均 22/22）
 - [ ] TSan/UBSan/覆盖率门槛（Linux CI）
 - [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（21/21）
+- [x] `asan` 预设实测锁定（Windows 本机 22/22）
 - [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定
 
 ## 1. 前端语法（§2）

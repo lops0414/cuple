@@ -68,7 +68,7 @@ public:
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
-    [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return memory_.size_bytes(); }
+    [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
     struct GcStats {
         std::uint64_t total_bytes{};
@@ -82,7 +82,7 @@ public:
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
     [[nodiscard]] auto memory() const noexcept -> std::span<const std::uint8_t> {
-        return memory_.bytes();
+        return shared_->memory.bytes();
     }
 
 private:
@@ -271,7 +271,6 @@ private:
     wasm::WasmModule module_{};
     /// 线性内存走 cupel.rt（§4/§21.6）：64 KiB 页语义 + 末尾警戒页毒化都收敛在那里，
     /// 解释器只负责"先 in_bounds 再读写"，不再自己索引 vector。
-    rt::LinearMemory memory_{};
     std::vector<std::uint64_t> globals_{};
     std::string output_{};
     RunStats stats_{};
@@ -280,10 +279,6 @@ private:
     std::vector<std::unique_ptr<std::fstream>> files_{};
     /// 宿主侧有序表（std::map<K,V> 的句柄是 1 起的下标；v0.3 键限 string、值限 i64）。
     std::vector<std::map<std::string, std::int64_t>> maps_{};
-    std::vector<std::unique_ptr<std::mutex>> mutexes_{};
-    /// 全局资源（§6.2）：带 0x40000000 标记的句柄按全局下标懒创建。
-    std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes_{};
-    std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs_{};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     // —— 宿主互操作（§9）——
 
@@ -307,7 +302,18 @@ private:
         bool timer{};
         std::int64_t deadline_ms{};
     };
-    std::vector<ChanObj> chans_{};
+
+    /// 多个执行体/worker 共享的状态（F4-b2a）：线性内存、堆、宿主同步表、通道表。
+    struct SharedState {
+        rt::LinearMemory memory{};
+        std::uint32_t heap_top{};
+        std::vector<std::unique_ptr<std::mutex>> mutexes{};
+        /// 全局资源（§6.2）：带 0x40000000 标记的句柄按全局下标懒创建。
+        std::unordered_map<std::uint32_t, std::unique_ptr<std::mutex>> global_mutexes{};
+        std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
+        std::vector<ChanObj> chans{};
+    };
+    std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
     [[nodiscard]] static auto now_ms() -> std::int64_t {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -324,8 +330,8 @@ private:
     const abi::HostSchema* host_schema_{nullptr};
     abi::HostInvoker host_invoker_{};
     [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
-        if (handle == 0 || handle > chans_.size()) return nullptr;
-        return &chans_[handle - 1];
+        if (handle == 0 || handle > shared_->chans.size()) return nullptr;
+        return &shared_->chans[handle - 1];
     }
     std::vector<bool> shared_global_{};
     /// 与 ctx_.stack 平行的"可能是 GC 句柄"标记（F3 操作数栈根位图）。
@@ -333,8 +339,6 @@ private:
     static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
     static constexpr std::uint32_t kNoCallback = 0xFFFF'FFFFu;
     std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
-    /// 堆游标（§23.5）；instantiate 时设到线性内存初始末尾。
-    std::uint32_t heap_top_{};
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
@@ -467,6 +471,7 @@ auto Vm::load_module(wasm::WasmModule module) -> Result<Vm> {
 }
 
 auto Vm::instantiate() -> Status {
+    shared_ = std::make_shared<SharedState>();
     // 1) 线性内存：页数上限来自 memory 段（未声明 max 时按规范上限 65536 页）
     std::uint32_t min_pages = 0;
     std::uint32_t max_pages = rt::kMaxPages;
@@ -484,17 +489,17 @@ auto Vm::instantiate() -> Status {
                            std::format("内存下限 {} 页大于上限 {} 页", min_pages, max_pages));
         }
     }
-    memory_ = rt::LinearMemory{min_pages, max_pages};
+    shared_->memory = rt::LinearMemory{min_pages, max_pages};
 
     // 2) 数据段（越界即实例化失败，规范要求 trap）
     for (const auto& seg : module_.data) {
         const auto begin = static_cast<std::uint64_t>(seg.offset);
-        if (!memory_.in_bounds(begin, static_cast<std::uint32_t>(seg.bytes.size()))) {
+        if (!shared_->memory.in_bounds(begin, static_cast<std::uint32_t>(seg.bytes.size()))) {
             return failure(ErrCode::rt_oob, SourcePos{},
                            std::format("数据段 [{:#x}, {:#x}) 超出初始内存 {} 字节", begin,
-                                       begin + seg.bytes.size(), memory_.size_bytes()));
+                                       begin + seg.bytes.size(), shared_->memory.size_bytes()));
         }
-        memory_.write_bytes(begin, seg.bytes);
+        shared_->memory.write_bytes(begin, seg.bytes);
     }
 
     // 3) 全局变量（初值在解码期已求值为常量）
@@ -518,7 +523,7 @@ auto Vm::instantiate() -> Status {
     }
 
     // 4) 堆游标：数据段与帧区都在初始内存内，堆从初始末尾向上长
-    heap_top_ = static_cast<std::uint32_t>(memory_.size_bytes());
+    shared_->heap_top = static_cast<std::uint32_t>(shared_->memory.size_bytes());
 
     // 4.5) 线程隔离的元数据：cupel.threads 节列出的全局是 shared，其余每线程一份。
     shared_global_.assign(globals_.size(), false);
@@ -583,11 +588,11 @@ auto Vm::invoke(std::uint32_t func_index, std::span<const std::uint64_t> args,
 // ---------------------------------------------------------------------------
 
 auto Vm::check_range(std::uint64_t addr, std::uint32_t n) -> bool {
-    if (!memory_.in_bounds(addr, n)) {
+    if (!shared_->memory.in_bounds(addr, n)) {
         ctx_.trap = Diagnostic{ErrCode::rt_oob, SourcePos{},
                            Span{0, 0},
                            std::format("线性内存越界：访问 [{:#x}, {:#x})，当前大小 {:#x}", addr,
-                                       addr + n, memory_.size_bytes())};
+                                       addr + n, shared_->memory.size_bytes())};
         return false;
     }
     return true;
@@ -596,7 +601,7 @@ auto Vm::check_range(std::uint64_t addr, std::uint32_t n) -> bool {
 auto Vm::load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n) -> std::uint64_t {
     const auto a = static_cast<std::uint64_t>(addr) + offset;
     if (!check_range(a, n)) return 0;
-    return memory_.read(a, n);
+    return shared_->memory.read(a, n);
 }
 
 auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, std::uint64_t v)
@@ -606,7 +611,7 @@ auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, st
     // SATB 写屏障（§5.1）：标记期间先记旧值、写后再记新值；非标记期零开销。
     const bool marking = gc_thread_->phase.load(std::memory_order_acquire) == 1;
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
-    memory_.write(a, n, v);
+    shared_->memory.write(a, n, v);
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
 }
 
@@ -769,7 +774,7 @@ auto Vm::host_print_str(std::uint32_t hdr) -> Status {
     if (ctx_.trap) return ctx_.trap;
     const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return ctx_.trap;
-    output_.append(reinterpret_cast<const char*>(memory_.bytes().data() + begin), len);
+    output_.append(reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len);
     return std::nullopt;
 }
 
@@ -777,7 +782,7 @@ auto Vm::host_file_open(std::uint32_t path_hdr) -> std::uint32_t {
     const auto len = static_cast<std::uint32_t>(load_mem(path_hdr, 0, abi::kStringLenBytes));
     const auto begin = static_cast<std::uint64_t>(path_hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return 0;
-    std::string path{reinterpret_cast<const char*>(memory_.bytes().data() + begin), len};
+    std::string path{reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len};
     // 先按"读写"打开（read_all 需要读）；文件不存在时退回"截断创建"（写用例）。
     auto f = std::make_unique<std::fstream>(path, std::ios::in | std::ios::out);
     if (!f->is_open()) {
@@ -796,7 +801,7 @@ void Vm::host_file_write(std::uint32_t handle, std::uint32_t str_hdr) {
     if (!check_range(begin, len)) return;
     auto& f = files_[handle - 1];
     if (!f || !f->is_open()) return;
-    f->write(reinterpret_cast<const char*>(memory_.bytes().data() + begin), len);
+    f->write(reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len);
     f->flush();
 }
 
@@ -826,7 +831,7 @@ auto Vm::host_file_read_all(std::uint32_t handle) -> std::uint32_t {
     if (ctx_.trap) return 0;
     store_mem(dst, 0, abi::kStringLenBytes, n);
     if (ctx_.trap) return 0;
-    auto buf = memory_.bytes();
+    auto buf = shared_->memory.bytes();
     std::memcpy(buf.data() + dst + abi::kStringLenBytes, text.data(), n);
     buf[dst + abi::kStringLenBytes + n] = 0;
     return dst;
@@ -838,7 +843,7 @@ auto Vm::alloc_string(std::string_view s) -> std::uint32_t {
     if (ctx_.trap) return 0;
     store_mem(dst, 0, abi::kStringLenBytes, n);
     if (ctx_.trap) return 0;
-    auto buf = memory_.bytes();
+    auto buf = shared_->memory.bytes();
     std::memcpy(buf.data() + dst + abi::kStringLenBytes, s.data(), n);
     buf[dst + abi::kStringLenBytes + n] = 0;
     return dst;
@@ -847,12 +852,12 @@ auto Vm::alloc_string(std::string_view s) -> std::uint32_t {
 auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
     if (handle == 0) return nullptr;
     if (is_global_handle(handle)) {
-        auto& slot = global_mutexes_[handle_index(handle)];
+        auto& slot = shared_->global_mutexes[handle_index(handle)];
         if (!slot) slot = std::make_unique<std::mutex>();
         return slot.get();
     }
-    if (handle > mutexes_.size()) return nullptr;
-    return mutexes_[handle - 1].get();
+    if (handle > shared_->mutexes.size()) return nullptr;
+    return shared_->mutexes[handle - 1].get();
 }
 
 auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
@@ -861,18 +866,18 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
     std::lock_guard lk(gc_thread_->mu);
     constexpr std::uint64_t kAlign = 8;
     const std::uint64_t begin =
-        (static_cast<std::uint64_t>(heap_top_) + kAlign - 1) / kAlign * kAlign;
+        (static_cast<std::uint64_t>(shared_->heap_top) + kAlign - 1) / kAlign * kAlign;
     const std::uint64_t end = begin + size;
-    if (end > memory_.size_bytes()) {
-        const std::uint64_t shortfall = end - memory_.size_bytes();
+    if (end > shared_->memory.size_bytes()) {
+        const std::uint64_t shortfall = end - shared_->memory.size_bytes();
         const auto need = static_cast<std::uint32_t>((shortfall + rt::kPageSize - 1) / rt::kPageSize);
-        if (memory_.grow(need) < 0) {
+        if (shared_->memory.grow(need) < 0) {
             ctx_.trap = failure(ErrCode::rt_oob, SourcePos{},
                             std::format("堆耗尽：申请 {} 字节，线性内存已到上限", size));
             return 0;
         }
     }
-    heap_top_ = static_cast<std::uint32_t>(end);
+    shared_->heap_top = static_cast<std::uint32_t>(end);
     // 堆只上长、从不复用：原区尾与新页都由 LinearMemory 建成时清零，
     // 所以这里不需要再写一遍 0（省掉一次全区间 memset）。
     return static_cast<std::uint32_t>(begin);
@@ -937,11 +942,11 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             gc_index_[payload] = idx;
         }
 
-        for (std::uint32_t k = 0; k < size; k += 4) memory_.write(payload + k, 4, 0);
-        memory_.write(payload - abi::kGcHeaderBytes, 4, size);
-        memory_.write(payload - abi::kGcHeaderBytes + 4, 4, 0);
-        memory_.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
-        memory_.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
+        for (std::uint32_t k = 0; k < size; k += 4) shared_->memory.write(payload + k, 4, 0);
+        shared_->memory.write(payload - abi::kGcHeaderBytes, 4, size);
+        shared_->memory.write(payload - abi::kGcHeaderBytes + 4, 4, 0);
+        shared_->memory.write(payload - abi::kGcHeaderBytes + 8, 4, fin);
+        shared_->memory.write(payload - abi::kGcHeaderBytes + 12, 4, 0);
 
         gc_total_bytes_ += size;
         gc_live_bytes_ += size;
@@ -967,9 +972,9 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
     if (gc_thread_->phase.load(std::memory_order_relaxed) != 1) return;
     // SATB：覆盖前把旧字记下来（新值由调用方在写后再次调用本函数记录）。
     const auto base = static_cast<std::uint64_t>(addr);
-    if (!memory_.in_bounds(base, n)) return;
+    if (!shared_->memory.in_bounds(base, n)) return;
     for (std::uint32_t k = 0; k + 4 <= n; k += 4) {
-        const auto w = static_cast<std::uint32_t>(memory_.read(base + k, 4));
+        const auto w = static_cast<std::uint32_t>(shared_->memory.read(base + k, 4));
         if (w != 0) gc_thread_->barrier.push_back(w);
     }
 }
@@ -1060,18 +1065,18 @@ auto Vm::gc_stats() -> GcStats {
 
 void Vm::gc_trace_vector(std::uint32_t hdr, std::uint32_t depth,
                          std::vector<std::uint32_t>& gray) {
-    if (depth == 0 || depth > 8 || !memory_.in_bounds(hdr, 12)) return;
-    const auto ptr = static_cast<std::uint32_t>(memory_.read(hdr, 4));
-    const auto len = static_cast<std::uint32_t>(memory_.read(hdr + 4, 4));
+    if (depth == 0 || depth > 8 || !shared_->memory.in_bounds(hdr, 12)) return;
+    const auto ptr = static_cast<std::uint32_t>(shared_->memory.read(hdr, 4));
+    const auto len = static_cast<std::uint32_t>(shared_->memory.read(hdr + 4, 4));
     if (len == 0 || ptr == 0) return;
     if (depth == 1) {
-        if (!memory_.in_bounds(ptr, len * 4u)) return;
+        if (!shared_->memory.in_bounds(ptr, len * 4u)) return;
         for (std::uint32_t i = 0; i < len; ++i) {
-            const auto w = static_cast<std::uint32_t>(memory_.read(ptr + i * 4u, 4));
+            const auto w = static_cast<std::uint32_t>(shared_->memory.read(ptr + i * 4u, 4));
             if (w != 0) gray.push_back(w);
         }
     } else {
-        if (!memory_.in_bounds(ptr, len * 12u)) return;
+        if (!shared_->memory.in_bounds(ptr, len * 12u)) return;
         for (std::uint32_t i = 0; i < len; ++i) {
             gc_trace_vector(ptr + i * 12u, depth - 1, gray);
         }
@@ -1086,13 +1091,13 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     auto& o = gc_objects_[it->second];
     if (o.freed || o.pending_final || o.marked) return;
     o.marked = true;
-    if (!memory_.in_bounds(h, o.size)) return;
+    if (!shared_->memory.in_bounds(h, o.size)) return;
     // 有 gcmap → 只扫描登记过的句柄字段/容器；没有 → 旧模块保守回退。
     if (o.layout != 0 && o.layout <= module_.gc_layouts.size()) {
         for (const auto& f : module_.gc_layouts[o.layout - 1]) {
             if (f.kind == 0) {
                 if (f.offset + 4u > o.size) continue;
-                const auto w = static_cast<std::uint32_t>(memory_.read(h + f.offset, 4));
+                const auto w = static_cast<std::uint32_t>(shared_->memory.read(h + f.offset, 4));
                 if (w != 0) ts.gray.push_back(w);
             } else {
                 if (f.offset + 12u > o.size) continue;
@@ -1103,7 +1108,7 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     }
     // 保守回退：扫描载荷里的每个 4 字节字。
     for (std::uint32_t k = 0; k + 4 <= o.size; k += 4) {
-        const auto w = static_cast<std::uint32_t>(memory_.read(h + k, 4));
+        const auto w = static_cast<std::uint32_t>(shared_->memory.read(h + k, 4));
         if (w != 0) ts.gray.push_back(w);
     }
 }
@@ -1203,16 +1208,16 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
     const auto ptr = static_cast<std::uint32_t>(load_mem(src, 0, 4));
     const auto len = static_cast<std::uint32_t>(load_mem(src, 4, 4));
     if (len == 0) {
-        memory_.write(dst, 4, 0);
-        memory_.write(dst + 4, 4, 0);
-        memory_.write(dst + 8, 4, 0);
+        shared_->memory.write(dst, 4, 0);
+        shared_->memory.write(dst + 4, 4, 0);
+        shared_->memory.write(dst + 8, 4, 0);
         return true;
     }
     const auto bytes = static_cast<std::uint64_t>(len) * esize;
     if (!check_range(ptr, static_cast<std::uint32_t>(bytes))) return false;
     const auto buf = host_alloc(static_cast<std::uint32_t>(bytes));
     if (ctx_.trap) return false;
-    auto mem = memory_.bytes();
+    auto mem = shared_->memory.bytes();
     std::memcpy(mem.data() + buf, mem.data() + ptr, static_cast<std::size_t>(bytes));
     if (nesting > 1) {
         for (std::uint32_t i = 0; i < len; ++i) {
@@ -1222,9 +1227,9 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
             }
         }
     }
-    memory_.write(dst, 4, buf);
-    memory_.write(dst + 4, 4, len);
-    memory_.write(dst + 8, 4, len);
+    shared_->memory.write(dst, 4, buf);
+    shared_->memory.write(dst + 4, 4, len);
+    shared_->memory.write(dst + 8, 4, len);
     return true;
 }
 
@@ -1285,7 +1290,7 @@ auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const a
     if (ctx_.trap) return false;
     const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return false;
-    out = std::string_view{reinterpret_cast<const char*>(memory_.bytes().data() + begin), len};
+    out = std::string_view{reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len};
     return true;
 }
 
@@ -1477,7 +1482,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto n = as_u32(pop());
                 const auto src = as_u32(pop());
                 const auto dst = as_u32(pop());
-                if (!memory_.in_bounds(dst, n) || !memory_.in_bounds(src, n)) {
+                if (!shared_->memory.in_bounds(dst, n) || !shared_->memory.in_bounds(src, n)) {
                     return failure(ErrCode::rt_oob, SourcePos{},
                                    std::format("mem_copy 越界：dst={} src={} n={}", dst, src, n));
                 }
@@ -1486,7 +1491,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const bool marking =
                     gc_thread_->phase.load(std::memory_order_acquire) == 1;
                 if (marking) gc_barrier_range(dst, n);
-                auto buf = memory_.bytes();
+                auto buf = shared_->memory.bytes();
                 std::memmove(buf.data() + dst, buf.data() + src, n);
                 if (marking) gc_barrier_range(dst, n);
                 return std::nullopt;
@@ -1606,7 +1611,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return ctx_.trap;
                 store_mem(dst, 0, abi::kStringLenBytes, total);
                 if (ctx_.trap) return ctx_.trap;
-                auto buf = memory_.bytes();
+                auto buf = shared_->memory.bytes();
                 std::memcpy(buf.data() + dst + abi::kStringLenBytes, va.data(), va.size());
                 std::memcpy(buf.data() + dst + abi::kStringLenBytes + va.size(), vb.data(),
                             vb.size());
@@ -1646,7 +1651,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(dst, 0, abi::kStringLenBytes, n);
                 if (ctx_.trap) return ctx_.trap;
-                auto buf = memory_.bytes();
+                auto buf = shared_->memory.bytes();
                 std::memcpy(buf.data() + dst + abi::kStringLenBytes, tmp, n);
                 buf[dst + abi::kStringLenBytes + n] = 0;
                 push(dst);
@@ -1748,8 +1753,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::mutex_new: {
-                mutexes_.push_back(std::make_unique<std::mutex>());
-                push(static_cast<std::uint64_t>(mutexes_.size()));
+                shared_->mutexes.push_back(std::make_unique<std::mutex>());
+                push(static_cast<std::uint64_t>(shared_->mutexes.size()));
                 return std::nullopt;
             }
             case abi::Rt::mutex_lock: {
@@ -1814,9 +1819,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    "chan<T>(cap) 的容量必须 > 0：v0.3 只支持带缓冲通道，"
                                    "无缓冲收发需要能挂起的调度器（§15.4）");
                 }
-                chans_.push_back(ChanObj{});
-                chans_.back().cap = static_cast<std::size_t>(cap);
-                push(chans_.size());  // 句柄 = 1 起的下标
+                shared_->chans.push_back(ChanObj{});
+                shared_->chans.back().cap = static_cast<std::size_t>(cap);
+                push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
             case abi::Rt::chan_send: {
@@ -1922,12 +1927,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::timer_after: {
                 const auto ms = as_i32(pop());
-                chans_.push_back(ChanObj{});
-                auto& c = chans_.back();
+                shared_->chans.push_back(ChanObj{});
+                auto& c = shared_->chans.back();
                 c.cap = 1;
                 c.timer = true;
                 c.deadline_ms = now_ms() + (ms > 0 ? ms : 0);
-                push(chans_.size());  // 句柄 = 1 起的下标
+                push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
         }
@@ -2044,7 +2049,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.pending_callbacks.clear();
     ctx_.thread_globals.clear();
     // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
-    chans_.clear();
+    shared_->chans.clear();
 
     const auto& entry_fn = module_.funcs[entry - imported];
     ctx_.locals.assign(entry_fn.total_locals(), 0);
@@ -2578,12 +2583,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             }
 
             case wasm::Op::memory_size:
-                push(static_cast<std::uint64_t>(memory_.pages()));
+                push(static_cast<std::uint64_t>(shared_->memory.pages()));
                 ++fr.pc;
                 break;
             case wasm::Op::memory_grow: {
                 const auto delta = pop_u32();
-                const auto old = memory_.grow(delta);  // 上限由 memory 段决定（§3.4）
+                const auto old = shared_->memory.grow(delta);  // 上限由 memory 段决定（§3.4）
                 push(old < 0 ? static_cast<std::uint64_t>(0xFFFF'FFFFu)
                              : zero_extend(static_cast<std::uint32_t>(old)));
                 ++fr.pc;

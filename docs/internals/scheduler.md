@@ -13,8 +13,9 @@
 - `thread` 型执行体有独立全局视图，`shared` 全局走共享单元。
 
 **thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
-`join` 用 `binary_semaphore` 等待；但池当前只有 **1 个 worker**，因此仍是串行执行。
-真正的 N worker 并行、futex 唤醒与抢占是 F4-b2d/b2e，语言表面不变。
+`join` 用 `binary_semaphore` 等待。池当前 **2 个 worker**：两个 thread 可真正并行；
+shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC。
+通道/cv 的跨线程阻塞、原子堆分配、停止世界 GC、N=hardware 与抢占仍是 F4-b2d2/b2e。
 
 ## 2. 执行体状态
 

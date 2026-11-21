@@ -156,6 +156,8 @@ private:
     auto host_file_read_all(std::uint32_t handle) -> std::uint32_t;
     /// 把一段字节写成运行时的字符串（长度前缀 + 内容 + NUL），返回头部偏移。
     auto alloc_string(std::string_view s) -> std::uint32_t;
+    void append_output(std::string_view s);
+    void append_output(char c);
     void host_file_write(std::uint32_t handle, std::uint32_t str_hdr);
     void host_file_close(std::uint32_t handle);
     [[nodiscard]] auto host_file_is_open(std::uint32_t handle) const -> bool;
@@ -321,6 +323,11 @@ private:
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
         std::string output{};
+        std::atomic_flag out_lock{};
+        /// 当前有任务的 worker 数（GC 在 >0 时暂缓自动回收，b2d 换停止世界）。
+        std::atomic<int> workers_active{0};
+        /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
+        std::unordered_map<std::uint32_t, std::shared_ptr<std::binary_semaphore>> cv_sems{};
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
         std::vector<bool> shared_global{};
         std::vector<std::uint64_t> shared_values{};
@@ -491,7 +498,7 @@ inline thread_local bool t_on_worker = false;
 namespace cupel::interp {
 
 auto default_worker_pool() -> WorkerPool& {
-    static WorkerPool pool{1};
+    static WorkerPool pool{2};
     return pool;
 }
 
@@ -872,11 +879,15 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
             task->done.release();
             return token;
         }
+        auto shared = shared_;
         default_worker_pool().submit(
-            [worker = std::move(worker), fidx, argv = std::move(argv), task]() mutable {
+            [worker = std::move(worker), fidx, argv = std::move(argv), task,
+             shared]() mutable {
                 const bool prev = t_on_worker;
                 t_on_worker = true;
+                shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
                 (void)worker->invoke(fidx, argv);
+                shared->workers_active.fetch_sub(1, std::memory_order_acq_rel);
                 t_on_worker = prev;
                 task->done.release();
             });
@@ -924,12 +935,28 @@ void Vm::start_host_callback() {
 // 宿主导入（§9 ABI）
 // ---------------------------------------------------------------------------
 
+void Vm::append_output(std::string_view s) {
+    while (shared_->out_lock.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    shared_->output.append(s);
+    shared_->out_lock.clear(std::memory_order_release);
+}
+
+void Vm::append_output(char c) {
+    while (shared_->out_lock.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    shared_->output.push_back(c);
+    shared_->out_lock.clear(std::memory_order_release);
+}
+
 auto Vm::host_print_str(std::uint32_t hdr) -> Status {
     const auto len = static_cast<std::uint32_t>(load_mem(hdr, 0, abi::kStringLenBytes));
     if (ctx_.trap) return ctx_.trap;
     const auto begin = static_cast<std::uint64_t>(hdr) + abi::kStringLenBytes;
     if (!check_range(begin, len)) return ctx_.trap;
-    shared_->output.append(reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len);
+    append_output(std::string_view{reinterpret_cast<const char*>(shared_->memory.bytes().data() + begin), len});
     return std::nullopt;
 }
 
@@ -1135,6 +1162,8 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
 }
 
 void Vm::gc_start_async() {
+    // b2d 之前：worker 活跃时不做并发回收（根集尚未在所有 Vm 间同步）。
+    if (shared_->workers_active.load(std::memory_order_acquire) > 0) return;
     {
         std::lock_guard lk(gc_thread_->mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
@@ -1538,22 +1567,22 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return host_print_str(hdr);
             }
             case abi::Rt::print_i32: {
-                shared_->output += std::to_string(as_i32(pop()));
+                append_output(std::to_string(as_i32(pop())));
                 return std::nullopt;
             }
             case abi::Rt::print_i64: {
-                shared_->output += std::to_string(as_i64(pop()));
+                append_output(std::to_string(as_i64(pop())));
                 return std::nullopt;
             }
             case abi::Rt::print_f64: {
-                shared_->output += std::format("{}", f64_of_bits(pop()));
+                append_output(std::format("{}", f64_of_bits(pop())));
                 return std::nullopt;
             }
             case abi::Rt::print_f64_fixed: {
                 // 插值里的 `(x:.2f)$`：定点位数由脚本侧给（§2.1）
                 const auto digits = static_cast<int>(as_u32(pop()));
                 const auto v = f64_of_bits(pop());
-                shared_->output += std::format("{:.{}f}", v, digits);
+                append_output(std::format("{:.{}f}", v, digits));
                 return std::nullopt;
             }
             case abi::Rt::gc_alloc: {
@@ -1592,11 +1621,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::print_bool: {
-                shared_->output += (as_u32(pop()) != 0) ? "true" : "false";
+                append_output((as_u32(pop()) != 0) ? "true" : "false");
                 return std::nullopt;
             }
             case abi::Rt::print_nl: {
-                shared_->output += '\n';
+                append_output('\n');
                 return std::nullopt;
             }
             case abi::Rt::trap: {
@@ -1752,8 +1781,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto gi = as_u32(pop());
                 std::uint64_t old = 0;
                 if (gi < shared_->shared_global.size() && shared_->shared_global[gi]) {
-                    old = shared_->shared_values[gi];
-                    shared_->shared_values[gi] = old + static_cast<std::uint64_t>(delta);
+                    std::atomic_ref<std::uint64_t> cell(shared_->shared_values[gi]);
+                    old = cell.fetch_add(static_cast<std::uint64_t>(delta),
+                                         std::memory_order_acq_rel);
                 } else if (gi < globals_.size()) {
                     old = globals_[gi];
                     globals_[gi] = old + static_cast<std::uint64_t>(delta);
@@ -2574,12 +2604,16 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                             break;
                         }
                     }
-                    const auto v = shared ? shared_->shared_values[ins.a] : globals_[ins.a];
+                    const auto v = shared
+                                    ? std::atomic_ref<std::uint64_t>(shared_->shared_values[ins.a])
+                                          .load(std::memory_order_relaxed)
+                                    : globals_[ins.a];
                     push(v, handle);
                 } else {
                     const auto v = pop();
                     if (ins.a < shared_->shared_global.size() && shared_->shared_global[ins.a]) {
-                        shared_->shared_values[ins.a] = v;
+                        std::atomic_ref<std::uint64_t>(shared_->shared_values[ins.a])
+                            .store(v, std::memory_order_release);
                     } else {
                         globals_[ins.a] = v;
                     }

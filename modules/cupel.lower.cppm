@@ -530,7 +530,8 @@ private:
         const auto has_opt_scalar = [&](TypeId t) {
             if (t == 0 || ast_.type(t).prim != Prim::optional_) return false;
             const auto oa = ast_.type_args_at(ast_.type(t).args);
-            return oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64;
+            return oa.size() == 1 && (ast_.type(oa[0]).prim == Prim::int64 ||
+                                      ast_.type(oa[0]).prim == Prim::string_);
         };
         std::function<void(NodeId)> scan_opt = [&](NodeId id) {
             if (id == kNoNode) return;
@@ -4584,10 +4585,18 @@ private:
                        p == Prim::uint32 || p == Prim::uint64 || p == Prim::float32 ||
                        p == Prim::float64;
             };
-            if (oargs.size() == 1 && is_num(oargs[0]) &&
-                is_num(ast_.node(rhs).type)) {
-                const auto got = lower_expr(rhs, ValType::i64);
-                coerce(*cb_, got, ValType::i64);
+            if (oargs.size() == 1 &&
+                (is_num(oargs[0]) || ast_.type(oargs[0]).prim == Prim::string_) &&
+                (is_num(ast_.node(rhs).type) ||
+                 ast_.type(ast_.node(rhs).type).prim == Prim::string_)) {
+                const bool str_rhs = ast_.type(ast_.node(rhs).type).prim == Prim::string_;
+                const auto got = lower_expr(rhs, str_rhs ? ValType::i32 : ValType::i64);
+                if (str_rhs) {
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->op(WOp::i64_extend_i32_u);
+                } else {
+                    coerce(*cb_, got, ValType::i64);
+                }
                 cb_->call(rt_index(abi::Rt::optional_new));
                 cb_->local_set(sema_.symbols[lhs].index);
                 cb_->local_get(sema_.symbols[lhs].index);
@@ -5715,7 +5724,8 @@ private:
                     ot = ast_.node(recv).type;
                     if (ast_.type(ot).prim == Prim::optional_) {
                         const auto oa = ast_.type_args_at(ast_.type(ot).args);
-                        scalar = oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64;
+                        scalar = oa.size() == 1 && (ast_.type(oa[0]).prim == Prim::int64 ||
+                                                    ast_.type(oa[0]).prim == Prim::string_);
                     }
                 }
                 if (scalar) {
@@ -5776,6 +5786,33 @@ private:
                         cb_->end();
                         pop_ctrl();
                         return ValType::i64;
+                    }
+                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::string_) {
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->i32_const(0);
+                        cb_->op(WOp::i32_eq);  // 空 → 默认
+                        cb_->if_(ValType::i32);
+                        push_ctrl();
+                        if (cs.size() > 1) {
+                            const auto got = lower_expr(cs[1], ValType::i32);
+                            coerce(*cb_, got, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->else_();
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->load(WOp::i32_load, 2, 8);
+                        cb_->end();
+                        pop_ctrl();
+                        return ValType::i32;
                     }
                 }
                 if (recv != kNoNode) {

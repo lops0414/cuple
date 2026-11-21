@@ -1321,6 +1321,11 @@ private:
             if (args.size() == 1 && is_numeric(ast_.type(args[0])) && is_numeric(f)) {
                 return true;
             }
+            // optional<string>：从 string 吸收。
+            if (args.size() == 1 && ast_.type(args[0]).prim == Prim::string_ &&
+                f.prim == Prim::string_) {
+                return true;
+            }
             return false;
         }
         if (f.prim == Prim::optional_) return false;

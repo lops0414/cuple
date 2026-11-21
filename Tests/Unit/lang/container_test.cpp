@@ -904,3 +904,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=false b=9 c=true d=5\n"});
 }
+// FEAT-STD-023：值类型 optional<std::string>。
+CUPEL_TEST(container, optional_string_value_type) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    o: std::optional<std::string> = ();
+    a := o.has_value();
+    b := o.value_or("d");
+    o = "x";
+    c := o.has_value();
+    d := o.value_or("d");
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=d c=true d=x\n"});
+}

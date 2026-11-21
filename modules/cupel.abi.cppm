@@ -240,10 +240,11 @@ enum class Rt : std::uint8_t {
     fs_append_text = 178,      // (i32 path, i32 text) -> i32
     fs_write_lines = 179,      // (i32 path, i32 vec) -> i32
     env_names = 180,           // (i32 addr) -> ()
+    env_remove = 181,          // (i32 name) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::env_names) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::env_remove) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -440,6 +441,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_append_text: return "fs_append_text";
         case Rt::fs_write_lines: return "fs_write_lines";
         case Rt::env_names: return "env_names";
+        case Rt::env_remove: return "env_remove";
     }
     return "?";
 }
@@ -619,6 +621,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_append_text: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::fs_write_lines: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::env_names: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

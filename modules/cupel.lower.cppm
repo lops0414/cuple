@@ -434,6 +434,7 @@ private:
         bool fs_copy_file{false};
         bool env_get{false};
         bool env_names{false};
+        bool env_remove{false};
         bool env_set{false};
         bool process_id{false};
         bool process_sleep_ms{false};
@@ -518,6 +519,7 @@ private:
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
                     case sema::Builtin::env_names: u.env_names = true; break;
+                    case sema::Builtin::env_remove: u.env_remove = true; break;
                     case sema::Builtin::env_set: u.env_set = true; break;
                     case sema::Builtin::process_id: u.process_id = true; break;
                     case sema::Builtin::process_sleep_ms: u.process_sleep_ms = true; break;
@@ -605,6 +607,7 @@ private:
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
         if (u.env_names) need(abi::Rt::env_names);
+        if (u.env_remove) need(abi::Rt::env_remove);
         if (u.env_set) need(abi::Rt::env_set);
         if (u.process_id) need(abi::Rt::process_id);
         if (u.process_sleep_ms) need(abi::Rt::process_sleep_ms);
@@ -8225,6 +8228,16 @@ private:
                     }
                 }
                 cb_->call(rt_index(abi::Rt::fs_copy_file));
+                return ValType::i32;
+            }
+            case sema::Builtin::env_remove: {
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::env_remove));
                 return ValType::i32;
             }
             case sema::Builtin::env_names: {

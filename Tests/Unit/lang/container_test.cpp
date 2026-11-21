@@ -3382,3 +3382,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"ok=true\n"});
 }
+// FEAT-STD-134：std::env_remove(name)。
+CUPEL_TEST(container, env_remove) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    _ := std::env_set("CUPEL_ENV_REMOVE_TEST", "x");
+    ok := std::env_remove("CUPEL_ENV_REMOVE_TEST");
+    v := std::env_get("CUPEL_ENV_REMOVE_TEST");
+    std::println("(ok)$ [(v)$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true []\n"});
+}

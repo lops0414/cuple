@@ -195,6 +195,7 @@
 - [x] `std::fs_append_text(path, text)`
 - [x] `std::fs_write_lines(path, vector<string>)`
 - [x] `std::env_names()`
+- [x] `std::env_remove(name)`
 - [x] `std::optional<T>::reset()`
 - [x] `std::optional<T>::emplace(v)`
 - [x] `std::expected<T,E>::emplace(v)`

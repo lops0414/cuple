@@ -1097,11 +1097,26 @@ private:
                     templates_.emplace(name, c);
                     continue;
                 }
-                if (functions_.contains(name)) {
+                auto& overloads = functions_[name];
+                bool same_sig = false;
+                auto params_new = param_nodes(c);
+                for (auto prev : overloads) {
+                    auto params_prev = param_nodes(prev);
+                    if (params_prev.size() != params_new.size()) continue;
+                    bool same = true;
+                    for (std::size_t i = 0; i < params_prev.size(); ++i) {
+                        if (ast_.node(params_prev[i]).b != ast_.node(params_new[i]).b) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) same_sig = true;
+                }
+                if (same_sig) {
                     error_at(ErrCode::sema_duplicate_symbol, c,
-                             std::format("函数 '{}' 重复定义", ast_.name_text(name)));
+                             std::format("函数 '{}' 的相同签名重复定义", ast_.name_text(name)));
                 } else {
-                    functions_.emplace(name, c);
+                    overloads.push_back(c);
                     func_order_.push_back(c);
                 }
             }
@@ -1109,8 +1124,12 @@ private:
     }
 
     void check_main() {
-        for (auto& [name, decl] : functions_) {
+        for (auto& [name, decls] : functions_) {
             if (ast_.name_text(name) != "main") continue;
+            if (decls.size() != 1) {
+                error_at(ErrCode::sema_bad_main, decls.front(), "main 不能重载");
+            }
+            const auto decl = decls.front();
             result_.has_main = true;
             const auto ret = ast_.node(decl).b;
             auto ret_ref = ast_.type(ret);
@@ -2214,7 +2233,12 @@ private:
                 if (auto f = functions_.find(name); f != functions_.end()) {
                     // 函数名作为值：v0.1 允许直接调用与作为比较器传给 sort；
                     // symbol.index 带上 decl，调用点/比较器各自解读
-                    result_.symbols[e] = Symbol{SymKind::func, f->second};
+                    if (f->second.size() > 1) {
+                        error_at(ErrCode::sema_type_mismatch, e,
+                                 std::format("重载函数 '{}' 作为值使用时无法确定签名",
+                                             ast_.name_text(name)));
+                    }
+                    result_.symbols[e] = Symbol{SymKind::func, f->second.front()};
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }
@@ -2552,7 +2576,7 @@ private:
                              std::format("未声明的函数 '{}'", ast_.name_text(name)));
                     return kInvalidTypeId;
                 }
-                const auto decl = f->second;
+                const auto decl = choose_overload(e, f->second, cs);
                 result_.symbols[callee] = Symbol{SymKind::func, decl};
                 check_call_args(e, decl, cs, false);
                 const auto ret = ast_.node(decl).b;
@@ -2854,6 +2878,54 @@ private:
     }
 
     // —— 调用检查（自由函数 / 成员函数 / 构造函数共用）——
+    /// 自由函数重载决议：按实参类型选唯一最佳；同分即报歧义。
+    auto choose_overload(NodeId call, const std::vector<NodeId>& cands,
+                         const std::vector<NodeId>& cs) -> NodeId {
+        const auto argc = cs.size() - 1;
+        std::vector<TypeId> ats{};
+        ats.reserve(argc);
+        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
+        NodeId arity_fallback = kNoNode;
+        NodeId best = kNoNode;
+        int best_score = -1;
+        bool ambiguous = false;
+        for (auto cand : cands) {
+            auto params = param_nodes(cand);
+            if (argc > params.size()) continue;
+            bool defaults_ok = true;
+            for (std::size_t i = argc; i < params.size(); ++i) {
+                if (ast_.node(params[i]).first_child == kNoNode) defaults_ok = false;
+            }
+            if (!defaults_ok) continue;
+            if (arity_fallback == kNoNode) arity_fallback = cand;
+            bool ok = true;
+            int score = 0;
+            for (std::size_t i = 0; i < argc; ++i) {
+                const auto pt = ast_.node(params[i]).b;
+                if (pt != kInvalidTypeId && ats[i] != kInvalidTypeId && !assignable(pt, ats[i])) {
+                    ok = false;
+                    break;
+                }
+                if (pt == ats[i]) ++score;
+            }
+            if (!ok) continue;
+            if (score > best_score) {
+                best_score = score;
+                best = cand;
+                ambiguous = false;
+            } else if (score == best_score) {
+                ambiguous = true;
+            }
+        }
+        if (best != kNoNode && ambiguous) {
+            error_at(ErrCode::sema_type_mismatch, call,
+                     std::format("函数 '{}' 的重载决议有歧义", ast_.name_text(ast_.node(call).first_child)));
+        }
+        if (best != kNoNode) return best;
+        if (arity_fallback != kNoNode) return arity_fallback;
+        return cands.front();
+    }
+
     void check_call_args(NodeId call, NodeId fn, const std::vector<NodeId>& cs, bool skip_this) {
         auto params = param_nodes(fn);
         if (skip_this && !params.empty() &&
@@ -3591,7 +3663,7 @@ private:
     SemaResult result_{};
     const SourceFile* src_{};
     const abi::HostSchema* host_{nullptr};
-    std::unordered_map<std::uint32_t, NodeId> functions_{};
+    std::unordered_map<std::uint32_t, std::vector<NodeId>> functions_{};
     /// 泛型函数/类型模板（§2.9）：声明名 → 声明；实例化后追加进 func_order_
     std::unordered_map<std::uint32_t, NodeId> templates_{};
     std::unordered_map<std::uint32_t, NodeId> generic_types_{};

@@ -1140,3 +1140,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=11\n"});
 }
+// FEAT-OVERLOAD-001：v0.20 自由函数重载（按参数个数/类型决议）。
+CUPEL_TEST(container, function_overloads) {
+    auto r = run_source(R"(
+import std;
+f: (x: i64) -> i64 = { return x + 1; }
+f: (s: std::string) -> i64 = { return s.size(); }
+f: (a: i64, b: i64) -> i64 = { return a + b; }
+main: () -> int = {
+    a := f(4);
+    b := f("abc");
+    c := f(2, 3);
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 3 5\n"});
+
+    auto dup = run_source(R"(
+import std;
+g: (x: i64) -> i64 = { return x; }
+g: (y: i64) -> i64 = { return y + 1; }
+main: () -> int = { return g(1); }
+)");
+    CUPEL_CHECK(!dup.compiled);
+}

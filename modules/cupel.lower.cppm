@@ -6098,8 +6098,26 @@ private:
                                 spec_int_comb = ok;
                             }
                         }
+                        bool spec_str_comb = false;
+                        {
+                            if (!spec.empty() && spec.back() == 's' && spec.size() >= 2) {
+                                std::size_t k = 0;
+                                if (spec.size() >= 2 &&
+                                    (spec[1] == '<' || spec[1] == '>' || spec[1] == '^')) {
+                                    k = 2;
+                                } else if (spec.front() == '<' || spec.front() == '>' ||
+                                           spec.front() == '^') {
+                                    k = 1;
+                                }
+                                bool ok = k < spec.size() - 1;
+                                for (std::size_t q = k; q + 1 < spec.size() && ok; ++q) {
+                                    if (spec[q] < '0' || spec[q] > '9') ok = false;
+                                }
+                                spec_str_comb = ok;
+                            }
+                        }
                         if (!spec.empty() && !spec_x && !spec_b && !spec_sci && !spec_general &&
-                            !spec_fixed && !spec_combined && !spec_int_comb &&
+                            !spec_fixed && !spec_combined && !spec_int_comb && !spec_str_comb &&
                             !spec_hex_prefix && !spec_o && !spec_d && !spec_sign && !spec_f &&
                             !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
@@ -6221,7 +6239,41 @@ private:
                             int_comb = ok && iw > 0;
                         }
                     }
-                    if (int_comb) {
+                    bool str_comb = false;
+                    int sw = 0;
+                    int sa = 1;
+                    {
+                        if (!sp.empty() && sp.back() == 's' && sp.size() >= 2) {
+                            std::size_t k = 0;
+                            if (sp.size() >= 2 &&
+                                (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+                                k = 2;
+                            } else if (sp.front() == '<' || sp.front() == '>' ||
+                                       sp.front() == '^') {
+                                k = 1;
+                            }
+                            bool ok = k < sp.size() - 1;
+                            for (std::size_t q = k; q + 1 < sp.size() && ok; ++q) {
+                                if (sp[q] >= '0' && sp[q] <= '9') {
+                                    sw = sw * 10 + (sp[q] - '0');
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if (k > 0) {
+                                const char a = sp[k - 1];
+                                sa = a == '<' ? 0 : (a == '^' ? 2 : 1);
+                            }
+                            str_comb = ok && sw > 0;
+                        }
+                    }
+                    if (str_comb) {
+                        const auto got = lower_expr(arg, ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                        cb_->i32_const(sw);
+                        cb_->i32_const(sa);
+                        cb_->call(rt_index(abi::Rt::str_pad));
+                    } else if (int_comb) {
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
                         abi::Rt rt_conv = abi::Rt::str_from_i64;
@@ -6317,8 +6369,8 @@ private:
                     int pad_width = 0;
                     int pad_align = 1;
                     char pad_fill = ' ';
-                    if (!combined && !int_comb && !sp.empty() && sp != "x" && sp != "d" && sp != "b" &&
-                        sp != "o" && sp.front() != '.') {
+                    if (!combined && !int_comb && !str_comb && !sp.empty() && sp != "x" && sp != "d" &&
+                        sp != "b" && sp != "o" && sp.front() != '.') {
                         std::size_t k = 0;
                         if (sp.size() >= 2 &&
                             (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {

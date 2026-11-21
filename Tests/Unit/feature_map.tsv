@@ -318,6 +318,7 @@ FEAT-STD-073	§8	vector<string>.contains/index_of 按内容比较	done	Tests/Uni
 FEAT-STD-074	§8	string.split(sep, limit)（最多 limit 段，最后一段保留余串）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-075	§8	vector<string>.insert 中间插入	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-076	§8	std::format 组合宽度+整数进制（`{:>5d}` / `{:<5x}` / `{:^5b}`）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-077	§8	std::format 组合宽度+字符串（`{:>5s}` / `{:<5s}` / `{:^5s}`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-001	§12	`--opt` 常量折叠（字面量算术/一元负号，产物更小、行为不变）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-002	§12	`--opt` 常量条件分支消除（比较折叠 + if 只生成选中分支）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-003	§12	`--opt` 常量三元/逻辑折叠（bool and/or/not + 三元选支）	done	Tests/Unit/lang/container_test.cpp	1

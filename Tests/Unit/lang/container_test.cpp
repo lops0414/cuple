@@ -2176,3 +2176,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[   42] [ff   ] [ 101 ]\n"});
 }
+// FEAT-STD-077：std::format 组合宽度+字符串（{:>5s} / {:<5s} / {:^5s}）。
+CUPEL_TEST(container, std_format_string_width) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("[{:>5s}] [{:<5s}] [{:^5s}]", "ab", "cd", "ef");
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[   ab] [cd   ] [ ef  ]\n"});
+}

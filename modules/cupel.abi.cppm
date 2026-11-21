@@ -103,10 +103,14 @@ enum class Rt : std::uint8_t {
     vector_clone = 52,  // (i32 dst, i32 src, i32 elem_size, i32 nesting, i32 scalar_size) -> ()
     /// 句柄标记（F3 动态栈位图）：把 i32 值原样返回，但让解释器把结果标为"可能是句柄"。
     gc_tag_handle = 53,  // (i32 v) -> i32
+    /// 创建协作式执行体（§6.3）：args 缓冲区里是 nargs 个 8 字节槽。
+    fiber_new = 54,  // (i32 args, i32 func, i32 nargs) -> i32 token
+    /// select 等待：cases 缓冲每项 8 字节 [chan:i32, kind:i32(0=recv,1=send)]。
+    select_wait = 55,  // (i32 cases, i32 n) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::gc_tag_handle) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::select_wait) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -176,6 +180,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_concurrent_cycles: return "gc_concurrent_cycles";
         case Rt::vector_clone: return "vector_clone";
         case Rt::gc_tag_handle: return "gc_tag_handle";
+        case Rt::fiber_new: return "fiber_new";
+        case Rt::select_wait: return "select_wait";
     }
     return "?";
 }
@@ -228,6 +234,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::vector_clone:
             return cupel::wasm::FuncType{{V::i32, V::i32, V::i32, V::i32, V::i32}, {}};
         case Rt::gc_tag_handle: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::fiber_new: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
+        case Rt::select_wait: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

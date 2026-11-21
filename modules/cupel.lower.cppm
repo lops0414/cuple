@@ -253,6 +253,8 @@ private:
             need(abi::Rt::chan_recv);
             need(abi::Rt::print_str);
             need(abi::Rt::trap);
+            need(abi::Rt::alloc);
+            need(abi::Rt::select_wait);
         }
     }
 
@@ -716,9 +718,8 @@ private:
                 }
             }
             if (ast_.node(c).kind == NodeKind::fiber_stmt) {
-                // `fiber f(args);`：与 thread::spawn 走同一对 begin/end（§6.3）
-                needed_[static_cast<std::size_t>(abi::Rt::thread_begin)] = true;
-                needed_[static_cast<std::size_t>(abi::Rt::thread_end)] = true;
+                needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                needed_[static_cast<std::size_t>(abi::Rt::fiber_new)] = true;
             }
             if (ast_.node(c).kind == NodeKind::call) {
                 auto callee = ast_.node(c).first_child;
@@ -3004,22 +3005,47 @@ private:
             case NodeKind::while_stmt: return lower_while(s);
             case NodeKind::for_range: return lower_for_range(s);
             case NodeKind::fiber_stmt: {
-                // `fiber f(args);`（§6.3）：v0.3 的执行体是确定性顺序调度（§15.4），
-                // 与 thread::spawn 完全同构：进入新执行体 → 调用 → 恢复旧执行体。
                 auto cs = ast_.children(s);
                 if (cs.empty()) return false;
-                const auto tok = scratch_local(ValType::i32);
-                if (tok == kNoSlot) {
+                const auto call = cs[0];
+                auto ccs = ast_.children(call);
+                if (ast_.node(call).kind != NodeKind::call || ccs.empty()) {
+                    error(ErrCode::low_unsupported, s, "fiber 的目标必须是具名函数调用");
+                    return false;
+                }
+                const auto fsym = sema_.symbols[ccs[0]];
+                auto fit = fsym.kind == sema::SymKind::func ? func_index_.find(fsym.index)
+                                                            : func_index_.end();
+                if (fit == func_index_.end()) {
+                    error(ErrCode::low_unsupported, s, "fiber 的目标函数没有函数体");
+                    return false;
+                }
+                const auto& ft = func_types_[fsym.index];
+                const auto nargs = static_cast<std::uint32_t>(ft.params.size());
+                const auto buf = scratch_local(ValType::i32);
+                if (buf == kNoSlot) {
                     error(ErrCode::low_unsupported, s,
                           "内部错误：fiber 需要 1 个临时局部，预扫描没算够");
                     return false;
                 }
-                cb_->call(rt_index(abi::Rt::thread_begin));
-                cb_->local_set(tok);
-                const auto vt = lower_expr(cs[0], ValType::empty);
-                if (vt != ValType::empty) cb_->op(WOp::drop);
-                cb_->local_get(tok);
-                cb_->call(rt_index(abi::Rt::thread_end));
+                cb_->i32_const(static_cast<std::int32_t>(nargs * 8u));
+                cb_->call(rt_index(abi::Rt::alloc));
+                cb_->local_set(buf);
+                for (std::uint32_t i = 0; i < nargs; ++i) {
+                    const auto arg = (i + 1 < ccs.size()) ? ccs[i + 1] : kNoNode;
+                    cb_->local_get(buf);
+                    const auto got = lower_expr(arg, ft.params[i]);
+                    coerce(*cb_, got, ft.params[i]);
+                    if (ft.params[i] == ValType::i32) {
+                        cb_->op(WOp::i64_extend_i32_u);
+                    }
+                    cb_->load(WOp::i64_store, 3, i * 8u);
+                }
+                cb_->local_get(buf);
+                cb_->i32_const(static_cast<std::int32_t>(fit->second));
+                cb_->i32_const(static_cast<std::int32_t>(nargs));
+                cb_->call(rt_index(abi::Rt::fiber_new));
+                cb_->op(WOp::drop);
                 return false;
             }
             case NodeKind::select_stmt: return lower_select(s);
@@ -3306,6 +3332,8 @@ private:
         push_ctrl();
         bool has_default = false;
         NodeId default_block = kNoNode;
+        std::vector<std::pair<NodeId, std::uint32_t>> branches{};
+        // 第一遍：通道表达式只求值一次，存到每分支的 scratch 槽。
         for (auto c : cases) {
             auto ccs = ast_.children(c);
             const auto kind = static_cast<SelectCaseKind>(ast_.node(c).a);
@@ -3320,23 +3348,57 @@ private:
                       "内部错误：select 每个分支需要 1 个临时局部，预扫描没算够");
                 break;
             }
-            // 通道句柄只求值一次：`case <- next() ...` 不该在判定与收发之间取两次。
-            // 取哪个子节点当通道由分支种类决定（收发两向的子节点顺序不同）：
-            //   send    = [通道, 值, 块]
-            //   recv    = [绑定名, 通道, 块]
-            //   discard = [通道, 块]
             const auto chan_index =
                 (kind == SelectCaseKind::recv && ccs.size() >= 3) ? 1u : 0u;
             const auto got = lower_expr(ccs[chan_index], ValType::i32);
             coerce(*cb_, got, ValType::i32);
             cb_->local_set(ch);
+            branches.push_back({c, ch});
+        }
+        // 无 default：先把所有 case 打包给 select_wait；无就绪且无其它可运行执行体 → trap。
+        if (!has_default && !branches.empty()) {
+            const auto sel = scratch_local(ValType::i32);
+            if (sel == kNoSlot) {
+                error(ErrCode::low_unsupported, s,
+                      "内部错误：select 需要 1 个缓冲临时局部，预扫描没算够");
+            } else {
+                cb_->i32_const(static_cast<std::int32_t>(branches.size() * 8u));
+                cb_->call(rt_index(abi::Rt::alloc));
+                cb_->local_set(sel);
+                for (std::size_t j = 0; j < branches.size(); ++j) {
+                    const auto c = branches[j].first;
+                    const auto kind = static_cast<SelectCaseKind>(ast_.node(c).a);
+                    cb_->local_get(sel);
+                    cb_->local_get(branches[j].second);
+                    cb_->load(WOp::i32_store, 2, static_cast<std::uint32_t>(j * 8u));
+                    cb_->local_get(sel);
+                    cb_->i32_const(kind == SelectCaseKind::send ? 1 : 0);
+                    cb_->load(WOp::i32_store, 2, static_cast<std::uint32_t>(j * 8u + 4u));
+                }
+                cb_->local_get(sel);
+                cb_->i32_const(static_cast<std::int32_t>(branches.size()));
+                cb_->call(rt_index(abi::Rt::select_wait));
+                cb_->op(WOp::i32_eqz);   // 0 = 就绪
+                cb_->if_(ValType::empty);  // 就绪分支：什么都不做
+                push_ctrl();
+                cb_->else_();
+                emit_print_str(
+                    "select: 所有分支都不可就绪，且没有可运行执行体（§6.3）\n");
+                cb_->i32_const(1);
+                cb_->call(rt_index(abi::Rt::trap));
+                cb_->end();
+                pop_ctrl();
+            }
+        }
+        // 第二遍：按书写顺序取第一个就绪分支。
+        for (const auto& [c, ch] : branches) {
+            auto ccs = ast_.children(c);
+            const auto kind = static_cast<SelectCaseKind>(ast_.node(c).a);
             cb_->local_get(ch);
             cb_->call(rt_index(kind == SelectCaseKind::send ? abi::Rt::chan_writable
                                                             : abi::Rt::chan_ready));
-            cb_->if_(ValType::empty);  // 非零 = 就绪：进入分支
+            cb_->if_(ValType::empty);
             push_ctrl();
-
-            // 就绪：真正收发，再跑分支体，最后跳出整个 select
             cb_->local_get(ch);
             if (kind == SelectCaseKind::send) {
                 const auto v = lower_expr(ccs[1], ValType::i64);
@@ -3349,18 +3411,17 @@ private:
                 cb_->local_set(sema_.symbols[ccs[0]].index);
             } else {
                 cb_->call(rt_index(abi::Rt::chan_recv));
-                cb_->op(WOp::drop);  // `case <- ch:`：收下就丢
+                cb_->op(WOp::drop);
             }
             lower_block_stmts(ccs.back());
             cb_->br(static_cast<std::uint32_t>(level() - 1 - exit_level));
-            cb_->end();  // if（就绪分支）
+            cb_->end();
             pop_ctrl();
         }
         if (has_default) {
             lower_block_stmts(default_block);
-        } else {
-            emit_print_str(
-                "select: 所有分支都不可就绪，且没有 default —— v0.3 无法挂起（§15.4）\n");
+        } else if (branches.empty()) {
+            emit_print_str("select: 没有任何分支\n");
             cb_->i32_const(1);
             cb_->call(rt_index(abi::Rt::trap));
         }

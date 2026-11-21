@@ -89,11 +89,13 @@
 
 ## 5. 并发（§6）
 
-- [x] `fiber f(args)`、`thread::spawn` + `join`（**确定性顺序执行体**）
+- [x] `fiber f(args)`：协作式执行体 + 量子切换 + chan/select 让出
+- [ ] `thread::spawn` + `join` 的真 OS 线程（当前仍为调用点顺序执行体）
 - [x] `chan<T>` 带缓冲、`send/recv/close/len/cap`、`for ch do`、`select`、`std::after`
 - [x] `std::atomic<i64>`（fetch_add/load/store）、`std::mutex`、`scoped_lock`/`unique_lock`、条件变量 API 表面
 - [x] `shared` 全局与线程局部快照（嵌套 spawn）
-- [ ] **F4** 真 M:N 线程与栈切换（初稿要求真实执行体，当前是顺序执行体）
+- [x] **F4-a** 协作式 fiber 调度：每 fiber 一份 `ExecCtx`、1000 指令量子、chan 满/空与 select 让出
+- [ ] **F4-b** 真 M:N：worker 线程池 + futex wait/notify + `thread::spawn/join` + 抢占式安全点
 - [ ] futex 原语（`memory.atomic.wait/notify`）与阻塞唤醒
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
 - [ ] 无缓冲通道的挂起语义（当前必须容量 > 0）
@@ -186,22 +188,5 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | `fiber`/`thread::spawn` 是调用点顺序执行体 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（每 fiber 解释器上下文 + futex + 抢占式安全点），超出本 run 剩余轮次 |
+| F4 | §6 真 M:N 线程/调度器 | `fiber` 已是协作式调度；`thread::spawn/join` 仍顺序执行，无 futex/worker 池 | `docs/deviations.md` | 实现 worker 池 + futex + 抢占；fiber 部分已清零 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
-
-## 阻塞（需用户决策）
-
-本轮为自动 run 的最后一轮。剩余 FAIL 均不是“补一个函数”能收口的项：
-
-- **F4（真 M:N 调度器）**：需要 per-fiber 解释器上下文、futex wait/notify、抢占式安全点、
-  chan/mutex/cv 阻塞唤醒、GC 多线程根/屏障；工作量是独立里程碑。
-- **F5（快速路径 + 优化器）**：需要 parser 单遍直发（不物化 AST）、fast/full 逐字节差分、
-  HIR/MIR/SSA + §26 pass 管线；同样是独立里程碑。
-
-可选推进方式（请用户选择其一）：
-
-1. 延长自动 run（追加轮次）并优先 F4 或 F5 中的一条；
-2. 把 F4/F5 拆成两个新目标，分别交付；
-3. 由用户书面豁免其中一条或两条（按 AGENTS.md，豁免只能由用户批准）。
-
-在获得上述决策前，本目标不能宣称完成；其余 FAIL 已清零，`TODO.md` 的 73 项已完成。

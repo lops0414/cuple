@@ -266,7 +266,7 @@ main: () -> int = {
     CUPEL_CHECK(!r.ran);
     CUPEL_CHECK(r.has_code(ErrCode::rt_trap));
     // 消息走 stdout（与 check() 一致：先把原因写出来，再 trap 结束）
-    CUPEL_CHECK(r.output.find("没有 default") != std::string::npos);
+    CUPEL_CHECK(r.output.find("没有可运行执行体") != std::string::npos);
 }
 
 // 发送分支：非满即就绪；发出去的值必须真的落进通道。
@@ -288,8 +288,8 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"sent\ngot=42\n"});
 }
 
-// FEAT-CHAN-006：fiber 启动执行体（顺序执行体：返回点上已跑完）。
-CUPEL_TEST(chan, fiber_runs_body_at_call_site) {
+// FEAT-CHAN-006：fiber 启动协作式执行体——main 先跑完，调度器再执行 fiber。
+CUPEL_TEST(chan, fiber_runs_after_main) {
     auto r = run_source(R"(
 import std;
 worker: (n: i64) = { std::println("worker (n)$"); }
@@ -301,7 +301,7 @@ main: () -> int = {
 }
 )");
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"before\nworker 3\nafter\n"});
+    CUPEL_CHECK_EQ(r.output, std::string{"before\nafter\nworker 3\n"});
 }
 
 // 无缓冲通道（cap = 0）需要能挂起的收发方：v0.3 明确拒绝，不静默降级。
@@ -421,4 +421,45 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"timeout\n"});
+}
+
+// FEAT-FIBER-002：协作式 fiber 调度——通道空/满时让出，生产者与消费者真正交错。
+CUPEL_TEST(chan, fiber_producer_consumer_interleaves) {
+    auto r = run_source(R"(
+import std;
+produce: (in ch: chan<i64>) = {
+    for 1 ..= 3 do (i) { ch <- i; }
+    ch.close();
+}
+main: () -> int = {
+    c := chan<i64>(1);          // 容量 1：生产者必然在满时让出
+    fiber produce(c);
+    sum := 0;
+    for c do (v) { sum += v; }
+    std::println("sum=(sum)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"sum=6\n"});
+}
+
+// select 无就绪分支时让出，等 fiber 发来消息后再命中 receive 分支。
+CUPEL_TEST(chan, fiber_select_waits_for_sender) {
+    auto r = run_source(R"(
+import std;
+send_one: (in ch: chan<i64>) = { ch <- 42; }
+main: () -> int = {
+    c := chan<i64>(1);
+    fiber send_one(c);
+    select {
+        case v <- c: std::println("got=(v)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"got=42\n"});
 }

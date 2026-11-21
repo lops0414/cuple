@@ -213,8 +213,25 @@ private:
         std::vector<PendingCallback> pending_callbacks{};
         std::uint32_t host_callback_base{0xFFFF'FFFFu};
         std::vector<std::vector<std::uint64_t>> thread_globals{};
+        bool yield_requested{false};
     };
     ExecCtx ctx_{};
+    /// 协作式执行体（§6.3）：每个 fiber 一份 ExecCtx；current_fiber_ 是正在跑的下标。
+    struct FiberState {
+        ExecCtx ctx{};
+        bool done{false};
+    };
+    std::vector<FiberState> fibers_{};
+    std::uint32_t current_fiber_{0};
+    std::uint32_t quantum_{1000};
+    std::uint32_t quantum_left_{1000};
+    std::uint64_t main_result_{0};
+    bool main_finished_{false};
+    void save_current_fiber();
+    auto switch_to_runnable() -> bool;
+    [[nodiscard]] auto has_other_runnable() const -> bool;
+    auto fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs)
+        -> std::uint32_t;
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -621,6 +638,55 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     }
     if (arity != 0) push(rv, rv_tag != 0);
     return false;
+}
+
+void Vm::save_current_fiber() {
+    if (current_fiber_ < fibers_.size()) {
+        fibers_[current_fiber_].ctx = std::move(ctx_);
+    }
+}
+
+auto Vm::switch_to_runnable() -> bool {
+    const bool was_done = ctx_.frames.empty() || ctx_.trap.has_value();
+    save_current_fiber();
+    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = was_done;
+    for (std::size_t k = 1; k < fibers_.size(); ++k) {
+        const auto idx = (current_fiber_ + k) % fibers_.size();
+        if (idx == current_fiber_) continue;
+        if (fibers_[idx].done || fibers_[idx].ctx.frames.empty()) continue;
+        current_fiber_ = static_cast<std::uint32_t>(idx);
+        ctx_ = std::move(fibers_[idx].ctx);
+        fibers_[idx].ctx = ExecCtx{};
+        quantum_left_ = quantum_;
+        return true;
+    }
+    return false;
+}
+
+auto Vm::has_other_runnable() const -> bool {
+    for (std::size_t i = 0; i < fibers_.size(); ++i) {
+        if (i == current_fiber_) continue;
+        if (!fibers_[i].done && !fibers_[i].ctx.frames.empty()) return true;
+    }
+    return false;
+}
+
+auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs)
+    -> std::uint32_t {
+    const auto imported = module_.imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    if (func < imported || func >= total) return 0;
+    const auto& callee = module_.funcs[func - imported];
+    FiberState f{};
+    f.ctx.locals.assign(callee.total_locals(), 0);
+    f.ctx.local_tags.assign(callee.total_locals(), 0);
+    for (std::uint32_t i = 0; i < nargs && i < callee.type.params.size(); ++i) {
+        f.ctx.locals[i] = load_mem(args, i * 8u, 8);
+        f.ctx.local_tags[i] = 0;
+    }
+    f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
+    fibers_.push_back(std::move(f));
+    return static_cast<std::uint32_t>(fibers_.size());
 }
 
 void Vm::start_host_callback() {
@@ -1245,7 +1311,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1386,6 +1452,59 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             case abi::Rt::gc_tag_handle: {
                 const auto v = pop();
                 push(v, true);
+                return std::nullopt;
+            }
+            case abi::Rt::fiber_new: {
+                const auto nargs = as_u32(pop());
+                const auto func = as_u32(pop());
+                const auto buf = as_u32(pop());
+                push(fiber_create(buf, func, nargs));
+                return std::nullopt;
+            }
+            case abi::Rt::select_wait: {
+                const auto n = as_u32(pop());
+                const auto cases = as_u32(pop());
+                bool ready = false;
+                std::int64_t next_deadline = 0;
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    const auto h = static_cast<std::uint32_t>(load_mem(cases, i * 8u, 4));
+                    const auto kind = static_cast<std::uint32_t>(load_mem(cases, i * 8u + 4u, 4));
+                    auto* c = chan_of(h);
+                    if (c == nullptr) continue;
+                    if (kind == 0) {
+                        ready = !c->buf.empty() || c->closed ||
+                                (c->timer && now_ms() >= c->deadline_ms);
+                        if (!ready && c->timer && !c->closed) {
+                            if (next_deadline == 0 || c->deadline_ms < next_deadline) {
+                                next_deadline = c->deadline_ms;
+                            }
+                        }
+                    } else {
+                        ready = !c->closed && !c->timer && c->buf.size() < c->cap;
+                    }
+                    if (ready) break;
+                }
+                if (ready) {
+                    push(0);
+                    return std::nullopt;
+                }
+                if (has_other_runnable()) {
+                    push(static_cast<std::uint64_t>(cases));
+                    push(static_cast<std::uint64_t>(n));
+                    ctx_.yield_requested = true;
+                    return std::nullopt;
+                }
+                if (next_deadline > 0) {
+                    // 只有定时分支：没有其它执行体可跑，直接睡到截止点。
+                    const auto now = now_ms();
+                    if (next_deadline > now) {
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(next_deadline - now));
+                    }
+                    push(0);
+                    return std::nullopt;
+                }
+                push(1);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {
@@ -1621,9 +1740,15 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    "std::after 返回的是只读定时通道，不能发送");
                 }
                 if (c->buf.size() >= c->cap) {
+                    if (has_other_runnable()) {
+                        push(h);
+                        push(static_cast<std::uint64_t>(v));
+                        ctx_.yield_requested = true;
+                        return std::nullopt;
+                    }
                     return failure(ErrCode::rt_trap, SourcePos{},
-                                   std::format("通道已满（cap={}）且没有接收方："
-                                               "v0.3 无法挂起发送方（§15.4）",
+                                   std::format("通道已满（cap={}）且没有可运行执行体："
+                                               "无法挂起发送方（§6.3）",
                                                c->cap));
                 }
                 c->buf.push_back(v);
@@ -1648,7 +1773,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return std::nullopt;
                 }
                 if (c->closed) {
-                    push(0);  // 关闭且排空：零值（Go 语义）
+                    push(0);
+                    return std::nullopt;
+                }
+                if (has_other_runnable()) {
+                    push(static_cast<std::uint64_t>(h));
+                    ctx_.yield_requested = true;
                     return std::nullopt;
                 }
                 return failure(ErrCode::rt_trap, SourcePos{},
@@ -1828,13 +1958,28 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     stats_.max_frames = 1;
 
     auto result = std::uint64_t{0};
-    auto done = false;
+    fibers_.clear();
+    fibers_.push_back(FiberState{});
+    current_fiber_ = 0;
+    main_finished_ = false;
+    main_result_ = 0;
+    quantum_left_ = quantum_;
 
     auto trap_now = [this](ErrCode code, std::string msg) {
         ctx_.trap = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};
     };
 
-    while (!ctx_.frames.empty()) {
+    while (true) {
+        if (ctx_.frames.empty()) {
+            if (current_fiber_ == 0 && !main_finished_) {
+                main_result_ = result;
+                main_finished_ = true;
+            }
+            if (!switch_to_runnable()) break;
+            continue;
+        }
+        if (quantum_left_ > 0) --quantum_left_;
+        if (quantum_left_ == 0 && fibers_.size() > 1 && switch_to_runnable()) continue;
         // 安全点（§5.1）：刚被判定不可达的托管对象的 finalizer 在这里执行。
         // 用"压一个普通调用帧"的方式跑，而不是重入 exec —— 解释器的状态只有一套，
         // 重入会让外层 exec 持有的 ctx_.frames 引用失效（曾经在别处踩过同样的坑）。
@@ -1946,8 +2091,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 if (ctx_.ctrls.size() > fr.ctrl_base) {
                     ctx_.ctrls.pop_back();
                     ++fr.pc;
-                } else if (finish_frame(result)) {
-                    done = true;
+                } else {
+                    (void)finish_frame(result);
                 }
                 break;
             }
@@ -1964,7 +2109,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 break;
             }
             case wasm::Op::return_:
-                if (finish_frame(result)) done = true;
+                (void)finish_frame(result);
                 break;
 
             // —— 异常（§23.4）——
@@ -2015,6 +2160,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;  // 返回点
                 if (target < imported) {
                     if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    if (ctx_.yield_requested) {
+                        ctx_.yield_requested = false;
+                        --fr.pc;
+                        if (switch_to_runnable()) continue;
+                        ++fr.pc;
+                    }
                     break;
                 }
                 const auto& callee = module_.funcs[target - imported];
@@ -2083,6 +2234,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;
                 if (target < imported) {
                     if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    if (ctx_.yield_requested) {
+                        ctx_.yield_requested = false;
+                        --fr.pc;
+                        if (switch_to_runnable()) continue;
+                        ++fr.pc;
+                    }
                     break;
                 }
                 const auto& callee = module_.funcs[target - imported];
@@ -2882,7 +3039,6 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         }
 
         if (ctx_.trap) break;
-        if (done) break;
         if (ctx_.stack.size() > opt.max_stack_values) {
             trap_now(ErrCode::rt_stack_overflow,
                      std::format("操作数栈超过上限 {} 个值", opt.max_stack_values));
@@ -2893,7 +3049,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     }
 
     if (ctx_.trap) return std::unexpected(*ctx_.trap);
-    return result;
+    return main_finished_ ? main_result_ : result;
 }
 
 }  // namespace cupel::interp

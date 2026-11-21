@@ -3150,3 +3150,27 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"false false\n"});
 }
+// FEAT-STD-123：std::fs_read_symlink(path)。
+CUPEL_TEST(container, fs_read_symlink) {
+    const auto path = std::filesystem::temp_directory_path() / "cupel_fs_readlink_test.txt";
+    std::error_code ec{};
+    {
+        std::ofstream f{path, std::ios::binary};
+        f << "x";
+    }
+    auto src = std::format(R"(
+import std;
+main: () -> int = {{
+    a := std::fs_read_symlink("{}");
+    b := std::fs_read_symlink("__cupel_definitely_missing__");
+    std::println("[(a)$][(b)$]");
+    return 0;
+}}
+)",
+                           path.generic_string());
+    auto r = run_source(src);
+    std::filesystem::remove(path, ec);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"[][]\n"});
+}

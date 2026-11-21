@@ -232,10 +232,11 @@ enum class Rt : std::uint8_t {
     fs_resize_file = 170,      // (i32 path, i64 size) -> i32
     fs_last_write_ms = 171,    // (i32 path) -> i64
     fs_is_symlink = 172,       // (i32 path) -> i32
+    fs_read_symlink = 173,     // (i32 path) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_is_symlink) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::fs_read_symlink) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -424,6 +425,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_resize_file: return "fs_resize_file";
         case Rt::fs_last_write_ms: return "fs_last_write_ms";
         case Rt::fs_is_symlink: return "fs_is_symlink";
+        case Rt::fs_read_symlink: return "fs_read_symlink";
     }
     return "?";
 }
@@ -595,6 +597,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_resize_file: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i32}};
         case Rt::fs_last_write_ms: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
         case Rt::fs_is_symlink: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::fs_read_symlink: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

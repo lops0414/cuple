@@ -324,6 +324,12 @@ private:
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
         std::string output{};
         std::atomic_flag out_lock{};
+        /// 线性内存堆分配锁（host_alloc 可能 grow；临界区只做游标/建页）。
+        std::atomic_flag mem_lock{};
+        void lock_mem() {
+            while (mem_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        void unlock_mem() { mem_lock.clear(std::memory_order_release); }
         /// 当前有任务的 worker 数（GC 在 >0 时暂缓自动回收，b2d 换停止世界）。
         std::atomic<int> workers_active{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
@@ -498,7 +504,10 @@ inline thread_local bool t_on_worker = false;
 namespace cupel::interp {
 
 auto default_worker_pool() -> WorkerPool& {
-    static WorkerPool pool{2};
+    static WorkerPool pool{[] {
+        const auto hw = std::thread::hardware_concurrency();
+        return hw == 0 ? 2u : std::min(hw, 4u);
+    }()};
     return pool;
 }
 
@@ -1046,6 +1055,7 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
     // 内存增长可能与后台标记线程的载荷扫描重叠：用 GC 锁串行化（递归锁，
     // gc_alloc 已持锁时不会自锁）。
     std::lock_guard lk(gc_thread_->mu);
+    shared_->lock_mem();
     constexpr std::uint64_t kAlign = 8;
     const std::uint64_t begin =
         (static_cast<std::uint64_t>(shared_->heap_top) + kAlign - 1) / kAlign * kAlign;
@@ -1054,12 +1064,14 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
         const std::uint64_t shortfall = end - shared_->memory.size_bytes();
         const auto need = static_cast<std::uint32_t>((shortfall + rt::kPageSize - 1) / rt::kPageSize);
         if (shared_->memory.grow(need) < 0) {
+            shared_->unlock_mem();
             ctx_.trap = failure(ErrCode::rt_oob, SourcePos{},
                             std::format("堆耗尽：申请 {} 字节，线性内存已到上限", size));
             return 0;
         }
     }
     shared_->heap_top = static_cast<std::uint32_t>(end);
+    shared_->unlock_mem();
     // 堆只上长、从不复用：原区尾与新页都由 LinearMemory 建成时清零，
     // 所以这里不需要再写一遍 0（省掉一次全区间 memset）。
     return static_cast<std::uint32_t>(begin);

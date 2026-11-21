@@ -1240,6 +1240,10 @@ private:
                     if (cb2 == sema::Builtin::thread_spawn) {
                         out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
                     }
+                    if (cb2 == sema::Builtin::string_substr && ccs.size() == 2) {
+                        out.push_back(ValType::i32);
+                        out.push_back(ValType::i32);
+                    }
                     if (cb2 == sema::Builtin::vector_resize) {
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
@@ -6197,19 +6201,51 @@ private:
             }
             case sema::Builtin::string_substr: {
                 const auto& cal = ast_.node(cs[0]);
-                if (cal.kind == NodeKind::member) {
-                    const auto got = lower_expr(cal.first_child, ValType::i32);
-                    coerce(*cb_, got, ValType::i32);
-                } else {
-                    cb_->i32_const(0);
-                }
-                for (std::size_t i = 1; i <= 2; ++i) {
-                    if (i < cs.size()) {
-                        const auto got = lower_expr(cs[i], ValType::i32);
+                if (cs.size() > 2) {
+                    if (cal.kind == NodeKind::member) {
+                        const auto got = lower_expr(cal.first_child, ValType::i32);
                         coerce(*cb_, got, ValType::i32);
                     } else {
                         cb_->i32_const(0);
                     }
+                    for (std::size_t i = 1; i <= 2; ++i) {
+                        if (i < cs.size()) {
+                            const auto got = lower_expr(cs[i], ValType::i32);
+                            coerce(*cb_, got, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                    }
+                } else {
+                    // substr(pos)：len = size - pos
+                    const auto h = scratch_local(ValType::i32);
+                    const auto st = scratch_local(ValType::i32);
+                    if (h == kNoSlot || st == kNoSlot) {
+                        error(ErrCode::low_unsupported, e,
+                              "内部错误：substr(pos) 需要 2 个临时局部");
+                        emit_default(ValType::i32);
+                        return ValType::i32;
+                    }
+                    if (cal.kind == NodeKind::member) {
+                        const auto got = lower_expr(cal.first_child, ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                    cb_->local_set(h);
+                    if (cs.size() > 1) {
+                        const auto got = lower_expr(cs[1], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(0);
+                    }
+                    cb_->local_set(st);
+                    cb_->local_get(h);
+                    cb_->local_get(st);
+                    cb_->local_get(h);
+                    cb_->load(WOp::i32_load, 2, 0);
+                    cb_->local_get(st);
+                    cb_->op(WOp::i32_sub);
                 }
                 cb_->call(rt_index(abi::Rt::str_substr));
                 return ValType::i32;

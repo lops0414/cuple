@@ -3207,7 +3207,7 @@ private:
             case Builtin::map_empty: return {0, 0};
             case Builtin::map_keys: return {0, 0};
             case Builtin::map_values: return {0, 0};
-            case Builtin::string_substr: return {2, 2};
+            case Builtin::string_substr: return {1, 2};
             case Builtin::string_starts_with:
             case Builtin::string_ends_with:
             case Builtin::string_contains: return {1, 1};

@@ -1738,3 +1738,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=4 7 7\n"});
 }
+// FEAT-STD-051：string.substr(pos) 默认到末尾。
+CUPEL_TEST(container, string_substr_to_end) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := "abcdef".substr(2);
+    b := "abcdef".substr(1, 3);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"cdef bcd\n"});
+}

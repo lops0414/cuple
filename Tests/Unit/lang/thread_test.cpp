@@ -368,3 +368,26 @@ CUPEL_TEST(thread, worker_pool_completes_all_tasks) {
     pool.wait_idle();
     CUPEL_CHECK_EQ(count.load(std::memory_order_relaxed), 400);
 }
+// FEAT-THR-010：std::atomic::wait / notify_one / notify_all。
+CUPEL_TEST(thread, atomic_wait_notify) {
+    auto r = run_source(R"(
+import std;
+shared flag: std::atomic<i64> = 0;
+waiter: () = {
+    flag.wait(0);
+    std::println("woke");
+}
+main: () -> int = {
+    t := thread::spawn(waiter);
+    timer := std::after(5);
+    _ := <-timer;
+    flag.store(1);
+    flag.notify_all();
+    t.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"woke\n"});
+}

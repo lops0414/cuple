@@ -981,6 +981,13 @@ private:
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
+                        case sema::Builtin::atomic_wait:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_wait)] = true;
+                            break;
+                        case sema::Builtin::atomic_notify_one:
+                        case sema::Builtin::atomic_notify_all:
+                            needed_[static_cast<std::size_t>(abi::Rt::atomic_notify)] = true;
+                            break;
                         case sema::Builtin::cv_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_wait)] = true;
                             break;
@@ -5606,6 +5613,38 @@ private:
                 cb_->call(rt_index(bi == sema::Builtin::chan_len ? abi::Rt::chan_len
                                                                  : abi::Rt::chan_cap));
                 return ValType::i32;
+            }
+            case sema::Builtin::atomic_wait:
+            case sema::Builtin::atomic_notify_one:
+            case sema::Builtin::atomic_notify_all: {
+                const auto& cal = ast_.node(cs[0]);
+                const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto gi = global_index_of(recv);
+                if (gi == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "std::atomic 的 wait/notify 只支持模块级变量");
+                    return ValType::empty;
+                }
+                cb_->i32_const(static_cast<std::int32_t>(gi));
+                if (bi == sema::Builtin::atomic_wait) {
+                    if (cs.size() > 1) {
+                        const auto got = lower_expr(cs[1], ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                    } else {
+                        cb_->i64_const(0);
+                    }
+                    if (cs.size() > 2) {
+                        const auto got = lower_expr(cs[2], ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                    } else {
+                        cb_->i32_const(-1);
+                    }
+                    cb_->call(rt_index(abi::Rt::atomic_wait));
+                } else {
+                    cb_->i32_const(bi == sema::Builtin::atomic_notify_one ? 1 : 1'000'000);
+                    cb_->call(rt_index(abi::Rt::atomic_notify));
+                }
+                return ValType::empty;
             }
             case sema::Builtin::atomic_fetch_add:
             case sema::Builtin::atomic_load:

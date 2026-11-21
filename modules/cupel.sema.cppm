@@ -81,6 +81,9 @@ enum class Builtin : std::uint8_t {
     atomic_fetch_add,  // a.fetch_add(v[, mo]) -> i64（返回旧值，与 std::atomic 一致）
     atomic_load,       // a.load([mo]) -> i64
     atomic_store,      // a.store(v[, mo]) -> void
+    atomic_wait,       // a.wait(expected[, timeout_ms]) -> void
+    atomic_notify_one, // a.notify_one() -> void
+    atomic_notify_all, // a.notify_all() -> void
     cv_wait,           // cv.wait(guard, pred) -> void
     cv_notify_one,     // cv.notify_one() -> void
     thread_spawn,      // thread::spawn(f, args...) -> thread
@@ -3101,6 +3104,9 @@ private:
                 if (name == "fetch_add") return Builtin::atomic_fetch_add;
                 if (name == "load") return Builtin::atomic_load;
                 if (name == "store") return Builtin::atomic_store;
+                if (name == "wait") return Builtin::atomic_wait;
+                if (name == "notify_one") return Builtin::atomic_notify_one;
+                if (name == "notify_all") return Builtin::atomic_notify_all;
                 return std::nullopt;
             case Prim::condvar_:
                 if (name == "wait") return Builtin::cv_wait;
@@ -3129,6 +3135,9 @@ private:
             case Builtin::atomic_store: return {1, 1};
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_load: return {0, 1};
+            case Builtin::atomic_wait: return {1, 2};
+            case Builtin::atomic_notify_one: return {0, 0};
+            case Builtin::atomic_notify_all: return {0, 0};
             case Builtin::string_find: return {1, 1};
             case Builtin::set_insert: return {1, 1};
             case Builtin::set_contains: return {1, 1};
@@ -3241,6 +3250,9 @@ private:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:
             case Builtin::atomic_store:
+            case Builtin::atomic_wait:
+            case Builtin::atomic_notify_one:
+            case Builtin::atomic_notify_all:
             case Builtin::check_assert: return t_void();
             case Builtin::file_open: return t_prim(Prim::file_);
             case Builtin::mutex_new: return t_prim(Prim::mutex_);
@@ -3674,6 +3686,9 @@ private:
             case Builtin::atomic_fetch_add:
             case Builtin::atomic_load:
             case Builtin::atomic_store:
+            case Builtin::atomic_wait:
+            case Builtin::atomic_notify_one:
+            case Builtin::atomic_notify_all:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:

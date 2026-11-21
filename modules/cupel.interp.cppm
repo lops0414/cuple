@@ -430,6 +430,10 @@ private:
         shared_->unlock_chan();
         return sem;
     }
+    auto atomic_sem_of(std::uint32_t gi)
+        -> std::shared_ptr<std::counting_semaphore<1000000>> {
+        return cv_sem_of(0x2000'0000u | gi);
+    }
     /// 与 ctx_.stack 平行的"可能是 GC 句柄"标记（F3 操作数栈根位图）。
     /// 与 ctx_.locals 平行的句柄标记（参数/局部）。
     static constexpr std::uint32_t kNoFunc = 0xFFFF'FFFFu;
@@ -1740,7 +1744,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_repeat, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2433,6 +2437,30 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 push(static_cast<std::uint64_t>(out));
                 return std::nullopt;
+            }
+            case abi::Rt::atomic_notify: {
+                const auto count = as_u32(pop());
+                const auto gi = as_u32(pop());
+                auto sem = atomic_sem_of(gi);
+                sem->release(static_cast<std::ptrdiff_t>(count == 0 ? 1 : count));
+                return std::nullopt;
+            }
+            case abi::Rt::atomic_wait: {
+                const auto timeout = as_i32(pop());
+                const auto expected = as_i64(pop());
+                const auto gi = as_u32(pop());
+                auto sem = atomic_sem_of(gi);
+                while (true) {
+                    if (gi >= shared_->shared_values.size()) return std::nullopt;
+                    const auto cur = std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
+                                         .load(std::memory_order_acquire);
+                    if (static_cast<std::int64_t>(cur) != expected) return std::nullopt;
+                    if (timeout < 0) {
+                        sem->acquire();
+                    } else if (!sem->try_acquire_for(std::chrono::milliseconds(timeout))) {
+                        return std::nullopt;
+                    }
+                }
             }
             case abi::Rt::str_repeat: {
                 const auto count = as_u32(pop());

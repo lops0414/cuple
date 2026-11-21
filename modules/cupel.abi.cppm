@@ -154,10 +154,12 @@ enum class Rt : std::uint8_t {
     vector_insert = 92,   // (i32 vec, i32 index, i64 value, i32 esize) -> ()
     vector_erase = 93,    // (i32 vec, i32 index, i32 esize) -> ()
     str_repeat = 94,      // (i32 str, i32 count) -> i32
+    atomic_wait = 95,     // (i32 global_idx, i64 expected, i32 timeout_ms) -> ()
+    atomic_notify = 96,   // (i32 global_idx, i32 count) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_repeat) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::atomic_notify) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -268,6 +270,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::vector_insert: return "vector_insert";
         case Rt::vector_erase: return "vector_erase";
         case Rt::str_repeat: return "str_repeat";
+        case Rt::atomic_wait: return "atomic_wait";
+        case Rt::atomic_notify: return "atomic_notify";
     }
     return "?";
 }
@@ -361,6 +365,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::vector_insert: return cupel::wasm::FuncType{{V::i32, V::i32, V::i64, V::i32}, {}};
         case Rt::vector_erase: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {}};
         case Rt::str_repeat: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
+        case Rt::atomic_wait: return cupel::wasm::FuncType{{V::i32, V::i64, V::i32}, {}};
+        case Rt::atomic_notify: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

@@ -579,3 +579,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"[hi] [hi!]\n"});
 }
+// FEAT-STD-010：std::set<i64> 的 insert / contains / size。
+CUPEL_TEST(container, set_insert_contains_size) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::set<i64>();
+    s.insert(3);
+    s.insert(1);
+    s.insert(3);
+    a := s.size();
+    b := s.contains(3);
+    c := s.contains(2);
+    std::println("size=(a)$ has3=(b)$ has2=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"size=2 has3=true has2=false\n"});
+}

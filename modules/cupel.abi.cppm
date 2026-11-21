@@ -121,10 +121,14 @@ enum class Rt : std::uint8_t {
     str_replace = 63,      // (i32 s, i32 from, i32 to) -> i32 新串
     /// 去掉首尾空白，返回新串。
     str_trim = 64,        // (i32 s) -> i32
+    set_new = 65,         // () -> i32
+    set_insert = 66,      // (i32 set, i64 v) -> ()
+    set_contains = 67,    // (i32 set, i64 v) -> i32
+    set_size = 68,        // (i32 set) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::str_trim) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::set_size) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -205,6 +209,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_contains: return "str_contains";
         case Rt::str_replace: return "str_replace";
         case Rt::str_trim: return "str_trim";
+        case Rt::set_new: return "set_new";
+        case Rt::set_insert: return "set_insert";
+        case Rt::set_contains: return "set_contains";
+        case Rt::set_size: return "set_size";
     }
     return "?";
 }
@@ -268,6 +276,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_contains: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::str_replace: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
         case Rt::str_trim: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::set_new: return cupel::wasm::FuncType{{}, {V::i32}};
+        case Rt::set_insert: return cupel::wasm::FuncType{{V::i32, V::i64}, {}};
+        case Rt::set_contains: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i32}};
+        case Rt::set_size: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

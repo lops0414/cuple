@@ -291,6 +291,8 @@ private:
     std::vector<std::unique_ptr<std::fstream>> files_{};
     /// 宿主侧有序表（std::map<K,V> 的句柄是 1 起的下标；v0.3 键限 string、值限 i64）。
     std::vector<std::map<std::string, std::int64_t>> maps_{};
+    /// 宿主侧有序集合（std::set<i64> 的句柄是 1 起的下标）。
+    std::vector<std::set<std::int64_t>> sets_{};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     // —— 宿主互操作（§9）——
 
@@ -1687,7 +1689,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -2012,6 +2014,34 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     globals_[gi] = old + static_cast<std::uint64_t>(delta);
                 }
                 push(old);
+                return std::nullopt;
+            }
+            case abi::Rt::set_new: {
+                sets_.push_back({});
+                push(static_cast<std::uint64_t>(sets_.size()));
+                return std::nullopt;
+            }
+            case abi::Rt::set_insert: {
+                const auto v = as_i64(pop());
+                const auto h = as_u32(pop());
+                if (h == 0 || h > sets_.size()) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("无效的 set 句柄 {}", h));
+                }
+                sets_[h - 1].insert(v);
+                return std::nullopt;
+            }
+            case abi::Rt::set_contains: {
+                const auto v = as_i64(pop());
+                const auto h = as_u32(pop());
+                push(h != 0 && h <= sets_.size() && sets_[h - 1].contains(v) ? 1u : 0u);
+                return std::nullopt;
+            }
+            case abi::Rt::set_size: {
+                const auto h = as_u32(pop());
+                push(h != 0 && h <= sets_.size()
+                         ? static_cast<std::uint64_t>(sets_[h - 1].size())
+                         : 0u);
                 return std::nullopt;
             }
             case abi::Rt::str_concat: {

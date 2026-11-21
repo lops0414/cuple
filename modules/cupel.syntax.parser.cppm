@@ -183,6 +183,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::optional") return Prim::optional_;
     if (name == "std::pair") return Prim::pair_;
     if (name == "std::map") return Prim::map_;
+    if (name == "std::set") return Prim::set_;
     if (name == "std::unique_ptr") return Prim::unique_ptr_;
     if (name == "std::expected") return Prim::expected_;
     if (name == "std::atomic") return Prim::atomic_;
@@ -203,6 +204,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
         case Prim::chan_: return 1;
         case Prim::pair_: return 2;
         case Prim::map_: return 2;
+        case Prim::set_: return 1;
         case Prim::expected_: return 2;
         default: return 0;
     }

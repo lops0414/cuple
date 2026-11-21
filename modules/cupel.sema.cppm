@@ -82,6 +82,10 @@ enum class Builtin : std::uint8_t {
     timer_after,
     /// `std::map<K,V>` 的宿主侧操作（§8）
     map_size,
+    /// `std::set<T>` 的宿主侧操作（§8）
+    set_insert,
+    set_contains,
+    set_size,
     /// `string.split_whitespace()`：按空白切分成 `std::vector<std::string>`
     str_split_ws,
     /// `File.read_all()`
@@ -510,6 +514,11 @@ private:
                 if (args.size() != 2) return "std::map<?>";
                 return std::format("std::map<{}, {}>", tname(args[0]), tname(args[1]));
             }
+            case Prim::set_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::set<?>";
+                return std::format("std::set<{}>", tname(args[0]));
+            }
             case Prim::invalid: break;
         }
         return "<invalid>";
@@ -709,6 +718,7 @@ private:
         if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
         if (r.prim == Prim::vector_) return {12, 4};  // {ptr,len,cap} 三格
         if (r.prim == Prim::map_) return {4, 4};     // 宿主侧有序表的句柄
+        if (r.prim == Prim::set_) return {4, 4};     // 宿主侧有序集合的句柄
         if (r.prim == Prim::host_object_) return {4, 4};  // 宿主对象句柄
         if (r.prim == Prim::pair_) {
             const auto args = ast_.type_args_at(r.args);
@@ -2781,6 +2791,11 @@ private:
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
                 return std::nullopt;
+            case Prim::set_:
+                if (name == "insert") return Builtin::set_insert;
+                if (name == "contains") return Builtin::set_contains;
+                if (name == "size" || name == "length") return Builtin::set_size;
+                return std::nullopt;
             case Prim::expected_:
                 if (name == "has_value") return Builtin::expected_has_value;
                 if (name == "value") return Builtin::expected_value;
@@ -2819,6 +2834,9 @@ private:
             case Builtin::atomic_fetch_add: return {1, 2};
             case Builtin::atomic_load: return {0, 1};
             case Builtin::string_find: return {1, 1};
+            case Builtin::set_insert: return {1, 1};
+            case Builtin::set_contains: return {1, 1};
+            case Builtin::set_size: return {0, 0};
             case Builtin::string_substr: return {2, 2};
             case Builtin::string_starts_with:
             case Builtin::string_ends_with:
@@ -2853,6 +2871,9 @@ private:
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();
             case Builtin::map_size: return t_i32();
+            case Builtin::set_size: return t_i32();
+            case Builtin::set_insert: return t_void();
+            case Builtin::set_contains: return t_bool();
             case Builtin::file_read_all: return t_prim(Prim::string_);
             case Builtin::vector_resize:
             case Builtin::vector_pop:

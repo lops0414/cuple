@@ -244,6 +244,7 @@ FEAT-STD-006	§8	`vector.resize(n)`：v0.3 只做截断（len = min(len, n)）	d
 FEAT-STD-007	§8	string.find(needle) -> i64（-1 不存在）/ string.substr(start,len) -> string	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-008	§8	string.starts_with / ends_with / contains；string.replace(from,to) 替换全部	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-009	§8	string.trim（去首尾空白）/ string.append(t)（拼接返回新串）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-010	§8	std::set<i64>：宿主有序集合句柄，insert / contains / size	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-006	§2.1	cpp2 lambda 前缀冒号形态 `:(...) -> T = { ... }`（无捕获列表；`[]` 保留兼容）	done	Tests/Unit/syntax/parse_function_test.cpp	1
 SYN-CTRL-005	§2.1	闭区间 `a ..= b` 与开区间 `a ..< b` 在 range_expr 标志位上区分	done	Tests/Unit/syntax/parse_control_flow_test.cpp	1
 FEAT-LOOP-004	§2.1	闭区间 `for 1 ..= 3` 含终点（降级把排他上界加一，与 `..<` 共用计数循环）	done	Tests/Unit/lang/loop_test.cpp	1

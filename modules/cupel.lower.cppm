@@ -261,6 +261,7 @@ private:
     /// map / 字符串切分 / 文件读取用到的运行时导入（按需，避免污染 golden 的 import 表）。
     struct AuxUses {
         bool map{false};
+        bool set{false};
         bool split{false};
         bool read_all{false};
         bool str_cmp{false};
@@ -269,9 +270,14 @@ private:
         if (id == kNoNode) return;
         const auto& n = ast_.node(id);
         if (n.type != kInvalidType && ast_.type(n.type).prim == Prim::map_) u.map = true;
+        if (n.type != kInvalidType && ast_.type(n.type).prim == Prim::set_) u.set = true;
         if (n.kind == NodeKind::decl && n.b != kInvalidType &&
             ast_.type(n.b).prim == Prim::map_) {
             u.map = true;
+        }
+        if (n.kind == NodeKind::decl && n.b != kInvalidType &&
+            ast_.type(n.b).prim == Prim::set_) {
+            u.set = true;
         }
         if (n.kind == NodeKind::for_range && n.b == 1) u.map = true;
         if (n.kind == NodeKind::binary) {
@@ -314,6 +320,12 @@ private:
             need(abi::Rt::map_get);
             need(abi::Rt::map_key_at);
             need(abi::Rt::map_val_at);
+        }
+        if (u.set) {
+            need(abi::Rt::set_new);
+            need(abi::Rt::set_insert);
+            need(abi::Rt::set_contains);
+            need(abi::Rt::set_size);
         }
         if (u.split) need(abi::Rt::str_split_ws);
         if (u.read_all) need(abi::Rt::file_read_all);
@@ -3776,6 +3788,10 @@ private:
                     cb_->call(rt_index(abi::Rt::map_new));
                     return ValType::i32;
                 }
+                if (ast_.type(n.type).prim == Prim::set_) {
+                    cb_->call(rt_index(abi::Rt::set_new));
+                    return ValType::i32;
+                }
                 // 值语义下的默认构造 = 目标类型的零值（对象声明另有"零初始化 + 成员默认值"路径）
                 switch (want) {
                     case ValType::i64: cb_->i64_const(0); return ValType::i64;
@@ -5590,6 +5606,51 @@ private:
                     cb_->i32_const(0);
                 }
                 cb_->call(rt_index(abi::Rt::map_size));
+                return ValType::i32;
+            }
+            case sema::Builtin::set_size: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_size));
+                return ValType::i32;
+            }
+            case sema::Builtin::set_insert: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_insert));
+                return ValType::empty;
+            }
+            case sema::Builtin::set_contains: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->call(rt_index(abi::Rt::set_contains));
                 return ValType::i32;
             }
             case sema::Builtin::str_split_ws: {

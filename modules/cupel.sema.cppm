@@ -50,6 +50,8 @@ enum class Builtin : std::uint8_t {
     string_trim,         // s.trim() -> string（去首尾空白）
     string_upper,        // s.to_upper() -> string
     string_lower,        // s.to_lower() -> string
+    string_insert,       // s.insert(pos, text) -> string
+    string_erase,        // s.erase(pos, len) -> string
     mutex_new,     // std::mutex() -> mutex
     mutex_lock,    // m.lock() -> void
     mutex_unlock,  // m.unlock() -> void
@@ -2797,6 +2799,8 @@ private:
                 if (name == "trim") return Builtin::string_trim;
                 if (name == "to_upper") return Builtin::string_upper;
                 if (name == "to_lower") return Builtin::string_lower;
+                if (name == "insert") return Builtin::string_insert;
+                if (name == "erase") return Builtin::string_erase;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
             case Prim::mutex_:
@@ -2886,6 +2890,8 @@ private:
             case Builtin::string_trim: return {0, 0};
             case Builtin::string_upper: return {0, 0};
             case Builtin::string_lower: return {0, 0};
+            case Builtin::string_insert: return {2, 2};
+            case Builtin::string_erase: return {2, 2};
             case Builtin::cv_wait: return {2, 2};
             default: return {0, 0};
         }
@@ -2908,6 +2914,8 @@ private:
             case Builtin::string_trim: return t_prim(Prim::string_);
             case Builtin::string_upper: return t_prim(Prim::string_);
             case Builtin::string_lower: return t_prim(Prim::string_);
+            case Builtin::string_insert: return t_prim(Prim::string_);
+            case Builtin::string_erase: return t_prim(Prim::string_);
             case Builtin::vector_size: return t_i32();
             case Builtin::vector_clear: return t_void();
             case Builtin::vector_empty: return t_bool();

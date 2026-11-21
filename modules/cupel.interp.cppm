@@ -1689,7 +1689,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -1880,6 +1880,35 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0) --e;
                 const std::string tmp{s.substr(b, e - b)};
                 push(alloc_string(tmp));
+                return std::nullopt;
+            }
+            case abi::Rt::str_insert: {
+                const auto text = as_u32(pop());
+                const auto pos = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                std::string_view t{};
+                if (!str_view(hdr, s) || !str_view(text, t)) return ctx_.trap;
+                const auto p = std::min<std::size_t>(pos, s.size());
+                std::string out{};
+                out.append(s.substr(0, p));
+                out.append(t);
+                out.append(s.substr(p));
+                push(alloc_string(out));
+                return std::nullopt;
+            }
+            case abi::Rt::str_erase: {
+                const auto len = as_u32(pop());
+                const auto pos = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::string_view s{};
+                if (!str_view(hdr, s)) return ctx_.trap;
+                const auto p = std::min<std::size_t>(pos, s.size());
+                const auto e = std::min<std::size_t>(p + len, s.size());
+                std::string out{};
+                out.append(s.substr(0, p));
+                out.append(s.substr(e));
+                push(alloc_string(out));
                 return std::nullopt;
             }
             case abi::Rt::str_upper: {

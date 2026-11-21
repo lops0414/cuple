@@ -738,3 +738,19 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"HELLO, CUPEL!\nhello, cupel!\n"});
 }
+// FEAT-STD-018：string.insert / string.erase。
+CUPEL_TEST(container, string_insert_and_erase) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "hello";
+    a := s.insert(2, "XX");
+    b := s.erase(1, 3);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"heXXllo ho\n"});
+}

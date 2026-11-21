@@ -135,7 +135,8 @@
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`
 - [x] `std::string::to_upper` / `to_lower`（ASCII）
-- [ ] `std::string` 其余成员（insert/erase…）
+- [x] `std::string::insert` / `erase`
+- [ ] `std::string` 其余成员（其余查找/替换形态）
 - [x] `std::set<i64>`：insert / contains / size / erase / clear
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`

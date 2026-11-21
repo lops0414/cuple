@@ -599,3 +599,20 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"size=2 has3=true has2=false\n"});
 }
+// FEAT-STD-011：std::set<i64> 有序迭代。
+CUPEL_TEST(container, set_range_iteration) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := std::set<i64>();
+    s.insert(3);
+    s.insert(1);
+    s.insert(2);
+    for s do (v) { std::println("(v)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1\n2\n3\n"});
+}

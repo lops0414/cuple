@@ -1493,6 +1493,16 @@ private:
                             error_at(ErrCode::low_unsupported, cs[0],
                                      "map 迭代目前只支持 map<std::string, 标量>");
                         }
+                    } else if (r.prim == Prim::set_) {
+                        // `for s do (v)`：按有序索引产出 i64（node.b = 2 标记 set 迭代）。
+                        const auto args = ast_.type_args_at(r.args);
+                        if (args.size() == 1 && ast_.type(args[0]).prim == Prim::int64) {
+                            elem = args[0];
+                            n.b = 2;
+                        } else {
+                            error_at(ErrCode::low_unsupported, cs[0],
+                                     "set 迭代目前只支持 std::set<i64>");
+                        }
                     } else {
                         error_at(ErrCode::low_unsupported, cs[0],
                                  std::format("for 的范围表达式必须是 std::vector<T> 或 chan<T>，"

@@ -326,6 +326,7 @@ private:
             need(abi::Rt::set_insert);
             need(abi::Rt::set_contains);
             need(abi::Rt::set_size);
+            need(abi::Rt::set_value_at);
         }
         if (u.split) need(abi::Rt::str_split_ws);
         if (u.read_all) need(abi::Rt::file_read_all);
@@ -3542,12 +3543,13 @@ private:
         const bool int_range = ast_.node(cs[0]).kind == NodeKind::range_expr;
         const bool chan_range = (ast_.node(s).flags & kFlagChanRange) != 0;
         const bool map_range = ast_.node(s).b == 1;
+        const bool set_range = ast_.node(s).b == 2;
         std::int32_t esize = 4;
         TypeId elem = kInvalidType;
         TypeId vec_type = kInvalidType;
         auto rs = ast_.children(cs[0]);
         const NodeId end_expr = int_range ? rs[1] : kNoNode;
-        if (!int_range && !chan_range && !map_range) {
+        if (!int_range && !chan_range && !map_range && !set_range) {
             vec_type = ast_.node(cs[0]).type;
             elem = vector_elem(vec_type);
             esize = static_cast<std::int32_t>(vector_elem_size(elem));
@@ -3598,6 +3600,13 @@ private:
             cb_->local_set(va);
             cb_->i32_const(0);
             cb_->local_set(iv);
+        } else if (set_range) {
+            // set 句柄只求值一次；下标从 0 走到 size-1
+            const auto got = lower_expr(cs[0], ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->local_set(va);
+            cb_->i32_const(0);
+            cb_->local_set(iv);
         } else {
             // 容器 {ptr,len,cap} 的地址
             const auto got = lower_expr(cs[0], ValType::i32);
@@ -3634,6 +3643,9 @@ private:
             } else if (map_range) {
                 cb_->local_get(va);
                 cb_->call(rt_index(abi::Rt::map_size));
+            } else if (set_range) {
+                cb_->local_get(va);
+                cb_->call(rt_index(abi::Rt::set_size));
             } else {
                 cb_->local_get(va);
                 cb_->load(WOp::i32_load, 2, kVecLenOff);
@@ -3657,6 +3669,11 @@ private:
             if (sema::to_valtype(ast_.type(ast_.node(cs[1]).type)) == ValType::i64) {
                 cb_->op(WOp::i64_extend_i32_s);
             }
+            cb_->local_set(sym.index);
+        } else if (set_range) {
+            cb_->local_get(va);
+            cb_->local_get(iv);
+            cb_->call(rt_index(abi::Rt::set_value_at));
             cb_->local_set(sym.index);
         } else if (map_range) {
             // 循环变量是一份 pair 快照：key 写偏移 0，value 写第二字段偏移；

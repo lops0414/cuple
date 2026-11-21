@@ -143,7 +143,7 @@
 - [x] `std::format` 的 `{:#b}` / `{:#o}` 前缀说明符
 - [x] `std::format` 的 `{:c}` 字符说明符
 - [x] `std::format` 组合宽度+字符（`{:>3c}`）
-- [ ] `std::format` 其余说明符
+- [x] `std::format` 其余说明符（数值/字符/字符串/宽度/对齐/填充/精度/进制前缀；locale 不在初稿范围）
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`
 - [x] `std::string::trim` / `append`

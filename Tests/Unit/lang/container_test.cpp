@@ -2351,3 +2351,17 @@ main: () -> int = {
     if (!vm) return;
     CUPEL_CHECK(!vm->run().has_value());
 }
+// FEAT-STD-085：std::format 的 {:c} 字符说明符。
+CUPEL_TEST(container, std_format_char_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:c}{:c}", 65, 66);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"AB\n"});
+}

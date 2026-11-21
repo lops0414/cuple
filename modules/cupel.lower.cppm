@@ -954,6 +954,7 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex_prefix)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_bin_prefix)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_oct_prefix)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_char)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_sci)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_general)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_fixed)] = true;
@@ -6068,6 +6069,7 @@ private:
                         const bool spec_general = spec == "g";
                         const bool spec_sci = spec == "e";
                         const bool spec_hex_prefix = spec == "#x";
+                        const bool spec_char = spec == "c";
                         const bool spec_bin_prefix = spec == "#b";
                         const bool spec_oct_prefix = spec == "#o";
                         const bool spec_b = spec == "b";
@@ -6159,8 +6161,9 @@ private:
                         }
                         if (!spec.empty() && !spec_x && !spec_b && !spec_sci && !spec_general &&
                             !spec_fixed && !spec_combined && !spec_int_comb && !spec_str_comb &&
-                            !spec_hex_prefix && !spec_bin_prefix && !spec_oct_prefix &&
-                            !spec_o && !spec_d && !spec_sign && !spec_f && !spec_pad) {
+                            !spec_char && !spec_hex_prefix && !spec_bin_prefix &&
+                            !spec_oct_prefix && !spec_o && !spec_d && !spec_sign && !spec_f &&
+                            !spec_pad) {
                             error(ErrCode::low_unsupported, cs[1],
                                   "std::format：目前只支持 {}、{:d}、{:x}、{:b}、{:o}、{:.Nf}、{:N}/{:!N}");
                             emit_default(ValType::i32);
@@ -6353,6 +6356,10 @@ private:
                         const auto got = lower_expr(arg, ValType::f64);
                         coerce(*cb_, got, ValType::f64);
                         cb_->call(rt_index(abi::Rt::str_from_f64_sci));
+                    } else if (sp == "c") {
+                        const auto got = lower_expr(arg, ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                        cb_->call(rt_index(abi::Rt::str_from_i64_char));
                     } else if (sp == "#x") {
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);

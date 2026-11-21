@@ -141,6 +141,7 @@
 - [x] `std::format` 符号说明符 `{:+}`
 - [x] `std::format` 的 `{:#x}` / `{:e}` / `{:f}` / `{:g}` 说明符
 - [x] `std::format` 的 `{:#b}` / `{:#o}` 前缀说明符
+- [x] `std::format` 的 `{:c}` 字符说明符
 - [ ] `std::format` 其余说明符
 - [x] `std::string::find` / `std::string::substr`
 - [x] `std::string::starts_with` / `ends_with` / `contains` / `replace`

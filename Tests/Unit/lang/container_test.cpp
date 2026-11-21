@@ -1973,3 +1973,17 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1234.5 0.0001\n"});
 }
+// FEAT-STD-065：std::format 的 {:f} 定点说明符（默认 6 位）。
+CUPEL_TEST(container, std_format_fixed_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:f}", 3.14159);
+    std::println("(a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3.141590\n"});
+}

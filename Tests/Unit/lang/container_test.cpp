@@ -896,13 +896,15 @@ main: () -> int = {
     o = 5;
     c := o.has_value();
     d := o.value_or(9);
-    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    p: std::optional<i64> = 5;
+    e := p.value_or(0);
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$ e=(e)$");
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=9 c=true d=5\n"});
+    CUPEL_CHECK_EQ(r.output, std::string{"a=false b=9 c=true d=5 e=5\n"});
 }
 // FEAT-STD-023：值类型 optional<std::string>。
 CUPEL_TEST(container, optional_string_value_type) {
@@ -922,4 +924,35 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=false b=d c=true d=x\n"});
+}
+// FEAT-STD-024：map/set 的拷贝 = 整体深拷贝（声明与赋值）。
+CUPEL_TEST(container, map_set_deep_copy) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m1 := std::map<std::string, i64>();
+    m1["a"] = 1;
+    m2 := m1;
+    m2["a"] = 9;
+    m3 := std::map<std::string, i64>();
+    m3 = m1;
+    m3["a"] = 7;
+
+    s1 := std::set<i64>();
+    s1.insert(1);
+    s2 := s1;
+    s2.insert(2);
+
+    a := m1["a"];
+    b := m2["a"];
+    c := m3["a"];
+    d := s1.size();
+    e := s2.size();
+    std::println("(a)$ (b)$ (c)$ (d)$ (e)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 9 7 1 2\n"});
 }

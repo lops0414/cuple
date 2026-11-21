@@ -63,7 +63,7 @@
 - [x] RAII：作用域退出逆序析构、`try_table` 展开清理、容器元素析构
 - [x] 按值返回聚合 sret / NRVO（标量与用户类型）
 - [x] `std::unique_ptr` / `make_unique`（move-only、虚析构、空句柄幂等）
-- [ ] §22.11 容器**整体深拷贝**（`w := v` 当前直接拒绝，FAIL 区 F7）
+- [x] §22.11 容器整体深拷贝：vector 深拷贝 + map/set 声明/赋值克隆
 - [ ] `std::start_lifetime_as` 全对象路径（§4.1/§11 完整落地）
 - [ ] Slab/quarantine/poison 分配器与 §4.1 骨架逐项对齐（当前是 bump + 复用）
 

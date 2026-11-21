@@ -345,6 +345,7 @@ private:
             need(abi::Rt::map_erase);
             need(abi::Rt::map_set);
             need(abi::Rt::map_clear);
+            need(abi::Rt::map_clone);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -354,6 +355,7 @@ private:
             need(abi::Rt::set_value_at);
             need(abi::Rt::set_erase);
             need(abi::Rt::set_clear);
+            need(abi::Rt::set_clone);
         }
         if (u.split) {
             need(abi::Rt::str_split_ws);
@@ -3050,6 +3052,43 @@ private:
                 }
                 const auto sym = sema_.symbols[s];
                 auto init = n.first_child;
+                const auto dty = ast_.type(n.b);
+                if (init != kNoNode && dty.prim == Prim::optional_) {
+                    const auto oa = ast_.type_args_at(dty.args);
+                    const auto sp = ast_.type(ast_.node(init).type).prim;
+                    const bool src_str = sp == Prim::string_;
+                    const bool src_num = sp == Prim::int8 || sp == Prim::int16 ||
+                                         sp == Prim::int32 || sp == Prim::int64 ||
+                                         sp == Prim::uint8 || sp == Prim::uint16 ||
+                                         sp == Prim::uint32 || sp == Prim::uint64 ||
+                                         sp == Prim::float32 || sp == Prim::float64;
+                    const bool dst_str =
+                        oa.size() == 1 && ast_.type(oa[0]).prim == Prim::string_;
+                    const bool dst_num = oa.size() == 1 &&
+                                         (ast_.type(oa[0]).prim == Prim::int64 ||
+                                          ast_.type(oa[0]).prim == Prim::float64);
+                    if ((src_str && dst_str) || (src_num && dst_num)) {
+                        const auto got = lower_expr(init, src_str ? ValType::i32 : ValType::i64);
+                        if (src_str) {
+                            coerce(*cb_, got, ValType::i32);
+                            cb_->op(WOp::i64_extend_i32_u);
+                        } else {
+                            coerce(*cb_, got, ValType::i64);
+                        }
+                        cb_->call(rt_index(abi::Rt::optional_new));
+                        cb_->local_set(sym.index);
+                        return false;
+                    }
+                }
+                if (init != kNoNode && (dty.prim == Prim::map_ || dty.prim == Prim::set_) &&
+                    ast_.type(ast_.node(init).type).prim == dty.prim) {
+                    const auto got = lower_expr(init, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(dty.prim == Prim::map_ ? abi::Rt::map_clone
+                                                              : abi::Rt::set_clone));
+                    cb_->local_set(sym.index);
+                    return false;
+                }
                 if (init != kNoNode) {
                     const auto want = sema::to_valtype(ast_.type(n.b));
                     const auto got = lower_expr(init, want);
@@ -4602,6 +4641,20 @@ private:
                 cb_->local_get(sema_.symbols[lhs].index);
                 return ValType::i32;
             }
+        }
+
+        // map/set 赋值 = 整体深拷贝（§22.11）：克隆宿主表后存新句柄。
+        if (n.op == Op::assign && ast_.node(lhs).kind == NodeKind::name &&
+            sema_.symbols[lhs].kind == sema::SymKind::local &&
+            (lty.prim == Prim::map_ || lty.prim == Prim::set_) &&
+            ast_.type(ast_.node(rhs).type).prim == lty.prim) {
+            const auto got = lower_expr(rhs, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->call(rt_index(lty.prim == Prim::map_ ? abi::Rt::map_clone
+                                                      : abi::Rt::set_clone));
+            cb_->local_set(sema_.symbols[lhs].index);
+            cb_->local_get(sema_.symbols[lhs].index);
+            return ValType::i32;
         }
 
         // `m[k] += delta`（std::map）：宿主侧"缺失键先插 0 再加"。

@@ -1934,3 +1934,28 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"n=3 1 2 3\n"});
 }
+// FEAT-OPT-005：--opt 折叠字符串字面量拼接。
+CUPEL_TEST(container, constant_string_concat_fold) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    s := "a" + "b" + "c";
+    std::println("(s)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt5-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt5-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    CUPEL_CHECK(opt.opt_folds >= 2u);
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"abc\n"});
+}

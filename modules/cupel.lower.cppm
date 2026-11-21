@@ -106,6 +106,16 @@ public:
         if (r == kNoNode) return;
         const auto& ln = ast_.node(l);
         const auto& rn = ast_.node(r);
+        // 字符串字面量拼接折叠：`"a" + "b"` → `"ab"`。
+        if (n.op == Op::add && ln.kind == NodeKind::string_lit &&
+            rn.kind == NodeKind::string_lit) {
+            std::string s{ast_.string_at(ln.a)};
+            s += ast_.string_at(rn.a);
+            n.kind = NodeKind::string_lit;
+            n.a = ast_.add_string(s);
+            ++fold_count_;
+            return;
+        }
         if (ln.kind != NodeKind::int_lit || rn.kind != NodeKind::int_lit) return;
         const auto a = ast_.int_at(ln.a);
         const auto b = ast_.int_at(rn.a);

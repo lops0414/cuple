@@ -7411,6 +7411,26 @@ private:
                 cb_->local_set(sym.index);
                 return ValType::empty;
             }
+            case sema::Builtin::expected_emplace: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member || cal.first_child == kNoNode) {
+                    error(ErrCode::low_unsupported, e, "expected.emplace 需要对象接收者");
+                    return ValType::empty;
+                }
+                const auto recv = cal.first_child;
+                const auto sym = sema_.symbols[recv];
+                if (sym.kind != sema::SymKind::local) {
+                    error(ErrCode::low_unsupported, e, "expected.emplace 目前只支持局部变量");
+                    return ValType::empty;
+                }
+                if (cs.size() > 1) {
+                    emit_expected_box(true, ast_.node(cs[1]).type, cs[1]);
+                } else {
+                    emit_expected_box(true, ast_.node(e).type, kNoNode);
+                }
+                cb_->local_set(sym.index);
+                return ValType::empty;
+            }
             case sema::Builtin::expected_error_or: {
                 const auto& cal = ast_.node(cs[0]);
                 const auto h = scratch_local(ValType::i32);

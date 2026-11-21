@@ -3235,3 +3235,18 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true 7 true x\n"});
 }
+// FEAT-STD-127：std::expected<T,E>::emplace(v)。
+CUPEL_TEST(container, expected_emplace) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    e: std::expected<i64, std::string> = std::unexpected("bad");
+    e.emplace(9);
+    std::println("(e.has_value())$ (e.value_or(0))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true 9\n"});
+}

@@ -79,6 +79,7 @@ enum class Builtin : std::uint8_t {
     expected_error,      // e.error() -> E
     expected_value_or,   // e.value_or(default) -> T
     expected_error_or,   // e.error_or(default) -> E
+    expected_emplace,    // e.emplace(v) -> ()
     optional_reset,      // o.reset() -> ()
     optional_emplace,    // o.emplace(v) -> ()
     optional_has_value,  // optional<T>.has_value() -> bool
@@ -3191,6 +3192,7 @@ private:
                 if (name == "error") return Builtin::expected_error;
                 if (name == "value_or") return Builtin::expected_value_or;
                 if (name == "error_or") return Builtin::expected_error_or;
+                if (name == "emplace") return Builtin::expected_emplace;
                 return std::nullopt;
             case Prim::optional_:
                 if (name == "has_value") return Builtin::optional_has_value;
@@ -3295,6 +3297,7 @@ private:
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
             case Builtin::expected_error_or: return {1, 1};
+            case Builtin::expected_emplace: return {1, 1};
             case Builtin::optional_reset: return {0, 0};
             case Builtin::optional_emplace: return {1, 1};
             case Builtin::optional_value_or: return {1, 1};
@@ -3356,6 +3359,7 @@ private:
         switch (b) {
             case Builtin::file_is_open: return t_bool();
             case Builtin::expected_has_value: return t_bool();
+            case Builtin::expected_emplace: return t_void();
             case Builtin::expected_value_or: return kInvalidTypeId;
             case Builtin::optional_value: return kInvalidTypeId;
             case Builtin::optional_has_value: return t_bool();

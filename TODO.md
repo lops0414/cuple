@@ -191,6 +191,7 @@
 - [x] `std::fs_is_empty(path)`
 - [x] `std::optional<T>::reset()`
 - [x] `std::optional<T>::emplace(v)`
+- [x] `std::expected<T,E>::emplace(v)`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

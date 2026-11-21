@@ -230,7 +230,7 @@
 
 - [ ] Wren 对齐硬指标（§19.3 门禁表）
 - [x] `cupel-bench` 输出 RSS（`rss_kb`，Windows WorkingSet / Linux ru_maxrss）
-- [ ] `gc_stress` / `binary_trees` 的 RSS 与 GC 占比报告
+- [x] `gc_stress` / `binary_trees` 的 RSS 与 GC 占比报告（`docs/internals/performance.md`）
 - [ ] ASan/UBSan 日常 CI 零缺陷
 - [x] ASan 预设本机 21/21 零报告（修掉 `do_throw` 里 handler 引用悬垂导致的 container-overflow）
 - [ ] TSan 并发套件零报告（Linux）

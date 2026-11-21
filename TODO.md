@@ -189,6 +189,7 @@
 - [x] `std::fs_is_symlink(path)`
 - [x] `std::fs_read_symlink(path)`
 - [x] `std::fs_is_empty(path)`
+- [x] `std::optional<T>::reset()`
 - [x] `std::env_get` / `std::env_set`
 - [x] `std::process_id`
 - [x] `std::process_sleep_ms`

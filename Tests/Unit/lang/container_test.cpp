@@ -3201,3 +3201,20 @@ main: () -> int = {{
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
 }
+// FEAT-STD-125：std::optional<T>::reset()。
+CUPEL_TEST(container, optional_reset) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a: std::optional<i64> = 5;
+    b: std::optional<std::string> = "x";
+    a.reset();
+    b.reset();
+    std::println("(a.has_value())$ (b.has_value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"false false\n"});
+}

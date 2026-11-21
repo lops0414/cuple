@@ -79,6 +79,7 @@ enum class Builtin : std::uint8_t {
     expected_error,      // e.error() -> E
     expected_value_or,   // e.value_or(default) -> T
     expected_error_or,   // e.error_or(default) -> E
+    optional_reset,      // o.reset() -> ()
     optional_has_value,  // optional<T>.has_value() -> bool
     optional_value,     // o.value() -> T（空则 trap）
     optional_value_or,  // o.value_or(v)   // optional<T>.value_or(default) -> T
@@ -3194,6 +3195,7 @@ private:
                 if (name == "has_value") return Builtin::optional_has_value;
                 if (name == "value_or") return Builtin::optional_value_or;
                 if (name == "value") return Builtin::optional_value;
+                if (name == "reset") return Builtin::optional_reset;
                 return std::nullopt;
             case Prim::atomic_:
                 if (name == "fetch_add") return Builtin::atomic_fetch_add;
@@ -3291,6 +3293,7 @@ private:
             case Builtin::optional_has_value: return {0, 0};
             case Builtin::expected_value_or: return {1, 1};
             case Builtin::expected_error_or: return {1, 1};
+            case Builtin::optional_reset: return {0, 0};
             case Builtin::optional_value_or: return {1, 1};
             case Builtin::optional_value: return {0, 0};
             case Builtin::vector_clear: return {0, 0};
@@ -3354,6 +3357,7 @@ private:
             case Builtin::optional_value: return kInvalidTypeId;
             case Builtin::optional_has_value: return t_bool();
             case Builtin::optional_value_or: return kInvalidTypeId;  // 由成员类型实参给出
+            case Builtin::optional_reset: return t_void();
             case Builtin::string_size: return t_i32();
             case Builtin::string_empty: return t_bool();
             case Builtin::string_repeat: return t_prim(Prim::string_);

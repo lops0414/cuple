@@ -85,6 +85,10 @@ host → driver + interop + interp（只被伞模块/宿主用）
 
 > 这条约束曾直接决定 `cupel-docexec --host=` 的实现方式：它不能 `popen` 子进程，
 > 只能在进程内绑一份示例注册表（见 `tools/docexec.cpp` 的注释）。
+>
+> 同一约束也决定了 `cupel-bench` 的 RSS 读取：它不 `#include <windows.h>`，而是在
+> `tools/cupel-bench.cpp` 里写最小的 `K32GetProcessMemoryInfo` 外部声明；Linux 侧读
+> `/proc/self/statm`。这样 `check_include.py` 与“工具代码不是模块单元”两条规则同时成立。
 
 ## 5. 加一个新模块：清单
 

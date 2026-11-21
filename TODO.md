@@ -232,6 +232,7 @@
 - [x] `docs/internals/scheduler.md` 与实现同步（wait_idle/析构、无缓冲通道、GC stress、atomic）
 - [x] `docs/internals/gc.md` 与实现同步（stress / pinned / escape）
 - [x] `docs/internals/testing.md` 与实现同步（610 用例/45 文件/压力套件）
+- [x] `docs/internals/modules.md` 与工具约束同步（bench 最小 Win32 声明）
 - [ ] 其余章节的文档与实现同步审计
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
 - [ ] 压力/互操作/并发示例语料扩展

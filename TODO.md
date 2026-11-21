@@ -87,7 +87,8 @@
 - [ ] Mark termination / Sweep termination 的 STW 收尾（目标各 < 0.5ms）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
-- [ ] GC stress 模式 `CUPEL_GC_STRESS` 与 pinned/escape 测试
+- [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）
+- [ ] pinned/escape 反证测试
 
 ## 5. 并发（§6）
 

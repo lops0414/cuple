@@ -207,6 +207,8 @@ private:
     std::unique_ptr<std::binary_semaphore> gc_park_sem_{
         std::make_unique<std::binary_semaphore>(0)};
     bool stw_owner_{false};
+    bool gc_stress_{false};
+    std::uint64_t gc_stress_tick_{0};
     /// 宿主→脚本回调队列（§9.5）：宿主 thunk 投递，解释器在安全点执行。
     struct PendingCallback {
         std::uint32_t func{};
@@ -810,6 +812,14 @@ auto Vm::instantiate() -> Status {
 // ---------------------------------------------------------------------------
 
 auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t> {
+    #if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读环境变量，无需 _dupenv_s 分配
+#endif
+    gc_stress_ = std::getenv("CUPEL_GC_STRESS") != nullptr;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     const auto* e = module_.find_export(entry);
     if (e == nullptr) {
         return fail<std::int64_t>(ErrCode::rt_trap, SourcePos{},
@@ -1220,6 +1230,9 @@ auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
 
 auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     -> std::uint32_t {
+    // GC stress：在分配**之前**每 64 次启动一轮异步回收，放大写屏障/根覆盖问题。
+    // 不能放返回前——新对象还没被调用方存入根，同步回收会把它清掉。
+    if (gc_stress_ && (++gc_stress_tick_ % 64u) == 0) gc_start_async();
     if (size == 0) size = 4;
     size = (size + 7u) & ~7u;
     std::uint32_t payload = 0;

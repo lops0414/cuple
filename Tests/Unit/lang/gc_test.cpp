@@ -8,6 +8,10 @@ import cupel.interp;
 import cupel.test;
 #include "framework.hpp"
 
+#ifdef _WIN32
+extern "C" int _putenv(const char*);
+#endif
+
 using namespace cupel;
 
 namespace {
@@ -586,4 +590,48 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=7\n"});
+}
+// FEAT-GC-STRESS：CUPEL_GC_STRESS 下每 64 次分配强制一轮回收。
+CUPEL_TEST(gc, stress_mode_forces_collections) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const bool had_stress = std::getenv("CUPEL_GC_STRESS") != nullptr;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+#ifdef _WIN32
+    _putenv("CUPEL_GC_STRESS=1");
+#else
+    setenv("CUPEL_GC_STRESS", "1", 1);
+#endif
+    auto r = run_source(R"(
+Node: @managed type = {
+    id: i64 = 0;
+    next: Node = ();
+}
+main: () -> int = {
+    root := Node();
+    cur := root;
+    for 0 ..< 300 do (i) {
+        n := Node();
+        n.id = i;
+        cur.next = n;
+        cur = n;
+    }
+    std::println("chain ok");
+    return 0;
+}
+)");
+#ifdef _WIN32
+    _putenv(had_stress ? "CUPEL_GC_STRESS=1" : "CUPEL_GC_STRESS=");
+#else
+    if (had_stress) setenv("CUPEL_GC_STRESS", "1", 1);
+    else unsetenv("CUPEL_GC_STRESS");
+#endif
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.stats.runs > 0u);
+    CUPEL_CHECK_EQ(r.output, std::string{"chain ok\n"});
 }

@@ -1428,3 +1428,28 @@ main: () -> int = {
     CUPEL_CHECK(vm->run().has_value());
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"yes\n1\n"});
 }
+// FEAT-OPT-003：--opt 常量三元/逻辑折叠。
+CUPEL_TEST(container, constant_ternary_logical_opt) {
+    constexpr auto src = R"(
+import std;
+main: () -> int = {
+    x := 3 * 4 > 10 ? 1 : 2;
+    y := true && (1 + 1 == 2) ? 5 : 6;
+    std::println("(x)$ (y)$");
+    return 0;
+}
+)";
+    auto plain = driver::compile_text(src, "<opt3-plain>");
+    CUPEL_CHECK(plain.ok());
+    cupel::driver::CompileOptions co{};
+    co.lower.fold_constants = true;
+    auto opt = driver::compile_text(src, "<opt3-on>", co);
+    CUPEL_CHECK(opt.ok());
+    if (!plain.ok() || !opt.ok()) return;
+    CUPEL_CHECK(opt.wasm.size() < plain.wasm.size());
+    auto vm = interp::Vm::load(opt.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK(vm->run().has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"1 5\n"});
+}

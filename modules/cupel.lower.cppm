@@ -75,6 +75,25 @@ public:
             }
             return;
         }
+        if (n.kind == NodeKind::binary && n.first_child != kNoNode) {
+            const auto lb = n.first_child;
+            const auto rb = ast_.node(lb).next_sibling;
+            if (rb != kNoNode && ast_.node(lb).kind == NodeKind::bool_lit &&
+                ast_.node(rb).kind == NodeKind::bool_lit &&
+                (n.op == Op::logical_and || n.op == Op::logical_or)) {
+                const bool a = ast_.node(lb).a != 0;
+                const bool b = ast_.node(rb).a != 0;
+                n.kind = NodeKind::bool_lit;
+                n.a = (n.op == Op::logical_and ? (a && b) : (a || b)) ? 1u : 0u;
+                return;
+            }
+        }
+        if (n.kind == NodeKind::unary && n.op == Op::logical_not &&
+            n.first_child != kNoNode && ast_.node(n.first_child).kind == NodeKind::bool_lit) {
+            n.kind = NodeKind::bool_lit;
+            n.a = ast_.node(n.first_child).a == 0 ? 1u : 0u;
+            return;
+        }
         if (n.kind != NodeKind::binary) return;
         const auto l = n.first_child;
         if (l == kNoNode) return;
@@ -4429,6 +4448,12 @@ private:
                     return want;
                 }
                 const auto vt = sema::to_valtype(ast_.type(n.type));
+                if (opt_.fold_constants && ast_.node(cs[0]).kind == NodeKind::bool_lit) {
+                    const auto chosen = ast_.node(cs[0]).a != 0 ? cs[1] : cs[2];
+                    const auto got = lower_expr(chosen, vt);
+                    coerce(*cb_, got, vt);
+                    return vt;
+                }
                 const auto cond_got = lower_expr(cs[0], ValType::i32);
                 coerce(*cb_, cond_got, ValType::i32);
                 cb_->if_(vt);

@@ -350,6 +350,10 @@ private:
     };
 
     /// 多个执行体/worker 共享的状态（F4-b2a）：线性内存、堆、宿主同步表、通道表。
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // alignas(64) 隔离 cache line 造成的填充是预期的
+#endif
     struct SharedState {
         rt::LinearMemory memory{};
         std::uint32_t heap_top{};
@@ -446,6 +450,9 @@ private:
         std::uint64_t gc_alloc_since{};
         std::unordered_set<std::uint32_t> gc_roots{};
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
     [[nodiscard]] static auto now_ms() -> std::int64_t {
         return std::chrono::duration_cast<std::chrono::milliseconds>(

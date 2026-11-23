@@ -1294,6 +1294,14 @@ private:
             }
             check_declared_type(ptype, c);
             ++current_func_->param_count;
+            // 特殊成员函数的 `that` 是**引用语义**：若按默认 copy 深拷贝，拷贝构造/赋值
+            // 会递归调用自身（copy ctor 的 that 再拷贝 → 无限递归）。
+            if (current_type_ != kNoType && ast_.node(c).pass == Pass::copy) {
+                const auto ps = param_nodes(current_func_->decl);
+                if (ast_.name_text(ast_.node(current_func_->decl).a) == "operator=") {
+                    if (ps.size() >= 2 && ps[1] == c) ast_.node(c).pass = Pass::in;
+                }
+            }
             // v0.1 只实现 in / move 两种传参语义（§2.1 传参表；docs/deviations.md）。
             // inout / out 的"写回"在标准 wasm 1.0 里没有低成本实现（需要多值返回或
             // 局部变量内存化），静默接受只会让调用点拿到"调用成功、值没写回"的坏程序。

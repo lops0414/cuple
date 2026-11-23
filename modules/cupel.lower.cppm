@@ -1711,6 +1711,15 @@ private:
         return kNoNode;
     }
 
+    /// 用户赋值运算符：`operator=(inout this, that)`（§22.2）。没有就逐成员拷贝。
+    [[nodiscard]] auto assign_op_of(const sema::TypeInfo& ti) const -> NodeId {
+        for (auto m : ti.methods) {
+            if (ast_.name_text(ast_.node(m).a) != "operator=") continue;
+            if (ctor_params(m).size() == 1) return m;
+        }
+        return kNoNode;
+    }
+
     [[nodiscard]] auto vector_elem(TypeId vec_type) const -> TypeId {
         const auto args = ast_.type_args_at(ast_.type(vec_type).args);
         return args.empty() ? kInvalidType : args[0];
@@ -1892,6 +1901,16 @@ private:
             return ok;
         }
         if (const auto* ti = type_info(t); ti != nullptr && !ti->is_managed) {
+            // 用户自定义拷贝构造优先（§22.2）：有 operator=(out this, that) 就调它，
+            // 没有才走编译期生成的逐成员深拷贝。
+            if (const auto cc = copy_ctor_of(*ti); cc != kNoNode) {
+                if (auto f = func_index_.find(cc); f != func_index_.end()) {
+                    dst();
+                    src();
+                    cb_->call(f->second);
+                    return true;
+                }
+            }
             bool ok = true;
             for (const auto& m : ti->members) {
                 const auto mp = ast_.type(m.type).prim;
@@ -5537,6 +5556,47 @@ private:
             cb_->global_set(gi);
             cb_->global_get(gi);
             return t;
+        }
+        // 用户值类型赋值：拷贝对象本体，不能把 rhs 的地址存进 lhs（那会变成别名）。
+        // 有 `operator=(inout this, that)` 就调它，否则逐成员深拷贝（§22.2）。
+        if (n.op == Op::assign && ast_.node(lhs).kind == NodeKind::name &&
+            sema_.symbols[lhs].kind == sema::SymKind::local &&
+            ast_.type(ast_.node(lhs).type).prim == Prim::user) {
+            const auto* lti = type_info(ast_.node(lhs).type);
+            if (lti != nullptr && !lti->is_managed &&
+                ast_.node(rhs).type == ast_.node(lhs).type) {
+                const auto slot = sema_.symbols[lhs].index;
+                const auto op = assign_op_of(*lti);
+                if (op != kNoNode) {
+                    if (auto f = func_index_.find(op); f != func_index_.end()) {
+                        cb_->local_get(slot);
+                        const auto got = lower_expr(rhs, ValType::i32);
+                        coerce(*cb_, got, ValType::i32);
+                        cb_->call(f->second);
+                    }
+                } else {
+                    const auto got = lower_expr(rhs, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    const auto src = scratch_local(ValType::i32);
+                    if (src == kNoSlot) {
+                        error(ErrCode::low_unsupported, e,
+                              "内部错误：用户类型赋值需要 1 个临时局部，预扫描没算够");
+                        emit_default(want);
+                        return want;
+                    }
+                    cb_->local_set(src);
+                    if (!emit_copy_value([&] { cb_->local_get(slot); },
+                                         [&] { cb_->local_get(src); },
+                                         ast_.node(lhs).type, e)) {
+                        return ValType::empty;
+                    }
+                }
+                if (want != ValType::empty) {
+                    cb_->local_get(slot);
+                    return ValType::i32;
+                }
+                return ValType::empty;
+            }
         }
         if (n.op == Op::assign && ast_.type(ast_.node(lhs).type).prim == Prim::vector_) {
             // `v = w`：深拷贝到 v 自己的缓冲（§22.11），不共享 ptr。

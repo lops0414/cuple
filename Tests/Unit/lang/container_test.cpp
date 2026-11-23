@@ -1348,6 +1348,54 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"b=5 1 c=2 o=1 p=2 k=3\n"});
 }
+// FEAT-COPY-008：copy 参数的"用户值类型"调用用户自定义拷贝构造
+// （operator=(out this, that)，§22.2），而不是绕过它逐成员位拷贝。
+CUPEL_TEST(container, copy_param_calls_user_copy_ctor) {
+    auto r = run_source(R"(
+import std;
+copies: i64 = 0;
+Box: type = {
+    id: i64 = 0;
+    operator=: (out this, that) = { id = that.id; copies += 1; }
+}
+take: (b: Box) = { std::println("inside=(b.id)$"); }
+main: () -> int = {
+    b := Box();
+    b.id = 7;
+    take(b);
+    std::println("copies=(copies)$ outside=(b.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"inside=7\ncopies=1 outside=7\n"});
+}
+// FEAT-COPY-009：用户值类型赋值是"拷贝本体"，不能把 rhs 的地址存进 lhs（别名校验）；
+// 有 operator=(inout this, that) 时调用它。
+CUPEL_TEST(container, user_assignment_is_copy_not_alias) {
+    auto r = run_source(R"(
+import std;
+assigns: i64 = 0;
+V: type = {
+    n: i64 = 0;
+    operator=: (inout this, that) = { n = that.n; assigns += 1; }
+}
+main: () -> int = {
+    a := V();
+    a.n = 1;
+    b := V();
+    b.n = 2;
+    a = b;
+    b.n = 99;
+    std::println("a=(a.n)$ b=(b.n)$ assigns=(assigns)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=2 b=99 assigns=1\n"});
+}
 // FEAT-COPY-005：资源类型（unique_ptr）只有移动语义，copy 参数必须在编译期拒绝
 // （§22.2：两个所有者 = 两个析构）。
 CUPEL_TEST(container, copy_param_move_only_rejected) {

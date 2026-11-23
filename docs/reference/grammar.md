@@ -37,7 +37,7 @@ type
 (* 等宽别名：int8..uint64 / float32 / float64 / char8 / char16 / f32 / f64 *)
 ```
 
-其中 `is` / `new` / `delete` / `defer` 是**保留但未实现**的产生式（见 §8）；
+其中 `defer` 是**保留但未实现**的产生式（见 §8）；`new` / `delete` 已实现（映射到 `unique_ptr`，见 §3）；
 `export`、`class`、`public/protected/private`、`char8/char16/string` 目前只在词法层被识别，
 没有对应语法分支——写出来会得到语法错误，而不是"悄悄忽略"。
 
@@ -59,8 +59,12 @@ op_symbol   = '+' | '-' | '*' | '/' | '%' | '==' | '!=' | '<' | '<=' | '>' | '>=
 
 decl_tail   = ':=' expression ';'                                        (* 类型推导 *)
             | ':' [ type_params ] annotations 'type' type_body           (* 类型声明（可泛型）*)
-            | ':' [ type_params ] '(' param_list ')' contracts [ '->' type | '->' '_' ] func_rhs
+            | ':' [ type_params ] '(' param_list ')' contracts [ '->' type | '->' '_' ]
+              [ 'requires' expression ] func_rhs                            (* 编译期约束 *)
+            | ':' 'namespace' '=' '{' { declaration } '}' [ ';' ]          (* 成员名加 `名字::` 前缀 *)
             | ':' type [ '=' expression ] ';' ;                          (* 变量 *)
+
+(* 参数：`name [ '...' ] ':' type`；`...` 是变长参数，函数内类型为 std::vector<T> *)
 
 type_params = '<' name ':' 'type' { ',' name ':' 'type' } '>' ;           (* §2.9，v1 只支持 type 约束 *)
 (* 函数参数的 `name` 可省略类型（deduced）；`-> _` 表示返回类型在实例化点推导 *)
@@ -124,6 +128,7 @@ stmt        = block
             | 'break' [ label ] ';' | 'continue' [ label ] ';'
             | unsafe_block | fiber_stmt | select_stmt
             | throw_stmt | try_stmt
+            | inspect_stmt | delete_stmt
             | declaration
             | expression ';' ;                       (* 块尾最后一个表达式可省 ';' → 块的值 *)
 
@@ -133,6 +138,10 @@ if_stmt     = 'if' expression block [ 'else' ( if_stmt | block ) ] ;
 
 unsafe_block = 'unsafe' block ;
 fiber_stmt      = 'fiber' call ';' ;
+
+delete_stmt = 'delete' expression ';' ;                (* 提前析构 unique_ptr 并置空 *)
+inspect_stmt = 'inspect' '(' expression ')' '{' { inspect_arm } '}' [ ';' ] ;
+inspect_arm  = 'is' ( literal | type | '_' ) '=>' block ;
 ```
 
 - `for` 的范围既可以是整数区间 `0 ..< n` / `0 ..= n`（后者含终点），
@@ -202,7 +211,11 @@ postfix   = primary { '(' [ arg { ',' arg } ] ')'
 | `throw` / `try` | 语句开头，后跟 `(` / `{` | 实现为"库函数形态"，不是关键字 |
 | `catch` | `try` 块之后 | — |
 | `select` | 语句开头，且后跟 `{` | — |
+| `inspect` | 语句开头（关键字表内）| 按书写顺序取第一个匹配分支 |
+| `requires` | 返回类型之后、`=` 之前 | 编译期常量约束（FEAT-REQ-001）|
 | `case` / `default` | `select { … }` 内 | — |
+| `namespace` | `名字 : namespace = { … }` | 成员名加 `名字::` 前缀（FEAT-NS-002）|
+| `final` / `virtual` | `this` 参数前 | `final this` 等价 final override（FEAT-VIRT-001）|
 
 `rethrow()` 是普通调用名（由 sema 识别），不是关键字。
 
@@ -210,8 +223,8 @@ postfix   = primary { '(' [ arg { ',' arg } ] ')'
 
 | 写法 | 现状 | 报错 |
 |---|---|---|
-| `x is T` | 未交付（`SYN-CTRL-004`）| `E_SYN_0101 期望 '{'`（级联）|
-| `new T` / `delete p` | 未交付；v0.4 用 `std::unique_ptr` + `std::make_unique` | `E_SYN_0100 意外的记号 'new'` |
+| `new T(args)` | **已交付**：映射为 `std::make_unique<T>(args)`（FEAT-NEW-001）| — |
+| `delete p;` | **已交付**：提前析构 + 置空（FEAT-DEL-001）；操作数必须是 `unique_ptr` | `E_SEMA_0201` |
 | `defer { … }` | 未交付 | `E_LOW_0300 defer 尚未实现` |
 | `for (0 + 1) ..< n do (i)` | 起点只允许单记号 | 语法错误（`..` 被吃成成员访问，随后级联）|
 | 一等函数值 / 闭包 | 未交付；只有局部函数与内联 lambda（λ-lifting）| `E_SEMA_0201 缺少类型且无法推导` |

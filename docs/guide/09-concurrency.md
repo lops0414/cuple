@@ -17,12 +17,16 @@
 - 需要知道的 C++ 背景：`std::thread`、`std::atomic`、`std::mutex` + `lock_guard`/`unique_lock`、
   `std::condition_variable`、C++ 内存模型（顺序一致 vs `relaxed`）。
 
-> **当前执行体：协作式 fiber 调度器（单线程）**：
+> **当前执行体：协作式 fiber + 多 worker 的 thread**：
 > `fiber` 创建独立 `ExecCtx`，按 1000 指令量子在可运行 fiber 间切换；`chan` 满/空、
 > `select` 无就绪分支时让出，恢复后重试（`select` 只有定时分支时睡到截止点）。
-> `thread::spawn` 创建 thread 型执行体（非 shared 全局独立、shared 全局共享），`join` 让出等待；
-> 仍是**单 OS 线程的协作调度**，无缓冲通道（cap=0）仍拒绝。
-> 抢占式 M:N worker、futex wait/notify 随 §6.5/§6.6 交付，**语言表面不变**。
+> `thread::spawn` 创建 thread 型执行体（非 shared 全局独立、shared 全局共享），投递到
+> `hardware_concurrency()` 个 worker（`CUPEL_WORKERS` 可覆盖，上限 64），`join` 用信号量等待；
+> worker 池有本地队列与 work stealing，shared 全局走 `atomic_ref`，STW GC 用「停车即通知」。
+>
+> **仍是协作式**：运行中的执行体不会迁移，也没有抢占——量子只在**让出点**（通道/锁/join/分配）检查，
+> 纯计算循环不会被打断；`memory.atomic.wait` 目前阻塞宿主线程而不是让出执行体。
+> 这两项是 F4 的剩余缺口（见 `TODO.md` 的 FAIL 区），无缓冲通道（cap=0）也仍然拒绝。
 
 ## 3. 可运行示例
 

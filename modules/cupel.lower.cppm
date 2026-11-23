@@ -438,6 +438,7 @@ private:
         bool net_tcp_recv{false};
         bool net_tcp_close{false};
         bool net_tcp_port{false};
+        bool net_poll{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -532,6 +533,7 @@ private:
                     case sema::Builtin::net_tcp_recv: u.net_tcp_recv = true; break;
                     case sema::Builtin::net_tcp_close: u.net_tcp_close = true; break;
                     case sema::Builtin::net_tcp_port: u.net_tcp_port = true; break;
+                    case sema::Builtin::net_poll: u.net_poll = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -646,6 +648,7 @@ private:
         if (u.net_tcp_recv) need(abi::Rt::net_tcp_recv);
         if (u.net_tcp_close) need(abi::Rt::net_tcp_close);
         if (u.net_tcp_port) need(abi::Rt::net_tcp_port);
+        if (u.net_poll) need(abi::Rt::net_poll);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -2832,7 +2835,9 @@ private:
                                 static_cast<sema::Builtin>(sym.index) ==
                                     sema::Builtin::env_names ||
                                 static_cast<sema::Builtin>(sym.index) ==
-                                    sema::Builtin::net_resolve)) {
+                                    sema::Builtin::net_resolve ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::net_poll)) {
                         add_temp_slot(c, n.type);  // 12 字节 vector 头
                     }
                 }
@@ -3532,7 +3537,9 @@ private:
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::set_values ||
                         static_cast<sema::Builtin>(sym.index) ==
-                            sema::Builtin::net_resolve)) {
+                            sema::Builtin::net_resolve ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::net_poll)) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -8809,6 +8816,21 @@ private:
                 const auto n = lower_expr(cs[2], ValType::i64);
                 coerce(*cb_, n, ValType::i64);
                 cb_->call(rt_index(abi::Rt::net_tcp_recv));
+                return ValType::i32;
+            }
+            case sema::Builtin::net_poll: {
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const auto addr = obj_slots_[oi].ptr_slot;
+                // 栈顺序必须与 `(i32 fds, i64 timeout) -> i32` 的 ABI 一致：
+                // 结果地址由调用方补在最后？不——运行时按 [addr, fds, timeout] 取，
+                // 因此 addr 先压，再压 fds、timeout。
+                cb_->local_get(addr);
+                const auto fds = lower_expr(cs[1], ValType::i32);
+                coerce(*cb_, fds, ValType::i32);
+                const auto t = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, t, ValType::i64);
+                cb_->call(rt_index(abi::Rt::net_poll));
+                cb_->local_get(addr);
                 return ValType::i32;
             }
             case sema::Builtin::fs_set_current_path: {

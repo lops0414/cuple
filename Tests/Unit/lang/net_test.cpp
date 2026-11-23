@@ -101,6 +101,37 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"n=2 loopback=true\n"});
 }
 
+// FEAT-NET-004：std::net_poll 就绪语义（监听 fd 在连接到来时可读，accept 后回到 0）。
+CUPEL_TEST(net, poll_ready_semantics) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    srv := std::net_tcp_listen("127.0.0.1", 0);
+    port := std::net_tcp_port(srv);
+    fds := std::vector<i64>();
+    fds.push_back(srv);
+    idle := std::net_poll(fds, 0);
+    cli := std::net_tcp_connect("127.0.0.1", port);
+    ready := std::net_poll(fds, 1000);
+    first := -1;
+    if ready.size() > 0 { first = ready[0]; }
+    peer := std::net_tcp_accept(srv);
+    drained := std::net_poll(fds, 0);
+    e := std::vector<i64>();
+    empty := std::net_poll(e, 0);
+    std::println("idle=(idle.size())$ ready=(ready.size())$ first_is_srv=(first == srv)$ drained=(drained.size())$ empty=(empty.size())$");
+    std::net_tcp_close(cli);
+    std::net_tcp_close(peer);
+    std::net_tcp_close(srv);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(
+        r.output,
+        std::string{"idle=0 ready=1 first_is_srv=true drained=0 empty=0\n"});
+}
 // FEAT-NET-003：错误路径不静默——无效句柄的 send/recv/close 有确定返回。
 CUPEL_TEST(net, invalid_handle_paths) {
     auto r = run_source(R"(

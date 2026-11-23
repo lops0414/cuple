@@ -193,6 +193,7 @@ enum class Builtin : std::uint8_t {
     net_tcp_recv,
     net_tcp_close,
     net_tcp_port,
+    net_poll,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3332,6 +3333,7 @@ private:
             case Builtin::net_tcp_recv: return {2, 2};
             case Builtin::net_tcp_close: return {1, 1};
             case Builtin::net_tcp_port: return {1, 1};
+            case Builtin::net_poll: return {2, 2};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3531,6 +3533,7 @@ private:
             case Builtin::net_tcp_recv: return t_prim(Prim::string_);
             case Builtin::net_tcp_close: return t_bool();
             case Builtin::net_tcp_port: return t_prim(Prim::int64);
+            case Builtin::net_poll: return t_vector_of(t_prim(Prim::int64));
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -4229,6 +4232,16 @@ private:
                 (void)analyze_expr(cs[2], t_prim(Prim::int64));
                 return t_prim(Prim::string_);
             }
+            case Builtin::net_poll: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_poll 需要 fds + timeout_ms 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_vector_of(t_prim(Prim::int64)));
+                (void)analyze_expr(cs[2], t_prim(Prim::int64));
+                return t_vector_of(t_prim(Prim::int64));
+            }
             case Builtin::fs_set_current_path: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4564,6 +4577,7 @@ private:
         if (name == "std::net_tcp_recv") return Builtin::net_tcp_recv;
         if (name == "std::net_tcp_close") return Builtin::net_tcp_close;
         if (name == "std::net_tcp_port") return Builtin::net_tcp_port;
+        if (name == "std::net_poll") return Builtin::net_poll;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

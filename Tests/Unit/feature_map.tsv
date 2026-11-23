@@ -420,6 +420,7 @@ FEAT-COPY-011	§22.11	std::vector<用户类型> 整体拷贝逐元素调用用�
 FEAT-NET-001	§8	TCP 回环：listen/port/connect/accept/send/recv/close 全链路	done	Tests/Unit/lang/net_test.cpp	1
 FEAT-NET-002	§8	std::net_resolve DNS 解析（localhost 含回环地址）	done	Tests/Unit/lang/net_test.cpp	1
 FEAT-NET-003	§8	网络无效句柄的确定返回（send=-1 / recv 空串 / close=false / accept=-1）	done	Tests/Unit/lang/net_test.cpp	1
+FEAT-NET-004	§8	std::net_poll 多 fd 就绪：连接到来时监听 fd 可读、accept 后归零、空列表为 0	done	Tests/Unit/lang/net_test.cpp	1
 FEAT-FUTEX-001	§6.4	memory.atomic.notify：无等待者返回 0	done	Tests/Unit/interp/futex_test.cpp	1
 FEAT-FUTEX-002	§6.4	memory.atomic.wait32：值相等超时为 2、值不匹配立即返回 1	done	Tests/Unit/interp/futex_test.cpp	2
 FEAT-FUTEX-003	§6.4	memory.atomic.wait64：按 8 字节字比较与超时	done	Tests/Unit/interp/futex_test.cpp	1

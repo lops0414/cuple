@@ -175,7 +175,7 @@ t = hello, cupel
 | 可选值 | `std::optional<T>`（**T 限 `@managed`**：4 字节句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
 | 文件 | `std::fs::File`：`open` / `write` / `close` / `is_open` / `read_all` | 逐行读、seek |
 | 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |
-| 网络 | `std::net_hostname()`、`std::net_resolve(host)`（DNS）、`std::net_tcp_listen` / `connect` / `accept` / `send` / `recv` / `port` / `close` | 多 fd 轮询（poll/select 封装）、UDP、TLS |
+| 网络 | `std::net_hostname()`、`std::net_resolve(host)`（DNS）、`std::net_tcp_listen` / `connect` / `accept` / `send` / `recv` / `port` / `close`、`std::net_poll(fds, timeout_ms)` | UDP、TLS、`select` 语法糖 |
 | 数值 | `std::sqrt` | 其余数学函数 |
 
 写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`；`std::optional<i64>` 能过泛型解析，
@@ -196,6 +196,7 @@ t = hello, cupel
 | `std::net_tcp_send(fd, text)` | `(i64, string) -> i64` | 发送整串；返回字节数，失败 `-1` |
 | `std::net_tcp_recv(fd, max)` | `(i64, i64) -> string` | 最多读 `max` 字节；对端关闭或失败返回空串 |
 | `std::net_tcp_close(fd)` | `(i64) -> bool` | 关闭；无效句柄返回 `false` |
+| `std::net_poll(fds, timeout_ms)` | `(vector<i64>, i64) -> vector<i64>` | 多 fd 就绪等待；返回可读/可写的 fd（`timeout_ms` 为 0 时立即返回）|
 
 回环最小形态（`listen(0)` + `port` 查端口，测试不占固定端口）：
 

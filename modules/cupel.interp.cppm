@@ -20,6 +20,7 @@ module;
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -2058,7 +2059,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::net_resolve, abi::Rt::net_tcp_connect,
                           abi::Rt::net_tcp_listen, abi::Rt::net_tcp_accept,
                           abi::Rt::net_tcp_send, abi::Rt::net_tcp_recv,
-                          abi::Rt::net_tcp_close, abi::Rt::net_tcp_port}) {
+                          abi::Rt::net_tcp_close, abi::Rt::net_tcp_port,
+                          abi::Rt::net_poll}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -3572,6 +3574,57 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     }
                 }
                 push(static_cast<std::uint64_t>(port));
+                return std::nullopt;
+            }
+            case abi::Rt::net_poll: {
+                const auto timeout = static_cast<std::int64_t>(pop());
+                const auto vec = as_u32(pop());
+                const auto addr = as_u32(pop());
+                const auto ptr = as_u32(load_mem(vec, 0, 4));
+                const auto len = as_u32(load_mem(vec, 4, 4));
+                std::vector<std::int64_t> ready{};
+                if (len > 0 && len <= 4096) {
+                    std::vector<std::int64_t> raw(len);
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        raw[i] = static_cast<std::int64_t>(load_mem(ptr + i * 8, 0, 8));
+                    }
+#if defined(_WIN32)
+                    std::vector<WSAPOLLFD> fds(len);
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        fds[i].fd = static_cast<SOCKET>(
+                            net_socket_of(static_cast<std::uint64_t>(raw[i])));
+                        fds[i].events = POLLIN | POLLOUT;
+                        fds[i].revents = 0;
+                    }
+                    const auto rc = WSAPoll(fds.data(), static_cast<ULONG>(len),
+                                            static_cast<int>(timeout));
+
+#else
+                    std::vector<struct pollfd> fds(len);
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        fds[i].fd = static_cast<int>(
+                            net_socket_of(static_cast<std::uint64_t>(raw[i])));
+                        fds[i].events = POLLIN | POLLOUT;
+                        fds[i].revents = 0;
+                    }
+                    const auto rc = ::poll(fds.data(), static_cast<nfds_t>(len),
+                                           static_cast<int>(timeout));
+#endif
+                    if (rc > 0) {
+                        for (std::uint32_t i = 0; i < len; ++i) {
+                            if (fds[i].revents != 0) ready.push_back(raw[i]);
+                        }
+                    }
+                }
+                const auto n = static_cast<std::uint32_t>(ready.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 8);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    store_mem(buf + k * 8, 0, 8, static_cast<std::uint64_t>(ready[k]));
+                }
+                store_mem(addr, 0, 4, buf);
+                store_mem(addr, 4, 4, n);
+                store_mem(addr, 8, 4, n);
                 return std::nullopt;
             }
             case abi::Rt::fs_set_current_path: {

@@ -33,6 +33,7 @@ PLATFORM_HEADERS = (
     "winsock2.h",
     "ws2tcpip.h",
     "netdb.h",
+    "poll.h",
     "netinet/",
     "arpa/",
     "unistd.h",

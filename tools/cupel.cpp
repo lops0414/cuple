@@ -153,10 +153,12 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    cupel::driver::CompileOptions::StageNanos stages{};
     auto compiled = cupel::driver::compile_file(opt.input, [&] {
         cupel::driver::CompileOptions co{};
         co.lower.fold_constants = opt.opt;
-    co.lower.checked_bounds = opt.checked_bounds;
+        co.lower.checked_bounds = opt.checked_bounds;
+        co.stages = &stages;  // --stats 时打印编译各阶段耗时（§26 预算观测）
         return co;
     }());
     if (!compiled.ok()) {
@@ -204,6 +206,13 @@ int main(int argc, char** argv) {
                               "阻塞宿主线程 {} 次",
                      st.steps, st.max_frames, st.peak_stack, vm->memory_size(),
                      vm->blocked_host_waits());
+        std::println(std::cerr,
+                     "[cupel] 编译耗时：词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
+                     "自校验 {:.1f}ms",
+                     static_cast<double>(stages.parse) / 1e6,
+                     static_cast<double>(stages.sema) / 1e6,
+                     static_cast<double>(stages.lower) / 1e6,
+                     static_cast<double>(stages.self_check) / 1e6);
     }
     return static_cast<int>(*rc & 0x7F);
 }

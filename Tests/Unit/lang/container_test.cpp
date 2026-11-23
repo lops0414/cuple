@@ -3804,6 +3804,26 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-ARROW-001：`p->v = x`（unique_ptr 的箭头成员赋值）按 pointee 布局写入。
+CUPEL_TEST(container, arrow_member_assign) {
+    auto r = run_source(R"(
+import std;
+Box: type = {
+    v: i64 = 0;
+}
+main: () -> int = {
+    p := new Box();
+    p->v = 3;
+    std::println("v=(p->v)$");
+    p->v += 4;
+    std::println("v2=(p->v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=3\nv2=7\n"});
+}
 // FEAT-NEW-001：`new T(args)` 映射为 `std::make_unique<T>(args)`（cupel 无裸指针）。
 CUPEL_TEST(container, new_maps_to_make_unique) {
     auto r = run_source(R"(

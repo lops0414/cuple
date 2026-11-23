@@ -6161,7 +6161,13 @@ private:
             size = mem.size;
             prim = ast_.type(mem.type).prim;
         } else {
-            const auto* ti = type_info(ast_.node(ln.first_child).type);
+            // `p->v = x`：接收者是 unique_ptr<T> 时，成员布局属于 T 而不是句柄本身
+            auto owner_t = ast_.node(ln.first_child).type;
+            if (ast_.type(owner_t).prim == Prim::unique_ptr_) {
+                const auto pargs = ast_.type_args_at(ast_.type(owner_t).args);
+                if (!pargs.empty()) owner_t = pargs[0];
+            }
+            const auto* ti = type_info(owner_t);
             if (ti == nullptr) {
                 error(ErrCode::low_unsupported, e, "成员赋值的目标不是对象");
                 emit_default(want);

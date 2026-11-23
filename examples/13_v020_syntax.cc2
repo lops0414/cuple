@@ -27,7 +27,7 @@
 //   inspect_type=Box
 //   ns=42
 //   req=2
-//   newbox=0
+//   newbox=3
 //   vararg=6
 //   mm=3 5 7
 //   tostr=42 2.5
@@ -188,6 +188,7 @@ main: () -> int = {
 
     // new：映射为 make_unique（unique_ptr）
     nx := new Box();
+    nx->v = 3;
     std::println("newbox=(nx->v)$");
 
     // 变长参数

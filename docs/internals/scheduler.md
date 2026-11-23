@@ -94,6 +94,25 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - 示例 08（原子/锁/条件变量/线程局部）、示例 09（fiber + chan + select）全绿。
 - 主构建 / `ctest --preset asan` 均 25/25（2026-11-24）；ASan 预设带 `CUPEL_GC_STRESS=1`。
 
+## 8. 阻塞点清单（F4 改造对照表）
+
+协作式调度的硬约束是「**不许阻塞宿主线程**」——阻塞一次就浪费一个 worker。现状（2026-11-24）逐项如下，
+这是 F4 落地迁移/抢占时的对照清单：
+
+| 阻塞原语 | 现状 | 位置 |
+|---|---|---|
+| `chan` 发送（满）/ 接收（空）| 有其它可运行执行体 → **让出**；否则若有 worker/thread 在跑 → 阻塞宿主线程；都没有 → trap | `interp` 的 `chan_send`/`chan_recv` |
+| `select` | **让出**（重试语义）；只有定时分支且无其它执行体 → 睡到截止点 | `select_wait` |
+| `join` | **让出**（`waiting_on` 标记），并在无其它可运行执行体时直接报错 | `fiber_join` |
+| `cv.wait` | 有 worker/thread 在跑 → **阻塞宿主线程**；否则有其它执行体 → 让出；否则直接返回 | `cv_wait` |
+| `memory.atomic.wait` | **阻塞宿主线程**（返回 void，参数无返回值栈位，无法让出重放）| `atomic_wait` |
+| `futex`（线性内存） | **阻塞宿主线程**（同上）| `futex_wait` |
+| `std::thread::sleep` 等定时 | **阻塞宿主线程** | `after`/`select` 定时分支 |
+| GC STW 停车 | 阻塞 worker 线程（**设计必要**：所有 worker 必须停在同一 epoch）| `gc_park_sem_` |
+
+结论：**通道/select/join 已经是「让出」**（F4-b2c 的成果），而 `cv.wait`、`atomic.wait`、`futex`、定时睡眠
+仍是「阻塞宿主线程」。要改造成让出，前置条件相同：**调度器侧保存「挂起指令 + 参数」**
+（现有让出点靠返回值栈位重放指令，这些原语没有那个槽位）。
 ## 7. F4 仍是 FAIL 的证据（2026-11-24）
 
 F4 的验收要求（初稿 §6.10）是「真 M:N：迁移 + 抢占 + TSan 绿 + 8 核 ≥6.5×」。

@@ -132,6 +132,30 @@ lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch �
 （parse 33 + sema 24 + lower 75 + check 24），距 -O1 的 120ms 还差一段，
 主要剩余空间在 lower 的函数体降级（每函数三次预扫描遍历）与自校验。
 
+## 互操作调用开销（§9.8 预算）
+
+日期：2026-11-24；Windows Release 构建；工具 `tools/interop-bench.cpp`（`interop-bench`）。
+
+测量方法：同一循环体跑 20 万次，分别测「基线（不调宿主）」「inline 调用 `bench::add`」
+「handle 方法 `p.norm()`」，差值 / 次数即单次开销（5 次取中位）。
+
+| 场景 | 实测 | 预算 | 结论 |
+|---|---:|---:|---|
+| inline 宿主函数调用 | **241.9 ns/op** | <10 ns | **未达标** |
+| handle 方法调用 | **307.4 ns/op** | <25 ns | **未达标** |
+
+原因（当前架构）：每次宿主调用走解释器外呼路径——参数逐个从栈搬到 ABI 数组、按导入名
+查表、悍接 `HostInvoker` 的 `std::function` 分派、返回值再搬回栈；这些都是逐调用固定成本，
+不是编译期可折的。预算要求的是「近零调用开销」，需要专用快路径（导入索引缓存在指令里 +
+无 `std::function` 间接调用 + 参数区直接映射），属 §9.8 的后续里程碑。
+
+复现：
+
+```powershell
+cmake --build --preset release
+build/release/tools/interop-bench.exe --iterations=200000
+```
+
 **自校验的代价**：`cupelc --no-self-check`（仅基准/离线用；CI 默认仍开启 decode+validate）
 把 1MB 编译压到 **122–130ms**，即自校验本身约 24ms。含自校验的完整编译约 150–170ms，
 所以 -O1 的 120ms 预算**仍未达标**——预算按完整编译（含自校验）计，不能靠关掉校验凑数。

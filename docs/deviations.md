@@ -27,6 +27,7 @@
 | 2026-11-23 | modules/cupel.lower.cppm | §22.11 | 曾：聚合成员赋值 `obj.m = v` 用 `mem_copy` 整块搬，含 vector 成员的值类型会与 rhs 共享元素缓冲 | **已修复**：改走用户赋值运算符或 `emit_copy_value` 深拷贝（FEAT-COPY-010）|
 | 2026-11-24 | modules/cupel.lower.cppm | §2.1 | 曾：`elif` 链所有分支都 return 且该 if 是块尾时，`lower_block_value` 补占位值后未置 `emitted`，末尾又补一次（`E_WASM_0304 栈高度 2 != 1`）| **已修复**：补值分支置 `emitted = true`；新增 FEAT-ELIF-002，示例 13 恢复自然的全分支 return 写法 |
 
+| 2026-11-24 | modules/cupel.interp.cppm + tools/interop-bench.cpp | §9.8 | 宿主调用开销实测 inline 241.9ns/op、handle 307.4ns/op（预算 <10/<25ns） | 解释器外呼路径的逐调用固定成本；需要导入索引内联与无 std::function 分派的快路径，属 §9.8 后续里程碑；登记为性能边界，不构成豁免 |
 | 2026-11-24 | modules/cupel.interp.cppm | §5.4/§6.6 | ASan 语言套件第二次偶发失败（全量 ctest 中 cupel_unit_lang 一次 Failed）；单独重跑 4 次、全量 ASan 重跑 1 次均 24/24 通过 | 与 2026-11-23 登记的「未复现挂起」同源，疑似 STW 停车/唤醒竞态；保留风险，若可复现按 FAIL 处理 |
 | 2026-11-24 | modules/cupel.wasm.binary.cppm | §6.3 | 全局变量段的 init expr 曾只编码 i32/i64，f32/f64 全局初值走 i32_const（运行时读成 0）| **已修复**：按 ValType 生成 f32_const/f64_const（LE 字节），解码同步支持；FEAT-ALIAS-002 覆盖浮点全局 |
 | 2026-11-23 | modules/cupel.interp.cppm | §5.4/§6.6 | GC 事件纪元快路径上线后，`ctest --preset asan` 曾观察到**一次** `cupel_unit_lang` 挂起（进程 5 分钟仅 7.6s CPU，未复现；随后 ASan 全量 2 次、语言套件 3 次均通过）| 疑似停车/唤醒竞态（每 Vm 的 `stw_owner_` 非共享、`gc_park_sem_` 的 release 可能被重复消费）。列为稳定性风险：后续重复压力测试定位；复现即按 FAIL 处理 |

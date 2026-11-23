@@ -18,6 +18,8 @@ target_link_libraries(cupel-golden PRIVATE cupel_driver cupel_flags)
 
 # 基准工具在 v0.1 只做冒烟（§19 的完整套件随 GC/JIT 里程碑接入）
 add_executable(cupel-bench cupel-bench.cpp)
+add_executable(interop-bench interop-bench.cpp)
+target_link_libraries(interop-bench PRIVATE cupel_driver cupel_interop cupel_flags)
 target_link_libraries(cupel-bench PRIVATE cupel_driver cupel_flags)
 if(WIN32)
     target_link_libraries(cupel-bench PRIVATE psapi)

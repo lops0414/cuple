@@ -241,7 +241,7 @@
 - [x] 字符串跨边界（std::string 形参/返回值，§9.5）
 - [ ] span/枚举/重载/多返回值跨边界
 - [ ] C++ 异常 ↔ `std::expected` 的 thunk 映射
-- [ ] 性能预算（§9.8：inline <10ns / handle <25ns）
+- [ ] 性能预算（§9.8：inline <10ns / handle <25ns；2026-11-24 实测 inline 241.9ns、handle 307.4ns，见 docs/internals/performance.md，未达标）
 
 ## 8. 错误模型（§10 / §23）
 

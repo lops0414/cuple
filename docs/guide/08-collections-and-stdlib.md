@@ -239,6 +239,30 @@ fox=1
 the=2
 -->
 
+### 4.7 `std::format` 与插值的格式控制
+
+`std::format` 支持整数进制 `x`/`b`/`o` 与宽度/对齐；字符串插值支持浮点精度 `(r:.2f)$`。
+注意两者范围不同：**`std::println` 的 `{}` 占位不解析说明符**（`{:x}` 会原样打印），
+要用进制就先 `std::format` 再打印。
+
+```cpp2 run
+import std;
+
+main: () -> int = {
+    a := std::format("{:x}", 255);
+    b := std::format("{:b}", 255);
+    c := std::format("{:o}", 255);
+    std::println("hex=(a)$ bin=(b)$ oct=(c)$");
+    r := 2.5;
+    std::println("fixed=(r:.2f)$");
+    return 0;
+}
+```
+
+<!-- output:
+hex=ff bin=11111111 oct=377
+fixed=2.50
+-->
 ## 5. 常见错误
 
 | 报错 / 现象 | 原因 | 修法 |

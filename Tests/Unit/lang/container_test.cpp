@@ -3804,6 +3804,23 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STD-140：std::format 的整数进制（{:x}/{:b}/{:o}）与宽度/对齐（{:5d}）。
+CUPEL_TEST(container, format_int_bases_and_width) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::format("{:x}", 255);
+    b := std::format("{:b}", 255);
+    c := std::format("{:o}", 255);
+    d := std::format("{:5d}", 42);
+    std::println("hex=(a)$ bin=(b)$ oct=(c)$ pad=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"hex=ff bin=11111111 oct=377 pad=   42\n"});
+}
 // FEAT-STR-INTERP-004：插值表达式里可以内嵌字符串字面量（按普通字符串规则用 \" 转义）。
 CUPEL_TEST(container, interp_nested_string_escaped) {
     auto r = run_source(R"(

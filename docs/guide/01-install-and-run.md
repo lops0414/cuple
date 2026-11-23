@@ -118,6 +118,6 @@ cupelc --emit=ast hello.cpp2              # 看 AST 结构（写语法检查时�
 ## 7. 延伸阅读
 
 - 语言参考：[../reference/grammar.md](../reference/grammar.md)
-- 字节码与工具链：[12-bytecode-and-wasm.md](12-bytecode-and-wasm.md)
+- 字节码与工具链：[15-bytecode-and-wasm.md](15-bytecode-and-wasm.md)
 - 测试体系：[../internals/testing.md](../internals/testing.md)
 - 相关设计章节：§1.3、§17.4、§18.4、§19.2

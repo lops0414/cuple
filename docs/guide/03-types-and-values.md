@@ -166,5 +166,5 @@ main: () -> int = {
 ## 7. 延伸阅读
 
 - 参考手册：[../reference/builtins.md](../reference/builtins.md)
-- 字节码里的常量编码：[12-bytecode-and-wasm.md](12-bytecode-and-wasm.md)
+- 字节码里的常量编码：[15-bytecode-and-wasm.md](15-bytecode-and-wasm.md)
 - 相关设计章节：§2.3、§4.2、§4.3

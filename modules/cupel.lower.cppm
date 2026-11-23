@@ -158,6 +158,14 @@ public:
 
         for (const auto& info : sema_.funcs) {
             if (info.has_sret) sret_funcs_.emplace(info.decl, info.sret_type);
+            for (auto c = ast_.node(info.decl).first_child; c != kNoNode;
+                 c = ast_.node(c).next_sibling) {
+                if (ast_.node(c).kind == NodeKind::param &&
+                    (ast_.node(c).flags & kFlagVariadic) != 0) {
+                    variadic_funcs_.insert(info.decl);
+                    break;
+                }
+            }
         }
 
         // 0) 抛出性分析：决定哪些函数需要展开保护帧（§23.4）
@@ -1621,6 +1629,10 @@ private:
                 }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
+                    if (sema_.symbols[ccs[0]].kind == sema::SymKind::func &&
+                        variadic_funcs_.contains(sema_.symbols[ccs[0]].index)) {
+                        out.push_back(ValType::i32);  // 变长调用的临时容器头地址
+                    }
                     if (cb2 == sema::Builtin::min_value || cb2 == sema::Builtin::max_value) {
                         out.push_back(ValType::i64);
                         out.push_back(ValType::i64);
@@ -6466,6 +6478,35 @@ private:
         const bool callee_sret = sret_funcs_.contains(decl);
         const auto n_args = callee_sret ? ft.params.size() - 1 : ft.params.size();
         std::vector<std::uint32_t> moved_live;
+        // 变长参数：调用点把全部实参收进临时 vector<T>，只压一个头地址。
+        if (variadic_funcs_.contains(decl)) {
+            const auto params = ctor_params(decl);
+            const auto vt = params.empty() ? kInvalidType : ast_.node(params.back()).b;
+            const auto addr = scratch_local(ValType::i32);
+            if (addr == kNoSlot || vt == kInvalidType) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：变长调用需要 1 个临时局部，预扫描没算够");
+                emit_default(want);
+                return want;
+            }
+            const auto vi = ast_.make(NodeKind::vector_init, ast_.node(e).span);
+            ast_.node(vi).type = vt;
+            for (std::size_t k = 1; k < cs.size(); ++k) ast_.add_child(vi, cs[k]);
+            emit_vector_init_at(addr, vi);
+            cb_->local_get(addr);
+            if (callee_sret) {
+                if (sret_hint != kNoSlot) {
+                    cb_->local_get(sret_hint);
+                } else {
+                    const auto oi = add_temp_slot(e, sret_type_of(decl));
+                    cb_->local_get(obj_slots_[oi].ptr_slot);
+                }
+                cb_->call(it->second);
+                return ValType::i32;
+            }
+            cb_->call(it->second);
+            return ft.results.empty() ? ValType::empty : ft.results[0];
+        }
         // UFCS 降级：`x.f(a)` 已被 sema 解析成自由函数 `f`，第一个实参是 receiver。
         const bool ufcs_call = ast_.node(callee).kind == NodeKind::member;
         for (std::size_t i = 0; i < n_args; ++i) {
@@ -9604,6 +9645,8 @@ private:
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};
+    /// 形参表里有变长参数（`xs...: T`）的函数：调用点要先构造 vector<T>。
+    std::unordered_set<NodeId> variadic_funcs_{};
     std::unordered_map<NodeId, cupel::wasm::FuncType> func_types_{};
     /// 走 sret 的函数：decl → 返回的对象类型（调用点据此分配目的槽）
     std::unordered_map<NodeId, TypeId> sret_funcs_{};

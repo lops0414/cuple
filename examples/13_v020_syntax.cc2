@@ -27,6 +27,7 @@
 //   inspect_type=Box
 //   ns=42
 //   req=2
+//   vararg=6
 //   mm=3 5 7
 //   tostr=42 2.5
 //   inspect_poly=Circle
@@ -38,6 +39,13 @@ MyInt : type == i64;
 
 // 对象别名：`name : type == value` 是常量（不可赋值）
 ratio: f64 == 2.5;
+
+// 变长参数：xs 在函数内是 std::vector<i64>
+sum_all: (xs...: i64) -> i64 = {
+    s: i64 = 0;
+    for xs do (x) { s += x; }
+    return s;
+}
 
 // requires：编译期约束（条件为 false 的声明不可用）
 req_f: (x: i64) -> i64 requires 1 <= 2 = { return x + 1; }
@@ -176,6 +184,9 @@ main: () -> int = {
 
     // requires：编译期约束（false 的声明直接不可用）
     std::println("req=(req_f(1))$");
+
+    // 变长参数
+    std::println("vararg=(sum_all(1, 2, 3))$");
 
     // std::min / std::max / std::abs
     std::println("mm=(std::min(3, 5))$ (std::max(3, 5))$ (std::abs(-7))$");

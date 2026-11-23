@@ -1355,6 +1355,11 @@ private:
                     continue;
                 }
             }
+            // 变长参数 `xs...: T`：槽里是 std::vector<T> 的指针（与普通容器参数同形）
+            if ((ast_.node(c).flags & kFlagVariadic) != 0) {
+                ptype = t_vector_of(ptype);
+                ast_.node(c).b = ptype;
+            }
             check_declared_type(ptype, c);
             ++current_func_->param_count;
             // 特殊成员函数的 `that` 是**引用语义**：若按默认 copy 深拷贝，拷贝构造/赋值
@@ -3313,6 +3318,23 @@ private:
             params.erase(params.begin());
         }
         const auto argc = cs.size() - 1;
+        // 变长参数（xs...: T）：接受任意个实参，逐个按元素类型检查
+        const bool variadic =
+            !params.empty() && (ast_.node(params.back()).flags & kFlagVariadic) != 0;
+        if (variadic) {
+            const auto vt = ast_.type(ast_.node(params.back()).b);
+            const auto args = ast_.type_args_at(vt.args);
+            const auto elem = args.empty() ? kInvalidTypeId : args[0];
+            for (std::size_t i = 0; i < argc; ++i) {
+                const auto at = analyze_expr(cs[i + 1], elem);
+                if (elem != kInvalidTypeId && at != kInvalidTypeId && !assignable(elem, at)) {
+                    error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                             std::format("第 {} 个变长实参应为 {}，实际 {}", i + 1, tname(elem),
+                                         tname(at)));
+                }
+            }
+            return;
+        }
         if (argc > params.size()) {
             error_at(ErrCode::sema_arity_mismatch, call,
                      std::format("'{}' 最多需要 {} 个实参，实际 {}", ast_.name_text(ast_.node(fn).a),

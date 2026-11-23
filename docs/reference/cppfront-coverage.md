@@ -26,7 +26,7 @@
 | 对象别名 `name : type == value` | ✅ | FEAT-ALIAS-002（模块级常量，赋值编译期拒绝）|
 | 参数默认值 | ✅ | FEAT-OVERLOAD-002 / 默认参数用例 |
 | `requires` 尾随约束 | ❌ | TODO「concept 定义与 is 约束」 |
-| 可变参数 `name...` / `Ts...: type` | ❌ | 未实现：当前 `xs...: T` 的 `...` 被忽略，参数退化为单个 `T`（实测：`for xs` 报 `E_LOW_0300`、调用点报 `E_SEMA_0202` 实参超限） |
+| 可变参数 `name...` / `Ts...: type` | ◐ | 值参数变长 `xs...: T` 已实现（FEAT-VAR-001：函数内是 `vector<T>`，调用点收集实参、支持空变长）；**类型参数包 `Ts...: type` 与 pack 展开**未实现 |
 
 ## 3. `expressions.md`
 

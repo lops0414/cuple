@@ -3804,6 +3804,31 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-VAR-001：变长参数 `xs...: T`（函数内是 vector<T>，调用点收集实参，支持空变长）。
+CUPEL_TEST(container, variadic_params) {
+    auto r = run_source(R"(
+import std;
+sum: (xs...: i64) -> i64 = {
+    s: i64 = 0;
+    for xs do (x) { s += x; }
+    return s;
+}
+join: (names...: std::string) -> std::string = {
+    acc := "";
+    for names do (n) { acc = acc + n; }
+    return acc;
+}
+main: () -> int = {
+    std::println("sum=(sum(1, 2, 3))$ sum0=(sum())$");
+    g := join("a", "b", "c");
+    std::println("join=(g)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"sum=6 sum0=0\njoin=abc\n"});
+}
 // FEAT-STD-139：`std::min` / `std::max` / `std::abs`（整数走 select，浮点走 f64.min/max/abs）。
 CUPEL_TEST(container, min_max_abs_builtins) {
     auto r = run_source(R"(

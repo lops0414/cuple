@@ -191,6 +191,8 @@ inline constexpr std::uint16_t kFlagShared = 1u << 11;
 inline constexpr std::uint16_t kFlagChanRange = 1u << 12;
 /// 成员函数声明了 `final this`（§2.2）：final override，派生类不能再覆盖。
 inline constexpr std::uint16_t kFlagFinal = 1u << 13;
+/// 参数是变长参数（`xs...: T`，declarations.md）：函数内它是 `std::vector<T>`。
+inline constexpr std::uint16_t kFlagVariadic = 1u << 15;
 /// 成员函数声明了 `virtual this`（§2.2）：显式虚；cupel 里 @interface 已默认虚，
 /// 普通类型暂不支持虚派发，这里只接受语法并记录标记。
 inline constexpr std::uint16_t kFlagVirtual = 1u << 14;

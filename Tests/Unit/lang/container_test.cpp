@@ -3804,6 +3804,24 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-USING-001：`using n::f;` 名字导入（含插值表达式里的短名）。
+CUPEL_TEST(container, using_name_import) {
+    auto r = run_source(R"(
+import std;
+util: namespace = {
+    double_it: (x: i64) -> i64 = { return x * 2; }
+}
+using util::double_it;
+main: () -> int = {
+    a := double_it(21);
+    std::println("(a)$ (double_it(10))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 20\n"});
+}
 // FEAT-IMPLICIT-001：`implicit` 修饰符接受（cupel 无隐式转换，仅语法兼容）。
 CUPEL_TEST(container, implicit_modifier_accepted) {
     auto r = run_source(R"(

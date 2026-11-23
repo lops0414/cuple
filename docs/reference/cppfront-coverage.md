@@ -79,7 +79,7 @@
 | 特性 | 状态 | 证据/缺口 |
 |---|---|---|
 | `namespace` 嵌套与限定 | ✅ | `n::f: ...` 限定名声明与 `n: namespace = { ... }` 块（FEAT-NS-001/002）；**不做作用域嵌套**（成员名加前缀），嵌套 namespace 与 `using` 未实现 |
-| `using` | ❌ | 未实现（用完全限定名 `n::f` 代替） |
+| `using` | ◐ | 名字导入 `using n::f;` 已支持（FEAT-USING-001，含插值表达式）；`using namespace` 未实现（cupel 的 namespace 是前缀命名，无作用域可引入）|
 
 ## 8. `contracts.md`
 

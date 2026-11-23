@@ -446,6 +446,8 @@ private:
     /// 类型别名表：`name : type == Target;` 把名字直接映射到目标类型 id。
     /// 别名在 parse_type 里就地展开，因此语义分析/降级看到的仍是具体类型。
     std::unordered_map<std::uint32_t, TypeId> type_aliases_{};
+    /// `using n::f;` 的名字别名：表达式里的 `f` 解析成 `n::f`。
+    std::unordered_map<std::uint32_t, std::uint32_t> using_aliases_{};
 };
 
 }  // namespace detail
@@ -692,6 +694,25 @@ auto Parser::parse_file() -> coro::Task<NodeId> {
 
 auto Parser::parse_item() -> coro::Task<NodeId> {
     DepthGuard g{this};
+    // `using n::f;`（顶层）：导入短名，后续表达式里的 `f` 解析成 `n::f`
+    if (check(Tok::identifier) && ts_.text_of(peek()) == "using" &&
+        kind(1) == Tok::identifier) {
+        take();  // using
+        std::string full{ts_.text_of(take())};
+        while (match(Tok::colon_colon)) {
+            if (!check(Tok::identifier)) {
+                report(ErrCode::syn_invalid_decl, peek(), "期望 '::' 后的名字");
+                co_return kNoNode;
+            }
+            full += "::";
+            full += ts_.text_of(take());
+        }
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        if (const auto pos = full.rfind("::"); pos != std::string::npos) {
+            using_aliases_.emplace(ast_->intern(full.substr(pos + 2)), ast_->intern(full));
+        }
+        co_return kNoNode;
+    }
     if (check(Tok::kw_module)) {
         take();
         if (!expect(Tok::semicolon)) co_return kNoNode;
@@ -1851,8 +1872,13 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                     co_return node;
                 }
             }
+            // `using n::f;` 导入的短名：表达式里解析回限定名
+            auto name_id = ast_->intern(name);
+            if (const auto it = using_aliases_.find(name_id); it != using_aliases_.end()) {
+                name_id = it->second;
+            }
             auto node = ast_->make(NodeKind::name, span_of(t));
-            ast_->node(node).a = ast_->intern(name);
+            ast_->node(node).a = name_id;
             co_return node;
         }
         case Tok::kw_this: {
@@ -2049,6 +2075,7 @@ auto Parser::parse_interp_fragment(std::string_view text, const Token& at) -> No
     auto src = std::make_shared<SourceFile>(std::string{text}, "<interp>");
     Parser sub{tokenize(src), opt_};
     sub.ast_ = ast_;         // 共享 AST：子表达式直接挂在父节点旁边
+    sub.using_aliases_ = using_aliases_;  // 插值里的 `f` 也要能命中 `using n::f;`
     sub.depth_ = depth_;     // 继承深度预算，禁止用插值套插值绕过 §2.4.6-E
     coro::ArenaScope scope{sub.arena_};
     auto id = sub.parse_expression(0).run();

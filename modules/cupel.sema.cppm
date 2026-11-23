@@ -1522,6 +1522,15 @@ private:
             if (tidx != kNoType && result_.types[tidx].is_interface) return derives_from(from, to);
             return false;
         }
+        // unique_ptr 向上转换：unique_ptr<Derived> → unique_ptr<Base>（指针表示相同，零成本）
+        if (t.prim == Prim::unique_ptr_ && f.prim == Prim::unique_ptr_) {
+            const auto ta = ast_.type_args_at(t.args);
+            const auto fa = ast_.type_args_at(f.args);
+            if (ta.size() == 1 && fa.size() == 1) {
+                return ta[0] == fa[0] || derives_from(fa[0], ta[0]);
+            }
+            return false;
+        }
         if (!is_numeric(t) || !is_numeric(f)) return false;
         if (is_float(f) && is_integer(t)) return false;
         return true;
@@ -1788,11 +1797,25 @@ private:
                                                  tname(pt), tname(subj)));
                         }
                     } else if (kind == InspectPatternKind::type) {
-                        // `is T`：编译期静态判定（运行时多态向下判断随 §2.4 后续里程碑）
+                        // `is T`：静态类型直接判定；unique_ptr<@interface> 走运行时 vptr 比较
                         const auto tt = ast_.node(arm).b;
                         const bool yes = subj != kInvalidTypeId && tt != kInvalidTypeId &&
                                          (subj == tt || derives_from(subj, tt));
-                        ast_.node(arm).flags |= yes ? 1u : 0u;
+                        bool runtime = false;
+                        if (!yes && subj != kInvalidTypeId) {
+                            const auto sr = ast_.type(subj);
+                            if (sr.prim == Prim::unique_ptr_) {
+                                const auto args = ast_.type_args_at(sr.args);
+                                if (args.size() == 1) {
+                                    const auto idx = type_index_of(args[0]);
+                                    if (idx != kNoType && result_.types[idx].is_interface) {
+                                        runtime = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (yes) ast_.node(arm).flags |= 1u;
+                        if (runtime) ast_.node(arm).flags |= 2u;
                     }
                     if (!acs.empty()) analyze_block(acs.back(), false);
                 }

@@ -6,7 +6,7 @@
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
 //       FEAT-UFCS-001（`x..f()` 仅成员调用）/ FEAT-UFCS-002（成员未命中回退自由函数）
 //       FEAT-ALIAS-001（类型别名 `name : type == Target`）/ FEAT-ALIAS-002（对象别名 `name : type == value`）
-//       FEAT-INSPECT-001/002（inspect 模式匹配：字面量 / is _ / is 类型）
+//       FEAT-INSPECT-001/002/003（inspect：字面量 / is _ / is 类型静态 / 运行时多态）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -23,6 +23,7 @@
 //   alias_const=2.5
 //   inspect=ten
 //   inspect_type=Box
+//   inspect_poly=Circle
 // ===========================================================================
 import std;
 
@@ -31,6 +32,14 @@ MyInt : type == i64;
 
 // 对象别名：`name : type == value` 是常量（不可赋值）
 ratio: f64 == 2.5;
+
+// 多态基类（供 inspect 的运行时向下判断演示）
+Shape: @interface type = { area: (this) -> i64; }
+Circle: type = {
+    this: Shape = ();
+    r: i64 = 0;
+    area: (override this) -> i64 = { return r * r; }
+}
 
 // ---------------------------------------------------------------------------
 // 1) elif：else if 的等价简写，展开后不新增语义（§2.1 v0.20）。
@@ -148,6 +157,12 @@ main: () -> int = {
     inspect (bx) {
         is Box => { std::println("inspect_type=Box"); }
         is _   => { std::println("inspect_type=other"); }
+    }
+    // is 类型：unique_ptr<@interface> 的运行时向下判断
+    sh: std::unique_ptr<Shape> = std::make_unique<Circle>();
+    inspect (sh) {
+        is Circle => { std::println("inspect_poly=Circle"); }
+        is _      => { std::println("inspect_poly=other"); }
     }
     return 0;
 }

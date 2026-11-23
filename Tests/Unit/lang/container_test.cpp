@@ -3804,6 +3804,42 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-INSPECT-003：inspect 的运行时向下判断（unique_ptr<@interface> + 派生类）。
+CUPEL_TEST(container, inspect_runtime_type_pattern) {
+    auto r = run_source(R"(
+import std;
+Shape: @interface type = {
+    area: (this) -> i64;
+}
+Circle: type = {
+    this: Shape = ();
+    r: i64 = 0;
+    area: (override this) -> i64 = { return r * r; }
+}
+Square: type = {
+    this: Shape = ();
+    s: i64 = 0;
+    area: (override this) -> i64 = { return s * s; }
+}
+main: () -> int = {
+    p: std::unique_ptr<Shape> = std::make_unique<Circle>();
+    inspect (p) {
+        is Circle => { std::println("Circle"); }
+        is _ => { std::println("other"); }
+    }
+    q: std::unique_ptr<Shape> = std::make_unique<Square>();
+    inspect (q) {
+        is Circle => { std::println("Circle"); }
+        is Square => { std::println("Square"); }
+        is _ => { std::println("other"); }
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"Circle\nSquare\n"});
+}
 // FEAT-INSPECT-002：inspect 的 `is 类型` 模式（编译期静态判定；不匹配的分支整支跳过）。
 CUPEL_TEST(container, inspect_type_pattern) {
     auto r = run_source(R"(

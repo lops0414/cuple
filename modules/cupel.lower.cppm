@@ -4457,6 +4457,7 @@ private:
 
         NodeId catchall = kNoNode;
         std::vector<std::pair<NodeId, NodeId>> arms{};  // (模式字面量, 块)
+        std::vector<std::pair<NodeId, TypeId>> runtime_types{};  // (块, 目标类型)
         for (std::size_t i = 1; i < cs.size(); ++i) {
             auto acs = ast_.children(cs[i]);
             if (acs.empty()) continue;
@@ -4466,12 +4467,15 @@ private:
                 continue;
             }
             if (kind == InspectPatternKind::type) {
-                // 静态判定为真 → 等价总匹配（后续分支不可达）；为假 → 整支跳过
-                if ((ast_.node(cs[i]).flags & 1u) != 0) {
+                const auto flags = ast_.node(cs[i]).flags;
+                if ((flags & 1u) != 0) {  // 静态判定为真：等价总匹配
                     catchall = acs.back();
                     break;
                 }
-                continue;
+                if ((flags & 2u) != 0) {  // unique_ptr<@interface>：运行时 vptr 比较
+                    runtime_types.emplace_back(acs.back(), ast_.node(cs[i]).b);
+                }
+                continue;  // 静态为假：整支跳过
             }
             if (kind == InspectPatternKind::literal && acs.size() >= 2) {
                 arms.emplace_back(acs[0], acs.back());
@@ -4499,6 +4503,37 @@ private:
 
         for (const auto& [pat, body] : arms) {
             push_match(pat);
+            cb_->if_(ValType::empty);
+            push_ctrl();
+            cb_->i32_const(1);
+            cb_->local_set(matched);
+            (void)lower_stmt(body);
+            cb_->end();
+            pop_ctrl();
+        }
+        for (const auto& [body, ty] : runtime_types) {
+            // 对象地址 = load(tmp)（unique_ptr 的指针格），vptr = 对象首格
+            const auto tt = ast_.type(ty);
+            std::uint32_t tidx = 0xFFFF'FFFFu;
+            if (tt.prim == Prim::user) {
+                for (std::uint32_t k = 0; k < sema_.types.size(); ++k) {
+                    if (sema_.types[k].name == tt.pointee) {
+                        tidx = k;
+                        break;
+                    }
+                }
+            }
+            const auto vit = vtable_addr_.find(tidx);
+            if (vit == vtable_addr_.end()) continue;  // 没有方法表：静态不可能匹配
+            cb_->local_get(matched);
+            cb_->op(WOp::i32_eqz);
+            cb_->local_get(tmp);
+            // lower_expr 对 unique_ptr 已给出对象地址（与 is_expr 的运行时判断一致），
+            // 这里只需再解一次拿到对象首格的 vptr。
+            cb_->load(WOp::i32_load, 2, 0);
+            cb_->i32_const(static_cast<std::int32_t>(vit->second));
+            cb_->op(WOp::i32_eq);
+            cb_->op(WOp::i32_and);
             cb_->if_(ValType::empty);
             push_ctrl();
             cb_->i32_const(1);

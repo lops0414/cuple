@@ -148,7 +148,7 @@ target_link_libraries(my_app PRIVATE cupel_umbrella)
 - 多线程的正确形态是**每线程一个 `VM` 实例**（各自注册、各自绑定），它们之间没有任何全局解释器状态。
 - 脚本里的 `fiber` / `thread` 是**解释器内部**的执行体调度：fiber 是协作式
   `ExecCtx`（量子切换 + chan/select 让出），`thread::spawn` 投递到
-  `min(hardware,4)` 个 worker（共享 `SharedState`，支持 join/chan/cv），
+  `hardware_concurrency()` 个 worker（`CUPEL_WORKERS` 可覆盖，上限 64；共享 `SharedState`，支持 join/chan/cv），
   GC 在需要时停止世界（见 [09](09-concurrency.md)、[scheduler.md](../internals/scheduler.md)）。
   宿主自己的 `std::thread` 是另一层；worker 不要求宿主 attach。
 - 宿主 → 脚本回调已支持 `std::function<...>` + 字符串编组（示例 10 的

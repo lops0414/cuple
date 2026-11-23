@@ -151,13 +151,14 @@ finalizer 里能做什么，见 [指南 11](../guide/11-ownership-and-raii.md) �
 | 通道 | 通道元素是 8 字节标量槽，不持有托管引用（所以通道发对象引用需要句柄，§6.6 待定）|
 | 宿主互操作 | `cpp.<mod>` 函数拿到的是标量，不持有句柄；`alloc` 得到的是线性内存偏移，不是托管对象。宿主用 `gc::root<script_ref>` 保活脚本对象；裸句柄是弱引用 |
 | GC stress | `CUPEL_GC_STRESS=1` 每 64 次分配在分配前启动异步标记；ASan 预设默认开启 |
-| 线程 | fiber 为协作式 `ExecCtx`；`thread::spawn` 跑在 `min(hardware,4)` worker 上；GC 在无 worker 时异步标记/清扫，worker 活跃时延迟到静止点或由主执行体发起停止世界（[scheduler.md](scheduler.md)）|
+| 线程 | fiber 为协作式 `ExecCtx`；`thread::spawn` 跑在 `min(hardware,4)` worker 上；GC 在无 worker 时异步标记/清扫，worker 活跃时延迟到静止点或由主执行体发起停止世界。停止世界用"停车即通知"的 `counting_semaphore`（不再 1ms 轮询），`gc_stats().stw_wait_us/stw_runs` 可观测（[scheduler.md](scheduler.md)）|
 
 ## 7. 已知限制（照实写）
 
-1. **保守扫描**：假阳性保活，长跑进程内存偏高。
+1. **根集合精确**（F3）：对象字段/容器/全局/局部走 `cupel.gcmap`，操作数栈用动态句柄位图；
+   没有保守假阳性保活。
 2. **无分代/无增量**：标记与清扫都在后台线程里整堆进行（并发，但不是一个周期内
-   可暂停/恢复的增量标记）；唯一接近 STW 的是快照根与扫尾的短暂锁区间。
+   可暂停/恢复的增量标记）；唯一接近 STW 的是快照根与停车到齐的短暂区间。
 3. **阈值固定 64 KiB**：不随堆规模自适应；大堆场景需要更大的 `gc_threshold_`。
 4. **finalizer 只跑一次**：对象复活（finalizer 里重新挂到全局）后再不可达时不会被再次回收——
    与"resurrect 一次"的常见约定一致，但没有额外保护。

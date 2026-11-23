@@ -86,7 +86,8 @@
 - [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore（当前为登记的性能边界）
-- [ ] Mark termination / Sweep termination 的 STW 收尾（目标各 < 0.5ms）
+- [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
+- [ ] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms，需专用基准）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）

@@ -704,3 +704,36 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"b=42\n"});
 }
+
+// FEAT-GC-STW-001：worker 活跃时的停止世界（§5.4）用"停车即通知"的信号量唤醒，
+// 不再按 1ms 轮询；主线程分配触发 STW，worker 在安全点停车，等待耗时有界。
+// 目标 < 0.5ms；测试放宽到 20ms 只防"退回轮询/死等"。
+CUPEL_TEST(gc, stw_wait_is_bounded) {
+    auto r = run_source(R"(
+import std;
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+spin: (n: i64) = {
+    i: i64 = 0;
+    while i < n { i += 1; }
+}
+main: () -> int = {
+    t := thread::spawn(spin, 2000000);
+    std::process_sleep_ms(5);
+    i: i64 = 0;
+    while i < 20000 {
+        n := Node(i);
+        i += 1;
+    }
+    t.join();
+    std::println("done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.stats.stw_runs > 0);
+    CUPEL_CHECK(r.stats.stw_wait_us < 20000);
+}

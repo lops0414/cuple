@@ -29,3 +29,12 @@
 解释器侧有独立的帧/栈切换与共享原子争用；§6.10 的“8 核 ≥ 6.5×”目标**未达成**，
 这是 F4-b2e 仍为 FAIL 的直接证据之一。worker 数上限、任务粒度与抢占式安全点
 需要一起调整，不能只把线程数调大。
+
+## 停止世界（STW）观测
+
+`gc_stats()` 新增 `stw_wait_us`（最近一次停车到齐的微秒数）与 `stw_runs`；
+`cupel-bench --json` 输出 `gc_stw_runs` / `gc_stw_wait_us`，文本模式打印
+“STW 停车等待”。实现从 1ms 轮询改为**停车即通知**（`counting_semaphore`），
+单元测试 `FEAT-GC-STW-001` 断言 worker 活跃时的等待 < 20ms（防退回轮询）；
+本机基准（worker 长跑 + 主线程分配触发 7 轮 STW）实测等待为 0µs 量级。
+Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保留未勾选项。

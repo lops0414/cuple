@@ -97,6 +97,8 @@ public:
         std::uint32_t concurrent_cycles{};
         std::uint64_t assist_marks{};  ///< 分配者/安全点分摊的标记对象数
         std::uint64_t assist_calls{};  ///< 分摊入口被调用的次数（诊断）
+        std::uint64_t stw_wait_us{};   ///< 最近一次"停车到齐"的等待耗时（微秒）
+        std::uint32_t stw_runs{};      ///< 进入停止世界的轮数
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
@@ -385,6 +387,12 @@ private:
         /// 停止世界（b2d3b2b2）：请求、已停车数。
         std::atomic<bool> gc_stop_request{false};
         std::atomic<int> gc_parked{0};
+        /// 停车完成通知（§5.4）：每个执行体 park 后 release，STW 方按计数唤醒，
+        /// 不再用 1ms 轮询（Mark/Sweep termination 收尾目标 < 0.5ms，TODO §4）。
+        std::counting_semaphore<1000000> park_ready{0};
+        /// 最近一次 STW 等待耗时（微秒）与轮数，供 gc_stats()/基准观测。
+        std::atomic<std::uint64_t> gc_last_stw_us{0};
+        std::atomic<std::uint32_t> gc_stw_runs{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
         /// F4-b2c：线性内存 futex（memory.atomic.wait/notify，§6.4）。
@@ -1451,6 +1459,8 @@ auto Vm::gc_stats() -> GcStats {
                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
                    gc_thread_->assist_marks,
                    gc_thread_->assist_calls,
+                   shared_->gc_last_stw_us.load(std::memory_order_relaxed),
+                   shared_->gc_stw_runs.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
 
@@ -1689,6 +1699,8 @@ void Vm::gc_poll_stop() {
     if (!shared_->gc_stop_request.load(std::memory_order_acquire)) return;
     if (stw_owner_) return;
     shared_->gc_parked.fetch_add(1, std::memory_order_acq_rel);
+    // 先让计数对 STW 方可见，再通知：STW 方被唤醒后重查 gc_parked。
+    shared_->park_ready.release();
     gc_park_sem_->acquire();
     shared_->gc_parked.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -1703,15 +1715,31 @@ void Vm::gc_stw_collect() {
         expected = shared_->vms.size();
         shared_->vm_lock.clear(std::memory_order_release);
     }
+    // 停车到齐用信号量唤醒（不再 1ms 轮询）：每个执行体 park 后 release 一次，
+    // 这里按"还需几台"消耗 token；超时上限仍是 200ms（否则回退 deferred）。
     bool stopped = false;
-    for (int i = 0; i < 200; ++i) {
+    const auto stw_begin = std::chrono::steady_clock::now();
+    std::size_t need = expected > 1 ? expected - 1 : 0;
+    while (true) {
         if (static_cast<std::size_t>(shared_->gc_parked.load(std::memory_order_acquire)) + 1 >=
             expected) {
             stopped = true;
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (std::chrono::steady_clock::now() - stw_begin >
+            std::chrono::milliseconds(200)) {
+            break;
+        }
+        if (need > 0 && shared_->park_ready.try_acquire_for(std::chrono::microseconds(500))) {
+            --need;
+        }
     }
+    const auto stw_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                             stw_begin)
+            .count());
+    shared_->gc_last_stw_us.store(stw_us, std::memory_order_relaxed);
+    shared_->gc_stw_runs.fetch_add(1, std::memory_order_relaxed);
     if (stopped) {
         gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记
         gc_join();

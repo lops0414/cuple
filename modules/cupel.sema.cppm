@@ -37,6 +37,7 @@ enum class Builtin : std::uint8_t {
     print,
     sqrt_f64,
     to_string,  // std::to_string(x) -> string（整数/浮点/布尔/字符串）
+    to_i64,     // std::to_i64(s) -> i64（字符串解析，失败即运行时陷阱）
     min_value,  // std::min(a,b) -> 同类型
     max_value,  // std::max(a,b) -> 同类型
     abs_value,  // std::abs(x) -> 同类型
@@ -4219,6 +4220,20 @@ private:
                 n.type = ta;
                 return n.type;
             }
+            case Builtin::to_i64: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "std::to_i64 需要 1 个实参");
+                    n.type = t_prim(Prim::int64);
+                    return n.type;
+                }
+                const auto at = analyze_expr(cs[1], t_prim(Prim::string_));
+                if (at != kInvalidTypeId && ast_.type(at).prim != Prim::string_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             "std::to_i64 的实参必须是字符串");
+                }
+                n.type = t_prim(Prim::int64);
+                return n.type;
+            }
             case Builtin::to_string: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call, "std::to_string 需要 1 个实参");
@@ -4828,6 +4843,7 @@ private:
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::to_string") return Builtin::to_string;
+        if (name == "std::to_i64") return Builtin::to_i64;
         if (name == "std::min") return Builtin::min_value;
         if (name == "std::max") return Builtin::max_value;
         if (name == "std::abs") return Builtin::abs_value;

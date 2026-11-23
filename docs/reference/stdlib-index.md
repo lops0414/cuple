@@ -3,7 +3,7 @@
 > 由 `tools/ci/gen_stdlib_index.py` 从 `Tests/Unit/feature_map.tsv` 生成，**勿手改**。
 > 每一行对应一条已登记的标准库能力；状态列与 feature_map 同步。
 
-共 156 条。
+共 157 条。
 
 | 特性 | 成员/能力 | 状态 | 测试 |
 |---|---|---|---|
@@ -163,3 +163,4 @@
 | `FEAT-STD-140` | `std::format` 整数进制 `{:x}`/`{:b}`/`{:o}` 与宽度/对齐 `{:5d}` | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-141` | `std::println`/`std::print` 的 `{:spec}` 占位：`:x`/`:b`/`:o` 与 `:.Nf` | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-142` | `std::println` 的宽度/对齐：`{:5d}`/`{:<5d}`/`{:>5d}`/`{:^5d}` 与 `{:5x}`/`{:8.2f}`（走 str_pad） | done | `Tests/Unit/lang/container_test.cpp` |
+| `FEAT-STD-143` | `std::to_i64(s)`：字符串解析为 i64（正负号；失败为运行时陷阱） | done | `Tests/Unit/lang/container_test.cpp` |

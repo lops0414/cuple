@@ -1361,6 +1361,9 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
                             break;
+                        case sema::Builtin::to_i64:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_to_i64)] = true;
+                            break;
                         case sema::Builtin::file_open:
                             needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
                             break;
@@ -7636,6 +7639,16 @@ private:
                 cb_->i64_const(0);
                 cb_->op(WOp::i64_lt_s);
                 cb_->op(WOp::select);
+                return ValType::i64;
+            }
+            case sema::Builtin::to_i64: {
+                if (cs.size() < 2) {
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const auto got = lower_expr(cs[1], ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->call(rt_index(abi::Rt::str_to_i64));
                 return ValType::i64;
             }
             case sema::Builtin::to_string: {

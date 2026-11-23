@@ -3865,6 +3865,21 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"v=7\nd=0\n"});
 }
+// FEAT-STD-143：`std::to_i64(s)` 字符串解析（正负号）。
+CUPEL_TEST(container, to_i64_builtin) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n := std::to_i64("123");
+    m := std::to_i64("-45");
+    std::println("n=(n)$ m=(m)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=123 m=-45\n"});
+}
 // FEAT-STD-142：std::println 的 `{:spec}` 还支持宽度/对齐（str_pad）。
 CUPEL_TEST(container, println_width_align) {
     auto r = run_source(R"(

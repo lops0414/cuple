@@ -2,8 +2,10 @@
 
 > 适用版本：v0.1　｜　来源：`modules/cupel.abi.cppm`（导入表）、`modules/cupel.sema.cppm`（`Builtin` 解析）、`modules/cupel.lower.cppm`（降级）
 
-cupel 的"标准库"在 v0.1 只有三个内建函数，全部挂在 `std::` 下。
-它们**不是**导入的宿主函数，而是编译器直接展开成 wasm 指令序列 + 内建导入调用。
+cupel 的"标准库"分两层：语言层内建（`println`/`print`/`sqrt` 等，编译器直接展开）与
+映射到 C++ 标准库的成员（`vector`/`string`/`map`/`fs`/`net`/线程同步等）。
+**完整成员索引见 [stdlib-index.md](stdlib-index.md)**（由 `tools/ci/gen_stdlib_index.py` 从
+`Tests/Unit/feature_map.tsv` 生成，共 151 条 §8 能力）。下面只列语言层内建与导入 ABI。
 
 ## 1. 语言层内建
 

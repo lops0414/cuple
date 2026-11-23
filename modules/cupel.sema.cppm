@@ -38,6 +38,9 @@ enum class Builtin : std::uint8_t {
     sqrt_f64,
     to_string,  // std::to_string(x) -> string（整数/浮点/布尔/字符串）
     to_i64,     // std::to_i64(s) -> i64（字符串解析，失败即运行时陷阱）
+    unchecked_cmp_less,     // unchecked_cmp_less(a,b) -> bool（显式标注：不额外检查）
+    unchecked_cmp_greater,  // unchecked_cmp_greater(a,b) -> bool
+    unchecked_div,          // unchecked_div(a,b) -> 数值（整数除零仍是 wasm trap）
     min_value,  // std::min(a,b) -> 同类型
     max_value,  // std::max(a,b) -> 同类型
     abs_value,  // std::abs(x) -> 同类型
@@ -4245,6 +4248,33 @@ private:
                 n.type = ta;
                 return n.type;
             }
+            case Builtin::unchecked_cmp_less:
+            case Builtin::unchecked_cmp_greater: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "unchecked_cmp_* 需要 2 个实参");
+                    n.type = t_bool();
+                    return n.type;
+                }
+                const auto ta = analyze_expr(cs[1], kInvalidTypeId);
+                (void)analyze_expr(cs[2], ta);
+                if (ta != kInvalidTypeId && !is_numeric(ast_.type(ta))) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             "unchecked_cmp_* 的实参必须是数字");
+                }
+                n.type = t_bool();
+                return n.type;
+            }
+            case Builtin::unchecked_div: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "unchecked_div 需要 2 个实参");
+                    n.type = t_i32();
+                    return n.type;
+                }
+                const auto ta = analyze_expr(cs[1], kInvalidTypeId);
+                (void)analyze_expr(cs[2], ta);
+                n.type = ta;
+                return n.type;
+            }
             case Builtin::to_i64: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call, "std::to_i64 需要 1 个实参");
@@ -4869,6 +4899,9 @@ private:
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::to_string") return Builtin::to_string;
         if (name == "std::to_i64") return Builtin::to_i64;
+        if (name == "unchecked_cmp_less") return Builtin::unchecked_cmp_less;
+        if (name == "unchecked_cmp_greater") return Builtin::unchecked_cmp_greater;
+        if (name == "unchecked_div") return Builtin::unchecked_div;
         if (name == "std::min") return Builtin::min_value;
         if (name == "std::max") return Builtin::max_value;
         if (name == "std::abs") return Builtin::abs_value;

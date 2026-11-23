@@ -7641,6 +7641,49 @@ private:
                 cb_->op(WOp::select);
                 return ValType::i64;
             }
+            case sema::Builtin::unchecked_cmp_less:
+            case sema::Builtin::unchecked_cmp_greater: {
+                if (cs.size() != 3) {
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto t = ast_.type(ast_.node(cs[1]).type);
+                if (t.prim == Prim::float64 || t.prim == Prim::float32) {
+                    const auto a = lower_expr(cs[1], ValType::f64);
+                    coerce(*cb_, a, ValType::f64);
+                    const auto b = lower_expr(cs[2], ValType::f64);
+                    coerce(*cb_, b, ValType::f64);
+                    cb_->op(bi == sema::Builtin::unchecked_cmp_less ? WOp::f64_lt : WOp::f64_gt);
+                    return ValType::i32;
+                }
+                const auto a = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, a, ValType::i64);
+                const auto b = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, b, ValType::i64);
+                cb_->op(bi == sema::Builtin::unchecked_cmp_less ? WOp::i64_lt_s : WOp::i64_gt_s);
+                return ValType::i32;
+            }
+            case sema::Builtin::unchecked_div: {
+                if (cs.size() != 3) {
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const auto t = ast_.type(ast_.node(cs[1]).type);
+                if (t.prim == Prim::float64 || t.prim == Prim::float32) {
+                    const auto a = lower_expr(cs[1], ValType::f64);
+                    coerce(*cb_, a, ValType::f64);
+                    const auto b = lower_expr(cs[2], ValType::f64);
+                    coerce(*cb_, b, ValType::f64);
+                    cb_->op(WOp::f64_div);
+                    return ValType::f64;
+                }
+                const auto a = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, a, ValType::i64);
+                const auto b = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, b, ValType::i64);
+                cb_->op(WOp::i64_div_s);
+                return ValType::i64;
+            }
             case sema::Builtin::to_i64: {
                 if (cs.size() < 2) {
                     emit_default(ValType::i64);

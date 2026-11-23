@@ -3804,6 +3804,23 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-UNCHECKED-002：`unchecked_cmp_less/greater` 与 `unchecked_div`（显式标注无额外检查）。
+CUPEL_TEST(container, unchecked_cmp_div) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := unchecked_cmp_less(1, 2);
+    b := unchecked_cmp_greater(1, 2);
+    c := unchecked_div(7, 2);
+    d := unchecked_div(7.0, 2.0);
+    std::println("(a)$ (b)$ (c)$ (d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false 3 3.5\n"});
+}
 // FEAT-UNCHECKED-001：`unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)`（显式泛型调用，语义同 as）。
 CUPEL_TEST(container, unchecked_narrow_cast) {
     auto r = run_source(R"(

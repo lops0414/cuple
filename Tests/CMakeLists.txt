@@ -117,7 +117,7 @@ set_tests_properties(cupel_bench_smoke PROPERTIES LABELS "ci" TIMEOUT 180)
 # 这些检查原来只挂在 git hook 上，意味着"绕过 hook 提交"就没人管；进 CTest 才是同一套判据。
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
-    foreach(gate IN ITEMS include deps feature_map hygiene)
+    foreach(gate IN ITEMS include deps feature_map hygiene error_codes)
         add_test(NAME cupel_ci_${gate}
                  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/check_${gate}.py
                          ${PROJECT_SOURCE_DIR})

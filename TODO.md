@@ -223,7 +223,8 @@
 - [x] `expected.error_or` + 直接初始化（T / unexpected）
 - [x] `expected` API 完整（has_value/value/error/value_or/error_or + 直接初始化）
 - [x] `std::error` 最小消息类型（message 字符串 + `error().message()`）
-- [ ] `std::error` 错误码/分类完整体系
+- [x] 编译期错误码体系：ErrCode 枚举 ↔ `docs/reference/errors.md` 双向一致性门禁（`tools/ci/check_error_codes.py`，38 个枚举值全覆盖）
+- [ ] 脚本侧 `std::error` 错误码/分类（当前 `std::error` 只是 message 字符串别名，`e.message()` 可用但无 code/分类）
 
 ## 7. 宿主互操作（§9）
 

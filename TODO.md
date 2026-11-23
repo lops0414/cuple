@@ -324,7 +324,7 @@
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 跑在 `hardware_concurrency` 个 worker 上（`CUPEL_WORKERS` 可覆盖），本地队列 + work stealing，支持共享全局/chan/cv/futex/join/atomic 与 STW GC；仍缺运行中执行体迁移/抢占，TSan 未全绿；§6.10 扩展目标未达成（2 worker 1.52×，4+ 更低）| `docs/deviations.md` | 实现运行中迁移/抢占式安全点，F4-b2e 验收；已完成的协作/worker/偷取部分不再回退 |
-| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
+| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；**fast/full 差分门禁已建立**（`FEAT-F5-DIFF-001`，`--fast` 目前与默认路径同产物）| `docs/deviations.md` | **BLOCKED**：单遍直发本身仍需独立里程碑（AST 直发 → 差分 → 优化器 pass 管线），超出本 run 剩余轮次 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）
 

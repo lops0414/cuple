@@ -57,6 +57,7 @@ main: () -> int = {
 | 看字节码 | `cupel --dump-wasm x.cc2` | 把模块反汇编成 wat 打到 stderr |
 | 防死循环 | `cupel --max-steps=N x.cc2` | 把指令预算从默认的 2 亿改成 `N` |
 | 看版本 | `cupel --version` | 打印 `cupel 0.1.0` |
+| 快速路径差分 | `cupelc --fast x.cc2` | F5 差分骨架：目前与默认路径产出**逐字节相同**（`FEAT-F5-DIFF-001`）|
 
 `-h` / `--help` 打印的就是下面这份帮助（走 stdout，方便 `cupel -h | less`）：
 

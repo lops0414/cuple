@@ -19,6 +19,10 @@ struct CompileOptions {
     std::uint32_t max_depth{65536};        // 语法嵌套上限（§2.4 协程帧预算）
     lower::LowerOptions lower{};           // 内存页数、是否写 gcmap 自定义节
     bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
+    /// F5「默认快速路径」的差分骨架：目前与默认路径**行为相同**（同一 AST 慢速路径），
+    /// 保留这个开关是为了让 fast/full 差分测试（check_fast_full_diff）先建立起来，
+    /// 等单遍直发落地后自动变成真正的双路径比对。
+    bool fast{false};
     /// 宿主注册表（§9）：`import cpp.mod;` 之后的符号靠它解析与发 import。
     const cupel::abi::HostSchema* host{nullptr};
     /// 可选：各阶段耗时（纳秒），供 --stats / 编译时间预算（§26）观测。

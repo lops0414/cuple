@@ -473,6 +473,7 @@ FEAT-UNCHECKED-001	§2.4	`unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)`：显
 FEAT-UNCHECKED-002	§2.4	`unchecked_cmp_less/greater` 与 `unchecked_div`：显式标注无额外检查（整数除零仍是 trap）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IMPLICIT-001	§2.2	`implicit` 修饰符（构造/参数）：只接受语法，cupel 无隐式转换	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-USING-001	§2.4	`using n::f;`：名字导入为短名（含插值表达式；子解析器继承别名表）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-F5-DIFF-001	§12.1	fast/full 两条编译路径对同一输入产出逐字节相同的 wasm（差分门禁；当前 fast=full，为单遍直发预留）	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-002	§2.4	`n: namespace = { ... }`：成员名加 `n::` 前缀（不做作用域嵌套）	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

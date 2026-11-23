@@ -1548,6 +1548,24 @@ private:
                         out.push_back(ValType::i32);
                     }
                 }
+            } else if (cn.kind == NodeKind::assign) {
+                // 聚合成员赋值（obj.m = v）的深拷贝：目的地址 + 源地址两个暂存槽。
+                const auto lhs = cn.first_child;
+                const bool lhs_is_member =
+                    lhs != kNoNode &&
+                    (ast_.node(lhs).kind == NodeKind::member ||
+                     (ast_.node(lhs).kind == NodeKind::name &&
+                      sema_.symbols[lhs].kind == sema::SymKind::member));
+                if (lhs_is_member) {
+                    const auto mt = ast_.node(lhs).type;
+                    const auto mp = ast_.type(mt).prim;
+                    const auto* mti = type_info(mt);
+                    if (mp == Prim::pair_ ||
+                        (mp == Prim::user && (mti == nullptr || !mti->is_managed))) {
+                        out.push_back(ValType::i32);
+                        out.push_back(ValType::i32);
+                    }
+                }
             } else if (cn.kind == NodeKind::make_unique) {
                 out.push_back(ValType::i32);  // 分配出来的对象地址
             } else if (cn.kind == NodeKind::for_range) {
@@ -5702,19 +5720,38 @@ private:
             }
             return ValType::empty;
         }
-        if (n.op == Op::assign && agg_member) {
-            // 聚合成员赋值 = 按 sizeof 整块搬（server 临时对象的地址 → 成员存储）
+        if (n.op == Op::assign && agg_member && prim != Prim::vector_) {
+            // 聚合成员赋值 = 值语义深拷贝（§22.11）：容器成员不能共享缓冲。
+            // 用户赋值运算符优先，否则走 emit_copy_value 的递归深拷贝。
+            const auto dst = scratch_local(ValType::i32);
+            const auto src = scratch_local(ValType::i32);
+            if (dst == kNoSlot || src == kNoSlot) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：聚合成员赋值需要 2 个临时局部，预扫描没算够");
+                emit_default(want);
+                return want;
+            }
             push_addr();
             cb_->i32_const(static_cast<std::int32_t>(offset));
             cb_->op(WOp::i32_add);
+            cb_->local_set(dst);
             const auto got = lower_expr(rhs, ValType::i32);
             coerce(*cb_, got, ValType::i32);
-            cb_->i32_const(static_cast<std::int32_t>(size));
-            cb_->call(rt_index(abi::Rt::mem_copy));
+            cb_->local_set(src);
+            const auto* mti = type_info(ln.type);
+            const auto aop = mti != nullptr ? assign_op_of(*mti) : kNoNode;
+            if (aop != kNoNode) {
+                if (auto f = func_index_.find(aop); f != func_index_.end()) {
+                    cb_->local_get(dst);
+                    cb_->local_get(src);
+                    cb_->call(f->second);
+                }
+            } else if (!emit_copy_value([&] { cb_->local_get(dst); },
+                                        [&] { cb_->local_get(src); }, ln.type, e)) {
+                return ValType::empty;
+            }
             if (want != ValType::empty) {
-                push_addr();
-                cb_->i32_const(static_cast<std::int32_t>(offset));
-                cb_->op(WOp::i32_add);
+                cb_->local_get(dst);
                 return ValType::i32;
             }
             return ValType::empty;

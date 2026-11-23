@@ -1396,6 +1396,28 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=2 b=99 assigns=1\n"});
 }
+// FEAT-COPY-010：聚合成员赋值（obj.m = v）对含容器成员的值类型是深拷贝，
+// 不能和 rhs 共享元素缓冲（§22.11）。
+CUPEL_TEST(container, member_assignment_deep_copies) {
+    auto r = run_source(R"(
+import std;
+Box: type = { xs: std::vector<i64> = {}; }
+Outer: type = { b: Box = {}; }
+main: () -> int = {
+    o := Outer();
+    o.b.xs.push_back(1);
+    p := Outer();
+    p.b.xs.push_back(2);
+    o.b = p.b;
+    p.b.xs[0] = 99;
+    std::println("o0=(o.b.xs[0])$ p0=(p.b.xs[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"o0=2 p0=99\n"});
+}
 // FEAT-COPY-005：资源类型（unique_ptr）只有移动语义，copy 参数必须在编译期拒绝
 // （§22.2：两个所有者 = 两个析构）。
 CUPEL_TEST(container, copy_param_move_only_rejected) {

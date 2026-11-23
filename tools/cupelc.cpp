@@ -16,6 +16,7 @@ struct Options {
     std::string emit{"wasm"};
     bool check_only{false};
     bool stats{false};
+    bool no_self_check{false};  // 基准/离线场景：跳过 decode+validate（CI 不变式仍默认开启）
     bool optimize{false};
     std::string cache_dir{};
     std::uint32_t max_depth{65536};
@@ -31,6 +32,7 @@ void usage() {
     std::println("  --emit=<kind>    wasm | wat | ast | tokens（默认 wasm）");
     std::println("  --check          只做语法/语义检查，不产出文件");
     std::println("  --stats          输出 AST 节点数、代码大小等统计");
+    std::println("  --no-self-check  跳过产物 decode+validate（仅基准/离线；CI 默认开启）");
     std::println("  --opt / -O1      开启常量折叠/代数恒等式/死代码消除（-O0 关闭）");
     std::println("  --cache=<dir>    按源码内容缓存 .wasm 产物（同输入直接复用）");
     std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
@@ -70,6 +72,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--check") {
             opt.check_only = true;
+            continue;
+        }
+        if (a == "--no-self-check") {
+            opt.no_self_check = true;
             continue;
         }
         if (a == "--stats") {
@@ -144,6 +150,7 @@ int main(int argc, char** argv) {
     cupel::driver::CompileOptions copt{};
     cupel::driver::CompileOptions::StageNanos stages{};
     copt.stages = &stages;
+    copt.self_check = !opt.no_self_check;
     copt.max_depth = opt.max_depth;
     copt.lower.fold_constants = opt.optimize;
     const auto out_path =

@@ -249,7 +249,7 @@
 - [x] panic/trap 逻辑回溯（帧索引）
 - [x] panic 符号化（`cupel.names` name section）完整流程（§18.7）
 - [ ] `--checked-bounds` 可恢复越界模式
-- [ ] `elif` 链全分支 return 作为块尾时 lowering 栈不平衡（`E_WASM_0304`；示例 13 已用链外兜底 return 规避，见 deviations）
+- [x] `elif` 链全分支 return 作为块尾时 lowering 栈不平衡（`E_WASM_0304`；FEAT-ELIF-002）
 - [x] 宿主异常穿越边界的统一转换（`try/catch` → 脚本运行时陷阱）
 
 ## 9. 编译器流水线（§12 / §26）

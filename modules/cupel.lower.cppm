@@ -3812,6 +3812,8 @@ private:
                     if (is_void(ast_, ast_.node(s).type)) {
                         (void)lower_stmt(s);
                         emit_default(want);
+                        // 已经补过占位值：否则末尾的 !emitted 会再补一次（栈高 2）。
+                        emitted = true;
                     } else {
                         (void)lower_expr(s, want);
                         emitted = true;

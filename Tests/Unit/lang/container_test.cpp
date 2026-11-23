@@ -1348,6 +1348,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"b=5 1 c=2 o=1 p=2 k=3\n"});
 }
+// FEAT-ELIF-002：elif 链的**所有分支都 return** 且 if 是块尾时，占位值只能补一次
+// （曾因 lower_block_value 少置 emitted 而多压一个 i32，E_WASM_0304）。
+CUPEL_TEST(container, elif_all_branches_return) {
+    auto r = run_source(R"(
+import std;
+classify: (n: i64) -> std::string = {
+    if n < 0 { return "neg"; }
+    elif n == 0 { return "zero"; }
+    else { return "pos"; }
+}
+sign: (n: i64) -> i64 = {
+    if n < 0 { return -1; }
+    elif n == 0 { return 0; }
+    else { return 1; }
+}
+main: () -> int = {
+    std::println("(classify(-2))$ (classify(0))$ (classify(9))$ (sign(-3))$ (sign(0))$ (sign(3))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"neg zero pos -1 0 1\n"});
+}
 // FEAT-COPY-008：copy 参数的"用户值类型"调用用户自定义拷贝构造
 // （operator=(out this, that)，§22.2），而不是绕过它逐成员位拷贝。
 CUPEL_TEST(container, copy_param_calls_user_copy_ctor) {

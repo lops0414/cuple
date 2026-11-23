@@ -398,6 +398,7 @@ FEAT-OPT-007	§26	`--opt` 删除 panic 之后的不可达语句	done	Tests/Unit/
 FEAT-OPT-008	§26	--opt 与未优化差分冒烟（同源码输出一致）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-OPT-009	§26	--opt 产物 golden 快照（字节数 + FNV-1a）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ELIF-001	§2.1	`elif` 语法糖：展开为 else if，不新增语义	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-ELIF-002	§2.1	`elif` 链全分支 return 作为块尾时栈形状正确（占位值只补一次）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-TERNARY-001	§2.4	v0.20 `?:` 三元表达式（右结合，数值统一）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONST-001	§2.1	v0.20 类型后缀 `'`：变量声明常量，赋值编译期报错	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-DEFAULT-001	§2.1	v0.20 参数默认值：自由函数/成员函数缺省实参，字面量默认表达式	done	Tests/Unit/lang/container_test.cpp	1

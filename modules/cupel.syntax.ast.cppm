@@ -61,6 +61,7 @@ enum class NodeKind : std::uint8_t {
     fiber_stmt,        // `fiber f(args);`：child0 = 调用表达式（进入新执行体后立刻运行）
     select_stmt,    // `select { case ... }`：children = select_case*
     // —— inspect 模式匹配（§2.4 expressions.md）——
+    namespace_decl, // `n: namespace = { ... }`：a = 名字，children = 成员声明（名字已带 `n::` 前缀）
     inspect_stmt,   // `inspect (e) { is p => { ... } ... }`：children = [被检表达式, inspect_arm*]
     inspect_arm,    // 一个分支：a = InspectPatternKind，children = [模式字面量?, 块]
     select_case,    // 一个分支：a = SelectCaseKind，children = [通道, 值/绑定名, 块]

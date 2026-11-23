@@ -3804,6 +3804,38 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-NS-001：限定名声明 `n::f: ...` / `n::k: ... == v`（模块级，按整名登记）
+CUPEL_TEST(container, namespace_qualified_decl) {
+    auto r = run_source(R"(
+import std;
+n::f: () -> int = { return 1; }
+n::k: i64 == 42;
+main: () -> int = {
+    std::println("(n::f())$ (n::k)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 42\n"});
+}
+// FEAT-NS-002：`n: namespace = { ... }` 块（成员名加前缀，不做作用域嵌套）
+CUPEL_TEST(container, namespace_block) {
+    auto r = run_source(R"(
+import std;
+n: namespace = {
+    double_it: (x: i64) -> i64 = { return x * 2; }
+    k: i64 == 7;
+}
+main: () -> int = {
+    std::println("(n::double_it(21))$ (n::k)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 7\n"});
+}
 // FEAT-INSPECT-003：inspect 的运行时向下判断（unique_ptr<@interface> + 派生类）。
 CUPEL_TEST(container, inspect_runtime_type_pattern) {
     auto r = run_source(R"(

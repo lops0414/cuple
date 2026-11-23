@@ -1105,10 +1105,15 @@ private:
     /// 模块级变量：只扫文件顶层的 `name: T = 字面量;`（函数体里的 decl 是局部变量）。
     /// v0.1 的初值必须是字面量常量——wasm global 的初值只能是常量表达式，
     /// 想在初值里调函数需要 start 函数，留给后续里程碑。
-    void collect_globals() {
-        for (auto c = ast_.node(ast_.root()).first_child; c != kNoNode;
+    void collect_globals_in(NodeId parent) {
+        for (auto c = ast_.node(parent).first_child; c != kNoNode;
              c = ast_.node(c).next_sibling) {
             auto& n = ast_.node(c);
+            // namespace 块：成员（名字已带 `n::` 前缀）按普通模块级声明收集
+            if (n.kind == NodeKind::namespace_decl) {
+                collect_globals_in(c);
+                continue;
+            }
             if (n.kind != NodeKind::decl) continue;
             const auto init = n.first_child;
             TypeId declared = n.b;
@@ -1180,6 +1185,8 @@ private:
                                                  n.pass == Pass::const_});
         }
     }
+
+    void collect_globals() { collect_globals_in(ast_.root()); }
 
     /// 深度优先遍历整棵树：局部函数也必须在全局符号表里（cpp2 里函数声明是静态的）。
     /// **后序**登记：内层函数（lambda 提升）先于外层函数拿到 FuncInfo ——

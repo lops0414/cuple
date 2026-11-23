@@ -764,6 +764,21 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         }
     }
 
+    // 限定名声明 `n::f: () -> int = ...`（§2.4 namespaces.md 的最小形态）：
+    // 符号表按整名（"n::f"）登记，查找与调用不需要额外的作用域嵌套。
+    if (!check(Tok::colon_eq) && check(Tok::colon_colon)) {
+        std::string full{ts_.text_of(name_tok)};
+        while (match(Tok::colon_colon)) {
+            if (!check(Tok::identifier)) {
+                report(ErrCode::syn_invalid_decl, peek(), "期望 '::' 后的名字");
+                co_return kNoNode;
+            }
+            full += "::";
+            full += ts_.text_of(take());
+        }
+        name = ast_->intern(full);
+    }
+
     // y := 42   （类型推导）
     if (check(Tok::colon_eq)) {
         take();
@@ -777,6 +792,28 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     }
 
     if (!expect(Tok::colon)) co_return kNoNode;
+
+    // `n: namespace = { ... }`（namespaces.md 的最小形态）：块内声明按 `n::` 前缀登记，
+    // 不做作用域嵌套——符号表按整名查找，调用 `n::f()` 直接命中。
+    if (check(Tok::identifier) && ts_.text_of(peek()) == "namespace" &&
+        kind(1) == Tok::eq && kind(2) == Tok::l_brace) {
+        take();  // namespace
+        take();  // =
+        take();  // {
+        auto ns = ast_->make(NodeKind::namespace_decl, span_of(name_tok));
+        ast_->node(ns).a = name;
+        while (!check(Tok::r_brace) && !at_end() && budget_ok()) {
+            auto m = co_await parse_declaration();
+            if (m == kNoNode) co_return kNoNode;
+            const auto member_name = ast_->name_text(ast_->node(m).a);
+            ast_->node(m).a =
+                ast_->intern(std::string{ast_->name_text(name)} + "::" + std::string{member_name});
+            ast_->add_child(ns, m);
+        }
+        if (!expect(Tok::r_brace)) co_return kNoNode;
+        match(Tok::semicolon);
+        co_return ns;
+    }
 
     // `<T: type>` 类型参数表（§2.9）：函数与泛型类型共用同一形态。
     std::vector<std::uint32_t> type_params{};

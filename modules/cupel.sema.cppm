@@ -1621,6 +1621,13 @@ private:
                     }
                 } else if (e == kNoNode) {
                     error_at(ErrCode::sema_missing_return, s, "return 缺少返回值");
+                } else if (current_func_ != nullptr &&
+                           deduced_ret_funcs_.contains(current_func_->decl) &&
+                           t != kInvalidTypeId && t != current_return_) {
+                    error_at(ErrCode::sema_type_mismatch, s,
+                             std::format("`-> _` 按第一个参数推导返回类型为 {}，但 return 表达式是 {}；"
+                                         "请显式标注返回类型",
+                                         tname(current_return_), tname(t)));
                 } else if (!assignable(current_return_, t)) {
                     error_at(ErrCode::sema_type_mismatch, s,
                              std::format("返回值应为 {}，实际 {}", tname(current_return_), tname(t)));
@@ -2011,8 +2018,10 @@ private:
         } else {
             ret = subst_type(ret, subst);
         }
+
         const auto clone = clone_tree(tdecl, subst, pinject);
         ast_.node(clone).b = ret;
+        if (ast_.node(tdecl).b == kInvalidTypeId) deduced_ret_funcs_.insert(clone);
         ast_.add_child(ast_.root(), clone);
         if (result_.symbols.size() < ast_.node_count()) result_.symbols.resize(ast_.node_count());
         func_order_.push_back(clone);
@@ -4635,6 +4644,9 @@ private:
     std::uint32_t current_type_{kNoType};
     std::vector<Scope> scopes_{};
     FuncInfo* current_func_{};
+    /// `-> _` 实例化的函数：返回类型只按第一个参数推导，return 表达式类型必须
+    /// 与它**完全一致**（不能用 assignable 的隐式转换，否则会静默截断）。
+    std::unordered_set<NodeId> deduced_ret_funcs_{};
     TypeId current_return_{};
     bool in_unsafe_{false};
 };

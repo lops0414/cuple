@@ -413,6 +413,9 @@ public:
             if ((ast_.node(fn).flags & kFlagNoBody) != 0) continue;
             analyze_function(fn, owner_type_of(fn));
         }
+        // 必须在全部分析完之后做：`func_order_` 先分析被调函数、后分析调用者，
+        // 线程体集合要到调用者分析完才齐全（时机陷阱见 scheduler.md §7）。
+        check_thread_bodies();
         return std::move(result_);
     }
 
@@ -4369,6 +4372,8 @@ private:
                         if (result_.symbols[fref].kind != SymKind::func) {
                             error_at(ErrCode::sema_type_mismatch, fref,
                                      "thread::spawn 的第一个实参必须是已声明的函数");
+                        } else {
+                            thread_bodies_.insert(result_.symbols[fref].index);
                         }
                     }
                     for (std::size_t i = 2; i < cs.size(); ++i) {
@@ -5018,6 +5023,36 @@ private:
     const SourceFile* src_{};
     const abi::HostSchema* host_{nullptr};
     std::unordered_map<std::uint32_t, std::vector<NodeId>> functions_{};
+    /// 线程体里禁止 `@managed` 构造（§6.7）：多 worker 并发下 GC 元数据不是线程安全的，
+    /// 实测会以 0xC0000374（堆损坏）退出。遍历线程体的所有后代节点找构造函数调用。
+    void check_thread_bodies() {
+        for (const auto fn : thread_bodies_) {
+            std::vector<NodeId> stack{fn};
+            while (!stack.empty()) {
+                const auto n = stack.back();
+                stack.pop_back();
+                if (ast_.node(n).kind == NodeKind::call) {
+                    const auto callee = ast_.node(n).first_child;
+                    if (callee != kNoNode && ast_.node(callee).kind == NodeKind::name) {
+                        const auto nm = ast_.node(callee).a;
+                        if (const auto t = types_by_name_.find(nm); t != types_by_name_.end() &&
+                            result_.types[t->second].is_managed) {
+                            error_at(ErrCode::sema_type_mismatch, n,
+                                     std::format("线程体里不能分配 @managed 对象 '{}'："
+                                                 "多线程 GC 协同未落地（§6.7），请在 spawn 之前构造好"
+                                                 "再作为参数传入",
+                                                 ast_.name_text(nm)));
+                        }
+                    }
+                }
+                for (auto c = ast_.node(n).first_child; c != kNoNode;
+                     c = ast_.node(c).next_sibling) {
+                    stack.push_back(c);
+                }
+            }
+        }
+    }
+
     /// 泛型函数/类型模板（§2.9）：声明名 → 声明；实例化后追加进 func_order_
     std::unordered_map<std::uint32_t, NodeId> templates_{};
     std::unordered_map<std::uint32_t, NodeId> generic_types_{};
@@ -5025,6 +5060,8 @@ private:
     std::unordered_map<std::string, std::uint32_t> generic_inst_{};
     std::unordered_map<std::uint32_t, std::uint32_t> globals_by_name_{};
     std::vector<NodeId> func_order_{};
+    /// `thread::spawn(f, ...)` 的 f：线程体集合（`run()` 末尾统一检查，见 check_thread_bodies）
+    std::unordered_set<NodeId> thread_bodies_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> type_by_decl_{};          // 声明 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> func_owner_{};            // 成员函数 → 类型下标

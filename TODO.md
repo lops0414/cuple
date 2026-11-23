@@ -45,7 +45,7 @@
 - [ ] `new T` / `delete p`（v0.4 走 `unique_ptr`/`make_unique`）
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
-- [ ] §2.8 覆盖缺口清单（已交付：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）；剩余：pack、requires/variadic、泛型 lambda、函数类型、implicit、virtual/override/final、using、new、unchecked_*、其余元函数）
+- [ ] §2.8 覆盖缺口清单（已交付：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this；剩余：pack、variadic、泛型 lambda、函数类型、implicit、virtual（普通类型虚派发）、using、new、unchecked_*、其余元函数）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
 
 ## 2. 字节码与执行（§3 / §7）

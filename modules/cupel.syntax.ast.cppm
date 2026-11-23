@@ -189,6 +189,11 @@ inline constexpr std::uint16_t kFlagManaged = 1u << 10;
 inline constexpr std::uint16_t kFlagShared = 1u << 11;
 /// `for ch do (v)`（§6.3）：范围表达式是 `chan<T>`，收口条件是"已关闭且缓冲已空"。
 inline constexpr std::uint16_t kFlagChanRange = 1u << 12;
+/// 成员函数声明了 `final this`（§2.2）：final override，派生类不能再覆盖。
+inline constexpr std::uint16_t kFlagFinal = 1u << 13;
+/// 成员函数声明了 `virtual this`（§2.2）：显式虚；cupel 里 @interface 已默认虚，
+/// 普通类型暂不支持虚派发，这里只接受语法并记录标记。
+inline constexpr std::uint16_t kFlagVirtual = 1u << 14;
 /// `range_expr` 是闭区间 `a ..= b`（终点含）；开区间 `a ..< b` 不带此位（§2.1）
 inline constexpr std::uint16_t kFlagRangeInclusive = 1u << 13;
 /// while/for 带标签（`outer: while ...`）；node.a 是标签名。break/continue 复用它表示目标标签

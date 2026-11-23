@@ -736,6 +736,21 @@ private:
                 error_at(ErrCode::sema_type_mismatch, ti.decl,
                          std::format("类型 '{}' 没有实现接口 '{}' 的虚函数 '{}'（要标 override）",
                                      ast_.name_text(ti.name), ast_.name_text(base.name), vn));
+            } else {
+                // final：基类已把该虚函数标 final 的，这里不能再 override（§2.2）
+                const auto vpos = std::ranges::find(base.virtuals, v);
+                if (vpos != base.virtuals.end()) {
+                    const auto slot = static_cast<std::size_t>(vpos - base.virtuals.begin());
+                    if (slot < base.vtable.size()) {
+                        const auto base_impl = base.vtable[slot];
+                        if (base_impl != kNoNode &&
+                            (ast_.node(base_impl).flags & kFlagFinal) != 0) {
+                            error_at(ErrCode::sema_type_mismatch, impl,
+                                     std::format("虚函数 '{}' 在 '{}' 里已标 final，不能再 override",
+                                                 vn, ast_.name_text(base.name)));
+                        }
+                    }
+                }
             }
             ti.vtable.push_back(impl);
         }

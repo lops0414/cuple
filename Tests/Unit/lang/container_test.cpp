@@ -3804,6 +3804,26 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-VIRT-001：`final this` 等价于 override（final override）；`virtual this` 接受语法。
+CUPEL_TEST(container, final_this_is_override) {
+    auto r = run_source(R"(
+import std;
+Shape: @interface type = { area: (this) -> i64; }
+Square: type = {
+    this: Shape = ();
+    s: i64 = 5;
+    area: (final this) -> i64 = { return s * s; }
+}
+main: () -> int = {
+    p: std::unique_ptr<Shape> = std::make_unique<Square>();
+    std::println("(p->area())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"25\n"});
+}
 // FEAT-REQ-001：`requires <条件>` 编译期约束（true 通过、false 拒绝、整数比较可求值）。
 CUPEL_TEST(container, requires_constraint) {
     auto ok = run_source(R"(

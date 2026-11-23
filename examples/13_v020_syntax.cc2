@@ -8,6 +8,7 @@
 //       FEAT-ALIAS-001（类型别名 `name : type == Target`）/ FEAT-ALIAS-002（对象别名 `name : type == value`）
 //       FEAT-INSPECT-001/002/003（inspect：字面量 / is _ / is 类型静态 / 运行时多态）
 //       FEAT-NS-001/002（限定名声明与 namespace 块）/ FEAT-REQ-001（requires 约束）
+//       FEAT-VIRT-001（final this）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -49,7 +50,7 @@ Shape: @interface type = { area: (this) -> i64; }
 Circle: type = {
     this: Shape = ();
     r: i64 = 0;
-    area: (override this) -> i64 = { return r * r; }
+    area: (final this) -> i64 = { return r * r; }
 }
 
 // ---------------------------------------------------------------------------

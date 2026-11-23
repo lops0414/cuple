@@ -585,6 +585,16 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         const auto start_tok = peek();
         Pass pass = Pass::copy;
         bool override_this = false;
+        bool final_this = false;
+        bool virtual_this = false;
+        // `final` / `virtual` 是上下文关键字（只在 this 修饰位置生效，不进关键字表）
+        if (check(Tok::identifier) && ts_.text_of(peek()) == "final") {
+            take();
+            final_this = true;
+        } else if (check(Tok::identifier) && ts_.text_of(peek()) == "virtual") {
+            take();
+            virtual_this = true;
+        }
         switch (kind()) {
             case Tok::kw_in: pass = Pass::in; take(); break;
             case Tok::kw_inout: pass = Pass::inout; take(); break;
@@ -611,6 +621,12 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
             ast_->node(p).pass = pass;
             ast_->node(p).flags |= kFlagThisParam;
             if (override_this) ast_->node(func).flags |= kFlagOverride;
+            if (final_this) {
+                // `final this` 是「final override」：既实现基类虚函数又禁止再覆盖
+                ast_->node(func).flags |= kFlagFinal;
+                ast_->node(func).flags |= kFlagOverride;
+            }
+            if (virtual_this) ast_->node(func).flags |= kFlagVirtual;
             ast_->add_child(func, p);
             if (!match(Tok::comma)) break;
             continue;

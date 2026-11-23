@@ -100,6 +100,10 @@ public:
     }
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
+    /// F4 可观测性：本次执行**阻塞宿主线程**的次数（协作式调度下目标为 0）。
+    [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
+        return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
+    }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
@@ -459,6 +463,10 @@ private:
         /// 停止世界（b2d3b2b2）：请求、已停车数。
         alignas(64) std::atomic<bool> gc_stop_request{false};
         alignas(64) std::atomic<int> gc_parked{0};
+        /// F4 可观测性：**阻塞宿主线程**的次数（cv.wait/atomic.wait/futex/定时睡眠）。
+        /// 协作式调度的目标是 0；这个计数让「哪些路径真的阻塞了」从推测变成可测数据，
+        /// 也让 F4 改造前后可以直接对比（`--stats` 会打印）。
+        alignas(64) std::atomic<std::uint64_t> blocked_host_waits{0};
         /// GC 事件纪元：stop 请求 / deferred / finalizer 入队时 +1。
         /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
         /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。
@@ -1879,6 +1887,7 @@ auto Vm::futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
     bucket.waiters.fetch_add(1, std::memory_order_acq_rel);
     bool ok = true;
     if (timeout_ns < 0) {
+        shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
         bucket.sem.acquire();
     } else {
         const auto capped = std::min<std::int64_t>(timeout_ns, 1'000'000'000'000LL);
@@ -3247,6 +3256,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                          .load(std::memory_order_acquire);
                     if (static_cast<std::int64_t>(cur) != expected) return std::nullopt;
                     if (timeout < 0) {
+                        shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                         sem->acquire();
                     } else if (!sem->try_acquire_for(std::chrono::milliseconds(timeout))) {
                         return std::nullopt;
@@ -4442,6 +4452,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (ready != 0) return std::nullopt;
                 if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
                     shared_->threads_pending.load(std::memory_order_acquire) > 0) {
+                    shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                     cv_sem_of(cv)->acquire();
                     return std::nullopt;
                 }
@@ -4523,6 +4534,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         return std::nullopt;
                     }
                     if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                        shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                         c->space_sem->acquire();
                         continue;
                     }

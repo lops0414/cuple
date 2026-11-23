@@ -200,8 +200,10 @@ int main(int argc, char** argv) {
 
     if (opt.stats) {
         const auto& st = vm->run_stats();
-        std::println(std::cerr, "[cupel] 指令 {}，调用栈峰值 {}，操作数栈峰值 {}，内存 {} 字节",
-                     st.steps, st.max_frames, st.peak_stack, vm->memory_size());
+        std::println(std::cerr, "[cupel] 指令 {}，调用栈峰值 {}，操作数栈峰值 {}，内存 {} 字节，"
+                              "阻塞宿主线程 {} 次",
+                     st.steps, st.max_frames, st.peak_stack, vm->memory_size(),
+                     vm->blocked_host_waits());
     }
     return static_cast<int>(*rc & 0x7F);
 }

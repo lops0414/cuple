@@ -53,7 +53,7 @@ main: () -> int = {
 | 常量折叠 | `cupel --opt x.cc2` | 降级期折叠常量（快速路径的最小实现）|
 | 折叠统计 | `cupel --opt-stats x.cc2` | 同 `--opt`，折叠次数打到 stderr |
 | 越界可捕获 | `cupel --checked-bounds x.cc2` | 越界抛 `std::error`（可 `catch(e: std::error)`），默认是 trap |
-| 看程序规模 | `cupel --stats x.cc2` | 执行完再打一行统计到 stderr |
+| 看程序规模 | `cupel --stats x.cc2` | 执行完再打一行统计到 stderr（指令数/栈峰值/内存/**阻塞宿主线程次数**）|
 | 看字节码 | `cupel --dump-wasm x.cc2` | 把模块反汇编成 wat 打到 stderr |
 | 防死循环 | `cupel --max-steps=N x.cc2` | 把指令预算从默认的 2 亿改成 `N` |
 | 看版本 | `cupel --version` | 打印 `cupel 0.1.0` |

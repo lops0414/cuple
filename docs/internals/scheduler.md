@@ -110,6 +110,10 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 | `std::thread::sleep` 等定时 | **阻塞宿主线程** | `after`/`select` 定时分支 |
 | GC STW 停车 | 阻塞 worker 线程（**设计必要**：所有 worker 必须停在同一 epoch）| `gc_park_sem_` |
 
+**这些路径现在都可观测**：每次阻塞宿主线程都会累加 `SharedState::blocked_host_waits`，
+`cupel --stats` 打印「阻塞宿主线程 N 次」。纯计算脚本为 0——这就是 F4 改造前后的对比基线
+（`FEAT-F4-OBS-001`）。
+
 结论：**通道/select/join 已经是「让出」**（F4-b2c 的成果），而 `cv.wait`、`atomic.wait`、`futex`、定时睡眠
 仍是「阻塞宿主线程」。要改造成让出，前置条件相同：**调度器侧保存「挂起指令 + 参数」**
 （现有让出点靠返回值栈位重放指令，这些原语没有那个槽位）。

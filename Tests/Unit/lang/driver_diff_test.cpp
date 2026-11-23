@@ -11,6 +11,7 @@
 
 import std;
 import cupel.driver;
+import cupel.interp;
 import cupel.test;
 #include "framework.hpp"
 
@@ -33,6 +34,21 @@ main: () -> int = {
 
 }  // namespace
 
+// FEAT-F4-OBS-001：阻塞宿主线程的计数（F4 的可观测指标）。
+// 单线程纯计算脚本不应产生任何宿主线程阻塞——计数为 0 是协作式调度的基线。
+CUPEL_TEST(lang, blocked_host_waits_is_zero_for_pure_compute) {
+    cupel::driver::CompileOptions opt{};
+    const auto r = cupel::driver::compile_text(
+        std::string{"import std;\nmain: () -> int = {\n    sum := 0;\n    for 0 ..< 100 do (i) { sum += i; }\n    return 0;\n}\n"},
+        "obs.cc2", opt);
+    CUPEL_CHECK(r.ok());
+    auto vm = cupel::interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
+}
 // FEAT-F5-DIFF-001：fast 与 full 两条路径的产物逐字节一致（当前 fast = full，门禁先立起来）。
 CUPEL_TEST(lang, fast_full_diff_same_output) {
     cupel::driver::CompileOptions full{};

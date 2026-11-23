@@ -4,6 +4,7 @@
 //       FEAT-OVERLOAD-001（自由函数重载）/ FEAT-OVERLOAD-002（成员函数重载）
 //       FEAT-TERNARY-001（?: 三元）/ FEAT-CONST-001（类型后缀 ' 常量）
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
+//       FEAT-UFCS-001（`x..f()` 仅成员调用）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -14,6 +15,7 @@
 //   sign=-1 0 1
 //   copied=2
 //   scale=3 classify=zero pos neg
+//   only_member=4
 // ===========================================================================
 import std;
 
@@ -106,5 +108,9 @@ main: () -> int = {
     std::println("copied=(xs.size())$");
 
     std::println("scale=(scale)$ classify=(classify(0))$ (classify(7))$ (classify(-2))$");
+
+    // 仅成员调用：`..` 明确"只找成员"（当前与 `.` 同义）
+    sp := "abcd";
+    std::println("only_member=(sp..size())$");
     return 0;
 }

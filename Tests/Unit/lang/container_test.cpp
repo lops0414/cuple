@@ -3803,3 +3803,20 @@ main: () -> int = {
                    std::string{"caught=vector 下标越界（--checked-bounds 插桩，可被 catch(e: "
                                "std::error) 捕获）\n"});
 }
+
+// FEAT-UFCS-001：`x..f()` 仅成员调用（与 `x.f()` 同义；自由函数回退尚未实现）。
+CUPEL_TEST(container, only_member_call_syntax) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s := "abcd";
+    a := s..size();
+    b := s.size();
+    std::println("a=(a)$ b=(b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=4 b=4\n"});
+}

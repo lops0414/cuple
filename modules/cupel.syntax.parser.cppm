@@ -1936,6 +1936,19 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             continue;
         }
 
+        // `x..f()`：cpp2 的"仅成员调用"。当前成员查找本就没有自由函数回退，
+        // 因此与 `x.f()` 同义（UFCS 回退落地后这里才需要区分）。必须在 binding_power
+        // 检查之前处理：`..` 不在二元表里（bp=0 会直接 break）。
+        if (op_tok.kind == Tok::dot_dot && kind(1) == Tok::identifier) {
+            take();
+            auto member_tok = take();
+            auto node = ast_->make(NodeKind::member, ast_->node(lhs).span);
+            ast_->node(node).a = ast_->intern(ts_.text_of(member_tok));
+            ast_->add_child(node, lhs);
+            lhs = node;
+            continue;
+        }
+
         const auto bp = binding_power(op_tok.kind);
         if (bp.left == 0 || bp.left <= min_bp) break;
 

@@ -5,7 +5,10 @@
 cupel 的"标准库"分两层：语言层内建（`println`/`print`/`sqrt` 等，编译器直接展开）与
 映射到 C++ 标准库的成员（`vector`/`string`/`map`/`fs`/`net`/线程同步等）。
 **完整成员索引见 [stdlib-index.md](stdlib-index.md)**（由 `tools/ci/gen_stdlib_index.py` 从
-`Tests/Unit/feature_map.tsv` 生成，共 151 条 §8 能力）。下面只列语言层内建与导入 ABI。
+`Tests/Unit/feature_map.tsv` 生成，当前 **157 条** §8 能力）。下面只列语言层内建与导入 ABI。
+
+字符串/容器/文件/网络等**成员方法**（`s.trim()`、`v.push_back(x)`、`f.read_all()`）不在此表：
+它们的用法见 [指南 08](../guide/08-collections-and-stdlib.md)，成员清单见上面的索引。
 
 ## 1. 语言层内建
 
@@ -14,6 +17,10 @@ cupel 的"标准库"分两层：语言层内建（`println`/`print`/`sqrt` 等�
 | `std::println(fmt, args...)` | `(string, ...) -> void` | `print_str` / `print_i32` … + `print_nl` | 格式化输出 + 换行 |
 | `std::print(fmt, args...)` | `(string, ...) -> void` | 同上，无 `print_nl` | 不换行 |
 | `std::sqrt(x)` | `(f64) -> f64` | `f64.sqrt` 指令 | 硬件平方根，**无函数调用开销** |
+| `std::to_string(x)` | `(标量) -> string` | `str_from_i64` / `str_from_f64` | 数字/布尔/字符串 → string |
+| `std::to_i64(s)` | `(string) -> i64` | `str_to_i64` | 解析失败即运行时陷阱 |
+| `unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)` | `(标量) -> T` | 与 `x as T` 相同 | 显式标注不安全转换 |
+| `unchecked_cmp_less(a,b)` / `unchecked_cmp_greater(a,b)` | `(标量, 标量) -> bool` | `i64.lt_s` / `f64.gt` | 显式标注「不额外检查」|
 
 ### 1.1 格式串元语法
 

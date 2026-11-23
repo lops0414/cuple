@@ -110,7 +110,7 @@
 - [x] **F4-b2b2b** `Vm::fork_for_thread()`：私有模块/普通全局 + 共享 `SharedState`；shared 全局跨 fork 可见
 - [x] **F4-b2b2c** `thread::spawn/join` 投递到 WorkerPool（fork Vm + binary_semaphore 完成；当前池大小 1）
 - [x] **F4-b2b2d1** 2 worker 真并行：shared 单元 atomic_ref、输出自旋锁、worker 活跃时暂缓 GC
-- [x] **F4-b2d2** 池开到 min(hardware,4)；堆分配加轻量锁；shared 单元 atomic_ref；输出自旋锁
+- [x] **F4-b2d2** 池开到 hardware（`CUPEL_WORKERS` 可覆盖，上限 64）；堆分配加轻量锁；shared 单元 atomic_ref；输出自旋锁
 - [x] **F4-b2d3a** 通道跨 worker：deque 通道表 + 自旋锁 + data/space 信号量
 - [x] **F4-b2d3b1** cv 跨 worker：谓词循环 + counting_semaphore 等待/notify
 - [x] **F4-b2d3b2a** 静止点 GC：worker 活跃期间延迟回收，最后一个 worker 结束后在安全点补做
@@ -128,7 +128,8 @@
 - [ ] 多线程 GC 协同、写屏障原子化
 - [x] 多线程压测用例（8 线程 × 5 万原子累加）
 - [ ] TSan CI 实跑 / `guarded_by` 标注
-- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×）
+- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×；实测 2 worker 1.52×、4/8 更低，见 performance.md）
+- [x] worker 池大小可配置：默认 `hardware_concurrency()`、`CUPEL_WORKERS=N` 覆盖、上限 64（FEAT-SCHED-004）
 
 ## 6. 标准库（§8）
 

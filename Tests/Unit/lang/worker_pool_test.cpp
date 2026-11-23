@@ -8,6 +8,18 @@ import cupel.test;
 
 using namespace cupel;
 
+// FEAT-SCHED-004：池大小解析（§6.6：默认 hardware_concurrency，环境变量可覆盖）。
+CUPEL_TEST(sched, resolve_worker_count) {
+    using cupel::interp::resolve_worker_count;
+    CUPEL_CHECK_EQ(resolve_worker_count("", 8), 8u);       // 未设置 = hardware
+    CUPEL_CHECK_EQ(resolve_worker_count("0", 8), 8u);      // 0 = 自动
+    CUPEL_CHECK_EQ(resolve_worker_count("abc", 8), 8u);    // 非法 = 自动
+    CUPEL_CHECK_EQ(resolve_worker_count("4", 8), 4u);      // 显式覆盖
+    CUPEL_CHECK_EQ(resolve_worker_count("8", 0), 8u);      // hardware 未知时用显式值
+    CUPEL_CHECK_EQ(resolve_worker_count("1000", 8), 64u);  // 硬上限
+    CUPEL_CHECK_EQ(resolve_worker_count("", 0), 1u);       // 未知核数回退 1
+}
+
 CUPEL_TEST(sched, worker_pool_runs_tasks) {
     cupel::interp::WorkerPool pool{4};
     std::atomic<int> done{0};

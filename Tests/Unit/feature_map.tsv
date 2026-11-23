@@ -192,6 +192,7 @@ FEAT-GC-012	§5.4	cupel.gcmap 自定义节：@managed 对象字段位图 + vecto
 FEAT-GC-013	§5.3	操作数栈根：动态句柄标记（alloc/local/global/call/句柄 load/分支）+ 载入值不保守扫描；栈上句柄在 GC 后存活	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-SCHED-001	§6.5	worker 池：atomic 自旋队列 + counting_semaphore 唤醒 + binary_semaphore 完成；4 worker 并行/单 worker 串行	done	Tests/Unit/lang/worker_pool_test.cpp	2
 FEAT-SCHED-002	§6.5	fork_for_thread：私有 Vm 共享 SharedState，shared 全局跨 fork 可见	done	Tests/Unit/lang/worker_pool_test.cpp	1
+FEAT-SCHED-007	§6.6	worker 池大小：默认 hardware_concurrency，CUPEL_WORKERS 可覆盖，硬上限 64	done	Tests/Unit/lang/worker_pool_test.cpp	1
 FEAT-SCHED-003	§6	worker 池本地双端队列 + work stealing（空闲 worker 从别人前端偷任务）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-SCHED-004	§6	16 线程 worker 池压力（本地队列 + work stealing 无死锁）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-SCHED-005	§6	WorkerPool.wait_idle 可重复使用（两批任务 + 空等待）	done	Tests/Unit/lang/thread_test.cpp	1

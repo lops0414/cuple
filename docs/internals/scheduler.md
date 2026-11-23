@@ -13,7 +13,8 @@
 - `thread` 型执行体有独立全局视图，`shared` 全局走共享单元。
 
 **thread 已离开主线程**：`thread::spawn` 把 fork 的私有 `Vm` 投递到 `WorkerPool`，
-`join` 用 `binary_semaphore` 等待。池当前 **min(hardware, 4) 个 worker**：多个 thread 可真正并行；
+`join` 用 `binary_semaphore` 等待。池大小 **默认 = `hardware_concurrency()`**（§6.6 的 P），
+可用环境变量 `CUPEL_WORKERS=N` 覆盖（上限 64）：多个 thread 可真正并行；
 shared 全局用 `atomic_ref` 读写，输出用自旋锁，worker 活跃时暂缓自动 GC；最后一个 worker 结束后的安全点自动补做一轮（静止点 GC）。worker 池使用每线程本地队列，空闲时从别人队列前端偷任务。
 `wait_idle` 用 `submitted_`/`done_` 计数 + counting_semaphore 判定（每个任务完成即 `done_++` 并 release）；
 析构时 `stop_` 置位后 worker 不再等 token，直接排空队列退出（否则部分 worker 会永久阻塞在 acquire）。

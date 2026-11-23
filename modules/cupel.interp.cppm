@@ -651,8 +651,13 @@ private:
     std::binary_semaphore idle_{0};
 };
 
-/// F4-b2c：默认 worker 池（当前串行 1 worker；N worker 在 b2d/b2e 打开）。
+/// F4-b2c：默认 worker 池。
 auto default_worker_pool() -> WorkerPool&;
+
+/// 解析 worker 池大小（§6.6：P 默认 = hardware_concurrency）。
+/// 空串 / 非法 / 0 = 跟随 hardware；硬上限 64（防呆，避免一个笔误起几千个线程）。
+[[nodiscard]] auto resolve_worker_count(std::string_view env_value, unsigned hardware)
+    -> unsigned;
 
 /// 当前线程是否正在执行 worker 任务（嵌套 spawn 时避免池内自等待）。
 inline thread_local bool t_on_worker = false;
@@ -664,10 +669,40 @@ inline thread_local bool t_on_worker = false;
 // ============================================================================
 namespace cupel::interp {
 
+auto resolve_worker_count(std::string_view env_value, unsigned hardware) -> unsigned {
+    constexpr unsigned kMaxWorkers = 64;
+    unsigned value = 0;
+    bool digits = false;
+    for (const char ch : env_value) {
+        if (ch < '0' || ch > '9') {
+            digits = false;
+            break;
+        }
+        digits = true;
+        value = value * 10 + static_cast<unsigned>(ch - '0');
+        if (value >= kMaxWorkers) {
+            value = kMaxWorkers;
+            break;
+        }
+    }
+    if (!digits || value == 0) value = hardware == 0 ? 1u : hardware;
+    if (value == 0) value = 1;
+    return std::min(value, kMaxWorkers);
+}
+
 auto default_worker_pool() -> WorkerPool& {
     static WorkerPool pool{[] {
         const auto hw = std::thread::hardware_concurrency();
-        return hw == 0 ? 2u : std::min(hw, 4u);
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        const char* env = std::getenv("CUPEL_WORKERS");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        return resolve_worker_count(env != nullptr ? std::string_view{env} : std::string_view{},
+                                    hw);
     }()};
     return pool;
 }

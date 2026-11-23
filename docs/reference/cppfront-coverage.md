@@ -11,8 +11,8 @@
 | `main` 入口 | ✅ | FEAT-MAIN-001 |
 | 注释 / 列表与尾逗号 / 上下文关键字 / 基本类型表 / 类型限定符 | ✅ | lexer/parser 语法测试 |
 | 字符串转义 | ✅ | `lex_string_test.cpp` |
-| raw string（`R"..."`）| ❌ | 未实现；字面量只有普通字符串 |
-| 数字分隔符（`1_000`）| ❌ | 未实现（`lex_number_test.cpp` 无此用例）|
+| raw string（`R"delim(...)delim"` / `r"..."`）| ✅ | lexer `scan_raw_cpp_string` + 不插值；`lex_string_test.cpp` |
+| 数字分隔符（`1'000` / `0xFF'FF` / `1.5'2`）| ✅ | lexer 与 `parse_int/float_literal` 均跳过 `'`；`lex_number_test.cpp` |
 | 前缀/后缀一元、二元优先级表 | ✅ | `pratt_precedence_test.cpp` |
 | 三元 `?:` | ✅ | FEAT-TERNARY-001 |
 | `...` pack 展开 | ❌ | TODO「pack 展开与 requires/variadic」 |

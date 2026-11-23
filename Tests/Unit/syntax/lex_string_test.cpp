@@ -41,6 +41,19 @@ CUPEL_TEST(lex_string, unterminated_reports_e_lex_0003) {
     CUPEL_CHECK(ts.diagnostics.front().code == ErrCode::lex_unterminated_string);
 }
 
+// C++ 风格 raw string：R"(...)" 与自定义分隔符 R"delim(...)delim"（cppfront common.md:163）
+CUPEL_TEST(lex_string, cpp_raw_string) {
+    auto ts = cupel_test::lex_only("R\"(hello \\n (world))\"");
+    CUPEL_CHECK(ts.ok());
+    CUPEL_CHECK(ts.tokens[0].kind == Tok::string_lit);
+    CUPEL_CHECK((ts.tokens[0].flags & kTokIsRawCpp) != 0);
+    CUPEL_CHECK((ts.tokens[0].flags & kTokIsRawString) != 0);
+
+    auto ts2 = cupel_test::lex_only("R\"delim(a )\" b)delim\"");
+    CUPEL_CHECK(ts2.ok());
+    CUPEL_CHECK((ts2.tokens[0].flags & kTokIsRawCpp) != 0);
+}
+
 CUPEL_TEST(lex_string, raw_string_keeps_backslash) {
     auto ts = cupel_test::lex_only(R"(r"a\nb")");
     CUPEL_CHECK(ts.ok());

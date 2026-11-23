@@ -68,6 +68,7 @@ static_assert(sizeof(Token) <= 16, "Token 必须压在 16 字节以内（§2.4.6
 inline constexpr std::uint8_t kTokHasSeparator = 1u << 0;  // 数字字面量含 '_' 分隔符
 inline constexpr std::uint8_t kTokIsRawString = 1u << 1;   // r"..." 原始字符串
 inline constexpr std::uint8_t kTokIsFloatSuffix = 1u << 2; // 浮点字面量带 f32/f64 后缀
+inline constexpr std::uint8_t kTokIsRawCpp = 1u << 3;      // R"delim(...)delim" 原始字符串
 
 /// 稳定名字（诊断、wat、golden dump 共用）。
 [[nodiscard]] auto tok_name(Tok k) noexcept -> std::string_view;
@@ -158,6 +159,8 @@ struct Scanner {
     [[nodiscard]] auto scan_identifier() -> Token;
     [[nodiscard]] auto scan_number() -> Token;
     [[nodiscard]] auto scan_string(bool raw) -> Token;
+    /// C++ 风格 raw string：R"delim(...)delim"（cppfront common.md:163）。
+    [[nodiscard]] auto scan_raw_cpp_string() -> Token;
     [[nodiscard]] auto scan_punctuator() -> Token;
 };
 
@@ -438,7 +441,7 @@ auto Scanner::scan_number() -> Token {
         const bool hex = true;
         while (!at_end()) {
             char c = peek();
-            if (c == '_') {
+            if (c == '_' || c == '\'') {
                 has_sep = true;
                 advance();
                 continue;
@@ -461,7 +464,7 @@ auto Scanner::scan_number() -> Token {
                 advance();
                 continue;
             }
-            if (c == '_') {
+            if (c == '_' || c == '\'') {
                 has_sep = true;
                 advance();
                 continue;
@@ -472,8 +475,8 @@ auto Scanner::scan_number() -> Token {
         if (peek() == '.' && peek(1) != '.' && !is_ident_start(peek(1))) {
             is_float = true;
             advance();
-            while (!at_end() && (is_digit(peek()) || peek() == '_')) {
-                if (peek() == '_') has_sep = true;
+            while (!at_end() && (is_digit(peek()) || peek() == '_' || peek() == '\'')) {
+                if (peek() == '_' || peek() == '\'') has_sep = true;
                 advance();
             }
         }
@@ -484,7 +487,10 @@ auto Scanner::scan_number() -> Token {
             if (peek() == '+' || peek() == '-') advance();
             if (is_digit(peek())) {
                 is_float = true;
-                while (!at_end() && is_digit(peek())) advance();
+                while (!at_end() && (is_digit(peek()) || peek() == '_' || peek() == '\'')) {
+                    if (peek() == '_' || peek() == '\'') has_sep = true;
+                    advance();
+                }
             } else {
                 pos = save;
                 line = save_line;
@@ -572,6 +578,52 @@ auto Scanner::scan_string(bool raw) -> Token {
     std::string tmp;
     if (auto code = unescape_string(content, tmp, raw); code != ErrCode::none) {
         report(code, start, "字符串包含非法转义序列");
+        t.kind = Tok::error;
+    }
+    return t;
+}
+
+auto Scanner::scan_raw_cpp_string() -> Token {
+    const auto start = pos;
+    const auto begin_line = line;
+    advance();  // R
+    advance();  // "
+    std::string delim;
+    while (!at_end() && peek() != '(') {
+        if (delim.size() >= 16) break;
+        delim.push_back(advance());
+    }
+    if (at_end() || peek() != '(') {
+        report(ErrCode::lex_unterminated_string, start, "raw 字符串缺少 '('");
+        Token t{};
+        t.off = start;
+        t.line = begin_line;
+        t.len = static_cast<std::uint16_t>(std::min<std::size_t>(pos - start, 0xFFFF));
+        t.kind = Tok::error;
+        return t;
+    }
+    advance();  // '('
+    std::string close{")"};
+    close += delim;
+    close.push_back('"');
+    const auto text = src->text();
+    bool closed = false;
+    while (!at_end()) {
+        if (text.size() >= pos + close.size() && text.substr(pos, close.size()) == close) {
+            pos += static_cast<std::uint32_t>(close.size());
+            closed = true;
+            break;
+        }
+        (void)advance();
+    }
+    Token t{};
+    t.off = start;
+    t.line = begin_line;
+    t.len = static_cast<std::uint16_t>(std::min<std::size_t>(pos - start, 0xFFFF));
+    t.kind = Tok::string_lit;
+    t.flags = kTokIsRawString | kTokIsRawCpp;
+    if (!closed) {
+        report(ErrCode::lex_unterminated_string, start, "raw 字符串未闭合");
         t.kind = Tok::error;
     }
     return t;
@@ -682,6 +734,10 @@ auto Scanner::scan_one() -> Token {
             advance();
             return scan_string(true);
         }
+        // R"delim(...)delim" 原始字符串
+        if (c == 'R' && peek(1) == '"') {
+            return scan_raw_cpp_string();
+        }
         // u8"..."
         if (c == 'u' && peek(1) == '8' && peek(2) == '"') {
             advance();
@@ -733,7 +789,7 @@ auto parse_int_literal(std::string_view text, std::int64_t& out) noexcept -> Err
     bool any = false;
     for (; i < text.size(); ++i) {
         char c = text[i];
-        if (c == '_') continue;
+        if (c == '_' || c == '\'') continue;
         int d = -1;
         if (c >= '0' && c <= '9') {
             d = c - '0';
@@ -760,7 +816,7 @@ auto parse_float_literal(std::string_view text, double& out) noexcept -> ErrCode
     std::string clean;
     clean.reserve(text.size());
     for (char c : text) {
-        if (c == '_') continue;
+        if (c == '_' || c == '\'') continue;
         if (c == 'f' || c == 'F') break;  // f32/f64 后缀
         clean.push_back(c);
     }

@@ -26,6 +26,25 @@ CUPEL_TEST(lex_number, digit_separator_flag) {
     CUPEL_CHECK_EQ(v, std::int64_t{1000000});
 }
 
+// C++14 风格数字分隔符：`1'000` / `0xFF'FF` / `1.5'2`（cppfront common.md:163）
+CUPEL_TEST(lex_number, quote_digit_separator) {
+    for (auto [text, expected] : {std::pair{"1'000'000", 1000000},
+                                   std::pair{"0xFF'FF", 65535},
+                                   std::pair{"0b1111'0000", 240}}) {
+        auto ts = cupel_test::lex_only(text);
+        CUPEL_CHECK(ts.ok());
+        CUPEL_CHECK((ts.tokens[0].flags & kTokHasSeparator) != 0);
+        std::int64_t v = 0;
+        CUPEL_CHECK(parse_int_literal(ts.text_of(ts.tokens[0]), v) == ErrCode::none);
+        CUPEL_CHECK_EQ(v, std::int64_t{expected});
+    }
+    auto f = cupel_test::lex_only("1.5'2");
+    CUPEL_CHECK(f.ok());
+    double d = 0;
+    CUPEL_CHECK(parse_float_literal(f.text_of(f.tokens[0]), d) == ErrCode::none);
+    CUPEL_CHECK(d > 1.51 && d < 1.53);
+}
+
 CUPEL_TEST(lex_number, hex_bin_oct) {
     for (auto [text, expected] : {std::pair{"0xFF", 255}, std::pair{"0b1010", 10},
                                   std::pair{"0o17", 15}, std::pair{"0x7FFF", 32767}}) {

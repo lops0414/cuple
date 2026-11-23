@@ -2,14 +2,14 @@ feature_id	章节	特性	状态	测试文件	用例数
 CORE-LEB-001	§3.1	u32 LEB128 编解码与边界（0/127/128/max）	done	Tests/Unit/core/leb128_test.cpp	5
 CORE-LEB-002	§3.1	有符号 LEB128（s32 最小值 / s64 极值）	done	Tests/Unit/core/leb128_test.cpp	4
 CORE-LEB-003	§3.1	冗余编码与截断必须拒绝、解码偏移被尊重	done	Tests/Unit/core/leb128_test.cpp	2
-SYN-LEX-001	§2.1	整数字面量（含 '_' 分隔与二/八/十六进制）	done	Tests/Unit/syntax/lex_number_test.cpp	4
+SYN-LEX-001	§2.1	整数字面量（含 '_' 与 C++14 `'` 分隔、二/八/十六进制）	done	Tests/Unit/syntax/lex_number_test.cpp	5
 SYN-LEX-002	§2.1	浮点字面量（小数/指数/f32 后缀，且 .. 不被误判）	done	Tests/Unit/syntax/lex_number_test.cpp	3
 SYN-LEX-003	§2.1	数字溢出与非法进制诊断（E_LEX_0002/0005）	done	Tests/Unit/syntax/lex_number_test.cpp	3
 SYN-LEX-004	§2.1	最长 munch：':=' 与 ':' 精确区分	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
 SYN-LEX-005	§2.1	复合赋值与 '<=>' 三字符运算符	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
 SYN-LEX-006	§2.1	'...' / '..' / '.'、限定名 a::b 与比较-移位歧义	done	Tests/Unit/syntax/lex_punctuator_test.cpp	3
 SYN-LEX-007	§2.1	非法字符跳过与块注释未闭合诊断	done	Tests/Unit/syntax/lex_punctuator_test.cpp	2
-SYN-LEX-008	§2.4.3	字符串字面量：转义、十六进制转义、raw、u8 前缀	done	Tests/Unit/syntax/lex_string_test.cpp	4
+SYN-LEX-008	§2.4.3	字符串字面量：转义、十六进制转义、raw（`r""` / `R"(...)"` 自定义分隔符）、u8 前缀	done	Tests/Unit/syntax/lex_string_test.cpp	5
 SYN-LEX-009	§2.4.3	字符串负向：非法转义 E_LEX_0004 / 未闭合 E_LEX_0003	done	Tests/Unit/syntax/lex_string_test.cpp	3
 SYN-DECL-001	§2.1	类型右置声明 `x: int = 42` 与类型推导 `x := 42`	done	Tests/Unit/syntax/parser_decl_test.cpp	2
 SYN-DECL-002	§2.1	函数体两种写法：`= expr` 与 `= { ... }`	done	Tests/Unit/syntax/parser_decl_test.cpp	2

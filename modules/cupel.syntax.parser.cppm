@@ -361,6 +361,21 @@ private:
     }
     [[nodiscard]] auto string_value(const Token& t) -> std::uint32_t {
         auto text = ts_.text_of(t);
+        // R"delim(...)delim"：直接取括号之间的内容，不做转义
+        if ((t.flags & kTokIsRawCpp) != 0 && text.size() >= 3 && text[0] == 'R' &&
+            text[1] == '"') {
+            const auto open = text.find('(', 2);
+            if (open != std::string_view::npos) {
+                const auto delim = text.substr(2, open - 2);
+                const std::string close = ")" + std::string{delim} + "\"";
+                if (text.size() >= open + 1 + close.size() &&
+                    text.compare(text.size() - close.size(), close.size(), close) == 0) {
+                    const auto body =
+                        text.substr(open + 1, text.size() - open - 1 - close.size());
+                    return ast_->add_string(std::string{body});
+                }
+            }
+        }
         if (text.size() >= 2 && (text.front() == '"') && text.back() == '"') {
             text = text.substr(1, text.size() - 2);
         }
@@ -1719,6 +1734,12 @@ auto Parser::make_string_node(const Token& t) -> NodeId {
     // 先拷出来：后面 add_string 可能让 Ast 的字符串池重分配，view 会悬垂
     const std::string text{ast_->string_at(value_index)};
 
+    // 原始字符串（r"..." / R"(...)"）不做插值：内容就是字面量
+    if ((t.flags & kTokIsRawString) != 0) {
+        auto node = ast_->make(NodeKind::string_lit, span_of(t));
+        ast_->node(node).a = value_index;
+        return node;
+    }
     // 快速路径：没有 '(' 就绝不可能有插值，直接产普通字面量（占绝大多数）
     if (text.find('(') == std::string::npos) {
         auto node = ast_->make(NodeKind::string_lit, span_of(t));

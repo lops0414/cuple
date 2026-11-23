@@ -1582,6 +1582,26 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
             ast_->add_child(node, operand);
             co_return node;
         }
+        case Tok::kw_new: {
+            // `new T(args...)`：cupel 里映射成 `std::make_unique<T>(args...)`——
+            // 语言没有裸指针类型，独占所有权一律走 unique_ptr（§22，差异见 deviations）。
+            const auto nt = take();
+            const auto ty = parse_type();
+            if (ty == kInvalidType) co_return kNoNode;
+            auto node = ast_->make(NodeKind::make_unique, span_of(nt));
+            ast_->node(node).b = ty;
+            if (check(Tok::l_paren)) {
+                take();
+                while (!check(Tok::r_paren) && !at_end()) {
+                    auto a = co_await parse_expression(0);
+                    if (a == kNoNode) co_return kNoNode;
+                    ast_->add_child(node, a);
+                    if (!match(Tok::comma)) break;
+                }
+                if (!expect(Tok::r_paren)) co_return kNoNode;
+            }
+            co_return node;
+        }
         case Tok::l_arrow: {
             // `<-ch` 前缀形态 = **接收**（§2.4.6-D）。中缀形态是发送，方向由
             // "哪一侧是 chan<T>" 在 sema 里定；前缀没有二义，这里直接建 recv 节点。

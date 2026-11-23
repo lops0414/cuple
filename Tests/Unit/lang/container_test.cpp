@@ -3804,6 +3804,26 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-NEW-001：`new T(args)` 映射为 `std::make_unique<T>(args)`（cupel 无裸指针）。
+CUPEL_TEST(container, new_maps_to_make_unique) {
+    auto r = run_source(R"(
+import std;
+Box: type = {
+    v: i64 = 0;
+    operator=: (out this, val: i64) = { v = val; }
+}
+main: () -> int = {
+    b := new Box(7);
+    std::println("v=(b->v)$");
+    d := new Box();
+    std::println("d=(d->v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=7\nd=0\n"});
+}
 // FEAT-STD-142：std::println 的 `{:spec}` 还支持宽度/对齐（str_pad）。
 CUPEL_TEST(container, println_width_align) {
     auto r = run_source(R"(

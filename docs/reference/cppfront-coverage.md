@@ -22,7 +22,7 @@
 | 特性 | 状态 | 证据/缺口 |
 |---|---|---|
 | 统一声明 `name: type = value` / `name := value` | ✅ | parser + sema 测试 |
-| 类型别名 `name :== ...` | ❌ | 未实现 |
+| 类型别名 `name : type == Target` | ✅ | FEAT-ALIAS-001（解析期展开；内建/用户类型/别名链）|
 | 对象别名 `name : type == ...` | ❌ | 未实现 |
 | 参数默认值 | ✅ | FEAT-OVERLOAD-002 / 默认参数用例 |
 | `requires` 尾随约束 | ❌ | TODO「concept 定义与 is 约束」 |

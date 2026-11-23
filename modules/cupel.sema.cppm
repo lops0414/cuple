@@ -745,6 +745,8 @@ private:
             if (ast_.node(c).kind == NodeKind::type_decl) {
                 auto& n = ast_.node(c);
                 if ((n.flags & kFlagForward) != 0) continue;
+                // 类型别名（`name : type == Target`）在 parser 已展开，这里不建 TypeInfo。
+                if (n.b != kInvalidType) continue;
                 // 泛型类型声明只登记，等实例化点克隆（§2.9）
                 bool is_generic = false;
                 for (auto m : ast_.children(c)) {

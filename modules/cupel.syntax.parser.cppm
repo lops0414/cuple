@@ -441,6 +441,9 @@ private:
     std::uint32_t max_depth_seen_{};
     bool depth_reported_{};
     bool budget_reported_{};
+    /// 类型别名表：`name : type == Target;` 把名字直接映射到目标类型 id。
+    /// 别名在 parse_type 里就地展开，因此语义分析/降级看到的仍是具体类型。
+    std::unordered_map<std::uint32_t, TypeId> type_aliases_{};
 };
 
 }  // namespace detail
@@ -555,10 +558,15 @@ auto Parser::parse_type() -> TypeId {
             }
             return ast_->add_type(r);
         }
+        // 类型别名：`name : type == Target;` 在解析期就地展开
+        const auto name_id = ast_->intern(text);
+        if (auto it = type_aliases_.find(name_id); it != type_aliases_.end()) {
+            return it->second;
+        }
         // 未识别的名字交给 sema：它才持有类型声明表（单遍解析无法前向判定）
         TypeRef r{};
         r.prim = Prim::user;
-        r.pointee = ast_->intern(text);
+        r.pointee = name_id;
         return ast_->add_type(r);
     }
     report(ErrCode::syn_unexpected_token, peek(),
@@ -970,6 +978,14 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
     if (!expect(Tok::kw_type)) co_return kNoNode;
     if (match(Tok::semicolon)) {  // 前置声明
         ast_->node(node).flags |= kFlagForward;
+        co_return node;
+    }
+    if (match(Tok::eq_eq)) {  // 类型别名：name : type == Target;
+        const auto target = parse_type();
+        if (target == kInvalidType) co_return kNoNode;
+        ast_->node(node).b = target;
+        type_aliases_.emplace(name, target);
+        match(Tok::semicolon);
         co_return node;
     }
     if (!expect(Tok::eq)) co_return kNoNode;

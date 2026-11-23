@@ -3804,6 +3804,27 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-ALIAS-001：类型别名 `name : type == Target;`（内建/用户类型/别名链）。
+CUPEL_TEST(container, type_alias) {
+    auto r = run_source(R"(
+import std;
+MyInt : type == i64;
+Box: type = { v: i64 = 0; }
+BoxAlias : type == Box;
+BoxAlias2 : type == BoxAlias;
+main: () -> int = {
+    x: MyInt = 5;
+    y := x + 2;
+    b: BoxAlias2 = Box();
+    b.v = 9;
+    std::println("x=(x)$ y=(y)$ v=(b.v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"x=5 y=7 v=9\n"});
+}
 // FEAT-UFCS-002：`x.f(a)` 成员未命中时回退自由函数 `f(x, a)`（§2.4 UFCS）。
 CUPEL_TEST(container, ufcs_fallback) {
     auto r = run_source(R"(

@@ -1821,6 +1821,22 @@ auto Parser::parse_prefix() -> coro::Task<NodeId> {
                         co_return kNoNode;
                     }
                     take();  // '('
+                    // `unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)`：显式泛型调用（不是构造）
+                    if (name == "unchecked_narrow" || name == "unchecked_cast") {
+                        auto call = ast_->make(NodeKind::call, span_of(t));
+                        ast_->node(call).b = args.empty() ? kInvalidType : args[0];
+                        auto callee = ast_->make(NodeKind::name, span_of(t));
+                        ast_->node(callee).a = ast_->intern(name);
+                        ast_->add_child(call, callee);
+                        while (!check(Tok::r_paren) && !at_end()) {
+                            auto a = co_await parse_expression(0);
+                            if (a == kNoNode) co_return kNoNode;
+                            ast_->add_child(call, a);
+                            if (!match(Tok::comma)) break;
+                        }
+                        if (!expect(Tok::r_paren)) co_return kNoNode;
+                        co_return call;
+                    }
                     if (!expect(Tok::r_paren)) co_return kNoNode;
                     TypeRef r{};
                     r.prim = Prim::user;
@@ -2086,6 +2102,36 @@ auto Parser::parse_expression(int min_bp) -> coro::Task<NodeId> {
             if (!expect(Tok::r_brace)) co_return kNoNode;
             lhs = node;
             continue;
+        }
+
+        // `name<T>(args...)` 显式泛型调用（v1 只认 `unchecked_narrow<T>` / `unchecked_cast<T>`）。
+        // `<` 与比较运算符有歧义：只在「name + < + 类型 + > + (」形态下认，否则回滚。
+        if (op_tok.kind == Tok::lt && ast_->node(lhs).kind == NodeKind::name) {
+            const auto fname = ast_->name_text(ast_->node(lhs).a);
+            if (fname == "unchecked_narrow" || fname == "unchecked_cast") {
+                const auto save = cursor_;
+                take();  // '<'
+                const auto ty = parse_type();
+                if (ty != kInvalidType && check(Tok::gt)) {
+                    take();  // '>'
+                    if (check(Tok::l_paren)) {
+                        take();  // '('
+                        auto call = ast_->make(NodeKind::call, ast_->node(lhs).span);
+                        ast_->node(call).b = ty;  // 显式类型实参
+                        ast_->add_child(call, lhs);
+                        while (!check(Tok::r_paren) && !at_end()) {
+                            auto a = co_await parse_expression(0);
+                            if (a == kNoNode) co_return kNoNode;
+                            ast_->add_child(call, a);
+                            if (!match(Tok::comma)) break;
+                        }
+                        if (!expect(Tok::r_paren)) co_return kNoNode;
+                        lhs = call;
+                        continue;
+                    }
+                }
+                cursor_ = save;  // 不是泛型调用：按比较运算符继续
+            }
         }
 
         if (op_tok.kind == Tok::question && min_bp == 0) {

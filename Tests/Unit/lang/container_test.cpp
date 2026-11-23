@@ -3804,6 +3804,23 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-UNCHECKED-001：`unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)`（显式泛型调用，语义同 as）。
+CUPEL_TEST(container, unchecked_narrow_cast) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    x := 300;
+    y := unchecked_narrow<i16>(x);
+    z := unchecked_cast<i8>(x);
+    w: i16 = unchecked_narrow<i16>(7);
+    std::println("(y)$ (z)$ (w)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"300 300 7\n"});
+}
 // FEAT-DEL-001：`delete p;` 提前析构 unique_ptr 指向的对象并置空（dtor 在 delete 处运行）。
 CUPEL_TEST(container, delete_stmt) {
     auto r = run_source(R"(

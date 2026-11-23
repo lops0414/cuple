@@ -2819,6 +2819,31 @@ private:
             case NodeKind::call: {
                 auto cs = ast_.children(e);
                 if (cs.empty()) return kInvalidTypeId;
+                // 显式泛型调用（`n.b` 是类型实参）：v1 只支持 unchecked_narrow<T>(x) 与
+                // unchecked_cast<T>(x)，语义等同 `x as T`（显式标注不安全转换）。
+                if (n.b != kInvalidTypeId) {
+                    const auto fname = ast_.name_text(ast_.node(cs[0]).a);
+                    if ((fname != "unchecked_narrow" && fname != "unchecked_cast") ||
+                        cs.size() != 2) {
+                        error_at(ErrCode::sema_type_mismatch, e,
+                                 "显式泛型调用目前只支持 unchecked_narrow<T>(x) / "
+                                 "unchecked_cast<T>(x)");
+                        return kInvalidTypeId;
+                    }
+                    const auto from = analyze_expr(cs[1], n.b);
+                    if (from != kInvalidTypeId && !is_scalar(from)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 "unchecked_* 只支持标量转换");
+                    }
+                    // 改写成 as 表达式：lower 直接复用既有的转换降级
+                    n.kind = NodeKind::as_expr;
+                    n.b = n.b;
+                    n.first_child = cs[1];
+                    n.last_child = cs[1];
+                    ast_.node(cs[1]).next_sibling = kNoNode;
+                    n.type = n.b;
+                    return n.b;
+                }
                 const auto callee = cs[0];
                 auto& cn = ast_.node(callee);
                 const auto argc = cs.size() - 1;

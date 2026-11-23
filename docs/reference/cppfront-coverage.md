@@ -97,6 +97,7 @@
 | 除零运行期检查 | ✅ | `E_RT_0401` |
 | 空解引用检查 | ✅ | `E_RT_0400` / bad_handle |
 | `unchecked_cmp_*` / `unchecked_div` / `unchecked_dereference` | ❌ | 未实现/未登记 |
+| `unchecked_narrow<T>` / `unchecked_cast<T>` | ◐ | 已支持（FEAT-UNCHECKED-001，语义同 `as`；窄化只改类型标签，存储时按宽度截断）|
 
 ## 10. `metafunctions.md`
 

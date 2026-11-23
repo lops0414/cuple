@@ -3804,6 +3804,24 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-IMPLICIT-001：`implicit` 修饰符接受（cupel 无隐式转换，仅语法兼容）。
+CUPEL_TEST(container, implicit_modifier_accepted) {
+    auto r = run_source(R"(
+import std;
+Box: type = {
+    v: i64 = 0;
+    operator=: (implicit out this, val: i64) = { v = val; }
+}
+main: () -> int = {
+    b := Box(5);
+    std::println("v=(b.v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=5\n"});
+}
 // FEAT-UNCHECKED-002：`unchecked_cmp_less/greater` 与 `unchecked_div`（显式标注无额外检查）。
 CUPEL_TEST(container, unchecked_cmp_div) {
     auto r = run_source(R"(

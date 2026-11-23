@@ -63,7 +63,7 @@
 | `this` 参数 | ✅ | 成员函数用例 |
 | `this: Base` 继承 | ✅ | `@interface` + 用户类型基类 |
 | `virtual` / `override` / `final` | ◐ | `override this` 与 `final this`（等价 override，FEAT-VIRT-001）已支持，`virtual this` 接受语法；基类只能是 @interface，故 final 的「阻止再覆盖」暂无触发路径 |
-| `implicit` 转换控制 | ❌ | 未实现 |
+| `implicit` 转换控制 | ◐ | 语法接受（FEAT-IMPLICIT-001），**无语义影响**：cupel 的转换一律写 `as`，不做隐式转换 |
 | `operator=` 三形态与生成规则 | ✅ | FEAT-COPY-008/009 |
 | `operator<=>` / `operator==` | ✅ | FEAT-SEM-VAL-001 |
 

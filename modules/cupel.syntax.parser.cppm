@@ -594,6 +594,10 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         } else if (check(Tok::identifier) && ts_.text_of(peek()) == "virtual") {
             take();
             virtual_this = true;
+        } else if (check(Tok::identifier) && ts_.text_of(peek()) == "implicit") {
+            // `implicit`（types.md）：在 Cpp1 里控制构造函数是否 explicit。
+            // cupel 没有隐式转换（转换一律写 `as`），所以这里**只接受语法**，无语义影响。
+            take();
         }
         switch (kind()) {
             case Tok::kw_in: pass = Pass::in; take(); break;

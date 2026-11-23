@@ -34,6 +34,7 @@
 | `13_v020_syntax.cc2` | **v0.20 语法增量**：`elif`、参数后缀糖 `T'`/`T&`/`T&&`、省略类型 forward、常量 `'`、自由/成员重载、默认参数、`?:`、默认 copy | FEAT-ELIF-001, FEAT-PARAMSUGAR-001, FEAT-OVERLOAD-001/002, FEAT-TERNARY-001, FEAT-CONST-001, FEAT-COPY-001/002, FEAT-GEN-001 | 否 |
 | `14_concurrency_stress.cc2` | **并发压力**：2 生产者/2 消费者跨线程通道、4 线程原子累加、GC 短命对象压力、select 超时 | FEAT-THR-001/002/005/009, FEAT-CHAN-001..003, FEAT-GC-001 | 否 |
 | `15_interop_advanced.cc2` | 互操作组合用法：多参数 i64、bool 返回、浮点常量、宿主对象字段/方法、回调多次触发 | FEAT-INT-001..003, FEAT-INT-010 | **是**（`host_demo`）|
+| `16_stdlib_extras.cc2` | 标准库常用内建：`std::to_string`、`std::min/max/abs`、string 成员（大小写/替换/去空白/重复） | FEAT-STD-138, FEAT-STD-139 | 否 |
 
 手工运行（等价于 CI 的两条门禁）：
 

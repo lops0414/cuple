@@ -1,0 +1,29 @@
+// ===========================================================================
+// 16_stdlib_extras.cc2 —— 标准库常用内建的综合演示（to_string / min / max / abs / string）
+// 特性：FEAT-STD-138（std::to_string）/ FEAT-STD-139（std::min·max·abs）
+// 运行：cupel examples/16_stdlib_extras.cc2
+// 期望输出：
+//     to_string=42 2.5 true hi
+//     min_max_abs=3 5 7
+//     string=HELLO|Hello|x|hell
+// ===========================================================================
+import std;
+
+main: () -> int = {
+    // std::to_string：整数/浮点/布尔/字符串
+    hi := std::to_string("hi");
+    std::println("to_string=(std::to_string(42))$ (std::to_string(2.5))$ (std::to_string(true))$ (hi)$");
+
+    // std::min / std::max / std::abs（整数与浮点）
+    std::println("min_max_abs=(std::min(3, 5))$ (std::max(3, 5))$ (std::abs(-7))$");
+
+    // string 成员：大小写、替换、去空白、重复
+    s := "hello";
+    up := s.to_upper();
+    rep := s.replace("h", "H");
+    t := "  x  ";
+    tr := t.trim();
+    rp := s.repeat(2).substr(0, 4);
+    std::println("string=(up)$|(rep)$|(tr)$|(rp)$");
+    return 0;
+}

@@ -167,6 +167,16 @@ int main(int argc, char** argv) {
         return 65;  // §24.1：编译期诊断用 EX_DATAERR
     }
     if (opt.check_only) {
+        // `--check --stats` 也要给统计：只验不跑时，运行时那行没有意义，但编译阶段耗时正是想看的东西。
+        if (opt.stats) {
+            std::println(std::cerr,
+                         "[cupel] 编译耗时：词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
+                         "自校验 {:.1f}ms",
+                         static_cast<double>(stages.parse) / 1e6,
+                         static_cast<double>(stages.sema) / 1e6,
+                         static_cast<double>(stages.lower) / 1e6,
+                         static_cast<double>(stages.self_check) / 1e6);
+        }
         std::println(std::cerr, "cupel: {} 通过检查（{} 字节 wasm）", opt.input,
                      compiled.wasm.size());
         return 0;

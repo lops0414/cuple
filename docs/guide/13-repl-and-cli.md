@@ -49,7 +49,7 @@ main: () -> int = {
 | 想做什么 | 命令 | 运行器实际做了什么 |
 |---|---|---|
 | 跑一遍 | `cupel x.cc2` | 编译 → 校验 → 装载 → 调 `_start` |
-| 只验语法/语义 | `cupel --check x.cc2` | 停在校验之后，**不装载不执行** |
+| 只验语法/语义 | `cupel --check x.cc2` | 停在校验之后，**不装载不执行**；加 `--stats` 可看编译各阶段耗时 |
 | 常量折叠 | `cupel --opt x.cc2` | 降级期折叠常量（快速路径的最小实现）|
 | 折叠统计 | `cupel --opt-stats x.cc2` | 同 `--opt`，折叠次数打到 stderr |
 | 越界可捕获 | `cupel --checked-bounds x.cc2` | 越界抛 `std::error`（可 `catch(e: std::error)`），默认是 trap |

@@ -19,6 +19,7 @@ cupel 的"标准库"分两层：语言层内建（`println`/`print`/`sqrt` 等�
 | `std::sqrt(x)` | `(f64) -> f64` | `f64.sqrt` 指令 | 硬件平方根，**无函数调用开销** |
 | `std::to_string(x)` | `(标量) -> string` | `str_from_i64` / `str_from_f64` | 数字/布尔/字符串 → string |
 | `std::to_i64(s)` | `(string) -> i64` | `str_to_i64` | 解析失败即运行时陷阱 |
+| `std::to_f64(s)` | `(string) -> f64` | `str_to_f64` | 同上（支持小数/科学计数法）|
 | `unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)` | `(标量) -> T` | 与 `x as T` 相同 | 显式标注不安全转换 |
 | `unchecked_cmp_less(a,b)` / `unchecked_cmp_greater(a,b)` | `(标量, 标量) -> bool` | `i64.lt_s` / `f64.gt` | 显式标注「不额外检查」|
 

@@ -3935,6 +3935,22 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"v=7\nd=0\n"});
 }
+// FEAT-STD-144：`std::to_f64(s)` 字符串解析（小数/负号/科学计数法）。
+CUPEL_TEST(container, to_f64_builtin) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::to_f64("2.5");
+    b := std::to_f64("-1.25");
+    c := std::to_f64("1e3");
+    std::println("(a)$ (b)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2.5 -1.25 1000\n"});
+}
 // FEAT-STD-143：`std::to_i64(s)` 字符串解析（正负号）。
 CUPEL_TEST(container, to_i64_builtin) {
     auto r = run_source(R"(

@@ -2091,7 +2091,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
                           abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
-                          abi::Rt::str_from_i64,
+                          abi::Rt::str_from_i64, abi::Rt::str_to_f64,
                           abi::Rt::map_new, abi::Rt::map_size, abi::Rt::map_add,
                           abi::Rt::map_get, abi::Rt::map_key_at, abi::Rt::map_val_at,
                           abi::Rt::str_split_ws, abi::Rt::file_read_all, abi::Rt::str_cmp,
@@ -3177,6 +3177,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    std::format("`as i64` 转换失败：'{}' 不是合法整数", v));
                 }
                 push(static_cast<std::uint64_t>(out));
+                return std::nullopt;
+            }
+            case abi::Rt::str_to_f64: {
+                std::string_view v{};
+                if (!str_view(as_u32(pop()), v)) return ctx_.trap;
+                double out{};
+                const auto* first = v.data();
+                const auto* last = v.data() + v.size();
+                const auto r = std::from_chars(first, last, out);
+                if (r.ec != std::errc{} || r.ptr != last) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("`std::to_f64` 转换失败：'{}' 不是合法浮点数", v));
+                }
+                push(bits_of_f64(out));
                 return std::nullopt;
             }
             case abi::Rt::atomic_and: {

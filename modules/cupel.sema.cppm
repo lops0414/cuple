@@ -38,6 +38,7 @@ enum class Builtin : std::uint8_t {
     sqrt_f64,
     to_string,  // std::to_string(x) -> string（整数/浮点/布尔/字符串）
     to_i64,     // std::to_i64(s) -> i64（字符串解析，失败即运行时陷阱）
+    to_f64,     // std::to_f64(s) -> f64（同上）
     unchecked_cmp_less,     // unchecked_cmp_less(a,b) -> bool（显式标注：不额外检查）
     unchecked_cmp_greater,  // unchecked_cmp_greater(a,b) -> bool
     unchecked_div,          // unchecked_div(a,b) -> 数值（整数除零仍是 wasm trap）
@@ -4275,6 +4276,20 @@ private:
                 n.type = ta;
                 return n.type;
             }
+            case Builtin::to_f64: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "std::to_f64 需要 1 个实参");
+                    n.type = t_prim(Prim::float64);
+                    return n.type;
+                }
+                const auto at = analyze_expr(cs[1], t_prim(Prim::string_));
+                if (at != kInvalidTypeId && ast_.type(at).prim != Prim::string_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             "std::to_f64 的实参必须是字符串");
+                }
+                n.type = t_prim(Prim::float64);
+                return n.type;
+            }
             case Builtin::to_i64: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call, "std::to_i64 需要 1 个实参");
@@ -4899,6 +4914,7 @@ private:
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::to_string") return Builtin::to_string;
         if (name == "std::to_i64") return Builtin::to_i64;
+        if (name == "std::to_f64") return Builtin::to_f64;
         if (name == "unchecked_cmp_less") return Builtin::unchecked_cmp_less;
         if (name == "unchecked_cmp_greater") return Builtin::unchecked_cmp_greater;
         if (name == "unchecked_div") return Builtin::unchecked_div;

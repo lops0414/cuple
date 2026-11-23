@@ -27,6 +27,7 @@
 | 2026-11-23 | modules/cupel.lower.cppm | §22.11 | 曾：聚合成员赋值 `obj.m = v` 用 `mem_copy` 整块搬，含 vector 成员的值类型会与 rhs 共享元素缓冲 | **已修复**：改走用户赋值运算符或 `emit_copy_value` 深拷贝（FEAT-COPY-010）|
 | 2026-11-24 | modules/cupel.lower.cppm | §2.1 | 曾：`elif` 链所有分支都 return 且该 if 是块尾时，`lower_block_value` 补占位值后未置 `emitted`，末尾又补一次（`E_WASM_0304 栈高度 2 != 1`）| **已修复**：补值分支置 `emitted = true`；新增 FEAT-ELIF-002，示例 13 恢复自然的全分支 return 写法 |
 
+| 2026-11-24 | modules/cupel.interp.cppm | §6.7 | 多 worker 并发执行时，`@managed` 对象的分配（`Node()` 等）会导致宿主堆损坏（0xC0000374）；字符串与 `vector` 走线性内存堆，不受影响 | 多线程 GC 协同（每线程根/并行标记/原子屏障）未落地：GC 元数据是按单线程设计的。实测 4 worker × 400 次 `Node()` 即稳定崩溃，见 `docs/internals/scheduler.md` §7 |
 | 2026-11-24 | modules/cupel.syntax.parser.cppm | §2.2 | `new T(args)` 在 cupel 里映射为 `std::make_unique<T>(args)`（返回 `unique_ptr<T>`，不是裸指针 `T*`）；`delete p` 映射为「提前析构 + 置空」 | 语言没有裸指针类型（§4.3 句柄设计），独占所有权统一走 unique_ptr；`delete` 对非 unique_ptr 操作数报错（FEAT-DEL-001） |
 | 2026-11-24 | modules/cupel.syntax.parser.cppm | §2.2 | 变长参数 `xs...: T` 未实现：`...` 被忽略、参数退化为单个 T | 需要 parser 标记 + sema 把参数类型合成 `vector<T>` + 调用点构造容器（联动改动），本轮评估后回退半成品；先记录现状，保持未勾 |
 | 2026-11-24 | modules/cupel.interp.cppm + tools/interop-bench.cpp | §9.8 | 宿主调用开销实测 inline 241.9ns/op、handle 307.4ns/op（预算 <10/<25ns） | 解释器外呼路径的逐调用固定成本；需要导入索引内联与无 std::function 分派的快路径，属 §9.8 后续里程碑；登记为性能边界，不构成豁免 |

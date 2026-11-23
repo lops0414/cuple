@@ -98,6 +98,19 @@ Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保�
 | 3 | 268 ms |
 | 中位 | **268 ms** |
 
+**阶段分解**（`cupelc --stats`，同一次 1MB 编译）：
+
+| 阶段 | 耗时 | 占比 |
+|---|---:|---:|
+| 词法+语法（parse） | 29.6 ms | 11% |
+| 语义（sema） | 28.1 ms | 11% |
+| 降级+编码（lower） | **183.9 ms** | **69%** |
+| 自校验（decode+validate） | 23.7 ms | 9% |
+
+lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch 预扫描、指令发射、CodeBuilder 扩容）；
+本轮试过的容器 reserve（Ast 名字/类型池、CodeBuilder raw、func_index/func_types）收益在噪声内，
+已保留但不足以改变结论。
+
 **结论（诚实记录）**：
 
 - 当前编译器只有 -O0（默认）与 `--opt`（-O1 级常量折叠），没有 -O2 档；

@@ -197,6 +197,8 @@ private:
 /// 指令发射器：只负责把 opcode + 立即数写成字节。
 class CodeBuilder {
 public:
+    CodeBuilder() { raw_.reserve(192); }  // 小函数的典型体积；避免逐函数多次扩容
+
     void op(Op o) {
         const auto raw = static_cast<std::uint16_t>(o);
         if (raw > 0xFF) {

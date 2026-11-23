@@ -157,6 +157,8 @@ public:
         compute_can_throw();
 
         // 1) 声明全部用户函数（先给索引，后填函数体，才能互相调用）
+        func_types_.reserve(sema_.funcs.size() * 2);
+        func_index_.reserve(sema_.funcs.size() * 2);
         for (const auto& info : sema_.funcs) {
             cupel::wasm::FuncType ft{};
             for (std::uint32_t i = 0; i < info.param_count; ++i) {

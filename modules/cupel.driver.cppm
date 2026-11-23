@@ -21,6 +21,14 @@ struct CompileOptions {
     bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
     /// 宿主注册表（§9）：`import cpp.mod;` 之后的符号靠它解析与发 import。
     const cupel::abi::HostSchema* host{nullptr};
+    /// 可选：各阶段耗时（纳秒），供 --stats / 编译时间预算（§26）观测。
+    struct StageNanos {
+        std::uint64_t parse{};
+        std::uint64_t sema{};
+        std::uint64_t lower{};
+        std::uint64_t self_check{};
+    };
+    StageNanos* stages{nullptr};
 };
 
 /// 编译结果。诊断非空即失败；wasm 为空。
@@ -77,10 +85,17 @@ auto read_file(const std::string& path) -> std::optional<std::string> {
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {
     CompileResult r{};
     r.source = std::make_shared<SourceFile>(std::move(text), std::move(name));
+    const auto clock = [] { return std::chrono::steady_clock::now(); };
+    const auto elapsed_ns = [](auto a, auto b) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    };
 
+    const auto t_parse = clock();
     syntax::ParseOptions popt{};
     popt.max_depth = opt.max_depth;
     auto parsed = syntax::parse(r.source, popt);
+    if (opt.stages != nullptr) opt.stages->parse = elapsed_ns(t_parse, clock());
     r.ast = std::move(parsed.ast);
     r.diagnostics = std::move(parsed.diagnostics);
     if (!r.diagnostics.empty() || !r.ast) {
@@ -91,20 +106,25 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
         return r;
     }
 
+    const auto t_sema = clock();
     auto sema = sema::analyze(*r.ast, r.source.get(), opt.host);
+    if (opt.stages != nullptr) opt.stages->sema = elapsed_ns(t_sema, clock());
     // 宿主导入要在降级期发 import，同样得让 lower 看见注册表
     opt.lower.host = opt.host;
     r.has_main = sema.has_main;
     for (const auto& d : sema.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
 
+    const auto t_lower = clock();
     auto lowered = lower::lower(*r.ast, sema, opt.lower, r.source.get());
+    if (opt.stages != nullptr) opt.stages->lower = elapsed_ns(t_lower, clock());
     for (const auto& d : lowered.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
     r.wasm = std::move(lowered.wasm);
     r.opt_folds = lowered.opt_folds;
 
     // 自校验：流水线自身产出的模块必须是合法 wasm（§18.5 CI 不变式）。
+    const auto t_check = clock();
     if (opt.self_check) {
         auto decoded = wasm::decode(r.wasm);
         if (!decoded) {
@@ -133,6 +153,7 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             return r;
         }
     }
+    if (opt.stages != nullptr) opt.stages->self_check = elapsed_ns(t_check, clock());
     return r;
 }
 

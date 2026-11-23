@@ -31,12 +31,13 @@
 | `10_interop.cc2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..003 / FEAT-INT-010 | **是**（`host/host_demo.cpp`）|
 | `11_operators.cc2` | 类运算符重载：算术/下标/memberwise 比较（§2.6） | FEAT-OPS-001..003 | 否 |
 | `12_generics.cc2` | 泛型：deduced 参数 / `<T: type>` / 泛型类型 `Stack<T>`（§2.9） | FEAT-GEN-001..003 | 否 |
+| `13_v020_syntax.cc2` | **v0.20 语法增量**：`elif`、参数后缀糖 `T'`/`T&`/`T&&`、省略类型 forward、常量 `'`、自由/成员重载、默认参数、`?:`、默认 copy | FEAT-ELIF-001, FEAT-PARAMSUGAR-001, FEAT-OVERLOAD-001/002, FEAT-TERNARY-001, FEAT-CONST-001, FEAT-COPY-001/002, FEAT-GEN-001 | 否 |
 
 手工运行（等价于 CI 的两条门禁）：
 
 ```bash
 # ① 01–09、11、12：纯脚本，进程内解释器直接跑（= ctest -R cupel_examples）
-for f in examples/0*.cc2 examples/11_*.cc2 examples/12_*.cc2; do
+for f in examples/0*.cc2 examples/1[123]_*.cc2; do
   cupel "$f" || echo "FAILED: $f"
 done
 
@@ -63,7 +64,7 @@ done
 | 同步 | `std::mutex` / `std::scoped_lock` / `std::condition_variable` / `std::atomic<T>` / `std::memory_order` |
 | 线程 | `thread::spawn` / `join` / `detach` / `current_id` |
 | 通道 | `chan<T>(cap)` / `<-` 收发 / `close` / `for ch do (v)`（关闭即结束）/ `select` |
-| GC | `gc::collect` / `gc::stats`（`gc::root` 见 §9.6，宿主侧用）|
+| GC | `runtime.debug_gc()`（脚本侧唯一调试入口；统计走 C++ `Vm::gc_stats()`；`gc::root` 见 §9.6，宿主侧用）|
 | 时间 | `std::after(ms)`（select 超时惯用法）/ `std::chrono` |
 | 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败打印 msg 并退出码 1，不参与逐字节比对）|
 

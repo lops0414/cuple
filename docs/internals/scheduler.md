@@ -44,6 +44,7 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 | 场景 | 行为 |
 |---|---|
 | 量子耗尽 | 保存当前 `ExecCtx`，按轮转选下一个可运行执行体 |
+| GC 事件 | `SharedState::gc_epoch` 在 stop 请求 / deferred / finalizer 入队时 +1；执行体每指令只读这个纪元（relaxed），变化才进 `gc_poll_stop`+`gc_safe_point`（finalizer 运行期间每指令检查本地帧深度）。常态下安全点成本 = 一次只读原子 + 本地比较 |
 | `chan_send` 满 / `chan_recv` 空 | 实参压回栈，`yield_requested`，恢复后重试 |
 | 无缓冲 `chan<T>(0)` | 发送方把值放进会合槽并等 `space_sem`；接收方取走并唤醒发送方；close 同时唤醒两侧 |
 | `select` 无就绪 | `select_wait`：有其它执行体则让出；只有定时分支则睡到截止点；否则 trap |

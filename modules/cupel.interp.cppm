@@ -389,6 +389,10 @@ private:
         /// 停止世界（b2d3b2b2）：请求、已停车数。
         alignas(64) std::atomic<bool> gc_stop_request{false};
         alignas(64) std::atomic<int> gc_parked{0};
+        /// GC 事件纪元：stop 请求 / deferred / finalizer 入队时 +1。
+        /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
+        /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。
+        alignas(64) std::atomic<std::uint32_t> gc_epoch{0};
         /// 停车完成通知（§5.4）：每个执行体 park 后 release，STW 方按计数唤醒，
         /// 不再用 1ms 轮询（Mark/Sweep termination 收尾目标 < 0.5ms，TODO §4）。
         alignas(64) std::counting_semaphore<1000000> park_ready{0};
@@ -485,6 +489,8 @@ private:
     std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
     /// mutator 进度的本地刻度：每 64 条指令才发布一次 steps（跨核 RMW 太贵）。
     std::uint32_t gc_tick_{0};
+    /// 已处理到的 GC 事件纪元（每指令比较，避免重复进入安全点）。
+    std::uint32_t gc_seen_epoch_{0};
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
@@ -1111,7 +1117,10 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 t_on_worker = true;
                 shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
                 (void)worker->invoke(fidx, argv);
-                shared->workers_active.fetch_sub(1, std::memory_order_acq_rel);
+                if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    // 最后一个 worker 退出：推进纪元，让主执行体在下一个安全点补做 deferred GC。
+                    shared->gc_epoch.fetch_add(1, std::memory_order_release);
+                }
                 shared->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
                 t_on_worker = prev;
                 task->done.release();
@@ -1464,6 +1473,7 @@ void Vm::gc_start_async() {
         shared_->threads_pending.load(std::memory_order_acquire) > 0) {
         if (!stw_owner_) {
             shared_->gc_deferred.store(true, std::memory_order_release);
+            shared_->gc_epoch.fetch_add(1, std::memory_order_release);
             return;
         }
     }
@@ -1612,6 +1622,8 @@ void Vm::gc_mark_worker() {
                         shared_->gc_live_bytes = shared_->gc_live_bytes > o.size ? shared_->gc_live_bytes - o.size : 0;
                         shared_->gc_jobs.push_back(FinalizerJob{o.fin, o.offset});
                         shared_->gc_jobs_pending.fetch_add(1, std::memory_order_release);
+                        // 推进纪元：各执行体下一个安全点会来处理队列（常态每指令只读纪元）。
+                        shared_->gc_epoch.fetch_add(1, std::memory_order_release);
                     } else {
                         gc_release_block(o.offset);
                     }
@@ -1752,6 +1764,7 @@ void Vm::gc_stw_collect() {
     if (stw_owner_) return;
     stw_owner_ = true;
     shared_->gc_stop_request.store(true, std::memory_order_release);
+    shared_->gc_epoch.fetch_add(1, std::memory_order_release);
     std::size_t expected = 0;
     {
         while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
@@ -1788,6 +1801,7 @@ void Vm::gc_stw_collect() {
         gc_join();
     } else {
         shared_->gc_deferred.store(true, std::memory_order_release);
+        shared_->gc_epoch.fetch_add(1, std::memory_order_release);
     }
     shared_->gc_stop_request.store(false, std::memory_order_release);
     {
@@ -4421,8 +4435,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // 安全点（§5.1）：刚被判定不可达的托管对象的 finalizer 在这里执行。
         // 用"压一个普通调用帧"的方式跑，而不是重入 exec —— 解释器的状态只有一套，
         // 重入会让外层 exec 持有的 ctx_.frames 引用失效（曾经在别处踩过同样的坑）。
-        gc_poll_stop();
-        gc_safe_point();
+        // GC 事件纪元快路径：常态只读一个 relaxed 原子；stop 请求 / deferred /
+        // finalizer 入队都会推进纪元，届时才进完整的安全点。正在跑 finalizer 时
+        // 每指令仍需检查（它的收尾条件是本地的帧深度）。
+        const auto gc_epoch_now = shared_->gc_epoch.load(std::memory_order_relaxed);
+        if (gc_epoch_now != gc_seen_epoch_ || ctx_.finalizer_active) {
+            gc_seen_epoch_ = gc_epoch_now;
+            gc_poll_stop();
+            gc_safe_point();
+        }
         if (ctx_.frames.empty()) break;
         if (ctx_.host_callback_base == kNoCallback && !ctx_.pending_callbacks.empty()) {
             start_host_callback();

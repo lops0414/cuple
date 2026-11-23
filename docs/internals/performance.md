@@ -61,7 +61,10 @@
 3. mutator 进度 `steps` 改为每 64 条指令批量发布；
 4. `SharedState` 的高频原子字段（`workers_active`/`threads_pending`/`gc_deferred`/
    `gc_stop_request`/`gc_parked`/`gc_jobs_pending`/`park_ready`/`chan_lock`/
-   `out_lock`/`mem_lock`/`vm_lock`）各自 `alignas(64)` 隔离 cache line。
+   `out_lock`/`mem_lock`/`vm_lock`）各自 `alignas(64)` 隔离 cache line；
+5. **GC 事件纪元** `gc_epoch`：stop 请求 / deferred / finalizer 入队时 +1，执行体
+   每指令只读它（relaxed），变化才进完整安全点。常态从"两次函数调用 + 4 次共享读"
+   降到"一次只读原子 + 本地比较"；finalizer 运行期间仍每指令检查本地帧深度。
 优化后 1 worker 从 2.61s → 2.22s（-15%）；4/8 worker 的绝对时间在本机波动很大
 （复测 8.44s/10.24s），与异构核调度叠加，不能据此判断隔离的效果。
 

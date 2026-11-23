@@ -23,7 +23,7 @@
 |---|---|---|
 | 统一声明 `name: type = value` / `name := value` | ✅ | parser + sema 测试 |
 | 类型别名 `name : type == Target` | ✅ | FEAT-ALIAS-001（解析期展开；内建/用户类型/别名链）|
-| 对象别名 `name : type == ...` | ❌ | 未实现 |
+| 对象别名 `name : type == value` | ✅ | FEAT-ALIAS-002（模块级常量，赋值编译期拒绝）|
 | 参数默认值 | ✅ | FEAT-OVERLOAD-002 / 默认参数用例 |
 | `requires` 尾随约束 | ❌ | TODO「concept 定义与 is 约束」 |
 | 可变参数 `name...` / `Ts...: type` | ❌ | TODO「pack 展开与 requires/variadic」 |

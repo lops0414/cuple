@@ -282,6 +282,8 @@ struct GlobalInfo {
     /// `shared`（§6.3）：跨线程共享。未标 shared 的全局默认**每线程一份**，
     /// 由 `thread::spawn` 在进入新执行体时重置、返回时恢复（FEAT-THR-006）。
     bool is_shared{false};
+    /// 常量全局（`T' = v` 或对象别名 `T == v`）：赋值是编译期错误。
+    bool is_const{false};
 };
 
 /// 宿主符号引用（§9）：只记"哪个模块的哪个符号"，签名回注册表查。
@@ -1173,8 +1175,9 @@ private:
             const auto gi = static_cast<std::uint32_t>(result_.globals.size());
             globals_by_name_.emplace(n.a, gi);
             result_.symbols[c] = Symbol{SymKind::global, gi};
-            result_.globals.push_back(
-                GlobalInfo{n.a, declared, c, bits, (n.flags & kFlagShared) != 0});
+            result_.globals.push_back(GlobalInfo{n.a, declared, c, bits,
+                                                 (n.flags & kFlagShared) != 0,
+                                                 n.pass == Pass::const_});
         }
     }
 
@@ -2548,6 +2551,14 @@ private:
                     if (b && b->is_const) {
                         error_at(ErrCode::syn_bad_assignment_target, l,
                                  std::format("'{}' 是常量（v0.20 `T'` 声明），不能赋值",
+                                             ast_.name_text(ln.a)));
+                        return kInvalidTypeId;
+                    }
+                    // 模块级常量（对象别名 `name : T == v`）同样不可赋值
+                    if (auto g = globals_by_name_.find(ln.a); g != globals_by_name_.end() &&
+                                                              result_.globals[g->second].is_const) {
+                        error_at(ErrCode::syn_bad_assignment_target, l,
+                                 std::format("'{}' 是模块级常量（对象别名 `==`），不能赋值",
                                              ast_.name_text(ln.a)));
                         return kInvalidTypeId;
                     }

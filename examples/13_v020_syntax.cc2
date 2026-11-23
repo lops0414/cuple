@@ -5,7 +5,7 @@
 //       FEAT-TERNARY-001（?: 三元）/ FEAT-CONST-001（类型后缀 ' 常量）
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
 //       FEAT-UFCS-001（`x..f()` 仅成员调用）/ FEAT-UFCS-002（成员未命中回退自由函数）
-//       FEAT-ALIAS-001（类型别名 `name : type == Target`）
+//       FEAT-ALIAS-001（类型别名 `name : type == Target`）/ FEAT-ALIAS-002（对象别名 `name : type == value`）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -19,11 +19,15 @@
 //   only_member=4
 //   ufcs=10
 //   alias=42
+//   alias_const=2.5
 // ===========================================================================
 import std;
 
 // 类型别名：`name : type == Target` 在解析期展开，别名不产生运行期类型
 MyInt : type == i64;
+
+// 对象别名：`name : type == value` 是常量（不可赋值）
+ratio: f64 == 2.5;
 
 // ---------------------------------------------------------------------------
 // 1) elif：else if 的等价简写，展开后不新增语义（§2.1 v0.20）。
@@ -128,5 +132,8 @@ main: () -> int = {
     // 类型别名：ai 的实际类型是 i64
     ai: MyInt = 42;
     std::println("alias=(ai)$");
+
+    // 对象别名：常量值
+    std::println("alias_const=(ratio:.1f)$");
     return 0;
 }

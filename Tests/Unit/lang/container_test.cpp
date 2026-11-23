@@ -3804,6 +3804,33 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-ALIAS-002：对象别名 `name : type == value`（模块级常量；浮点全局初值也要正确）。
+CUPEL_TEST(container, object_alias_constant) {
+    auto r = run_source(R"(
+import std;
+pi: f64 == 3.14159;
+limit: i64 == 100;
+main: () -> int = {
+    std::println("pi=(pi:.5f)$ limit=(limit)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"pi=3.14159 limit=100\n"});
+
+    // 常量不可赋值
+    auto bad = run_source(R"(
+import std;
+limit: i64 == 100;
+main: () -> int = {
+    limit = 5;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::syn_bad_assignment_target));
+}
 // FEAT-ALIAS-001：类型别名 `name : type == Target;`（内建/用户类型/别名链）。
 CUPEL_TEST(container, type_alias) {
     auto r = run_source(R"(

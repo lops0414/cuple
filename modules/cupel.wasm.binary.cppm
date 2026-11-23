@@ -523,6 +523,18 @@ auto ModuleBuilder::encode_globals() const -> std::vector<std::byte> {
                 tmp.push_back(static_cast<std::byte>(byte));
             }
             body.insert(body.end(), tmp.begin(), tmp.end());
+        } else if (g.type == ValType::f64) {
+            body.push_back(static_cast<std::byte>(Op::f64_const));
+            const auto bits = g.init;
+            for (int i = 0; i < 8; ++i) {
+                body.push_back(static_cast<std::byte>((bits >> (8 * i)) & 0xFF));
+            }
+        } else if (g.type == ValType::f32) {
+            body.push_back(static_cast<std::byte>(Op::f32_const));
+            const auto bits = static_cast<std::uint32_t>(g.init);
+            for (int i = 0; i < 4; ++i) {
+                body.push_back(static_cast<std::byte>((bits >> (8 * i)) & 0xFF));
+            }
         } else {
             body.push_back(static_cast<std::byte>(Op::i32_const));
             push_u32(body, static_cast<std::uint32_t>(g.init));
@@ -1408,12 +1420,24 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     Global g{};
                     g.type = static_cast<ValType>(sub.u8());
                     g.mut = sub.u8() != 0;
-                    // init expr: i32.const / i64.const + end
+                    // init expr: i32/i64/f32/f64.const + end
                     const auto opb = sub.u8();
                     if (opb == static_cast<std::uint8_t>(Op::i32_const)) {
                         g.init = static_cast<std::uint32_t>(sub.s64());
                     } else if (opb == static_cast<std::uint8_t>(Op::i64_const)) {
                         g.init = static_cast<std::uint64_t>(sub.s64());
+                    } else if (opb == static_cast<std::uint8_t>(Op::f32_const)) {
+                        std::uint32_t bits = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            bits |= static_cast<std::uint32_t>(sub.u8()) << (8 * k);
+                        }
+                        g.init = bits;
+                    } else if (opb == static_cast<std::uint8_t>(Op::f64_const)) {
+                        std::uint64_t bits = 0;
+                        for (int k = 0; k < 8; ++k) {
+                            bits |= static_cast<std::uint64_t>(sub.u8()) << (8 * k);
+                        }
+                        g.init = bits;
                     }
                     (void)sub.u8();  // end
                     mod.globals.push_back(g);

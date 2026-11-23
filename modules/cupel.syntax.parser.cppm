@@ -939,7 +939,11 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     ast_->node(node).b = type;
     if (is_const) ast_->node(node).pass = Pass::const_;
     if (is_shared) ast_->node(node).flags |= kFlagShared;
-    if (match(Tok::eq)) {
+    // 对象别名（`pi: f64 == 3.14`）：`==` 表示"同义词"，值不可变（等价于 `'` 常量）。
+    // 与 `=` 的区别只在语义强调；实现上复用常量声明路径（FEAT-CONST-001）。
+    const bool is_synonym = match(Tok::eq_eq);
+    if (is_synonym) ast_->node(node).pass = Pass::const_;
+    if (is_synonym || match(Tok::eq)) {
         if (check(Tok::l_brace)) {
             // `x: T = {}`：空值初始化（cpp2 的 value-init 形态，如 `std::optional<T> = {}`）。
             const auto lb = take();

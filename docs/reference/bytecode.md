@@ -101,7 +101,28 @@ block(exit) { loop { 条件? br_if exit; 绑定变量; block(cont) { 体 } ; i +
 `continue` 跳到 `cont` 块出口，于是自然落到 `i += 1`（这就是"`continue` 死循环"那个 bug 的修法，
 见 `Tests/Unit/lang/loop_test.cpp` 的 `FEAT-LOOP-001`）。
 
-### 3.4 短路 `&&` / `||`
+### 3.4 `inspect`（模式匹配）
+
+```
+inspect (e) { is 1 => A  is 2 => B  is _ => C }
+```
+
+编成「求值一次 + 命中标志 + 顺序 if 链」：
+
+```
+<e>; local.set $tmp; i32.const 0; local.set $matched
+# 每个字面量分支：
+local.get $matched; i32.eqz; local.get $tmp; i32.const 1; i32.eq; i32.and
+if; i32.const 1; local.set $matched; <A>; end
+…（字符串模式把 `i32.eq` 换成 `call $str_eq`；i64/f64 用对应比较）…
+# 兜底分支（`is _` 或静态匹配的 `is T`）：
+local.get $matched; i32.eqz; if; <C>; end
+```
+
+要点：被检表达式**只求值一次**（进 `$tmp`）；`is T`（静态为真）等价于兜底分支，静态为假的分支整支不发射；
+运行时类型模式（`unique_ptr<@interface>`）用 vptr 与目标方法表地址比较。
+
+### 3.5 短路 `&&` / `||`
 
 `a && b` 编成 `a; if(result i32) { b } else { i32.const 0 }`，`||` 同理取反。
 没有"两次求值"的中间形态——求值次数必须与源码一致。
@@ -119,6 +140,18 @@ block(exit) { loop { 条件? br_if exit; 绑定变量; block(cont) { 体 } ; i +
 访存指令**必须带静态偏移**（`i32.load offset=4`），反汇编会把偏移打出来——
 "字段错位"类 bug（对象头抢了 offset 0 是典型）全靠它定位。
 
+## 4.1 生命周期：构造、析构与显式释放
+
+| 源码 | 指令序列 | 语义 |
+|---|---|---|
+| 局部对象的构造 | `local.get $frame; i32.const <size>; i32.sub; global.set $sp`，再零初始化 + 成员默认值 + 构造体 | 帧区向下生长 |
+| 作用域出口 | 按**逆序**对每个活跃对象 `local.get $obj; i32.const $dtor; call` | 逆序析构 |
+| `new T(args)` | `i32.const <size>; call $alloc; …构造…`（等价 `std::make_unique<T>`）| 返回 `unique_ptr<T>` 的指针格 |
+| `delete p;` | `local.get $cell; i32.load; if; <dtor>` 调用 `; end; local.get $cell; i32.const 0; i32.store` | 提前析构 + 置空（幂等）|
+| `unique_ptr<T>` 作用域出口 | 同上（`emit_delete_cell`）| 与 `delete` 同一段代码 |
+
+注意：`delete` 的守卫是 **`if (cell != 0)`**，所以重复 `delete` 是安全的（第二次是空操作）；
+对象本身在宿主堆上，`i32.store 0` 只清句柄，不归还内存（没有 `free` 通路，与「没有裸指针」一致）。
 ## 5. 异常映射
 
 | 源码 | 指令 |

@@ -1760,6 +1760,38 @@ private:
                 }
                 return kInvalidTypeId;
             }
+            case NodeKind::inspect_stmt: {
+                // `inspect (e) { is 模式 => 块 ... }`（§2.4）：按书写顺序第一个匹配分支。
+                auto cs = ast_.children(s);
+                if (cs.empty()) {
+                    error_at(ErrCode::sema_arity_mismatch, s, "inspect 需要被检表达式");
+                    return kInvalidTypeId;
+                }
+                const auto subj = analyze_expr(cs[0], kInvalidTypeId);
+                bool saw_catchall = false;
+                for (std::size_t i = 1; i < cs.size(); ++i) {
+                    const auto arm = cs[i];
+                    auto acs = ast_.children(arm);
+                    const auto kind = static_cast<InspectPatternKind>(ast_.node(arm).a);
+                    if (kind == InspectPatternKind::catchall) {
+                        if (saw_catchall) {
+                            error_at(ErrCode::sema_type_mismatch, arm,
+                                     "inspect 只能有一个 `is _` 分支");
+                        }
+                        saw_catchall = true;
+                    } else if (kind == InspectPatternKind::literal && !acs.empty()) {
+                        const auto pt = analyze_expr(acs[0], subj);
+                        if (subj != kInvalidTypeId && pt != kInvalidTypeId &&
+                            !(assignable(subj, pt) || assignable(pt, subj))) {
+                            error_at(ErrCode::sema_type_mismatch, acs[0],
+                                     std::format("inspect 模式类型 {} 与被检表达式 {} 不匹配",
+                                                 tname(pt), tname(subj)));
+                        }
+                    }
+                    if (!acs.empty()) analyze_block(acs.back(), false);
+                }
+                return kInvalidTypeId;
+            }
             case NodeKind::select_stmt: {
                 // `select { case ... }`（§6.3）：多路复用。语义是"按书写顺序取第一个
                 // 就绪分支"（v0.3 没有抢占式调度，随机化选择只会让输出不可复现）。

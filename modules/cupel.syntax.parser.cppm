@@ -404,6 +404,8 @@ private:
     auto parse_lambda(const Token& intro) -> coro::Task<NodeId>;
     /// `select { case ... }`（§6.3）
     auto parse_select() -> coro::Task<NodeId>;
+    /// `inspect (e) { is 模式 => 块 ... }`（§2.4 expressions.md）
+    auto parse_inspect() -> coro::Task<NodeId>;
     auto parse_if() -> coro::Task<NodeId>;
     auto parse_if_tail(NodeId node) -> coro::Task<bool>;
     auto parse_expression(int min_bp) -> coro::Task<NodeId>;
@@ -1014,6 +1016,71 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
     co_return node;
 }
 
+auto Parser::parse_inspect() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto t = take();  // inspect
+    auto node = ast_->make(NodeKind::inspect_stmt, span_of(t));
+    if (!expect(Tok::l_paren)) co_return kNoNode;
+    auto e = co_await parse_expression(0);
+    if (e != kNoNode) ast_->add_child(node, e);
+    if (!expect(Tok::r_paren)) co_return kNoNode;
+    if (!expect(Tok::l_brace)) co_return kNoNode;
+    while (!check(Tok::r_brace) && !at_end() && budget_ok()) {
+        if (!check(Tok::kw_is)) {
+            error_expected(Tok::kw_is);
+            co_return kNoNode;
+        }
+        const auto is_tok = take();
+        auto arm = ast_->make(NodeKind::inspect_arm, span_of(is_tok));
+        if (check(Tok::identifier) && ts_.text_of(peek()) == "_") {
+            take();
+            ast_->node(arm).a = static_cast<std::uint32_t>(InspectPatternKind::catchall);
+        } else if (check(Tok::int_lit) || check(Tok::float_lit) || check(Tok::string_lit) ||
+                   check(Tok::kw_true) || check(Tok::kw_false)) {
+            const auto lit_tok = take();
+            NodeId lit = kNoNode;
+            switch (lit_tok.kind) {
+                case Tok::int_lit: {
+                    lit = ast_->make(NodeKind::int_lit, span_of(lit_tok));
+                    ast_->node(lit).a = ast_->add_int(int_value(lit_tok));
+                    break;
+                }
+                case Tok::float_lit: {
+                    lit = ast_->make(NodeKind::float_lit, span_of(lit_tok));
+                    ast_->node(lit).a = ast_->add_float(float_value(lit_tok));
+                    break;
+                }
+                case Tok::string_lit: {
+                    lit = make_string_node(lit_tok);
+                    break;
+                }
+                case Tok::kw_true:
+                case Tok::kw_false: {
+                    lit = ast_->make(NodeKind::bool_lit, span_of(lit_tok));
+                    ast_->node(lit).a = (lit_tok.kind == Tok::kw_true) ? 1u : 0u;
+                    break;
+                }
+                default: break;
+            }
+            if (lit == kNoNode) co_return kNoNode;
+            ast_->add_child(arm, lit);
+            ast_->node(arm).a = static_cast<std::uint32_t>(InspectPatternKind::literal);
+        } else {
+            report(ErrCode::low_unsupported, peek(),
+                   "inspect 的类型模式（is 类型）尚未实现；目前支持字面量与 is _");
+            co_return kNoNode;
+        }
+        if (!expect(Tok::fat_arrow)) co_return kNoNode;
+        auto body = co_await parse_block();
+        if (body == kNoNode) co_return kNoNode;
+        ast_->add_child(arm, body);
+        ast_->add_child(node, arm);
+    }
+    if (!expect(Tok::r_brace)) co_return kNoNode;
+    match(Tok::semicolon);
+    co_return node;
+}
+
 auto Parser::parse_throw() -> coro::Task<NodeId> {
     DepthGuard g{this};
     const auto t = take();  // throw
@@ -1130,6 +1197,9 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
     if (check(Tok::identifier) && kind(1) == Tok::l_brace && ts_.text_of(peek()) == "select") {
         co_return co_await parse_select();
     }
+
+    // `inspect (e) { is 模式 => 块 ... }`（§2.4）
+    if (check(Tok::kw_inspect)) co_return co_await parse_inspect();
 
     // throw(e) / try { } catch(e: T) { }：v0.1 用标识符识别（cpp2 里它们是库函数形态）
     if (check(Tok::identifier) && kind(1) == Tok::l_paren && ts_.text_of(peek()) == "throw") {

@@ -6,6 +6,7 @@
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
 //       FEAT-UFCS-001（`x..f()` 仅成员调用）/ FEAT-UFCS-002（成员未命中回退自由函数）
 //       FEAT-ALIAS-001（类型别名 `name : type == Target`）/ FEAT-ALIAS-002（对象别名 `name : type == value`）
+//       FEAT-INSPECT-001（inspect 模式匹配）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -20,6 +21,7 @@
 //   ufcs=10
 //   alias=42
 //   alias_const=2.5
+//   inspect=ten
 // ===========================================================================
 import std;
 
@@ -135,5 +137,11 @@ main: () -> int = {
 
     // 对象别名：常量值
     std::println("alias_const=(ratio:.1f)$");
+
+    // inspect：按书写顺序取第一个匹配分支
+    inspect (bx.v) {
+        is 10 => { std::println("inspect=ten"); }
+        is _  => { std::println("inspect=other"); }
+    }
     return 0;
 }

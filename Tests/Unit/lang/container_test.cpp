@@ -3804,6 +3804,35 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-INSPECT-001：inspect 模式匹配（字面量 + is _，按书写顺序取第一个匹配）。
+CUPEL_TEST(container, inspect_pattern_match) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    x := 2;
+    inspect (x) {
+        is 1 => { std::println("one"); }
+        is 2 => { std::println("two"); }
+        is _ => { std::println("other"); }
+    }
+    s := "b";
+    inspect (s) {
+        is "a" => { std::println("A"); }
+        is "b" => { std::println("B"); }
+        is _ => { std::println("?"); }
+    }
+    y := 9;
+    inspect (y) {
+        is 1 => { std::println("one"); }
+        is _ => { std::println("fallback"); }
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"two\nB\nfallback\n"});
+}
 // FEAT-ALIAS-002：对象别名 `name : type == value`（模块级常量；浮点全局初值也要正确）。
 CUPEL_TEST(container, object_alias_constant) {
     auto r = run_source(R"(

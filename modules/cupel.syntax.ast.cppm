@@ -60,7 +60,17 @@ enum class NodeKind : std::uint8_t {
     chan_recv,      // `<-ch`：child0 = 通道（表达式值 = 收到的元素）
     fiber_stmt,        // `fiber f(args);`：child0 = 调用表达式（进入新执行体后立刻运行）
     select_stmt,    // `select { case ... }`：children = select_case*
+    // —— inspect 模式匹配（§2.4 expressions.md）——
+    inspect_stmt,   // `inspect (e) { is p => { ... } ... }`：children = [被检表达式, inspect_arm*]
+    inspect_arm,    // 一个分支：a = InspectPatternKind，children = [模式字面量?, 块]
     select_case,    // 一个分支：a = SelectCaseKind，children = [通道, 值/绑定名, 块]
+};
+
+/// inspect 分支的模式种类（存 Node::a）。
+enum class InspectPatternKind : std::uint8_t {
+    literal = 0,   // `is 42` / `is "x"` / `is true`
+    catchall = 1,  // `is _`
+    type = 2,      // `is T`（运行时类型判断；v0.21 先拒绝，登记 TODO）
 };
 
 /// select 分支的种类（存 Node::a）。

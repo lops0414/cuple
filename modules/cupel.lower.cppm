@@ -1220,6 +1220,13 @@ private:
                                                                : abi::Rt::str_eq;
                     needed_[static_cast<std::size_t>(rt)] = true;
                 }
+            } else if (kind == NodeKind::inspect_stmt) {
+                // inspect 的字符串模式比较走 str_eq
+                const auto subj = ast_.node(c).first_child;
+                if (subj != kNoNode &&
+                    ast_.type(ast_.node(subj).type).prim == Prim::string_) {
+                    needed_[static_cast<std::size_t>(abi::Rt::str_eq)] = true;
+                }
             }
             if (ast_.node(c).kind == NodeKind::fiber_stmt) {
                 needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
@@ -1657,6 +1664,11 @@ private:
                     }
                     out.push_back(ValType::i32);
                 }
+            } else if (cn.kind == NodeKind::inspect_stmt) {
+                // inspect：被检值暂存（按类型宽度）+ matched 标志
+                const auto subj = ast_.node(cn.first_child).type;
+                out.push_back(sema::to_valtype(ast_.type(subj)));
+                out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::index) {
                 out.push_back(ValType::i32);  // 容器头地址
                 out.push_back(ValType::i32);  // 下标
@@ -4117,6 +4129,7 @@ private:
                 return false;
             }
             case NodeKind::select_stmt: return lower_select(s);
+            case NodeKind::inspect_stmt: return lower_inspect(s);
             case NodeKind::break_stmt: {
                 const auto* target = resolve_loop_target(s, "break");
                 if (target == nullptr) return false;
@@ -4420,6 +4433,82 @@ private:
                 }
             }
         }
+    }
+
+    /// `inspect (e) { is 模式 => 块 ... }`（§2.4）：按书写顺序取第一个匹配分支。
+    /// v0.21 支持字面量模式与 `is _`；类型模式在 parser 就拒绝（登记 TODO）。
+    auto lower_inspect(NodeId s) -> bool {
+        auto cs = ast_.children(s);
+        if (cs.size() < 2) return false;
+        const auto subj_t = ast_.node(cs[0]).type;
+        const auto vt = sema::to_valtype(ast_.type(subj_t));
+        const auto tmp = scratch_local(vt);
+        const auto matched = scratch_local(ValType::i32);
+        if (tmp == kNoSlot || matched == kNoSlot) {
+            error(ErrCode::low_unsupported, s,
+                  "内部错误：inspect 需要 2 个临时局部，预扫描没算够");
+            return false;
+        }
+        const auto got = lower_expr(cs[0], vt);
+        coerce(*cb_, got, vt);
+        cb_->local_set(tmp);
+        cb_->i32_const(0);
+        cb_->local_set(matched);
+
+        NodeId catchall = kNoNode;
+        std::vector<std::pair<NodeId, NodeId>> arms{};  // (模式字面量, 块)
+        for (std::size_t i = 1; i < cs.size(); ++i) {
+            auto acs = ast_.children(cs[i]);
+            if (acs.empty()) continue;
+            const auto kind = static_cast<InspectPatternKind>(ast_.node(cs[i]).a);
+            if (kind == InspectPatternKind::catchall) {
+                catchall = acs.back();
+                continue;
+            }
+            if (kind == InspectPatternKind::literal && acs.size() >= 2) {
+                arms.emplace_back(acs[0], acs.back());
+            }
+        }
+
+        const auto push_match = [&](NodeId pat) {
+            // !matched && (tmp == pat)
+            cb_->local_get(matched);
+            cb_->op(WOp::i32_eqz);
+            cb_->local_get(tmp);
+            const auto pt = lower_expr(pat, vt);
+            coerce(*cb_, pt, vt);
+            if (ast_.type(ast_.node(pat).type).prim == Prim::string_) {
+                cb_->call(rt_index(abi::Rt::str_eq));
+            } else if (vt == ValType::i64) {
+                cb_->op(WOp::i64_eq);
+            } else if (vt == ValType::f64) {
+                cb_->op(WOp::f64_eq);
+            } else {
+                cb_->op(WOp::i32_eq);
+            }
+            cb_->op(WOp::i32_and);
+        };
+
+        for (const auto& [pat, body] : arms) {
+            push_match(pat);
+            cb_->if_(ValType::empty);
+            push_ctrl();
+            cb_->i32_const(1);
+            cb_->local_set(matched);
+            (void)lower_stmt(body);
+            cb_->end();
+            pop_ctrl();
+        }
+        if (catchall != kNoNode) {
+            cb_->local_get(matched);
+            cb_->op(WOp::i32_eqz);
+            cb_->if_(ValType::empty);
+            push_ctrl();
+            (void)lower_stmt(catchall);
+            cb_->end();
+            pop_ctrl();
+        }
+        return false;
     }
 
     /// `select { case ... }`（§6.3）：**按书写顺序取第一个就绪分支**。

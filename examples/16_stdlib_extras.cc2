@@ -1,9 +1,11 @@
 // ===========================================================================
 // 16_stdlib_extras.cc2 —— 标准库常用内建的综合演示（to_string / min / max / abs / string）
-// 特性：FEAT-STD-138（std::to_string）/ FEAT-STD-139（std::min·max·abs）/ FEAT-STD-028/047/048（map 成员）
+// 特性：FEAT-STD-138（std::to_string）/ FEAT-STD-139（std::min·max·abs）/ FEAT-STD-141/142（println 格式说明符）
+//       FEAT-STD-028/047/048（map 成员）
 // 运行：cupel examples/16_stdlib_extras.cc2
 // 期望输出：
 //     to_string=42 2.5 true hi
+//     spec=hex:ff fixed:2.50 pad:[   42] left:[42   ]
 //     min_max_abs=3 5 7
 //     string=HELLO|Hello|x|hell
 //     map_size=2 has_a=true a=1
@@ -15,6 +17,9 @@ main: () -> int = {
     // std::to_string：整数/浮点/布尔/字符串
     hi := std::to_string("hi");
     std::println("to_string=(std::to_string(42))$ (std::to_string(2.5))$ (std::to_string(true))$ (hi)$");
+
+    // println 的 {:spec}：进制、精度、宽度/对齐
+    std::println("spec=hex:{:x} fixed:{:.2f} pad:[{:5d}] left:[{:<5d}]", 255, 2.5, 42, 42);
 
     // std::min / std::max / std::abs（整数与浮点）
     std::println("min_max_abs=(std::min(3, 5))$ (std::max(3, 5))$ (std::abs(-7))$");

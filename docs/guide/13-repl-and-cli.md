@@ -44,12 +44,15 @@ main: () -> int = {
 
 ## 4. 要点讲解
 
-### 4.1 五个选项，五件事
+### 4.1 八个选项，各管一件事
 
 | 想做什么 | 命令 | 运行器实际做了什么 |
 |---|---|---|
 | 跑一遍 | `cupel x.cc2` | 编译 → 校验 → 装载 → 调 `_start` |
 | 只验语法/语义 | `cupel --check x.cc2` | 停在校验之后，**不装载不执行** |
+| 常量折叠 | `cupel --opt x.cc2` | 降级期折叠常量（快速路径的最小实现）|
+| 折叠统计 | `cupel --opt-stats x.cc2` | 同 `--opt`，折叠次数打到 stderr |
+| 越界可捕获 | `cupel --checked-bounds x.cc2` | 越界抛 `std::error`（可 `catch(e: std::error)`），默认是 trap |
 | 看程序规模 | `cupel --stats x.cc2` | 执行完再打一行统计到 stderr |
 | 看字节码 | `cupel --dump-wasm x.cc2` | 把模块反汇编成 wat 打到 stderr |
 | 防死循环 | `cupel --max-steps=N x.cc2` | 把指令预算从默认的 2 亿改成 `N` |
@@ -57,14 +60,18 @@ main: () -> int = {
 `-h` / `--help` 打印的就是下面这份帮助（走 stdout，方便 `cupel -h | less`）：
 
 ```text
-用法：cupel <脚本.cc2> [选项]      有参数 → 直跑脚本（§24.1）
-      cupel                      无参数 → REPL（v0.2 交付）
+用法：cupel <脚本.cc2> [脚本参数...] [选项]      有参数 → 直跑脚本（§24.1）
+      cupel                                     无参数 → REPL（v0.2 交付）
 
 选项：
   --check           只做词法/语法/语义/校验，不执行
+  --opt             常量折叠（快速优化路径的最小实现）
+  --checked-bounds  越界插桩：越界抛 std::error，可被 catch(e: std::error) 捕获
+  --opt-stats       同 --opt，并把折叠次数打到 stderr
   --stats           打印指令数、调用栈峰值、操作数栈峰值
   --max-steps=N     指令预算（默认 200000000，防死循环）
   --dump-wasm       把编出的模块以 wat 形式打印到 stderr
+  --repl            从 stdin 逐行执行（基础 REPL，无跨行状态）
   -h, --help        显示本帮助
 
 输出流：stdout 只有脚本输出；诊断/反汇编/统计/提示全走 stderr。

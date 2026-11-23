@@ -3804,6 +3804,26 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-UFCS-002：`x.f(a)` 成员未命中时回退自由函数 `f(x, a)`（§2.4 UFCS）。
+CUPEL_TEST(container, ufcs_fallback) {
+    auto r = run_source(R"(
+import std;
+Box: type = { v: i64 = 0; }
+size_of: (b: Box) -> i64 = { return b.v; }
+scaled: (b: Box, k: i64) -> i64 = { return b.v * k; }
+main: () -> int = {
+    b := Box();
+    b.v = 7;
+    a := b.size_of();
+    c := b.scaled(3);
+    std::println("a=(a)$ c=(c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=7 c=21\n"});
+}
 // FEAT-UFCS-001：`x..f()` 仅成员调用（与 `x.f()` 同义；自由函数回退尚未实现）。
 CUPEL_TEST(container, only_member_call_syntax) {
     auto r = run_source(R"(

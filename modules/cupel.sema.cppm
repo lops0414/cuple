@@ -3052,6 +3052,32 @@ private:
         return cands.front();
     }
 
+    /// UFCS 回退：`x.f(a, b)` → 自由函数 `f(x, a, b)`。返回选中的函数声明（kNoNode=无）。
+    /// 只接受参数个数恰好 = 1 + 实参数、且第一个参数能接受 receiver 的候选。
+    auto find_ufcs(std::uint32_t name, TypeId recv, const std::vector<NodeId>& cs) -> NodeId {
+        auto it = functions_.find(name);
+        if (it == functions_.end() || recv == kInvalidTypeId) return kNoNode;
+        const auto argc = cs.size() - 1;
+        NodeId best = kNoNode;
+        for (auto cand : it->second) {
+            auto params = param_nodes(cand);
+            if (params.size() != argc + 1) continue;
+            const auto p0 = ast_.node(params[0]).b;
+            if (p0 != kInvalidTypeId && !assignable(p0, recv)) continue;
+            bool ok = true;
+            for (std::size_t i = 0; i < argc; ++i) {
+                const auto want = ast_.node(params[i + 1]).b;
+                const auto got = analyze_expr(cs[i + 1], want);
+                if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) best = cand;  // 同名同形多个候选时取最后一个（与 overload 表顺序一致）
+        }
+        return best;
+    }
+
     /// 成员函数重载决议：跳过 this，按实参类型/默认值选唯一最佳。
     auto choose_method_overload(NodeId call, std::uint32_t tidx, std::uint32_t name,
                                 const std::vector<NodeId>& cs) -> NodeId {
@@ -3707,6 +3733,13 @@ private:
         if (const auto tidx = type_index_of(lt); tidx != kNoType) {
             auto md = choose_method_overload(call, tidx, mname, cs);
             if (md == kNoNode) {
+                // UFCS 回退（§2.4 expressions.md）：`x.f(a)` 成员未命中 → 找 `f(x, a)`。
+                if (auto uf = find_ufcs(mname, lt, cs); uf != kNoNode) {
+                    result_.symbols[callee] = Symbol{SymKind::func, uf};
+                    const auto ret = ast_.node(uf).b;
+                    ast_.node(call).type = ret;
+                    return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+                }
                 error_at(ErrCode::sema_unknown_identifier, callee,
                          std::format("类型 '{}' 没有成员函数 '{}'", tname(t_user(tidx)),
                                      ast_.name_text(mname)));

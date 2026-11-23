@@ -4,7 +4,7 @@
 //       FEAT-OVERLOAD-001（自由函数重载）/ FEAT-OVERLOAD-002（成员函数重载）
 //       FEAT-TERNARY-001（?: 三元）/ FEAT-CONST-001（类型后缀 ' 常量）
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
-//       FEAT-UFCS-001（`x..f()` 仅成员调用）
+//       FEAT-UFCS-001（`x..f()` 仅成员调用）/ FEAT-UFCS-002（成员未命中回退自由函数）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -16,6 +16,7 @@
 //   copied=2
 //   scale=3 classify=zero pos neg
 //   only_member=4
+//   ufcs=10
 // ===========================================================================
 import std;
 
@@ -56,6 +57,9 @@ scale: i64' = 3;
 // ---------------------------------------------------------------------------
 pick: (a: i64) -> i64 = { return a; }
 pick: (a: i64, b: i64) -> i64 = { return a + b; }
+
+// 自由函数：成员未命中时 UFCS 会用它（见 main 里的 bx.value_of()）
+value_of: (b: Box) -> i64 = { return b.v; }
 
 // 成员函数重载：跳过 this，按实参类型/默认值决议（FEAT-OVERLOAD-002）。
 Box: type = {
@@ -112,5 +116,8 @@ main: () -> int = {
     // 仅成员调用：`..` 明确"只找成员"（当前与 `.` 同义）
     sp := "abcd";
     std::println("only_member=(sp..size())$");
+
+    // UFCS：成员未命中 → 自由函数 value_of(bx)
+    std::println("ufcs=(bx.value_of())$");
     return 0;
 }

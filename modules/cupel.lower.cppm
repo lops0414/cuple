@@ -6287,8 +6287,14 @@ private:
         const bool callee_sret = sret_funcs_.contains(decl);
         const auto n_args = callee_sret ? ft.params.size() - 1 : ft.params.size();
         std::vector<std::uint32_t> moved_live;
+        // UFCS 降级：`x.f(a)` 已被 sema 解析成自由函数 `f`，第一个实参是 receiver。
+        const bool ufcs_call = ast_.node(callee).kind == NodeKind::member;
         for (std::size_t i = 0; i < n_args; ++i) {
             const auto arg = [&]() -> NodeId {
+                if (ufcs_call) {
+                    if (i == 0) return ast_.node(callee).first_child;  // receiver
+                    return (i < cs.size()) ? cs[i] : kNoNode;
+                }
                 auto a = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
                 if (a == kNoNode && i < formal.size()) a = ast_.node(formal[i]).first_child;
                 return a;

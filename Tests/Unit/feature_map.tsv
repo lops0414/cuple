@@ -450,4 +450,5 @@ FEAT-GEN-003	§2.9	泛型类型 `Stack<T>`：克隆类型体+方法并按具体 
 FEAT-GEN-004	§2.9	`-> _` 推导返回类型与 return 表达式不一致时编译期拒绝（不静默截断）	done	Tests/Unit/lang/generics_test.cpp	1
 FEAT-ERR-002	§23.5	`--checked-bounds` 插桩：越界从 trap 变为可被 catch(e: std::error) 捕获	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-UFCS-001	§2.4	`x..f()` 仅成员调用语法（与 `x.f()` 同义；自由函数回退未实现）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-UFCS-002	§2.4	UFCS 回退：`x.f(a)` 成员未命中时调用自由函数 `f(x, a)`	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

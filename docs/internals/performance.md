@@ -107,9 +107,24 @@ Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保�
 | 降级+编码（lower） | **183.9 ms** | **69%** |
 | 自校验（decode+validate） | 23.7 ms | 9% |
 
-lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch 预扫描、指令发射、CodeBuilder 扩容）；
-本轮试过的容器 reserve（Ast 名字/类型池、CodeBuilder raw、func_index/func_types）收益在噪声内，
-已保留但不足以改变结论。
+lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch 预扫描、指令发射、CodeBuilder 扩容）。
+本轮试过的容器 reserve（Ast 名字/类型池、CodeBuilder raw、func_index/func_types）收益在噪声内。
+
+**2026-11-24 优化：递归遍历去掉 `children()` 的临时 vector**
+
+`Ast::children()` 每次调用都构造一个 `std::vector<NodeId>`；lower 的预扫描/递归里有 18 处这样的遍历，
+205k 节点 × 多次全树递归 = 数十万次堆分配。改成直接走 `first_child/next_sibling` 后：
+
+| 指标 | 优化前 | 优化后 |
+|---|---:|---:|
+| `prescan_imports` | 153.4 ms | **30.9 ms** |
+| 函数声明 | 47.1 ms | **14.1 ms** |
+| 函数体降级 | 61.1 ms | **38.9 ms** |
+| lower 总计 | 183.9 ms | **~80 ms** |
+| 1MB 编译总计 | ~265 ms | **~180 ms** |
+
+仍未达到 -O1 的 120ms 预算；下一步：parse/sema 侧同样的 `children()` 分配、sema 的符号表查找、
+以及自校验（20–26ms）在基准模式下可选。
 
 **结论（诚实记录）**：
 

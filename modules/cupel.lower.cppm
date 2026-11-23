@@ -53,6 +53,11 @@ namespace cupel::lower {
 namespace {
 
 using namespace cupel::syntax;
+// 编译时间预算（§26）的细粒度观测：CUPEL_PROFILE_LOWER=1 时累计每函数的
+// 预扫描（帧槽/scratch/克隆需求）与发射（指令生成）耗时，在 lower() 返回前打到 stderr。
+std::uint64_t g_lower_prescan_ns = 0;
+std::uint64_t g_lower_emit_ns = 0;
+std::uint64_t g_lower_func_count = 0;
 using cupel::wasm::CodeBuilder;
 using cupel::wasm::ModuleBuilder;
 using WOp = cupel::wasm::Op;
@@ -69,7 +74,7 @@ public:
 
     /// 常量折叠（`--opt`）：只折叠字面量算术，保持节点类型不变。
     void fold_constants(NodeId id) {
-        for (auto c : ast_.children(id)) fold_constants(c);
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) fold_constants(c);
         auto& n = ast_.node(id);
         if (n.kind == NodeKind::unary && n.op == Op::neg) {
             const auto c = n.first_child;
@@ -146,8 +151,10 @@ public:
     }
 
     auto run() -> LowerResult {
+        const auto t_run0 = std::chrono::steady_clock::now();
         if (opt_.fold_constants) fold_constants(ast_.root());
         prescan_imports();
+        const auto t_run1 = std::chrono::steady_clock::now();
 
         for (const auto& info : sema_.funcs) {
             if (info.has_sret) sret_funcs_.emplace(info.decl, info.sret_type);
@@ -186,8 +193,10 @@ public:
             }
         }
 
+        const auto t_run2 = std::chrono::steady_clock::now();
         // 2) 逐个函数降级函数体
         for (const auto& info : sema_.funcs) lower_function(info);
+        const auto t_run3 = std::chrono::steady_clock::now();
 
         // 3) 数据段 = 方法表（头部，地址已用于 vptr）+ 字符串池；内存页数按需扩大
         if (!vt_blob_.empty() || !string_blob_.empty()) {
@@ -299,9 +308,24 @@ public:
             mb_.add_custom_section("cupel.names", std::move(payload));
         }
 
+        const auto t_run4 = std::chrono::steady_clock::now();
         result_.wasm = mb_.finish();
         result_.diagnostics = std::move(diags_);
         result_.opt_folds = fold_count_;
+        if (std::getenv("CUPEL_PROFILE_LOWER") != nullptr) {
+            const auto ms = [](auto a, auto b) {
+                return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               b - a)
+                                               .count()) /
+                       1e6;
+            };
+            std::println(std::cerr,
+                         "[lower] prescan_imports={:.1f}ms declare={:.1f}ms bodies={:.1f}ms "
+                         "(prescan={:.1f}ms emit={:.1f}ms) encode={:.1f}ms",
+                         ms(t_run0, t_run1), ms(t_run1, t_run2), ms(t_run2, t_run3),
+                         static_cast<double>(g_lower_prescan_ns) / 1e6,
+                         static_cast<double>(g_lower_emit_ns) / 1e6, ms(t_run3, t_run4));
+        }
         return result_;
     }
 
@@ -364,7 +388,7 @@ private:
             }
             default: break;
         }
-        for (auto c : ast_.children(id)) scan_chan_uses(c, u);
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) scan_chan_uses(c, u);
     }
 
     void prescan_chan_imports() {
@@ -554,7 +578,7 @@ private:
                 }
             }
         }
-        for (auto c : ast_.children(id)) scan_aux_uses(c, u);
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) scan_aux_uses(c, u);
     }
     void prescan_aux_imports() {
         AuxUses u{};
@@ -675,7 +699,7 @@ private:
             (n.b != kInvalidType && ast_.type(n.b).prim == Prim::vector_)) {
             return true;
         }
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (uses_vector(c)) return true;
         }
         return false;
@@ -685,7 +709,7 @@ private:
     [[nodiscard]] auto uses_kind(NodeId id, NodeKind kind) const -> bool {
         if (id == kNoNode) return false;
         if (ast_.node(id).kind == kind) return true;
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (uses_kind(c, kind)) return true;
         }
         return false;
@@ -699,7 +723,7 @@ private:
             const auto e = n.first_child;
             if (e != kNoNode && ast_.type(ast_.node(e).type).prim == Prim::user) return true;
         }
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (uses_throw_object(c)) return true;
         }
         return false;
@@ -741,7 +765,7 @@ private:
             return true;
         }
         if (n.kind == NodeKind::decl && user_vector_clone_needed(n.b)) {
-            for (auto c : ast_.children(id)) {
+            for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
                 const auto& src = ast_.node(c);
                 if (src.kind == NodeKind::vector_init) continue;
                 if ((src.kind == NodeKind::name || src.kind == NodeKind::index ||
@@ -760,7 +784,7 @@ private:
                 return true;
             }
         }
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (needs_user_vector_clone(c)) return true;
         }
         return false;
@@ -772,7 +796,7 @@ private:
         // copy 参数：容器 / 含容器成员的值类型在序言里深拷贝。
         if (n.kind == NodeKind::param && n.pass == Pass::copy && type_has_vector(n.b)) return true;
         if (n.kind == NodeKind::decl && type_has_vector(n.b)) {
-            for (auto c : ast_.children(id)) {
+            for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
                 const auto& src = ast_.node(c);
                 if (src.kind == NodeKind::vector_init) continue;
                 if ((src.kind == NodeKind::name || src.kind == NodeKind::index ||
@@ -812,7 +836,7 @@ private:
                 }
             }
         }
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (needs_vector_clone(c)) return true;
         }
         return false;
@@ -927,7 +951,7 @@ private:
             if (has_opt_scalar(nd.type) || (nd.kind == NodeKind::decl && has_opt_scalar(nd.b))) {
                 need_optional = true;
             }
-            for (auto c : ast_.children(id)) scan_opt(c);
+            for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) scan_opt(c);
         };
         scan_opt(ast_.root());
         if (need_optional) {
@@ -978,7 +1002,7 @@ private:
                     }
                 }
             }
-            for (auto c : ast_.children(id)) scan_vec(c);
+            for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) scan_vec(c);
         };
         scan_vec(ast_.root());
         walk_calls(ast_.root());
@@ -1569,7 +1593,7 @@ private:
     /// 收集本函数体需要的"表达式级临时局部"类型（装箱地址、异常载荷槽）。
     /// wasm 的局部声明必须在函数头一次给全，所以先算后建。
     void collect_scratch(NodeId id, std::vector<ValType>& out) const {
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto& cn = ast_.node(c);
             if (cn.kind == NodeKind::func_decl) continue;  // 嵌套函数自有一套
             if (cn.kind == NodeKind::return_stmt) {
@@ -2803,7 +2827,7 @@ private:
     }
 
     void collect_frame_slots(NodeId id) {
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto& n = ast_.node(c);
             if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数的帧不属于本函数
             if (n.kind == NodeKind::param) {
@@ -2993,6 +3017,7 @@ private:
             }
         }
 
+        const auto t_profile0 = std::chrono::steady_clock::now();
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
         if (body != kNoNode) collect_frame_slots(body);
         // 形参不在函数体里，必须单独收集（move 参数的对象所有权落在这里）
@@ -3059,6 +3084,10 @@ private:
             }
         }
 
+        const auto t_profile1 = std::chrono::steady_clock::now();
+        g_lower_prescan_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_profile1 - t_profile0)
+                .count());
         std::vector<ValType> locals;
         for (std::uint32_t i = info.param_count; i < info.slot_types.size(); ++i) {
             locals.push_back(info.slot_types[i]);
@@ -3183,8 +3212,13 @@ private:
         current_func_ = nullptr;
         cur_this_slot_ = kNoSlot;
         sret_slot_ = kNoSlot;
+        g_lower_emit_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_profile1)
+                .count());
         mb_.define_func(index, std::move(locals), std::move(cb).take());
         handle_locals_by_func_[index] = cur_handle_locals_;
+        ++g_lower_func_count;
     }
 
     /// 对象存储落在阴影栈上：先把整块清零（成员默认值与"未写字段"的前提）。
@@ -4201,7 +4235,7 @@ private:
                 }
             }
         }
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto found = find_catch_string_type(c);
             if (found != kInvalidType) return found;
         }
@@ -4235,7 +4269,7 @@ private:
     void collect_obj_slots_in(NodeId id, std::vector<std::uint32_t>& out) const {
         const auto it = obj_of_decl_.find(id);
         if (it != obj_of_decl_.end()) out.push_back(it->second);
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::func_decl) continue;
             collect_obj_slots_in(c, out);
         }
@@ -4388,7 +4422,7 @@ private:
     // —— 抛出性分析（§23.4：只给"有清理责任且可能抛"的函数加展开帧）——
 
     [[nodiscard]] auto has_throw(NodeId id) const -> bool {
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto& n = ast_.node(c);
             if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数内部不影响本函数
             if (n.kind == NodeKind::throw_stmt) return true;
@@ -4398,7 +4432,7 @@ private:
     }
 
     [[nodiscard]] auto calls_throwing(NodeId id) const -> bool {
-        for (auto c : ast_.children(id)) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto& n = ast_.node(c);
             if (n.kind == NodeKind::func_decl) continue;
             if (n.kind == NodeKind::call) {
@@ -9474,8 +9508,18 @@ private:
 
 auto lower(Ast& ast, const sema::SemaResult& sema, LowerOptions options,
            const SourceFile* source) -> LowerResult {
+    g_lower_prescan_ns = 0;
+    g_lower_emit_ns = 0;
+    g_lower_func_count = 0;
     Lowerer l{ast, sema, options, source};
-    return l.run();
+    auto r = l.run();
+    if (std::getenv("CUPEL_PROFILE_LOWER") != nullptr) {
+        std::println(std::cerr,
+                     "[lower] prescan={:.1f}ms emit={:.1f}ms（共 {} 次函数降级）",
+                     static_cast<double>(g_lower_prescan_ns) / 1e6,
+                     static_cast<double>(g_lower_emit_ns) / 1e6, g_lower_func_count);
+    }
+    return r;
 }
 
 }  // namespace cupel::lower

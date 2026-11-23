@@ -32,11 +32,23 @@
 | `11_operators.cc2` | 类运算符重载：算术/下标/memberwise 比较（§2.6） | FEAT-OPS-001..003 | 否 |
 | `12_generics.cc2` | 泛型：deduced 参数 / `<T: type>` / 泛型类型 `Stack<T>`（§2.9） | FEAT-GEN-001..003 | 否 |
 
-运行全部（除 10）：
+手工运行（等价于 CI 的两条门禁）：
 
 ```bash
-for f in examples/0*.cc2 examples/1[0-9]_*.cc2; do cupel "$f" || echo "FAILED: $f"; done
+# ① 01–09、11、12：纯脚本，进程内解释器直接跑（= ctest -R cupel_examples）
+for f in examples/0*.cc2 examples/11_*.cc2 examples/12_*.cc2; do
+  cupel "$f" || echo "FAILED: $f"
+done
+
+# ② 10_interop：必须挂宿主注册表（= ctest -R cupel_host_demo）
+./build/examples/host_demo examples/10_interop.cc2
 ```
+
+> **10_interop 为什么不能直接 `cupel` 跑**：示例里调用的 `host_demo::sqrt` / `host_demo::Point` /
+> `host_demo::MAX_BUFFER` / `host_demo::set_logger` 都不是 cupel 内建，而是宿主（`examples/host/host_demo.cpp`）
+> 在启动时注册进同一 VM 的名字。进程内解释器没有宿主表，这些名字本来就不存在，
+> 因此会得到 `E_SEMA_0200 未声明的函数 'host_demo::sqrt'`——这是**预期诊断**，不是缺陷。
+> CI 用 `cupel-docexec --only=10 --host=host_demo` 在同一条逐字节门禁上验收它。
 
 ## 示例即 stdlib 表面的契约
 

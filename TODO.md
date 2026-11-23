@@ -281,6 +281,7 @@
 - [x] 指南 01–16、参考手册、internals 文档
 - [x] 文档示例全部可执行（58 块）
 - [x] 示例 01–12 全绿 + 特性回链门禁
+- [x] 示例手工运行说明与 CI 门禁一致（run-all 循环不再误含 10；说明 10 必须走 `host_demo`）
 - [x] `docs/deviations.md` 偏差账本
 - [x] 同步关键章节：02/09/14/15/16、internals/gc、reference/builtins·errors、examples README 到当前调度/互操作状态
 - [x] 同步测试计数（22 项）与 CLI argv 用法（guide 13 / internals）

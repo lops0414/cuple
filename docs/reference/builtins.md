@@ -206,17 +206,27 @@ VM 在读取前用 `LinearMemory::in_bounds` 校验 `h + 4 + len + 1`，失败�
 实现层在 `cupel.interop`（`HostRegistry` / `ModuleBuilder`）。注册示例见
 `../guide/10-host-interop.md` 与 `examples/host/host_demo.cpp`。
 
-## 3. 未实现的内建（明确不存在）
+## 3. 已实现的常用内建（v0.1 → 现行）
 
-| 名字 | 状态 | 何时 |
+v0.1 只有 `println`/`print`/`sqrt` 三个内建；现在常见的这些都已经能用：
+
+| 能力 | 状态 | 证据 |
 |---|---|---|
-| `std::println` 的格式说明符 | ❌ | v0.4（`stdlib` 域）|
-| `std::to_string` / 字符串拼接 | ❌ | v0.4 |
-| `std::sqrt` 之外的数学函数 | ❌ | v0.4 |
-| 数组/容器相关 | ❌ | v0.4（§8）|
-| `std::abort` / `std::exit` | ❌ | v0.2（返回码已可用 `main` 的返回值）|
+| `println` 的格式说明符 `(x:.2f)$` | ✅ | `FEAT-STR-FMT-001` |
+| 字符串拼接 / 插值 | ✅ | `FEAT-STR-*`（见 stdlib-index） |
+| `std::sqrt` | ✅ | 实测 `std::sqrt(4.0)` → 2（`INT-FLOAT-001` 是 wasm 指令级的 f64.min/max） |
+| `std::vector` / `map` / `set` / `string` 成员 | ✅ | [stdlib-index.md](stdlib-index.md)（151 条 §8 能力） |
+| `std::format`（`{}` 占位、浮点/布尔、`{{` 转义） | ✅ | `FEAT-STD-030/031/038` |
 
-写不存在的内建名会得到 `E_SEMA_0200 未声明的标识符 'std::xxx'`。
+## 4. 明确不存在（写出来会报 `E_SEMA_0200 未声明的标识符`）
+
+| 名字 | 状态 | 替代写法 |
+|---|---|---|
+| `std::to_string` | ❌ | 字符串插值 `"(x)$"` 或 `std::format` |
+| `std::exit` / `std::abort` | ❌ | `main` 的返回值 / `throw` / trap |
+| `std::abs` / `std::min` / `std::max` | ❌ | 用 `?: ` 或 `if` 手写（wasm 指令级 f64.min/max 已存在，但没暴露成脚本内建） |
+| `sin`/`cos`/`log` 等其余数学函数 | ❌ | 暂未映射 |
+
 
 ## 4. 相关文档
 

@@ -3232,6 +3232,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::atomic_wait: {
+                // F4 边界：这里阻塞的是**宿主线程**，不是执行体让出。原因是本指令
+                // 返回 void（参数没有返回值栈位可承载），让出后无法把
+                // (gi, expected, timeout) 原样放回去重试——协作式让出要求
+                // 「恢复后能重新执行同一条指令」，而 chan/select 能这么做是因为
+                // 它们有返回值槽。要做成让出，需要调度器侧保存「挂起指令 + 参数」。
                 const auto timeout = as_i32(pop());
                 const auto expected = as_i64(pop());
                 const auto gi = as_u32(pop());

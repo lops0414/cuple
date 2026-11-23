@@ -27,6 +27,7 @@
 //   inspect_type=Box
 //   ns=42
 //   req=2
+//   mm=3 5 7
 //   tostr=42 2.5
 //   inspect_poly=Circle
 // ===========================================================================
@@ -175,6 +176,9 @@ main: () -> int = {
 
     // requires：编译期约束（false 的声明直接不可用）
     std::println("req=(req_f(1))$");
+
+    // std::min / std::max / std::abs
+    std::println("mm=(std::min(3, 5))$ (std::max(3, 5))$ (std::abs(-7))$");
 
     // std::to_string：整数/浮点/布尔/字符串
     std::println("tostr=(std::to_string(42))$ (std::to_string(2.5))$");

@@ -1621,6 +1621,13 @@ private:
                 }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
+                    if (cb2 == sema::Builtin::min_value || cb2 == sema::Builtin::max_value) {
+                        out.push_back(ValType::i64);
+                        out.push_back(ValType::i64);
+                    }
+                    if (cb2 == sema::Builtin::abs_value) {
+                        out.push_back(ValType::i64);
+                    }
                     if (cb2 == sema::Builtin::format_call) {
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
@@ -7424,6 +7431,79 @@ private:
                 }
                 cb_->op(WOp::f64_sqrt);
                 return ValType::f64;
+            }
+            case sema::Builtin::min_value:
+            case sema::Builtin::max_value: {
+                if (cs.size() != 3) {
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const bool want_min = static_cast<sema::Builtin>(sema_.symbols[cs[0]].index) ==
+                                      sema::Builtin::min_value;
+                const auto t = ast_.type(ast_.node(cs[1]).type);
+                if (t.prim == Prim::float64 || t.prim == Prim::float32) {
+                    const auto a = lower_expr(cs[1], ValType::f64);
+                    coerce(*cb_, a, ValType::f64);
+                    const auto b = lower_expr(cs[2], ValType::f64);
+                    coerce(*cb_, b, ValType::f64);
+                    cb_->op(want_min ? WOp::f64_min : WOp::f64_max);
+                    return ValType::f64;
+                }
+                // 整数：两个操作数只求值一次（可能有副作用），再 select
+                const auto sa = scratch_local(ValType::i64);
+                const auto sb = scratch_local(ValType::i64);
+                if (sa == kNoSlot || sb == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::min/std::max 需要 2 个临时局部，预扫描没算够");
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const auto a = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, a, ValType::i64);
+                cb_->local_set(sa);
+                const auto b = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, b, ValType::i64);
+                cb_->local_set(sb);
+                cb_->local_get(sa);
+                cb_->local_get(sb);
+                cb_->local_get(sa);
+                cb_->local_get(sb);
+                cb_->op(want_min ? WOp::i64_lt_s : WOp::i64_gt_s);
+                cb_->op(WOp::select);
+                return ValType::i64;
+            }
+            case sema::Builtin::abs_value: {
+                if (cs.size() < 2) {
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const auto t = ast_.type(ast_.node(cs[1]).type);
+                if (t.prim == Prim::float64 || t.prim == Prim::float32) {
+                    const auto a = lower_expr(cs[1], ValType::f64);
+                    coerce(*cb_, a, ValType::f64);
+                    cb_->op(WOp::f64_abs);
+                    return ValType::f64;
+                }
+                const auto s = scratch_local(ValType::i64);
+                if (s == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::abs 需要 1 个临时局部，预扫描没算够");
+                    emit_default(ValType::i64);
+                    return ValType::i64;
+                }
+                const auto a = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, a, ValType::i64);
+                cb_->local_set(s);
+                // select: cond ? 第一个值 : 第二个值；这里 [ -x, x, x<0 ]
+                cb_->i64_const(0);
+                cb_->local_get(s);
+                cb_->op(WOp::i64_sub);
+                cb_->local_get(s);
+                cb_->local_get(s);
+                cb_->i64_const(0);
+                cb_->op(WOp::i64_lt_s);
+                cb_->op(WOp::select);
+                return ValType::i64;
             }
             case sema::Builtin::to_string: {
                 if (cs.size() < 2) {

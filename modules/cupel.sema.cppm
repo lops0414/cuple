@@ -37,6 +37,9 @@ enum class Builtin : std::uint8_t {
     print,
     sqrt_f64,
     to_string,  // std::to_string(x) -> string（整数/浮点/布尔/字符串）
+    min_value,  // std::min(a,b) -> 同类型
+    max_value,  // std::max(a,b) -> 同类型
+    abs_value,  // std::abs(x) -> 同类型
     // 宿主句柄类型的内建操作（§8 标准库映射；§9 互操作 ABI）
     file_open,     // std::fs::File.open(path) -> File
     file_write,    // file.write(s) -> void
@@ -4150,6 +4153,37 @@ private:
                 n.type = t_prim(Prim::float64);
                 return n.type;
             }
+            case Builtin::min_value:
+            case Builtin::max_value: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::min/std::max 需要 2 个实参");
+                    n.type = t_i32();
+                    return n.type;
+                }
+                const auto ta = analyze_expr(cs[1], kInvalidTypeId);
+                const auto tb = analyze_expr(cs[2], ta);
+                if (ta != kInvalidTypeId && !is_numeric(ast_.type(ta))) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1],
+                             "std::min/std::max 的实参必须是数字");
+                }
+                (void)tb;
+                n.type = ta;
+                return n.type;
+            }
+            case Builtin::abs_value: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "std::abs 需要 1 个实参");
+                    n.type = t_i32();
+                    return n.type;
+                }
+                const auto ta = analyze_expr(cs[1], kInvalidTypeId);
+                if (ta != kInvalidTypeId && !is_numeric(ast_.type(ta))) {
+                    error_at(ErrCode::sema_type_mismatch, cs[1], "std::abs 的实参必须是数字");
+                }
+                n.type = ta;
+                return n.type;
+            }
             case Builtin::to_string: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call, "std::to_string 需要 1 个实参");
@@ -4759,6 +4793,9 @@ private:
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
         if (name == "std::to_string") return Builtin::to_string;
+        if (name == "std::min") return Builtin::min_value;
+        if (name == "std::max") return Builtin::max_value;
+        if (name == "std::abs") return Builtin::abs_value;
         if (name == "std::fs_exists") return Builtin::fs_exists;
         if (name == "std::fs_is_directory") return Builtin::fs_is_directory;
         if (name == "std::fs_current_path") return Builtin::fs_current_path;

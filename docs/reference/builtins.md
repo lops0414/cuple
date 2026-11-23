@@ -214,7 +214,8 @@ v0.1 只有 `println`/`print`/`sqrt` 三个内建；现在常见的这些都已�
 |---|---|---|
 | `println` 的格式说明符 `(x:.2f)$` | ✅ | `FEAT-STR-FMT-001` |
 | 字符串拼接 / 插值 | ✅ | `FEAT-STR-*`（见 stdlib-index） |
-| `std::sqrt` | ✅ | 实测 `std::sqrt(4.0)` → 2（`INT-FLOAT-001` 是 wasm 指令级的 f64.min/max） |
+| `std::sqrt` | ✅ | 实测 `std::sqrt(4.0)` → 2 |
+| `std::min` / `std::max` / `std::abs` | ✅ | 整数（select，操作数只求值一次）与浮点（f64.min/max/abs），FEAT-STD-139 |
 | `std::vector` / `map` / `set` / `string` 成员 | ✅ | [stdlib-index.md](stdlib-index.md)（151 条 §8 能力） |
 | `std::format`（`{}` 占位、浮点/布尔、`{{` 转义） | ✅ | `FEAT-STD-030/031/038` |
 
@@ -224,7 +225,7 @@ v0.1 只有 `println`/`print`/`sqrt` 三个内建；现在常见的这些都已�
 |---|---|---|
 | ~~`std::to_string`~~ | ✅ | `std::to_string(42)` → `"42"`（整数/浮点/布尔/字符串，FEAT-STD-138） |
 | `std::exit` / `std::abort` | ❌ | `main` 的返回值 / `throw` / trap |
-| `std::abs` / `std::min` / `std::max` | ❌ | 用 `?: ` 或 `if` 手写（wasm 指令级 f64.min/max 已存在，但没暴露成脚本内建） |
+
 | `sin`/`cos`/`log` 等其余数学函数 | ❌ | 暂未映射 |
 
 

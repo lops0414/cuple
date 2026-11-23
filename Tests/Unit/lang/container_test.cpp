@@ -3804,6 +3804,25 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STD-139：`std::min` / `std::max` / `std::abs`（整数走 select，浮点走 f64.min/max/abs）。
+CUPEL_TEST(container, min_max_abs_builtins) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::min(3, 5);
+    b := std::max(3, 5);
+    c := std::abs(-7);
+    d := std::min(2.5, 1.5);
+    e := std::max(2.5, 1.5);
+    f := std::abs(-2.5);
+    std::println("(a)$ (b)$ (c)$ (d)$ (e)$ (f)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 5 7 1.5 2.5 2.5\n"});
+}
 // FEAT-STD-138：`std::to_string(x)`（整数/浮点/布尔/字符串）。
 CUPEL_TEST(container, to_string_builtin) {
     auto r = run_source(R"(

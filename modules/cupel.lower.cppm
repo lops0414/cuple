@@ -566,6 +566,23 @@ private:
             need(abi::Rt::set_values);
             need(abi::Rt::set_clone);
         }
+        // 值语义拷贝（§22.11）：map/set 成员或 copy 参数要克隆出新表。
+        for (const auto& ti : sema_.types) {
+            for (const auto& m : ti.members) {
+                const auto p = ast_.type(m.type).prim;
+                if (p == Prim::map_) need(abi::Rt::map_clone);
+                if (p == Prim::set_) need(abi::Rt::set_clone);
+            }
+        }
+        for (const auto& info : sema_.funcs) {
+            for (auto c : ast_.children(info.decl)) {
+                if (ast_.node(c).kind != NodeKind::param) continue;
+                if (ast_.node(c).pass != Pass::copy) continue;
+                const auto p = ast_.type(ast_.node(c).b).prim;
+                if (p == Prim::map_) need(abi::Rt::map_clone);
+                if (p == Prim::set_) need(abi::Rt::set_clone);
+            }
+        }
         if (u.split) {
             need(abi::Rt::str_split_ws);
             need(abi::Rt::str_split_sep);
@@ -656,14 +673,37 @@ private:
         return false;
     }
 
+    /// 该类型（含成员/泛型实参递归）是否含 vector：值语义拷贝需要 vector_clone。
+    [[nodiscard]] auto type_has_vector(TypeId t, int depth = 0) const -> bool {
+        if (depth > 8 || t == kInvalidType) return false;
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::vector_) return true;
+        if (p == Prim::pair_) {
+            for (auto a : ast_.type_args_at(ast_.type(t).args)) {
+                if (type_has_vector(a, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* ti = type_info(t); ti != nullptr && !ti->is_managed) {
+            for (const auto& m : ti->members) {
+                if (type_has_vector(m.type, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
     /// 是否有"容器整体拷贝"（需要在声明函数前登记 vector_clone 导入）。
     [[nodiscard]] auto needs_vector_clone(NodeId id) const -> bool {
         const auto& n = ast_.node(id);
-        if (n.kind == NodeKind::decl && ast_.type(n.b).prim == Prim::vector_) {
+        // copy 参数：容器 / 含容器成员的值类型在序言里深拷贝。
+        if (n.kind == NodeKind::param && n.pass == Pass::copy && type_has_vector(n.b)) return true;
+        if (n.kind == NodeKind::decl && type_has_vector(n.b)) {
             for (auto c : ast_.children(id)) {
-                if (ast_.node(c).kind == NodeKind::name &&
-                    sema_.symbols[c].kind == sema::SymKind::local &&
-                    ast_.type(ast_.node(c).type).prim == Prim::vector_) {
+                const auto& src = ast_.node(c);
+                if (src.kind == NodeKind::vector_init) continue;
+                if ((src.kind == NodeKind::name || src.kind == NodeKind::index ||
+                     src.kind == NodeKind::member) &&
+                    type_has_vector(src.type)) {
                     return true;
                 }
             }
@@ -674,9 +714,11 @@ private:
             const bool lhs_vec =
                 (ast_.node(lhs).kind == NodeKind::name ||
                  ast_.node(lhs).kind == NodeKind::member) &&
-                ast_.type(ast_.node(lhs).type).prim == Prim::vector_;
-            if (lhs_vec && ast_.node(rhs).kind == NodeKind::name &&
-                ast_.type(ast_.node(rhs).type).prim == Prim::vector_) {
+                type_has_vector(ast_.node(lhs).type);
+            if (lhs_vec && (ast_.node(rhs).kind == NodeKind::name ||
+                            ast_.node(rhs).kind == NodeKind::index ||
+                            ast_.node(rhs).kind == NodeKind::member) &&
+                type_has_vector(ast_.node(rhs).type)) {
                 return true;
             }
         }
@@ -1783,6 +1825,79 @@ private:
         cb_->call(rt_index(abi::Rt::vector_clone));
         return true;
     }
+
+    /// 深拷贝一个值（§2.1 copy 参数 / §22.11 值语义）：
+    /// - 容器成员递归克隆（vector 新缓冲、map/set 新表）；
+    /// - @managed / 字符串 / 宿主句柄按引用语义浅拷贝（只拷句柄）；
+    /// - 含 unique_ptr / 锁守卫的值类型不可拷贝（move-only，§22.2）。
+    /// dst/src 用回调压地址，递归时由调用方在回调里加成员偏移。
+    using PushAddr = std::function<void()>;
+    [[nodiscard]] auto push_addr_off(const PushAddr& base, std::uint32_t off) -> PushAddr {
+        if (off == 0) return base;
+        return [this, base, off] {
+            base();
+            cb_->i32_const(static_cast<std::int32_t>(off));
+            cb_->op(WOp::i32_add);
+        };
+    }
+    void emit_copy_leaf(const PushAddr& dst, const PushAddr& src, std::uint32_t size, Prim p) {
+        dst();
+        src();
+        cb_->load(load_op(size, p), log2_align(size), 0);
+        cb_->load(store_op(size, p), log2_align(size), 0);
+    }
+    auto emit_copy_value(const PushAddr& dst, const PushAddr& src, TypeId t, NodeId at) -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::vector_) {
+            dst();
+            src();
+            return emit_vector_clone_call(t, at);
+        }
+        if (p == Prim::map_ || p == Prim::set_) {
+            dst();
+            src();
+            cb_->load(WOp::i32_load, 2, 0);
+            cb_->call(rt_index(p == Prim::map_ ? abi::Rt::map_clone : abi::Rt::set_clone));
+            cb_->load(WOp::i32_store, 2, 0);
+            return true;
+        }
+        if (p == Prim::unique_ptr_ || p == Prim::lock_) {
+            error(ErrCode::low_unsupported, at,
+                  "含 unique_ptr / 锁守卫的值类型不可拷贝（move-only，§22.2）");
+            return false;
+        }
+        if (p == Prim::pair_) {
+            const auto args = ast_.type_args_at(ast_.type(t).args);
+            if (args.size() != 2) return false;
+            const auto off1 = pair_second_offset(t);
+            bool ok = emit_copy_value(push_addr_off(dst, 0), push_addr_off(src, 0), args[0], at);
+            ok = emit_copy_value(push_addr_off(dst, off1), push_addr_off(src, off1), args[1], at) &&
+                 ok;
+            return ok;
+        }
+        if (const auto* ti = type_info(t); ti != nullptr && !ti->is_managed) {
+            bool ok = true;
+            for (const auto& m : ti->members) {
+                const auto mp = ast_.type(m.type).prim;
+                const bool aggregate =
+                    mp == Prim::vector_ || mp == Prim::map_ || mp == Prim::set_ ||
+                    mp == Prim::pair_ || mp == Prim::unique_ptr_ || mp == Prim::lock_ ||
+                    (mp == Prim::user && !is_managed(m.type));
+                if (aggregate) {
+                    if (!emit_copy_value(push_addr_off(dst, m.offset),
+                                         push_addr_off(src, m.offset), m.type, at)) {
+                        ok = false;
+                    }
+                } else {
+                    emit_copy_leaf(push_addr_off(dst, m.offset), push_addr_off(src, m.offset),
+                                   m.size, mp);
+                }
+            }
+            return ok;
+        }
+        emit_copy_leaf(dst, src, type_size(t), p);
+        return true;
+    }
     [[nodiscard]] auto is_addr_elem(TypeId elem) const -> bool {
         const auto p = ast_.type(elem).prim;
         if (p == Prim::vector_) return true;
@@ -2448,6 +2563,14 @@ private:
                p == Prim::pair_;
     }
 
+    /// copy 参数需要"帧内存储 + 深拷贝 + 出口析构"的类型：
+    /// 非托管用户值类型、vector、pair（容器成员要递归克隆，§22.11）。
+    [[nodiscard]] auto copy_param_needs_frame(TypeId t) const -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::user) return !is_managed(t);
+        return p == Prim::vector_ || p == Prim::pair_;
+    }
+
     void collect_frame_slots(NodeId id) {
         for (auto c : ast_.children(id)) {
             const auto& n = ast_.node(c);
@@ -2456,7 +2579,7 @@ private:
                 // `move f: T` 把所有权接过来：返回时必须销毁。
                 // `this` 不是所有权转移（对象属于调用者），绝不能在这里销毁。
                 if ((n.flags & kFlagThisParam) == 0 && n.pass == Pass::copy &&
-                    ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
+                    copy_param_needs_frame(n.b)) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
                                    /*from_param=*/false);
                     if (auto it = obj_of_decl_.find(c); it != obj_of_decl_.end()) {
@@ -2645,8 +2768,7 @@ private:
             if (n.pass == Pass::move_ && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/true,
                                /*from_param=*/true);
-            } else if (n.pass == Pass::copy && ast_.type(n.b).prim == Prim::user &&
-                       !is_managed(n.b)) {
+            } else if (n.pass == Pass::copy && copy_param_needs_frame(n.b)) {
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
                                /*from_param=*/false);
                 if (auto it = obj_of_decl_.find(c); it != obj_of_decl_.end()) {
@@ -2701,13 +2823,15 @@ private:
             for (const auto& o : obj_slots_) {
                 if (o.ptr_slot == kNoSlot || o.is_host || o.from_param || o.is_managed) continue;
                 if (o.copy_param && o.copy_src_slot != kNoSlot) {
-                    // dst, src, size
-                    cb.local_get(fp_local_);
-                    cb.i32_const(static_cast<std::int32_t>(o.offset));
-                    cb.op(WOp::i32_add);
-                    cb.local_get(o.copy_src_slot);
-                    cb.i32_const(static_cast<std::int32_t>(type_size(o.type)));
-                    cb.call(rt_index(abi::Rt::mem_copy));
+                    // copy 参数是**独立副本**（§2.1 v0.20 默认 copy）：容器成员递归
+                    // 深拷贝，而不是整块按位搬（后者会让两个所有者共享同一缓冲）。
+                    const PushAddr dst = [&] {
+                        cb.local_get(fp_local_);
+                        cb.i32_const(static_cast<std::int32_t>(o.offset));
+                        cb.op(WOp::i32_add);
+                    };
+                    const PushAddr src = [&] { cb.local_get(o.copy_src_slot); };
+                    if (!emit_copy_value(dst, src, o.type, o.decl)) return;
                 }
                 cb.local_get(fp_local_);
                 cb.i32_const(static_cast<std::int32_t>(o.offset));
@@ -2715,6 +2839,18 @@ private:
                 cb.local_set(o.ptr_slot);
             }
             max_frame_bytes_ = std::max(max_frame_bytes_, frame_size_);
+        }
+        // map/set 的 copy 参数是 4 字节表句柄：克隆出新表，避免被调方写穿调用者。
+        for (auto c : ast_.children(info.decl)) {
+            const auto& n = ast_.node(c);
+            if (n.kind != NodeKind::param || n.pass != Pass::copy) continue;
+            if ((n.flags & kFlagThisParam) != 0) continue;
+            const auto pp = ast_.type(n.b).prim;
+            if (pp != Prim::map_ && pp != Prim::set_) continue;
+            const auto slot = sema_.symbols[c].index;
+            cb.local_get(slot);
+            cb.call(rt_index(pp == Prim::map_ ? abi::Rt::map_clone : abi::Rt::set_clone));
+            cb.local_set(slot);
         }
         for (const auto& o : obj_slots_) {
             if (o.live_local == kNoSlot) continue;
@@ -3182,49 +3318,42 @@ private:
             coerce(*cb_, got, ValType::i32);
             cb_->op(WOp::drop);  // 临时对象的地址（成员复制改用 src 槽）
             const auto src = obj_slots_[tmp_oi].ptr_slot;
-            if (ti != nullptr) {
-                for (const auto& m : ti->members) {
-                    const auto prim = ast_.type(m.type).prim;
-                    cb_->local_get(o.ptr_slot);
-                    cb_->local_get(src);
-                    cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
-                    cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
-                }
+            if (!emit_copy_value([&] { cb_->local_get(o.ptr_slot); },
+                                 [&] { cb_->local_get(src); }, o.type, init)) {
+                return;
             }
         } else if (init != kNoNode && ast_.node(init).kind == NodeKind::name &&
                    sema_.symbols[init].kind == sema::SymKind::local) {
-            // `g := other`：成员逐一复制（@value 值语义；对象本体仍是各自独立存储）
+            // `g := other`：值语义整体拷贝（§22.11）：容器成员递归深拷贝，
+            // 不能按位搬——按位搬会让两个所有者共享同一元素缓冲（双析构）。
             const auto src = sema_.symbols[init].index;
-            if (ast_.type(ast_.node(init).type).prim == Prim::vector_) {
-                // 容器整体拷贝 = 深拷贝（§22.11）：新分配元素缓冲并逐层复制。
-                cb_->local_get(o.ptr_slot);
-                cb_->local_get(src);
-                if (!emit_vector_clone_call(ast_.node(init).type, init)) {
-                    return;
-                }
-            } else if (ti != nullptr) {
-                for (const auto& m : ti->members) {
-                    const auto prim = ast_.type(m.type).prim;
-                    cb_->local_get(o.ptr_slot);
-                    cb_->local_get(src);
-                    cb_->load(load_op(m.size, prim), log2_align(m.size), m.offset);
-                    cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
-                }
+            if (!emit_copy_value([&] { cb_->local_get(o.ptr_slot); },
+                                 [&] { cb_->local_get(src); }, o.type, init)) {
+                return;
             }
         } else if (init != kNoNode &&
-                   (ti != nullptr || ast_.type(o.type).prim == Prim::pair_) &&
+                   (ti != nullptr || ast_.type(o.type).prim == Prim::pair_ ||
+                    ast_.type(o.type).prim == Prim::vector_) &&
                    (ast_.node(init).kind == NodeKind::index ||
                     ast_.node(init).kind == NodeKind::member ||
                     ast_.type(ast_.node(init).type).prim == Prim::user ||
-                    ast_.type(ast_.node(init).type).prim == Prim::pair_)) {
+                    ast_.type(ast_.node(init).type).prim == Prim::pair_ ||
+                    ast_.type(ast_.node(init).type).prim == Prim::vector_)) {
             // `c := vs[0]` / `c := p.inner` / `w := kv`：源表达式给的是**对象地址**
-            // （聚合在表达式里就是地址），按位复制到新对象的帧内存储。
-            cb_->local_get(o.ptr_slot);                       // dst
+            // （聚合在表达式里就是地址），深拷贝到新对象的帧内存储。
             const auto got = lower_expr(init, ValType::i32);  // src
             coerce(*cb_, got, ValType::i32);
-            cb_->i32_const(static_cast<std::int32_t>(
-                ti != nullptr ? ti->size : type_size(o.type)));
-            cb_->call(rt_index(abi::Rt::mem_copy));
+            const auto src = scratch_local(ValType::i32);
+            if (src == kNoSlot) {
+                error(ErrCode::low_unsupported, init,
+                      "内部错误：聚合初始化拷贝需要 1 个临时局部，预扫描没算够");
+                return;
+            }
+            cb_->local_set(src);
+            if (!emit_copy_value([&] { cb_->local_get(o.ptr_slot); },
+                                 [&] { cb_->local_get(src); }, o.type, init)) {
+                return;
+            }
         } else if (init != kNoNode) {
             error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
         }

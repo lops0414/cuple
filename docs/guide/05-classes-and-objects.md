@@ -218,8 +218,10 @@ Square: type = {
     area: (override this) -> f64 = { return side * side; }
 }
 
-// 拿基类指针用：虚分发到 Square 的实现
-label: (s: std::unique_ptr<Shape>) -> std::string = {
+// 拿基类指针用：虚分发到 Square 的实现。
+// unique_ptr 是资源类型（§22.2）：按值 copy 会得到两个所有者，语义阶段即拒绝；
+// 只想观察就写 `s: std::unique_ptr<Shape>'`（in，只读借用）。
+label: (s: std::unique_ptr<Shape>') -> std::string = {
     return s->name();
 }
 
@@ -237,6 +239,10 @@ main: () -> int = {
 square: 9
 via base ptr: square
 -->
+
+> 资源类型（`unique_ptr` / 锁守卫）只有移动语义：写成 copy 参数（`s: std::unique_ptr<Shape>`）
+> 是编译期错误（`E_LOW_0300`）——两个所有者就是两个析构。只借观察请写 `T'`（in）
+> 或 `T&`（inout），如本例。
 
 为什么只允许接口当基类：**状态继承**（基类有字段）会带来"布局契约"——派生类的字段偏移
 依赖基类的大小与对齐，一旦基类改了字段就是 ABI 断裂。接口没有状态，只有方法表，

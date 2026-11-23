@@ -1233,6 +1233,83 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=0 b=77\n"});
 }
+// FEAT-COPY-002：copy 参数的 vector 是独立深拷贝（§2.1 / §22.11）——
+// 被调方改元素/扩容都不能写穿调用者，出口各自释放自己的缓冲。
+CUPEL_TEST(container, copy_param_vector_deep) {
+    auto r = run_source(R"(
+import std;
+touch: (v: std::vector<i64>) = { v[0] = 7; v.push_back(9); std::println("in=(v.size())$ (v[0])$"); }
+main: () -> int = {
+    v := std::vector<i64>{1, 2, 3};
+    touch(v);
+    std::println("out=(v.size())$ (v[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"in=4 7\nout=3 1\n"});
+}
+// FEAT-COPY-003：copy 参数的 map/set 克隆出新表，写入不写穿调用者（§22.11）。
+CUPEL_TEST(container, copy_param_map_set_deep) {
+    auto r = run_source(R"(
+import std;
+mut_map: (m: std::map<std::string, i64>) = { m["x"] = 5; }
+mut_set: (s: std::set<i64>) = { s.insert(9); }
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] = 1;
+    mut_map(m);
+    s := std::set<i64>();
+    s.insert(1);
+    mut_set(s);
+    std::println("(m.size())$ (s.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 1\n"});
+}
+// FEAT-COPY-004：值类型整体拷贝（构造/赋值/copy 参数）对 vector 成员递归深拷贝；
+// 嵌套值类型同样逐层克隆（§22.11：两个所有者不能共享同一元素缓冲）。
+CUPEL_TEST(container, value_type_vector_member_deep) {
+    auto r = run_source(R"(
+import std;
+Box: type = { n: i64 = 0; xs: std::vector<i64> = {}; }
+Outer: type = { b: Box = {}; k: i64 = 0; }
+bump: (b: Box) = { b.xs.push_back(9); }
+main: () -> int = {
+    b := Box();
+    b.n = 5;
+    b.xs.push_back(1);
+    c := b;
+    c.xs.push_back(2);
+    bump(b);
+    o := Outer();
+    o.k = 3;
+    o.b.xs.push_back(1);
+    p := o;
+    p.b.xs.push_back(2);
+    std::println("b=(b.n)$ (b.xs.size())$ c=(c.xs.size())$ o=(o.b.xs.size())$ p=(p.b.xs.size())$ k=(p.k)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"b=5 1 c=2 o=1 p=2 k=3\n"});
+}
+// FEAT-COPY-005：资源类型（unique_ptr）只有移动语义，copy 参数必须在编译期拒绝
+// （§22.2：两个所有者 = 两个析构）。
+CUPEL_TEST(container, copy_param_move_only_rejected) {
+    auto r = run_source(R"(
+import std;
+take: (u: std::unique_ptr<i64>) = { std::println("x"); }
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
 // FEAT-STD-029：map<string, f64> 标量值（含 get_or）。
 CUPEL_TEST(container, map_f64_values) {
     auto r = run_source(R"(

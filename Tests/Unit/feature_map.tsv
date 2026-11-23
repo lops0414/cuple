@@ -405,6 +405,10 @@ FEAT-OVERLOAD-001	§2.1	v0.20 自由函数重载：按实参个数/类型决议�
 FEAT-OVERLOAD-002	§2.1	v0.20 成员函数重载：跳过 this，按实参类型/默认值/歧义决议	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FORWARD-001	§2.1	v0.20 省略参数类型 `(x)` = forward（模板单态化按实参类型）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-001	§2.1	v0.20 无修饰符默认 copy：调用者对象不被写穿；显式 inout 才写回	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-002	§2.1	copy 参数的 vector 独立深拷贝：改元素/扩容不写穿调用者	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-003	§22.11	copy 参数的 map/set 克隆新表：写入不写穿调用者	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-004	§22.11	值类型整体拷贝对 vector 成员递归深拷贝（含嵌套值类型）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-005	§22.2	资源类型（unique_ptr）作为 copy 参数在编译期拒绝（move-only）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

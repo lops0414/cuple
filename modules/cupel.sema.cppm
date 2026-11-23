@@ -1319,7 +1319,14 @@ private:
                              "forward 参数在 v0.1 子集中尚未实现（用 in 替代）");
                     break;
                 case Pass::copy:
-                    // 标量/字符串天然按值；用户类型在 lower 序言按字节复制到本帧。
+                    // 标量/字符串天然按值；用户类型/容器在 lower 序言深拷贝到本帧（§22.11）。
+                    // 资源类型只有移动语义（§22.2）：copy 会得到两个所有者。
+                    if (ast_.type(ptype).prim == Prim::unique_ptr_ ||
+                        ast_.type(ptype).prim == Prim::lock_) {
+                        error_at(ErrCode::low_unsupported, c,
+                                 "copy 参数不能是 move-only 类型（unique_ptr / 锁守卫）："
+                                 "用 move 传入所有权，或改用 inout");
+                    }
                     break;
             }
             declare(ast_.node(c).a, ptype, true, c);

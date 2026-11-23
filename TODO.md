@@ -317,14 +317,17 @@
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 跑在 `min(hardware,4)` worker 上，本地队列 + work stealing，支持共享全局/chan/cv/join/atomic 与 STW GC；仍缺运行中执行体迁移/抢占，TSan 未全绿 | `docs/deviations.md` | 实现运行中迁移/抢占式安全点，F4-b2e 验收；已完成的协作/worker/偷取部分不再回退 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径 | `docs/deviations.md` | **BLOCKED**：需独立里程碑（单遍直发 + fast/full 差分 + 优化器 pass 管线），超出本 run 剩余轮次 |
+| F10 | §22.11 容器元素按自身拷贝语义逐个拷贝、拷贝后完全独立 | `push_back` 嵌套 vector 元素搬头后清源（移动语义）、pair 元素整块 mem_copy、unique_ptr 元素隐式转移 | `docs/deviations.md`、`modules/cupel.lower.cppm` emit_vector_push | 下一轮：vector 元素 `vector_clone`、pair 元素递归深拷贝、资源类型元素编译期拒绝 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）
 
 - [x] `elif`：展开为 `else if`（语法糖）
 - [x] 参数后缀糖 `(x: T')` / `(x: T&)` / `(x: T&&)`
 - [x] 省略类型的 `(x)` = forward（复用模板单态化）
-- [x] 默认参数传递改为 copy（简单值类型按字节复制）
-- [ ] copy 参数调用用户拷贝构造 / 资源成员深拷贝
+- [x] 默认参数传递改为 copy（标量按值）
+- [x] copy 参数与值类型整体拷贝的资源成员深拷贝（vector 递归克隆 / map·set 克隆表 / 入口拷贝 + 出口析构；FEAT-COPY-002..005）
+- [ ] copy 参数调用用户自定义拷贝构造（`operator=: (out this, that)`，§22.2）
+- [ ] **F10** 容器元素拷贝语义：`push_back` 的嵌套 vector / pair 元素深拷贝，资源类型元素编译期拒绝（§22.11）
 - [x] 类型后缀 `'`：变量声明常量（赋值编译期错误）
 - [x] 自由函数重载（按实参个数/类型决议）
 - [x] 成员函数重载（跳过 this，类型/默认值决议，歧义报错）

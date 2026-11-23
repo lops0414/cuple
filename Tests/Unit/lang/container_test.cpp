@@ -3955,6 +3955,29 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-F4-GUARD-002：线程体**调用链**里的 @managed 分配同样被编译期拒绝（深度受限）。
+CUPEL_TEST(container, thread_body_managed_indirect_rejected) {
+    auto r = run_source(R"(
+import std;
+Node: @managed type = {
+    value: i64 = 0;
+}
+make_node: () -> i64 = {
+    n := Node();
+    return n.value;
+}
+worker: (k: i64) -> i64 = {
+    return make_node();
+}
+main: () -> int = {
+    t := thread::spawn(worker, 1);
+    t.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-STD-144：`std::to_f64(s)` 字符串解析（小数/负号/科学计数法）。
 CUPEL_TEST(container, to_f64_builtin) {
     auto r = run_source(R"(

@@ -5026,29 +5026,39 @@ private:
     /// 线程体里禁止 `@managed` 构造（§6.7）：多 worker 并发下 GC 元数据不是线程安全的，
     /// 实测会以 0xC0000374（堆损坏）退出。遍历线程体的所有后代节点找构造函数调用。
     void check_thread_bodies() {
+        std::unordered_set<NodeId> visited{};
         for (const auto fn : thread_bodies_) {
-            std::vector<NodeId> stack{fn};
-            while (!stack.empty()) {
-                const auto n = stack.back();
-                stack.pop_back();
-                if (ast_.node(n).kind == NodeKind::call) {
-                    const auto callee = ast_.node(n).first_child;
-                    if (callee != kNoNode && ast_.node(callee).kind == NodeKind::name) {
-                        const auto nm = ast_.node(callee).a;
-                        if (const auto t = types_by_name_.find(nm); t != types_by_name_.end() &&
-                            result_.types[t->second].is_managed) {
-                            error_at(ErrCode::sema_type_mismatch, n,
-                                     std::format("线程体里不能分配 @managed 对象 '{}'："
-                                                 "多线程 GC 协同未落地（§6.7），请在 spawn 之前构造好"
-                                                 "再作为参数传入",
-                                                 ast_.name_text(nm)));
-                        }
+            check_thread_body(fn, visited, 0);
+        }
+    }
+
+    /// 递归检查线程体**及其调用链**（深度上限 4，`visited` 防环）。
+    void check_thread_body(NodeId fn, std::unordered_set<NodeId>& visited, int depth) {
+        if (depth > 4 || !visited.insert(fn).second) return;
+        std::vector<NodeId> stack{fn};
+        while (!stack.empty()) {
+            const auto n = stack.back();
+            stack.pop_back();
+            if (ast_.node(n).kind == NodeKind::call) {
+                const auto callee = ast_.node(n).first_child;
+                if (callee != kNoNode && ast_.node(callee).kind == NodeKind::name) {
+                    const auto nm = ast_.node(callee).a;
+                    if (const auto t = types_by_name_.find(nm); t != types_by_name_.end() &&
+                        result_.types[t->second].is_managed) {
+                        error_at(ErrCode::sema_type_mismatch, n,
+                                 std::format("线程体里不能分配 @managed 对象 '{}'："
+                                             "多线程 GC 协同未落地（§6.7），请在 spawn 之前构造好"
+                                             "再作为参数传入",
+                                             ast_.name_text(nm)));
+                    } else if (result_.symbols[callee].kind == SymKind::func) {
+                        // 线程体调用的普通函数：沿调用链继续查（深度受限）
+                        check_thread_body(result_.symbols[callee].index, visited, depth + 1);
                     }
                 }
-                for (auto c = ast_.node(n).first_child; c != kNoNode;
-                     c = ast_.node(c).next_sibling) {
-                    stack.push_back(c);
-                }
+            }
+            for (auto c = ast_.node(n).first_child; c != kNoNode;
+                 c = ast_.node(c).next_sibling) {
+                stack.push_back(c);
             }
         }
     }

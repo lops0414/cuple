@@ -346,6 +346,22 @@ public:
     void bind_host(const abi::HostSchema* schema, abi::HostInvoker invoker) {
         host_schema_ = schema;
         host_invoker_ = std::move(invoker);
+        resolve_host_imports();
+    }
+
+    /// 预解析全部 `cpp.*` 导入：限定名与符号指针缓存到导入下标上。
+    void resolve_host_imports() {
+        import_qualified_.assign(module_.imports.size(), std::string{});
+        import_syms_.assign(module_.imports.size(), nullptr);
+        if (host_schema_ == nullptr) return;
+        constexpr std::string_view kHostPrefix = "cpp.";
+        for (std::size_t i = 0; i < module_.imports.size(); ++i) {
+            const auto& imp = module_.imports[i];
+            if (!imp.module.starts_with(kHostPrefix)) continue;
+            const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
+            import_qualified_[i] = std::format("{}::{}", mod, imp.name);
+            import_syms_[i] = host_schema_->find(import_qualified_[i]);
+        }
     }
 
 private:
@@ -494,6 +510,10 @@ private:
     /// 宿主注册表（§9）：为空 = 这个 VM 不认识任何宿主模块。
     const abi::HostSchema* host_schema_{nullptr};
     abi::HostInvoker host_invoker_{};
+    /// 导入的宿主符号在 bind_host 时解析一次：避免每次调用都 std::format + 线性查找
+    /// （§9.8 调用开销预算的第一刀）。
+    std::vector<std::string> import_qualified_{};
+    std::vector<const abi::HostSymbol*> import_syms_{};
     [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
         if (handle == 0 || handle > shared_->chans.size()) return nullptr;
         return &shared_->chans[handle - 1];
@@ -1970,18 +1990,28 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                        imp.module, abi::kRuntimeModule));
         }
         const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
-        const auto qualified = std::format("{}::{}", mod, imp.name);
-        const auto* sym = host_schema_ != nullptr ? host_schema_->find(qualified) : nullptr;
+        const auto* sym = import_index < import_syms_.size() ? import_syms_[import_index] : nullptr;
         if (sym == nullptr || host_invoker_ == nullptr) {
+            const auto& qualified = import_index < import_qualified_.size()
+                                        ? import_qualified_[import_index]
+                                        : imp.name;
             return failure(ErrCode::link_missing_host, SourcePos{},
-                           std::format("脚本 import 了宿主符号 '{}'，但注册表里没有——"
+                           std::format("脚本 import 了宿主符号 '{}::{}'，但注册表里没有——"
                                        "宿主侧需要注册同名项（m.function / m.constant）",
-                                       qualified));
+                                       mod, qualified));
         }
         // 实参按 wasm 签名逆序弹出（栈顶是最后一个实参），再交给宿主分发器。
+        // 小实参数走栈上数组，避免每次调用都分配一个 vector。
         const auto& ft = imp.type;
-        std::vector<std::uint64_t> args(ft.params.size(), 0);
-        for (std::size_t i = ft.params.size(); i-- > 0;) args[i] = pop();
+        const auto nargs = ft.params.size();
+        std::array<std::uint64_t, 8> small_args{};
+        std::vector<std::uint64_t> big_args{};
+        std::uint64_t* aptr = small_args.data();
+        if (nargs > small_args.size()) {
+            big_args.resize(nargs);
+            aptr = big_args.data();
+        }
+        for (std::size_t i = nargs; i-- > 0;) aptr[i] = pop();
         std::uint64_t r{};
         try {
             r = [&]() -> std::uint64_t {
@@ -2016,7 +2046,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             abi::tls_host_ctx = &ctx;
             std::uint64_t out{};
             try {
-                out = host_invoker_(mod, imp.name, args);
+                out = host_invoker_(mod, imp.name,
+                                    std::span<const std::uint64_t>{aptr, nargs});
             } catch (...) {
                 abi::tls_host_ctx = prev;
                 throw;
@@ -2027,11 +2058,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         } catch (const std::exception& ex) {
             abi::tls_host_ctx = nullptr;
             return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}' 抛出异常：{}", qualified, ex.what()));
+                           std::format("宿主函数 '{}::{}' 抛出异常：{}", mod, imp.name,
+                                       ex.what()));
         } catch (...) {
             abi::tls_host_ctx = nullptr;
             return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}' 抛出未知异常", qualified));
+                           std::format("宿主函数 '{}::{}' 抛出未知异常", mod, imp.name));
         }
         if (!ft.results.empty()) push(r);
         return std::nullopt;

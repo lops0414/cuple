@@ -3804,6 +3804,35 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-INSPECT-002：inspect 的 `is 类型` 模式（编译期静态判定；不匹配的分支整支跳过）。
+CUPEL_TEST(container, inspect_type_pattern) {
+    auto r = run_source(R"(
+import std;
+Box: type = { v: i64 = 0; }
+main: () -> int = {
+    b := Box();
+    inspect (b) {
+        is Box => { std::println("is Box"); }
+        is _ => { std::println("other"); }
+    }
+    x: i64 = 1;
+    inspect (x) {
+        is std::string => { std::println("string"); }
+        is i64 => { std::println("i64"); }
+        is _ => { std::println("fallback"); }
+    }
+    y := 1;
+    inspect (y) {
+        is i64 => { std::println("i64"); }
+        is _ => { std::println("not-i64"); }
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"is Box\ni64\nnot-i64\n"});
+}
 // FEAT-INSPECT-001：inspect 模式匹配（字面量 + is _，按书写顺序取第一个匹配）。
 CUPEL_TEST(container, inspect_pattern_match) {
     auto r = run_source(R"(

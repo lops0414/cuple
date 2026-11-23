@@ -1066,9 +1066,11 @@ auto Parser::parse_inspect() -> coro::Task<NodeId> {
             ast_->add_child(arm, lit);
             ast_->node(arm).a = static_cast<std::uint32_t>(InspectPatternKind::literal);
         } else {
-            report(ErrCode::low_unsupported, peek(),
-                   "inspect 的类型模式（is 类型）尚未实现；目前支持字面量与 is _");
-            co_return kNoNode;
+            // 类型模式 `is T`：语法与普通类型一样（`is std::string` / `is Box`）
+            const auto ty = parse_type();
+            if (ty == kInvalidType) co_return kNoNode;
+            ast_->node(arm).b = ty;
+            ast_->node(arm).a = static_cast<std::uint32_t>(InspectPatternKind::type);
         }
         if (!expect(Tok::fat_arrow)) co_return kNoNode;
         auto body = co_await parse_block();

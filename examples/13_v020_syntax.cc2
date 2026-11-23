@@ -6,7 +6,7 @@
 //       FEAT-COPY-001/002（默认 copy + 容器深拷贝）/ FEAT-GEN-001（deduced 参数）
 //       FEAT-UFCS-001（`x..f()` 仅成员调用）/ FEAT-UFCS-002（成员未命中回退自由函数）
 //       FEAT-ALIAS-001（类型别名 `name : type == Target`）/ FEAT-ALIAS-002（对象别名 `name : type == value`）
-//       FEAT-INSPECT-001（inspect 模式匹配）
+//       FEAT-INSPECT-001/002（inspect 模式匹配：字面量 / is _ / is 类型）
 // 运行：cupel examples/13_v020_syntax.cc2
 // 期望输出：
 //   counter=2 readonly=2
@@ -22,6 +22,7 @@
 //   alias=42
 //   alias_const=2.5
 //   inspect=ten
+//   inspect_type=Box
 // ===========================================================================
 import std;
 
@@ -142,6 +143,11 @@ main: () -> int = {
     inspect (bx.v) {
         is 10 => { std::println("inspect=ten"); }
         is _  => { std::println("inspect=other"); }
+    }
+    // is 类型：编译期静态判定
+    inspect (bx) {
+        is Box => { std::println("inspect_type=Box"); }
+        is _   => { std::println("inspect_type=other"); }
     }
     return 0;
 }

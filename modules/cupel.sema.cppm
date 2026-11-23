@@ -1787,6 +1787,12 @@ private:
                                      std::format("inspect 模式类型 {} 与被检表达式 {} 不匹配",
                                                  tname(pt), tname(subj)));
                         }
+                    } else if (kind == InspectPatternKind::type) {
+                        // `is T`：编译期静态判定（运行时多态向下判断随 §2.4 后续里程碑）
+                        const auto tt = ast_.node(arm).b;
+                        const bool yes = subj != kInvalidTypeId && tt != kInvalidTypeId &&
+                                         (subj == tt || derives_from(subj, tt));
+                        ast_.node(arm).flags |= yes ? 1u : 0u;
                     }
                     if (!acs.empty()) analyze_block(acs.back(), false);
                 }

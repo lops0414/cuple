@@ -4465,6 +4465,14 @@ private:
                 catchall = acs.back();
                 continue;
             }
+            if (kind == InspectPatternKind::type) {
+                // 静态判定为真 → 等价总匹配（后续分支不可达）；为假 → 整支跳过
+                if ((ast_.node(cs[i]).flags & 1u) != 0) {
+                    catchall = acs.back();
+                    break;
+                }
+                continue;
+            }
             if (kind == InspectPatternKind::literal && acs.size() >= 2) {
                 arms.emplace_back(acs[0], acs.back());
             }

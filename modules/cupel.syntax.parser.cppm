@@ -930,6 +930,19 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             ret = ast_->add_type(v);
         }
         ast_->node(fn).b = ret;
+
+        // `requires <条件>`（declarations.md）：编译期约束，false 时该声明不可用。
+        // `requires` 是上下文关键字（按名字识别），条件用普通表达式语法。
+        if (check(Tok::identifier) && ts_.text_of(peek()) == "requires") {
+            const auto rt = take();
+            // 条件里禁止赋值：`=` 是函数体分隔符，不能被当成赋值表达式吃掉
+            auto cond = co_await parse_expression(kAssignBp);
+            if (cond == kNoNode) co_return kNoNode;
+            auto rc = ast_->make(NodeKind::requires_clause, span_of(rt));
+            ast_->add_child(rc, cond);
+            ast_->add_child(fn, rc);
+        }
+
         if (match(Tok::eq)) {
             // 函数体：块或表达式
             if (check(Tok::l_brace)) {

@@ -3804,6 +3804,28 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-REQ-001：`requires <条件>` 编译期约束（true 通过、false 拒绝、整数比较可求值）。
+CUPEL_TEST(container, requires_constraint) {
+    auto ok = run_source(R"(
+import std;
+f: (x: i64) -> i64 requires 2 >= 1 = { return x + 1; }
+main: () -> int = {
+    std::println("(f(1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"2\n"});
+
+    auto bad = run_source(R"(
+import std;
+g: () -> int requires false = { return 1; }
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-NS-001：限定名声明 `n::f: ...` / `n::k: ... == v`（模块级，按整名登记）
 CUPEL_TEST(container, namespace_qualified_decl) {
     auto r = run_source(R"(

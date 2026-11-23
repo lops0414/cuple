@@ -1196,6 +1196,28 @@ private:
             if (ast_.node(c).kind == NodeKind::type_decl) continue;  // 成员函数不是自由函数
             collect_functions_in(c);  // 先递归：内层先登记
             if (ast_.node(c).kind == NodeKind::func_decl) {
+                // `requires <条件>`（declarations.md）：编译期求值；false ⇒ 该声明不可用，
+                // 不登记（调用点自然是「未声明的函数」，符合"就像没声明"）。
+                bool constraint_failed = false;
+                for (auto ch = ast_.node(c).first_child; ch != kNoNode;
+                     ch = ast_.node(ch).next_sibling) {
+                    if (ast_.node(ch).kind != NodeKind::requires_clause) continue;
+                    bool ok = false;
+                    const bool v = eval_const_bool(ast_.node(ch).first_child, ok);
+                    if (!ok) {
+                        error_at(ErrCode::sema_type_mismatch, ch,
+                                 "requires 的条件目前只支持编译期常量（布尔字面量、整数比较、&&/||/!）");
+                        constraint_failed = true;
+                        continue;
+                    }
+                    if (!v) {
+                        error_at(ErrCode::sema_type_mismatch, ch,
+                                 std::format("requires 约束不满足：'{}' 不可用",
+                                             ast_.name_text(ast_.node(c).a)));
+                        constraint_failed = true;
+                    }
+                }
+                if (constraint_failed) continue;
                 const auto name = ast_.node(c).a;
                 // 模板函数（§2.9）：带 `<T: type>`、有省略类型的参数或 `-> _`。
                 bool is_template = false;
@@ -1541,6 +1563,60 @@ private:
         if (!is_numeric(t) || !is_numeric(f)) return false;
         if (is_float(f) && is_integer(t)) return false;
         return true;
+    }
+
+    /// `requires` 的编译期常量求值：布尔/整数字面量、整数比较、`&&`/`||`/`!`。
+    /// 其它形态返回 ok=false（报「只支持编译期常量」而不是瞎猜）。
+    auto eval_const_bool(NodeId e, bool& ok) -> bool {
+        ok = false;
+        if (e == kNoNode) return false;
+        const auto& n = ast_.node(e);
+        switch (n.kind) {
+            case NodeKind::bool_lit:
+                ok = true;
+                return n.a != 0;
+            case NodeKind::int_lit:
+                ok = true;
+                return ast_.int_at(n.a) != 0;
+            case NodeKind::unary: {
+                if (n.op != Op::logical_not) return false;
+                bool inner_ok = false;
+                const bool v = eval_const_bool(n.first_child, inner_ok);
+                if (!inner_ok) return false;
+                ok = true;
+                return !v;
+            }
+            case NodeKind::binary: {
+                const auto l = n.first_child;
+                const auto r = l == kNoNode ? kNoNode : ast_.node(l).next_sibling;
+                if (n.op == Op::logical_and || n.op == Op::logical_or) {
+                    bool lok = false;
+                    bool rok = false;
+                    const bool lv = eval_const_bool(l, lok);
+                    const bool rv = eval_const_bool(r, rok);
+                    if (!lok || !rok) return false;
+                    ok = true;
+                    return n.op == Op::logical_and ? (lv && rv) : (lv || rv);
+                }
+                if (ast_.node(l).kind != NodeKind::int_lit ||
+                    ast_.node(r).kind != NodeKind::int_lit) {
+                    return false;
+                }
+                const auto li = ast_.int_at(ast_.node(l).a);
+                const auto ri = ast_.int_at(ast_.node(r).a);
+                ok = true;
+                switch (n.op) {
+                    case Op::eq: return li == ri;
+                    case Op::ne: return li != ri;
+                    case Op::lt: return li < ri;
+                    case Op::le: return li <= ri;
+                    case Op::gt: return li > ri;
+                    case Op::ge: return li >= ri;
+                    default: ok = false; return false;
+                }
+            }
+            default: return false;
+        }
     }
 
     /// 该语句是否"必然返回"：避免把 `{ if c { return a; } return b; }` 误判为缺少返回值。

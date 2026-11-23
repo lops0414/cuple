@@ -212,6 +212,10 @@ private:
     void gc_mark_roots_of(Vm& v);
     /// 停止世界：在解释器安全点检查 GC 请求并停车。
     void gc_poll_stop();
+    /// 线性内存 futex（§6.4）：0=ok / 1=not-equal / 2=timed-out；notify 返回唤醒数。
+    auto futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
+                    std::int64_t timeout_ns) -> std::uint32_t;
+    auto futex_notify(std::uint32_t addr, std::uint32_t count) -> std::uint32_t;
     /// 主动停止世界回收（只在主执行体上发起；超时回退为 deferred）。
     void gc_stw_collect();
     std::unique_ptr<std::binary_semaphore> gc_park_sem_{
@@ -383,6 +387,16 @@ private:
         std::atomic<int> gc_parked{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
+        /// F4-b2c：线性内存 futex（memory.atomic.wait/notify，§6.4）。
+        /// AGENTS §0.1：每桶只有"原子等待计数 + counting_semaphore"，不用 mutex。
+        /// 地址按 4 字节字哈希到固定桶；不同地址落到同一桶会产生**允许的**虚假唤醒
+        /// （wasm 规范的 wait 本就要在调用方循环里重查）。
+        static constexpr std::uint32_t kFutexBuckets = 256;
+        struct FutexBucket {
+            std::atomic<int> waiters{0};
+            std::counting_semaphore<1000000> sem{0};
+        };
+        std::array<FutexBucket, kFutexBuckets> futex{};
         /// 当前在 exec 中的 Vm（停止世界 GC 的根集来源；b2d3b2b 用）。
         std::vector<Vm*> vms{};
         std::atomic_flag vm_lock{};
@@ -1623,6 +1637,52 @@ void Vm::gc_release_block(std::uint32_t offset) {
     o.pending_final = false;
     o.marked = false;
     shared_->gc_free.push_back(it->second);
+}
+
+auto Vm::futex_notify(std::uint32_t addr, std::uint32_t count) -> std::uint32_t {
+    auto& bucket = shared_->futex[(addr >> 2) & (SharedState::kFutexBuckets - 1)];
+    const auto waiters = bucket.waiters.load(std::memory_order_acquire);
+    if (waiters <= 0) return 0;
+    const auto n = count == 0
+                       ? waiters
+                       : static_cast<int>(std::min<std::uint32_t>(
+                             count, static_cast<std::uint32_t>(waiters)));
+    for (int i = 0; i < n; ++i) bucket.sem.release();
+    return static_cast<std::uint32_t>(n);
+}
+
+auto Vm::futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
+                    std::int64_t timeout_ns) -> std::uint32_t {
+    const auto width = wide ? 8u : 4u;
+    if ((addr % width) != 0) {
+        ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                               std::format("memory.atomic.wait 地址 {:#x} 未按 {} 字节对齐",
+                                           addr, width)};
+        return 0;
+    }
+    if (!shared_->memory.in_bounds(addr, width)) {
+        ctx_.trap = Diagnostic{ErrCode::rt_oob, SourcePos{}, Span{0, 0},
+                               std::format("memory.atomic.wait 越界：addr={:#x} width={}",
+                                           addr, width)};
+        return 0;
+    }
+    const auto cur = load_mem(addr, 0, width);
+    const auto mismatch = wide
+                              ? cur != expected
+                              : static_cast<std::uint32_t>(cur) !=
+                                    static_cast<std::uint32_t>(expected);
+    if (mismatch) return 1;
+    auto& bucket = shared_->futex[(addr >> 2) & (SharedState::kFutexBuckets - 1)];
+    bucket.waiters.fetch_add(1, std::memory_order_acq_rel);
+    bool ok = true;
+    if (timeout_ns < 0) {
+        bucket.sem.acquire();
+    } else {
+        const auto capped = std::min<std::int64_t>(timeout_ns, 1'000'000'000'000LL);
+        ok = bucket.sem.try_acquire_for(std::chrono::nanoseconds(capped));
+    }
+    bucket.waiters.fetch_sub(1, std::memory_order_acq_rel);
+    return ok ? 0u : 2u;
 }
 
 void Vm::gc_poll_stop() {
@@ -4790,6 +4850,50 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto old = shared_->memory.grow(delta);  // 上限由 memory 段决定（§3.4）
                 push(old < 0 ? static_cast<std::uint64_t>(0xFFFF'FFFFu)
                              : zero_extend(static_cast<std::uint32_t>(old)));
+                ++fr.pc;
+                break;
+            }
+
+            // —— threads 提案：线性内存 futex（§6.4）——
+            case wasm::Op::memory_atomic_notify: {
+                const auto count = as_u32(pop());
+                const auto base = pop_u32();
+                const auto addr64 = static_cast<std::uint64_t>(base) + ins.a;
+                if (addr64 > 0xFFFF'FFFFu || !shared_->memory.in_bounds(
+                                                 static_cast<std::uint32_t>(addr64), 4)) {
+                    trap_now(ErrCode::rt_oob,
+                             std::format("memory.atomic.notify 越界：addr={:#x}+{}", base, ins.a));
+                    break;
+                }
+                push(futex_notify(static_cast<std::uint32_t>(addr64), count));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::memory_atomic_wait32: {
+                const auto timeout = as_i64(pop());
+                const auto expected = pop_u32();
+                const auto base = pop_u32();
+                const auto addr64 = static_cast<std::uint64_t>(base) + ins.a;
+                if (addr64 > 0xFFFF'FFFFu) {
+                    trap_now(ErrCode::rt_oob, "memory.atomic.wait32 地址溢出");
+                    break;
+                }
+                push(futex_wait(static_cast<std::uint32_t>(addr64), expected, false, timeout));
+                if (ctx_.trap) break;
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::memory_atomic_wait64: {
+                const auto timeout = as_i64(pop());
+                const auto expected = pop();
+                const auto base = pop_u32();
+                const auto addr64 = static_cast<std::uint64_t>(base) + ins.a;
+                if (addr64 > 0xFFFF'FFFFu) {
+                    trap_now(ErrCode::rt_oob, "memory.atomic.wait64 地址溢出");
+                    break;
+                }
+                push(futex_wait(static_cast<std::uint32_t>(addr64), expected, true, timeout));
+                if (ctx_.trap) break;
                 ++fr.pc;
                 break;
             }

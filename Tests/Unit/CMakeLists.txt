@@ -50,6 +50,7 @@ cupel_add_unit_test(cupel_unit_interp
     interp/e2e_test.cpp
     interp/table_test.cpp
     interp/eh_test.cpp
+    interp/futex_test.cpp
 )
 
 cupel_add_unit_test(cupel_unit_lang

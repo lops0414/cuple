@@ -411,6 +411,11 @@ FEAT-COPY-004	§22.11	值类型整体拷贝对 vector 成员递归深拷贝（�
 FEAT-COPY-005	§22.2	资源类型（unique_ptr）作为 copy 参数在编译期拒绝（move-only）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-006	§22.11	含 vector 成员的值类型作为容器元素时 push_back 逐成员深拷贝	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-007	§22.2	push_back 具名 unique_ptr 元素编译期拒绝（仅接受 make_unique 临时对象）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-FUTEX-001	§6.4	memory.atomic.notify：无等待者返回 0	done	Tests/Unit/interp/futex_test.cpp	1
+FEAT-FUTEX-002	§6.4	memory.atomic.wait32：值相等超时为 2、值不匹配立即返回 1	done	Tests/Unit/interp/futex_test.cpp	2
+FEAT-FUTEX-003	§6.4	memory.atomic.wait64：按 8 字节字比较与超时	done	Tests/Unit/interp/futex_test.cpp	1
+FEAT-FUTEX-004	§6.4	wait 地址未按宽度对齐即 trap	done	Tests/Unit/interp/futex_test.cpp	1
+FEAT-FUTEX-005	§6.4	0xFE 前缀的平坦解码/反汇编名/立即数（align+offset）	done	Tests/Unit/interp/futex_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

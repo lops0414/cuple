@@ -197,7 +197,16 @@ private:
 /// 指令发射器：只负责把 opcode + 立即数写成字节。
 class CodeBuilder {
 public:
-    void op(Op o) { raw_.push_back(static_cast<std::byte>(o)); }
+    void op(Op o) {
+        const auto raw = static_cast<std::uint16_t>(o);
+        if (raw > 0xFF) {
+            // threads 提案：0xFE 前缀 + 子操作码（§6.4）。内部枚举值 = 0xFE00 | sub。
+            raw_.push_back(std::byte{0xFE});
+            raw_.push_back(static_cast<std::byte>(raw & 0xFFu));
+        } else {
+            raw_.push_back(static_cast<std::byte>(raw));
+        }
+    }
 
     void u32(std::uint32_t v) {
         do {
@@ -787,7 +796,10 @@ enum class Imm : std::uint8_t {
         case Op::i32_store16:
         case Op::i64_store8:
         case Op::i64_store16:
-        case Op::i64_store32: return Imm::memarg;
+        case Op::i64_store32:
+        case Op::memory_atomic_notify:
+        case Op::memory_atomic_wait32:
+        case Op::memory_atomic_wait64: return Imm::memarg;
         case Op::memory_size:
         case Op::memory_grow: return Imm::memidx;
         case Op::i32_const: return Imm::const_i32;
@@ -881,7 +893,22 @@ struct OpenStruct {
             r.fail(ErrCode::wasm_bad_opcode);
             return false;
         }
-        const auto op = static_cast<Op>(byte);
+        auto op = static_cast<Op>(byte);
+        if (byte == 0xFE) {
+            // threads 提案的 0xFE 前缀：紧跟一个子操作码（§6.4）。
+            const auto sub = r.u8();
+            if (!r.ok()) return false;
+            switch (sub) {
+                case 0x00: op = Op::memory_atomic_notify; break;
+                case 0x01: op = Op::memory_atomic_wait32; break;
+                case 0x02: op = Op::memory_atomic_wait64; break;
+                default:
+                    why = std::format("未知的 0xFE 子操作码 0x{:02X}（位于 pc {}）", sub,
+                                      f.code.size());
+                    r.fail(ErrCode::wasm_bad_opcode);
+                    return false;
+            }
+        }
         RawInstr raw{};
         raw.op = op;
 

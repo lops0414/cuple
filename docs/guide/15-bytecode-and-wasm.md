@@ -5,8 +5,8 @@
 ## 1. 本章目标
 
 - 用 `cupelc` 产出 `.wasm`、用 `cupel-wat` 反汇编，并从节的顺序读懂一个真实模块。
-- 说清 cupel 用了 wasm 的哪些扩展（异常 EH 的 `tag`/`try_table`/`throw`、`memory.grow`），
-  以及**刻意没用**哪些（`table`/`elem`/`call_indirect`、SIMD、threads 指令）。
+- 说清 cupel 用了 wasm 的哪些扩展（异常 EH 的 `tag`/`try_table`/`throw`、`memory.grow`、
+  threads 的 `memory.atomic.wait/notify`），以及**刻意没用**哪些（`table`/`elem`/`call_indirect`、SIMD）。
 - 知道 wasm32 的硬边界：指针就是 `i32`、1 页 = 64 KiB、栈与堆都在同一块线性内存里。
 
 ## 2. 前置知识

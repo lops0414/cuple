@@ -32,8 +32,9 @@ enum class ValType : std::uint8_t {
 [[nodiscard]] auto valtype_name(ValType t) noexcept -> std::string_view;
 [[nodiscard]] auto valtype_byte(ValType t) noexcept -> std::uint8_t;
 
-/// 核心指令集。**枚举值即 opcode 字节**，因此编译期即对齐规范，无需查表。
-enum class Op : std::uint8_t {
+/// 核心指令集。**枚举值即 opcode 字节**（0xFE 前缀的 threads 指令编码为
+/// `0xFE00 | 子操作码`），因此编译期即对齐规范，无需查表。
+enum class Op : std::uint16_t {
     unreachable = 0x00,
     nop = 0x01,
     block = 0x02,
@@ -214,6 +215,11 @@ enum class Op : std::uint8_t {
     i64_extend8_s = 0xC2,
     i64_extend16_s = 0xC3,
     i64_extend32_s = 0xC4,
+
+    // —— threads 提案：0xFE 前缀的线性内存原子/等待指令（§6.4）——
+    memory_atomic_notify = 0xFE00,
+    memory_atomic_wait32 = 0xFE01,
+    memory_atomic_wait64 = 0xFE02,
 };
 
 /// 指令名（wat 反汇编与诊断共用）。
@@ -639,6 +645,9 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::i64_extend8_s: return "i64.extend8_s";
         case Op::i64_extend16_s: return "i64.extend16_s";
         case Op::i64_extend32_s: return "i64.extend32_s";
+        case Op::memory_atomic_notify: return "memory.atomic.notify";
+        case Op::memory_atomic_wait32: return "memory.atomic.wait32";
+        case Op::memory_atomic_wait64: return "memory.atomic.wait64";
     }
     return "?";
 }
@@ -676,7 +685,7 @@ auto op_is_known(std::uint8_t byte) noexcept -> bool {
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, true , false,   // 0xFE：原子前缀
 };
     return kKnown[byte];
 }

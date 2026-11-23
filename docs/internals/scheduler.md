@@ -71,9 +71,11 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
    - 任务完成用 `std::binary_semaphore`，不用 `future/promise`；
    - 每个 worker 一个常驻线程 + 本地双端队列；空闲 worker 从其他队列**前端**偷任务
   （work stealing 已落地；运行中执行体的迁移与抢占仍待 F4-b2e 收尾）。
-3. **futex**：线性内存 4 字节字 + 每字等待队列；`wait(addr, expected)` 在值不匹配时
-   立即返回，否则挂起；`notify` 用 atomic 发布 + 信号量唤醒。替换现有的
-   “睡到截止点/自旋”实现。
+3. **futex**（已落地）：`memory.atomic.wait32/wait64/notify` 走线性内存 4/8 字节字；
+   地址按字哈希到 256 个 futex 桶，每桶是 `std::atomic<int> waiters` +
+   `counting_semaphore`（AGENTS §0.1，不用 mutex）。`wait` 在值不匹配时立即返回 1，
+   超时返回 2，被唤醒返回 0；`notify` 返回实际唤醒数。不同地址共享桶会产生规范允许的
+   虚假唤醒，调用方应循环重查。wait 目前阻塞宿主线程（不是执行体让出），随 F4-b2e 收口。
 4. **GC 协同**：`SharedState::vms` 登记所有在 `exec` 中的 Vm；GC 扫描每个 Vm 的
    栈、局部、全局、`shared_values_` 根；
    写屏障用原子发布；安全点由量子 + 分配触发；标记线程与 worker 并行。

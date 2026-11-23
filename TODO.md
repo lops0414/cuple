@@ -115,12 +115,13 @@
 - [x] **F4-b2d3b2a** 静止点 GC：worker 活跃期间延迟回收，最后一个 worker 结束后在安全点补做
 - [x] **F4-b2d3b2b1** 活动 `Vm` 注册表 + GC 扫描所有已注册执行体的根
 - [x] **F4-b2d3b2b2** 安全点停车协议（主动停止世界，超时回退 deferred）
-- [ ] **F4-b2c** 线性内存 futex wait/notify，替换睡等/自旋
+- [x] **F4-b2c-a** 线性内存 futex：`memory.atomic.wait32/wait64/notify`（原子计数 + counting_semaphore 桶）
+- [ ] **F4-b2c-b** 用 futex 替换 select 定时分支等剩余睡等/自旋
 - [x] GC 根覆盖所有活动/挂起执行体（含挂起 fiber 的 locals/stack/exns）
 - [ ] **F4-b2d** 写屏障原子化
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试
 - [x] `std::atomic` 的 wait/notify / exchange / compare_exchange / fetch_sub / fetch_and·or·xor
-- [ ] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`）
+- [x] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`；FEAT-FUTEX-001..005）
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起
 - [x] 无缓冲通道（cap=0）的发送/接收会合
 - [ ] 多线程 GC 协同、写屏障原子化

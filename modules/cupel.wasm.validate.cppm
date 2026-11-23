@@ -22,15 +22,42 @@ struct TypeSig {
     std::uint8_t in_count{};
     ValType in0{ValType::i32};
     ValType in1{ValType::i32};
+    ValType in2{ValType::i32};
     std::uint8_t out_count{};
     ValType out0{ValType::i32};
+
+    [[nodiscard]] constexpr auto in_at(std::uint8_t k) const noexcept -> ValType {
+        return k == 0 ? in0 : (k == 1 ? in1 : in2);
+    }
 };
 
 [[nodiscard]] constexpr auto unary(ValType in, ValType out) noexcept -> TypeSig {
-    return TypeSig{1, in, in, 1, out};
+    TypeSig s{};
+    s.in_count = 1;
+    s.in0 = in;
+    s.out_count = 1;
+    s.out0 = out;
+    return s;
 }
 [[nodiscard]] constexpr auto binary(ValType in, ValType out) noexcept -> TypeSig {
-    return TypeSig{2, in, in, 1, out};
+    TypeSig s{};
+    s.in_count = 2;
+    s.in0 = in;
+    s.in1 = in;
+    s.out_count = 1;
+    s.out0 = out;
+    return s;
+}
+[[nodiscard]] constexpr auto ternary(ValType a, ValType b, ValType c, ValType out) noexcept
+    -> TypeSig {
+    TypeSig s{};
+    s.in_count = 3;
+    s.in0 = a;
+    s.in1 = b;
+    s.in2 = c;
+    s.out_count = 1;
+    s.out0 = out;
+    return s;
 }
 
 /// 指令类型签名。用 opcode 的连续性归类（规范里这些区间本来就是成组的）。
@@ -52,6 +79,12 @@ struct TypeSig {
     if (b >= 0x99 && b <= 0x9F) return unary(V::f64, V::f64);
     if (b >= 0xA0 && b <= 0xA6) return binary(V::f64, V::f64);
     switch (op) {
+        // threads 提案（§6.4）：返回 0=ok / 1=not-equal / 2=timed-out；notify 返回唤醒数。
+        // 注意 in0/in1/in2 是**按弹出顺序**（栈顶优先）：wait 的栈形是
+        // [addr, expected, timeout]，所以先 i64 timeout，再 expected，最后 addr。
+        case Op::memory_atomic_notify: return binary(V::i32, V::i32);
+        case Op::memory_atomic_wait32: return ternary(V::i64, V::i32, V::i32, V::i32);
+        case Op::memory_atomic_wait64: return ternary(V::i64, V::i64, V::i32, V::i32);
         case Op::i32_wrap_i64: return unary(V::i64, V::i32);
         case Op::i32_trunc_f32_s:
         case Op::i32_trunc_f32_u: return unary(V::f32, V::i32);
@@ -459,13 +492,17 @@ auto validate(const WasmModule& module) -> Status {
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "store 地址不是 i32");
                         break;
                     }
+                    if ((op == Op::memory_atomic_notify || op == Op::memory_atomic_wait32 ||
+                         op == Op::memory_atomic_wait64) &&
+                        !module.has_memory) {
+                        return fail_at(pc, "原子内存指令但没有 memory 段");
+                    }
                     const auto sig = signature(op);
                     if (sig.in_count == 0 && sig.out_count == 0) {
                         return fail_at(pc, "不支持的指令（或缺少签名）");
                     }
                     for (std::uint8_t k = 0; k < sig.in_count; ++k) {
-                        const auto want = (k == 0) ? sig.in0 : sig.in1;
-                        if (!pop_expect(want)) return fail_at(pc, "操作数类型不符");
+                        if (!pop_expect(sig.in_at(k))) return fail_at(pc, "操作数类型不符");
                     }
                     for (std::uint8_t k = 0; k < sig.out_count; ++k) stack.push_back(sig.out0);
                     break;

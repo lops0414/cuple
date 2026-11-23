@@ -18,9 +18,13 @@
 
 ## 线程扩展观测（2026-11）
 
+> 测量机：Intel Core Ultra 7 155H（Meteor Lake，**16 核 22 线程：6 P-core + 8 E-core +
+> 2 LP E-core**，异构大小核），Windows 11，Debug 构建。异构核上"线程数 → 扩展比"
+> 受 Windows 调度器把线程放到 E/LP-E 核的影响很大；下面的绝对数字只用于相对趋势，
+> §6.10 的 8 核 6.5× 目标应在**同构核 Linux** 上验收。
+
 同一总工作量（8×100,000 次 `atomic.fetch_add`；单线程版 `thread_scaling_1` 为
-800,000 次）下，用 `CUPEL_WORKERS` 改变池大小（本机 22 逻辑核，Debug 构建、
-`--iterations=2`；绝对值只作相对比较）：
+800,000 次）下，用 `CUPEL_WORKERS` 改变池大小（`--iterations=2`；绝对值只作相对比较）：
 
 | worker 数 | `thread_scaling_8` run_ns | 相对 1 worker |
 |---:|---:|---:|
@@ -51,11 +55,19 @@
   两核并行反而慢 30%，指向**解释器每指令的同步读/缓存行为或 CPU 拓扑**
   （本机 22 逻辑核，可能是大小核/SMT），而不是任务分发。
 
-本轮已做的快路径（减少每指令跨核 RMW）：
+本轮已做的快路径（减少每指令跨核 RMW / 缓存失效）：
 1. finalizer 队列增加原子长度（`gc_jobs_pending`），队列空时不碰锁；
 2. `gc_deferred` 改为先 relaxed 读、只有为真才 `exchange`；
-3. mutator 进度 `steps` 改为每 64 条指令批量发布。
-优化后 1 worker 从 2.61s → 2.22s（-15%），4/8 worker 改善有限。
+3. mutator 进度 `steps` 改为每 64 条指令批量发布；
+4. `SharedState` 的高频原子字段（`workers_active`/`threads_pending`/`gc_deferred`/
+   `gc_stop_request`/`gc_parked`/`gc_jobs_pending`/`park_ready`/`chan_lock`/
+   `out_lock`/`mem_lock`/`vm_lock`）各自 `alignas(64)` 隔离 cache line。
+优化后 1 worker 从 2.61s → 2.22s（-15%）；4/8 worker 的绝对时间在本机波动很大
+（复测 8.44s/10.24s），与异构核调度叠加，不能据此判断隔离的效果。
+
+> 对照实验的解读修正："2 worker 各 400k 比 1 worker 800k 慢 30%" 不能单独归因于
+> 解释器——本机是 6P+8E+2LP 的异构核，两个忙线程完全可能落到 E-core 上。
+> 该实验只能说明"本机不适合做扩展比验收"，需要同构核环境复测。
 
 §6.10 的“8 核 ≥ 6.5×”目标**未达成**，这是 F4-b2e 仍为 FAIL 的直接证据之一。
 下一步需要：每指令安全点的共享字段按 cache line 隔离、按线程 TLAB 分片分配、

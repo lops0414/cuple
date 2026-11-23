@@ -129,7 +129,7 @@
 - [ ] 多线程 GC 协同、写屏障原子化
 - [x] 多线程压测用例（8 线程 × 5 万原子累加）
 - [ ] TSan CI 实跑 / `guarded_by` 标注
-- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×；实测 2 worker 1.52×、4/8 更低，见 performance.md）
+- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×；本机为异构核 6P+8E+2LP，实测 2 worker 1.52×、4/8 更低，须在同构核 Linux 验收，见 performance.md）
 - [x] worker 池大小可配置：默认 `hardware_concurrency()`、`CUPEL_WORKERS=N` 覆盖、上限 64（FEAT-SCHED-004）
 
 ## 6. 标准库（§8）

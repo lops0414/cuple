@@ -359,7 +359,9 @@ private:
         std::unordered_map<std::uint32_t, std::unique_ptr<std::condition_variable>> global_cvs{};
         std::deque<ChanObj> chans{};
         /// 通道表操作锁（deque 的引用稳定；临界区只做 buf 进出）。
-        std::atomic_flag chan_lock{};
+        /// 以下高频原子字段各自占一条 cache line（alignas(64)）：否则 worker 的
+        /// 每指令安全点读取会因相邻字段被别的线程写而反复失效（异构核上尤其明显）。
+        alignas(64) std::atomic_flag chan_lock{};
         void lock_chan() {
             while (chan_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
         }
@@ -371,25 +373,25 @@ private:
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
         std::string output{};
-        std::atomic_flag out_lock{};
+        alignas(64) std::atomic_flag out_lock{};
         /// 线性内存堆分配锁（host_alloc 可能 grow；临界区只做游标/建页）。
-        std::atomic_flag mem_lock{};
+        alignas(64) std::atomic_flag mem_lock{};
         void lock_mem() {
             while (mem_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
         }
         void unlock_mem() { mem_lock.clear(std::memory_order_release); }
         /// 当前有任务的 worker 数（GC 在 >0 时暂缓自动回收，b2d 换停止世界）。
-        std::atomic<int> workers_active{0};
+        alignas(64) std::atomic<int> workers_active{0};
         /// 已提交但尚未完成的 thread 任务数（含排队中，用于跨线程通道阻塞）。
-        std::atomic<int> threads_pending{0};
+        alignas(64) std::atomic<int> threads_pending{0};
         /// worker 活跃期间被推迟的 GC 请求：等最后一个 worker 结束后补做。
-        std::atomic<bool> gc_deferred{false};
+        alignas(64) std::atomic<bool> gc_deferred{false};
         /// 停止世界（b2d3b2b2）：请求、已停车数。
-        std::atomic<bool> gc_stop_request{false};
-        std::atomic<int> gc_parked{0};
+        alignas(64) std::atomic<bool> gc_stop_request{false};
+        alignas(64) std::atomic<int> gc_parked{0};
         /// 停车完成通知（§5.4）：每个执行体 park 后 release，STW 方按计数唤醒，
         /// 不再用 1ms 轮询（Mark/Sweep termination 收尾目标 < 0.5ms，TODO §4）。
-        std::counting_semaphore<1000000> park_ready{0};
+        alignas(64) std::counting_semaphore<1000000> park_ready{0};
         /// 最近一次 STW 等待耗时（微秒）与轮数，供 gc_stats()/基准观测。
         std::atomic<std::uint64_t> gc_last_stw_us{0};
         std::atomic<std::uint32_t> gc_stw_runs{0};
@@ -407,7 +409,7 @@ private:
         std::array<FutexBucket, kFutexBuckets> futex{};
         /// 当前在 exec 中的 Vm（停止世界 GC 的根集来源；b2d3b2b 用）。
         std::vector<Vm*> vms{};
-        std::atomic_flag vm_lock{};
+        alignas(64) std::atomic_flag vm_lock{};
         void register_vm(Vm* vm) {
             while (vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
             vms.push_back(vm);
@@ -433,7 +435,7 @@ private:
         std::vector<FinalizerJob> gc_jobs{};
         /// finalizer 队列长度（原子发布）：安全点在每条指令上先读它，
         /// 队列为空时不再每指令去抢 `gc_thread_->mu`（22 worker 下的热点）。
-        std::atomic<std::uint32_t> gc_jobs_pending{0};
+        alignas(64) std::atomic<std::uint32_t> gc_jobs_pending{0};
         std::uint64_t gc_total_bytes{};
         std::uint64_t gc_live_bytes{};
         std::uint32_t gc_runs{};

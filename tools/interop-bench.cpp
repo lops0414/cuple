@@ -1,5 +1,5 @@
 // interop-bench —— §9.8 互操作性能预算：inline <10ns / handle <25ns（Release 构建）。
-// 用法：interop-bench [--iterations=N]
+// 用法：interop-bench [--iterations=N] [--json]
 // 测量方法：同一循环体的「基线」（不调宿主）与「调用宿主」两版相减，得到单次调用开销。
 import std;
 import cupel.core;
@@ -116,6 +116,17 @@ auto main(int argc, char** argv) -> int {
     };
     const auto inline_op = per(inline_ns, base_ns);
     const auto handle_op = per(handle_ns, base_ns);
+    bool as_json = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view{argv[i]} == "--json") as_json = true;
+    }
+    if (as_json) {
+        std::println(
+            "{{\"iterations\":{},\"base_ms\":{:.3f},\"inline_ns\":{:.2f},\"handle_ns\":{:.2f},"
+            "\"inline_budget_ok\":{},\"handle_budget_ok\":{}}}",
+            n, base_ns / 1e6, inline_op, handle_op, inline_op < 10.0, handle_op < 25.0);
+        return 0;
+    }
     std::println("interop-bench: iterations={} base={:.1f}ms", n, base_ns / 1e6);
     std::println("  inline 调用: {:.2f} ns/op（预算 <10ns）{}", inline_op,
                  inline_op < 10.0 ? "  [达标]" : "  [未达标]");

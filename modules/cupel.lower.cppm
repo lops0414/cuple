@@ -1174,6 +1174,32 @@ private:
         std::size_t arg = 2;
         bool need_str = false;
         for (std::size_t i = 0; i < fmt.size();) {
+            // `{:spec}`：说明符决定走 print_* 还是 str_from_* + print_str
+            if (fmt[i] == '{' && i + 1 < fmt.size() && fmt[i + 1] == ':') {
+                const auto close = fmt.find('}', i + 2);
+                if (close == std::string_view::npos) {
+                    ++i;
+                    continue;
+                }
+                const auto spec = fmt.substr(i + 2, close - i - 2);
+                if (arg < cs.size()) {
+                    const auto at = ast_.type(ast_.node(cs[arg]).type);
+                    if (spec == "x") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
+                    else if (spec == "b") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_bin)] = true;
+                    else if (spec == "o") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_oct)] = true;
+                    else if (!spec.empty() && spec[0] == '.' && (at.prim == Prim::float64 || at.prim == Prim::float32)) {
+                        needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
+                    } else {
+                        mark_print_value(cs[arg]);
+                    }
+                    if (spec == "x" || spec == "b" || spec == "o" || (!spec.empty() && spec[0] == '.')) {
+                        needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+                    }
+                    ++arg;
+                }
+                i = close + 1;
+                continue;
+            }
             if (fmt[i] == '{' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
                 if (arg < cs.size()) mark_print_value(cs[arg]);
                 if (arg < cs.size()) ++arg;
@@ -7440,6 +7466,24 @@ private:
                 // `{{` / `}}` 转义。转义必须在这里就地展开成字面量，否则 `"{{}}"`
                 // 会被当成"一个残缺占位符 + 多余的 }"。
                 for (std::size_t i = 0; i + 1 < fmt.size();) {
+                    // `{:spec}`：带说明符的占位（`:x`/`:b`/`:o`/`:.Nf`）
+                    if (fmt[i] == '{' && fmt[i + 1] == ':') {
+                        const auto close = fmt.find('}', i + 2);
+                        if (close == std::string_view::npos) {
+                            ++i;
+                            continue;
+                        }
+                        if (i > chunk_start) {
+                            emit_print_str(fmt.substr(chunk_start, i - chunk_start));
+                        }
+                        if (arg_index < cs.size()) {
+                            emit_print_value_spec(cs[arg_index++],
+                                                  fmt.substr(i + 2, close - i - 2));
+                        }
+                        i = close + 1;
+                        chunk_start = i;
+                        continue;
+                    }
                     const bool placeholder = fmt[i] == '{' && fmt[i + 1] == '}';
                     const bool escape_open = fmt[i] == '{' && fmt[i + 1] == '{';
                     const bool escape_close = fmt[i] == '}' && fmt[i + 1] == '}';
@@ -9556,6 +9600,57 @@ private:
     void emit_print_str(std::string_view s) {
         cb_->i32_const(static_cast<std::int32_t>(intern_string(s)));
         cb_->call(rt_index(abi::Rt::print_str));
+    }
+
+    /// 按说明符打印一个值：`:x`/`:b`/`:o`（整数进制）、`:.Nf`（浮点精度）。
+    /// 其它说明符按普通值打印（不静默丢弃实参）。
+    void emit_print_value_spec(NodeId arg, std::string_view spec) {
+        if (spec.empty()) {
+            emit_print_value(arg);
+            return;
+        }
+        const auto ref = ast_.type(ast_.node(arg).type);
+        if (ref.prim == Prim::float32 || ref.prim == Prim::float64) {
+            if (spec[0] == '.' && spec.size() > 1) {
+                int prec = 0;
+                bool ok = true;
+                for (std::size_t k = 1; k < spec.size(); ++k) {
+                    if (spec[k] == 'f' && k + 1 == spec.size()) break;  // `.2` 与 `.2f` 等价
+                    if (spec[k] < '0' || spec[k] > '9') {
+                        ok = false;
+                        break;
+                    }
+                    prec = prec * 10 + (spec[k] - '0');
+                }
+                if (ok) {
+                    const auto want = ref.prim == Prim::float32 ? ValType::f32 : ValType::f64;
+                    const auto got = lower_expr(arg, want);
+                    coerce(*cb_, got, ValType::f64);
+                    cb_->i32_const(prec);
+                    cb_->call(rt_index(abi::Rt::str_from_f64_prec));
+                    cb_->call(rt_index(abi::Rt::print_str));
+                    return;
+                }
+            }
+            emit_print_value(arg);
+            return;
+        }
+        const bool integer = ref.prim == Prim::int8 || ref.prim == Prim::uint8 ||
+                             ref.prim == Prim::int16 || ref.prim == Prim::uint16 ||
+                             ref.prim == Prim::int32 || ref.prim == Prim::uint32 ||
+                             ref.prim == Prim::int64 || ref.prim == Prim::uint64;
+        if (integer && spec.size() == 1 &&
+            (spec[0] == 'x' || spec[0] == 'b' || spec[0] == 'o')) {
+            const auto got = lower_expr(arg, ValType::i64);
+            coerce(*cb_, got, ValType::i64);
+            const auto rt = spec[0] == 'x'   ? abi::Rt::str_from_i64_hex
+                            : spec[0] == 'b' ? abi::Rt::str_from_i64_bin
+                                             : abi::Rt::str_from_i64_oct;
+            cb_->call(rt_index(rt));
+            cb_->call(rt_index(abi::Rt::print_str));
+            return;
+        }
+        emit_print_value(arg);
     }
 
     void emit_print_value(NodeId arg) {

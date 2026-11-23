@@ -3804,6 +3804,21 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STD-141：std::println/std::print 的 `{:spec}` 占位（进制与浮点精度）。
+CUPEL_TEST(container, println_format_spec) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::println("hex={:x} bin={:b} oct={:o}", 255, 255, 255);
+    std::println("fixed={:.2f} plain={}", 2.5, 7);
+    std::println("esc={{}} and {}", 1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"hex=ff bin=11111111 oct=377\nfixed=2.50 plain=7\nesc={} and 1\n"});
+}
 // FEAT-STD-140：std::format 的整数进制（{:x}/{:b}/{:o}）与宽度/对齐（{:5d}）。
 CUPEL_TEST(container, format_int_bases_and_width) {
     auto r = run_source(R"(

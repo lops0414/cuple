@@ -239,30 +239,38 @@ fox=1
 the=2
 -->
 
-### 4.7 `std::format` 与插值的格式控制
+### 4.7 `std::format`、`println` 与插值的格式控制
 
-`std::format` 支持整数进制 `x`/`b`/`o` 与宽度/对齐；字符串插值支持浮点精度 `(r:.2f)$`。
-注意两者范围不同：**`std::println` 的 `{}` 占位不解析说明符**（`{:x}` 会原样打印），
-要用进制就先 `std::format` 再打印。
+三个入口都支持格式说明符，但**覆盖面不同**：
+
+| 入口 | 支持 |
+|---|---|
+| `std::println("{:x}", v)` / `print` | 整数进制 `x`/`b`/`o`、浮点精度 `:.Nf`（`(FEAT-STD-141)`）|
+| `std::format("{:x}", v)` | 整数进制、宽度/对齐 `{:5d}`（`(FEAT-STD-140)`）|
+| 插值 `(r:.2f)$` | 浮点精度 `:.Nf` |
 
 ```cpp2 run
 import std;
 
 main: () -> int = {
-    a := std::format("{:x}", 255);
-    b := std::format("{:b}", 255);
-    c := std::format("{:o}", 255);
-    std::println("hex=(a)$ bin=(b)$ oct=(c)$");
+    std::println("hex={:x} bin={:b} oct={:o}", 255, 255, 255);
+    std::println("fixed={:.2f} plain={}", 2.5, 7);
+    a := std::format("{:5d}", 42);
+    std::println("pad=[(a)$]");
     r := 2.5;
-    std::println("fixed=(r:.2f)$");
+    std::println("interp=(r:.2f)$");
     return 0;
 }
 ```
 
 <!-- output:
 hex=ff bin=11111111 oct=377
-fixed=2.50
+fixed=2.50 plain=7
+pad=[   42]
+interp=2.50
 -->
+
+`{{` / `}}` 仍按字面量花括号输出；不支持的说明符按普通值打印（不会丢实参）。
 ## 5. 常见错误
 
 | 报错 / 现象 | 原因 | 修法 |

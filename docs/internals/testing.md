@@ -189,15 +189,39 @@ build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需�
 默认弹模态框把进程挂住——脚本拿不到退出码，CI 卡死且无法自动判因。设施把这七条路径全部接管，
 统一成"写现场 → 立刻退出"。
 
-## 9. 加一条用例的完整流程
+## 9. 本地跑门禁的姿势（以及两个坑）
+
+```powershell
+# 1) 配置一次（Ninja 不在默认 PATH 时先补上）
+$env:PATH = 'C:\Users\xiaoy\.workbuddy\binaries\python\versions\3.13.12\Scripts;' + $env:PATH
+cmake -S . -B build
+
+# 2) 构建 + 全量门禁（27 项：单元测试 + golden + docs + examples + CLI + 9 项静态审计）
+cmake --build build
+ctest --test-dir build
+
+# 3) Sanitizer（每次都要先 dot-source，PATH 不跨进程继承）
+. .\tools\ci\sanitizer_env.ps1
+ctest --preset asan
+```
+
+**坑 1：`cmake --preset dev` 配置的是 `build/dev`，不是 `build`。**
+preset 的 `binaryDir` 是 `build/${presetName}`，而门禁跑的是 `build`——用 preset 重新配置后，
+`ctest --test-dir build` 仍然用旧配置（新增的 `add_test` 不生效）。要更新 `build` 就写 `cmake -S . -B build`。
+
+**坑 2：改 `Tests/CMakeLists.txt` 时，`add_test` 不能放进 `foreach(gate ...)` 循环体。**
+它会被注册 N 次，第二次就报 `test NAME ... already exists in this directory`，整个 configure 失败。
+新门禁要么进 `foreach` 的 `ITEMS` 列表（前提是脚本名符合 `check_<gate>.py`），要么放在 `endforeach()` 之后。
+
+## 10. 加一条用例的完整流程
 
 1. 在对应域的测试文件里写 `CUPEL_TEST(suite, case)`；`import` 需要的域模块。
 2. 若该用例属于**新特性**：在 `feature_map.tsv` 加一行（`feature_id` / 章节 / 描述 / `done` / 文件 / 用例数 1）。
    若属于已有特性：把那一行的用例数 +1。
 3. 跑 `python tools/ci/check_feature_map.py .` 确认账本对得上。
-4. `ctest` 全绿后提交（pre-commit hook 会重跑四个静态门禁）。
+4. `ctest` 全绿后提交（pre-commit hook 会重跑静态门禁）。
 
-## 10. 相关文档
+## 11. 相关文档
 
 - 架构与数据流：[architecture.md](architecture.md)
 - 模块与依赖纪律：[modules.md](modules.md)

@@ -30,7 +30,7 @@ cmake --build build
 
 ```powershell
 cmake --build build                # 全部目标
-ctest --test-dir build             # 25 项（含 8 项 CI 静态审计）
+ctest --test-dir build             # 27 项（含 8 项 CI 静态审计）
 python tools\ci\check_feature_map.py .   # 特性账本：声明用例数 <= 实际、示例回链
 ctest --preset asan                # ASan + CUPEL_GC_STRESS=1
 ```

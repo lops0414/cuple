@@ -216,7 +216,8 @@
 - [x] `std::time_unix_ms`
 - [x] 进程映射（env / pid / sleep / 单调时钟 / 墙钟）
 - [x] 网络基础：`std::net_hostname()`
-- [ ] 网络其余映射：socket / DNS / 轮询
+- [x] 网络映射：TCP（listen/connect/accept/send/recv/port/close）+ DNS（net_resolve）（FEAT-NET-001..003）
+- [ ] 网络轮询：多 fd 就绪等待（poll/select 封装）未交付
 - [x] `expected<T,E>.value_or(default)`
 - [x] `expected.value()` / `error()` 用错通道时 trap（bad_expected_access）
 - [x] `expected.error_or` + 直接初始化（T / unexpected）

@@ -430,6 +430,14 @@ private:
         bool fs_is_empty{false};
         bool fs_set_current_path{false};
         bool net_hostname{false};
+        bool net_resolve{false};
+        bool net_tcp_connect{false};
+        bool net_tcp_listen{false};
+        bool net_tcp_accept{false};
+        bool net_tcp_send{false};
+        bool net_tcp_recv{false};
+        bool net_tcp_close{false};
+        bool net_tcp_port{false};
         bool fs_rename{false};
         bool fs_copy_file{false};
         bool env_get{false};
@@ -516,6 +524,14 @@ private:
                     case sema::Builtin::fs_is_empty: u.fs_is_empty = true; break;
                     case sema::Builtin::fs_set_current_path: u.fs_set_current_path = true; break;
                     case sema::Builtin::net_hostname: u.net_hostname = true; break;
+                    case sema::Builtin::net_resolve: u.net_resolve = true; break;
+                    case sema::Builtin::net_tcp_connect: u.net_tcp_connect = true; break;
+                    case sema::Builtin::net_tcp_listen: u.net_tcp_listen = true; break;
+                    case sema::Builtin::net_tcp_accept: u.net_tcp_accept = true; break;
+                    case sema::Builtin::net_tcp_send: u.net_tcp_send = true; break;
+                    case sema::Builtin::net_tcp_recv: u.net_tcp_recv = true; break;
+                    case sema::Builtin::net_tcp_close: u.net_tcp_close = true; break;
+                    case sema::Builtin::net_tcp_port: u.net_tcp_port = true; break;
                     case sema::Builtin::fs_rename: u.fs_rename = true; break;
                     case sema::Builtin::fs_copy_file: u.fs_copy_file = true; break;
                     case sema::Builtin::env_get: u.env_get = true; break;
@@ -622,6 +638,14 @@ private:
         if (u.fs_is_empty) need(abi::Rt::fs_is_empty);
         if (u.fs_set_current_path) need(abi::Rt::fs_set_current_path);
         if (u.net_hostname) need(abi::Rt::net_hostname);
+        if (u.net_resolve) need(abi::Rt::net_resolve);
+        if (u.net_tcp_connect) need(abi::Rt::net_tcp_connect);
+        if (u.net_tcp_listen) need(abi::Rt::net_tcp_listen);
+        if (u.net_tcp_accept) need(abi::Rt::net_tcp_accept);
+        if (u.net_tcp_send) need(abi::Rt::net_tcp_send);
+        if (u.net_tcp_recv) need(abi::Rt::net_tcp_recv);
+        if (u.net_tcp_close) need(abi::Rt::net_tcp_close);
+        if (u.net_tcp_port) need(abi::Rt::net_tcp_port);
         if (u.fs_rename) need(abi::Rt::fs_rename);
         if (u.fs_copy_file) need(abi::Rt::fs_copy_file);
         if (u.env_get) need(abi::Rt::env_get);
@@ -2806,7 +2830,9 @@ private:
                                 static_cast<sema::Builtin>(sym.index) ==
                                     sema::Builtin::fs_read_lines ||
                                 static_cast<sema::Builtin>(sym.index) ==
-                                    sema::Builtin::env_names)) {
+                                    sema::Builtin::env_names ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::net_resolve)) {
                         add_temp_slot(c, n.type);  // 12 字节 vector 头
                     }
                 }
@@ -3504,7 +3530,9 @@ private:
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::map_values ||
                         static_cast<sema::Builtin>(sym.index) ==
-                            sema::Builtin::set_values)) {
+                            sema::Builtin::set_values ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::net_resolve)) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -8724,6 +8752,63 @@ private:
             }
             case sema::Builtin::net_hostname: {
                 cb_->call(rt_index(abi::Rt::net_hostname));
+                return ValType::i32;
+            }
+            case sema::Builtin::net_resolve: {
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const auto addr = obj_slots_[oi].ptr_slot;
+                if (cs.size() > 1) {
+                    const auto h = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, h, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->local_get(addr);
+                cb_->call(rt_index(abi::Rt::net_resolve));
+                cb_->local_get(addr);
+                return ValType::i32;
+            }
+            case sema::Builtin::net_tcp_connect:
+            case sema::Builtin::net_tcp_listen: {
+                const auto h = lower_expr(cs[1], ValType::i32);
+                coerce(*cb_, h, ValType::i32);
+                const auto p = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, p, ValType::i64);
+                cb_->call(rt_index(bi == sema::Builtin::net_tcp_connect
+                                       ? abi::Rt::net_tcp_connect
+                                       : abi::Rt::net_tcp_listen));
+                return ValType::i64;
+            }
+            case sema::Builtin::net_tcp_accept:
+            case sema::Builtin::net_tcp_close:
+            case sema::Builtin::net_tcp_port: {
+                const auto fd = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, fd, ValType::i64);
+                if (bi == sema::Builtin::net_tcp_accept) {
+                    cb_->call(rt_index(abi::Rt::net_tcp_accept));
+                    return ValType::i64;
+                }
+                if (bi == sema::Builtin::net_tcp_port) {
+                    cb_->call(rt_index(abi::Rt::net_tcp_port));
+                    return ValType::i64;
+                }
+                cb_->call(rt_index(abi::Rt::net_tcp_close));
+                return ValType::i32;
+            }
+            case sema::Builtin::net_tcp_send: {
+                const auto fd = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, fd, ValType::i64);
+                const auto t = lower_expr(cs[2], ValType::i32);
+                coerce(*cb_, t, ValType::i32);
+                cb_->call(rt_index(abi::Rt::net_tcp_send));
+                return ValType::i64;
+            }
+            case sema::Builtin::net_tcp_recv: {
+                const auto fd = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, fd, ValType::i64);
+                const auto n = lower_expr(cs[2], ValType::i64);
+                coerce(*cb_, n, ValType::i64);
+                cb_->call(rt_index(abi::Rt::net_tcp_recv));
                 return ValType::i32;
             }
             case sema::Builtin::fs_set_current_path: {

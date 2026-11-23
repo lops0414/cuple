@@ -10,6 +10,19 @@
 //   · 载入/存储的 Instr.a = memarg.offset，Instr.b = memarg.align（仅用于校验）。
 // 帧模型：显式帧栈 + 扁平操作数栈 + 扁平局部栈，不依赖 C++ 递归，
 // 因此深递归只会撞 RunOptions::max_frames（可控 trap），而不是宿主栈溢出。
+module;
+// 网络映射（§8）需要平台 socket API：与 System V/BSD 一致的最小集合。
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#endif
+
 export module cupel.interp;
 
 import std;
@@ -218,6 +231,10 @@ private:
     auto futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
                     std::int64_t timeout_ns) -> std::uint32_t;
     auto futex_notify(std::uint32_t addr, std::uint32_t count) -> std::uint32_t;
+    /// 网络句柄表（§8）：0 表示无效；fd 是 1 起的下标。
+    auto net_socket_of(std::uint64_t fd) -> std::intptr_t;
+    auto net_add_socket(std::intptr_t s) -> std::uint64_t;
+    void net_remove_socket(std::uint64_t fd);
     /// 主动停止世界回收（只在主执行体上发起；超时回退为 deferred）。
     void gc_stw_collect();
     std::unique_ptr<std::binary_semaphore> gc_park_sem_{
@@ -415,6 +432,13 @@ private:
             std::counting_semaphore<1000000> sem{0};
         };
         std::array<FutexBucket, kFutexBuckets> futex{};
+        /// 网络句柄表（§8）：1 起下标；0 表示已关闭。跨 worker 共享（socket 属于进程）。
+        std::vector<std::intptr_t> net_sockets{};
+        alignas(64) std::atomic_flag net_lock{};
+        void lock_net() {
+            while (net_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        void unlock_net() { net_lock.clear(std::memory_order_release); }
         /// 当前在 exec 中的 Vm（停止世界 GC 的根集来源；b2d3b2b 用）。
         std::vector<Vm*> vms{};
         alignas(64) std::atomic_flag vm_lock{};
@@ -728,6 +752,33 @@ auto default_worker_pool() -> WorkerPool& {
 }
 
 namespace {
+
+#if defined(_WIN32)
+using NativeSocket = SOCKET;
+constexpr NativeSocket kNoSocket = INVALID_SOCKET;
+#else
+using NativeSocket = int;
+constexpr NativeSocket kNoSocket = -1;
+#endif
+
+/// Winsock 初始化（进程内一次；Linux 无需）。
+void net_runtime_init() {
+#if defined(_WIN32)
+    static std::once_flag once;
+    std::call_once(once, [] {
+        WSADATA wsa{};
+        (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+#endif
+}
+
+void net_close_socket(NativeSocket s) {
+#if defined(_WIN32)
+    closesocket(s);
+#else
+    ::close(s);
+#endif
+}
 
 // 页大小与上限由 cupel.rt:memory 定义（§4/§21.6），这里不再重复一份常量。
 
@@ -1711,6 +1762,31 @@ void Vm::gc_release_block(std::uint32_t offset) {
     shared_->gc_free.push_back(it->second);
 }
 
+auto Vm::net_socket_of(std::uint64_t fd) -> std::intptr_t {
+    if (fd == 0) return 0;
+    shared_->lock_net();
+    const auto s = fd <= shared_->net_sockets.size()
+                       ? shared_->net_sockets[static_cast<std::size_t>(fd - 1)]
+                       : 0;
+    shared_->unlock_net();
+    return s;
+}
+
+auto Vm::net_add_socket(std::intptr_t s) -> std::uint64_t {
+    shared_->lock_net();
+    shared_->net_sockets.push_back(s);
+    const auto fd = shared_->net_sockets.size();
+    shared_->unlock_net();
+    return fd;
+}
+
+void Vm::net_remove_socket(std::uint64_t fd) {
+    if (fd == 0) return;
+    shared_->lock_net();
+    if (fd <= shared_->net_sockets.size()) shared_->net_sockets[static_cast<std::size_t>(fd - 1)] = 0;
+    shared_->unlock_net();
+}
+
 auto Vm::futex_notify(std::uint32_t addr, std::uint32_t count) -> std::uint32_t {
     auto& bucket = shared_->futex[(addr >> 2) & (SharedState::kFutexBuckets - 1)];
     const auto waiters = bucket.waiters.load(std::memory_order_acquire);
@@ -1978,7 +2054,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
                           abi::Rt::chan_ready, abi::Rt::chan_writable, abi::Rt::chan_done,
-                          abi::Rt::timer_after}) {
+                          abi::Rt::timer_after,
+                          abi::Rt::net_resolve, abi::Rt::net_tcp_connect,
+                          abi::Rt::net_tcp_listen, abi::Rt::net_tcp_accept,
+                          abi::Rt::net_tcp_send, abi::Rt::net_tcp_recv,
+                          abi::Rt::net_tcp_close, abi::Rt::net_tcp_port}) {
         if (imp.name != abi::rt_name(rt)) continue;
         switch (rt) {
             case abi::Rt::print_str: {
@@ -3308,6 +3388,190 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto h = alloc_string(name);
                 if (ctx_.trap) return ctx_.trap;
                 push(h);
+                return std::nullopt;
+            }
+            case abi::Rt::net_resolve: {
+                const auto addr = as_u32(pop());
+                const auto host_h = as_u32(pop());
+                std::string_view host{};
+                if (!str_view(host_h, host)) return ctx_.trap;
+                net_runtime_init();
+                std::vector<std::string> ips{};
+                addrinfo hints{};
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                addrinfo* res = nullptr;
+                const auto host_s = std::string{host};
+                if (getaddrinfo(host_s.c_str(), nullptr, &hints, &res) == 0) {
+                    for (auto* p = res; p != nullptr; p = p->ai_next) {
+                        char buf[INET6_ADDRSTRLEN]{};
+                        const void* src = nullptr;
+                        if (p->ai_family == AF_INET) {
+                            src = &reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr;
+                        } else if (p->ai_family == AF_INET6) {
+                            src = &reinterpret_cast<sockaddr_in6*>(p->ai_addr)->sin6_addr;
+                        }
+                        if (src == nullptr) continue;
+                        if (inet_ntop(p->ai_family, src, buf, sizeof(buf)) == nullptr) continue;
+                        std::string ip{buf};
+                        if (std::find(ips.begin(), ips.end(), ip) == ips.end()) {
+                            ips.push_back(std::move(ip));
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                const auto n = static_cast<std::uint32_t>(ips.size());
+                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t k = 0; k < n; ++k) {
+                    const auto h = alloc_string(ips[k]);
+                    if (ctx_.trap) return ctx_.trap;
+                    store_mem(buf + k * 4, 0, 4, h);
+                }
+                store_mem(addr, 0, 4, buf);
+                store_mem(addr, 4, 4, n);
+                store_mem(addr, 8, 4, n);
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_connect: {
+                const auto port = static_cast<long long>(pop());
+                const auto host_h = as_u32(pop());
+                std::string_view host{};
+                if (!str_view(host_h, host)) return ctx_.trap;
+                net_runtime_init();
+                addrinfo hints{};
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                const auto port_s = std::to_string(port);
+                const auto host_s = std::string{host};
+                addrinfo* res = nullptr;
+                std::intptr_t out = 0;
+                if (getaddrinfo(host_s.c_str(), port_s.c_str(), &hints, &res) == 0) {
+                    for (auto* p = res; p != nullptr && out == 0; p = p->ai_next) {
+                        const auto s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                        if (s == kNoSocket) continue;
+                        if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+                            out = static_cast<std::intptr_t>(s);
+                        } else {
+                            net_close_socket(s);
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                push(out == 0 ? static_cast<std::uint64_t>(-1LL)
+                              : static_cast<std::uint64_t>(net_add_socket(out)));
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_listen: {
+                const auto port = static_cast<long long>(pop());
+                const auto host_h = as_u32(pop());
+                std::string_view host{};
+                if (!str_view(host_h, host)) return ctx_.trap;
+                net_runtime_init();
+                addrinfo hints{};
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                hints.ai_flags = AI_PASSIVE;
+                const auto port_s = std::to_string(port);
+                const auto host_s = std::string{host};
+                const bool any = host_s.empty() || host_s == "0.0.0.0";
+                addrinfo* res = nullptr;
+                std::intptr_t out = 0;
+                if (getaddrinfo(any ? nullptr : host_s.c_str(), port_s.c_str(), &hints, &res) ==
+                    0) {
+                    for (auto* p = res; p != nullptr && out == 0; p = p->ai_next) {
+                        const auto s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                        if (s == kNoSocket) continue;
+                        int yes = 1;
+                        setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+                                   reinterpret_cast<const char*>(&yes), sizeof(yes));
+                        if (::bind(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0 &&
+                            ::listen(s, 16) == 0) {
+                            out = static_cast<std::intptr_t>(s);
+                        } else {
+                            net_close_socket(s);
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                push(out == 0 ? static_cast<std::uint64_t>(-1LL)
+                              : static_cast<std::uint64_t>(net_add_socket(out)));
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_accept: {
+                const auto fd = pop();
+                const auto s = net_socket_of(fd);
+                std::intptr_t c = 0;
+                if (s != 0) {
+                    const auto ns = ::accept(static_cast<NativeSocket>(s), nullptr, nullptr);
+                    if (ns != kNoSocket) c = static_cast<std::intptr_t>(ns);
+                }
+                push(c == 0 ? static_cast<std::uint64_t>(-1LL)
+                            : static_cast<std::uint64_t>(net_add_socket(c)));
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_send: {
+                const auto text = as_u32(pop());
+                const auto fd = pop();
+                std::string_view v{};
+                if (!str_view(text, v)) return ctx_.trap;
+                const auto s = net_socket_of(fd);
+                if (s == 0) {
+                    push(static_cast<std::uint64_t>(-1LL));
+                    return std::nullopt;
+                }
+                const auto n = ::send(static_cast<NativeSocket>(s), v.data(),
+                                      static_cast<int>(v.size()), 0);
+                push(static_cast<std::uint64_t>(static_cast<std::int64_t>(n)));
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_recv: {
+                const auto maxb = static_cast<std::int64_t>(pop());
+                const auto fd = pop();
+                const auto s = net_socket_of(fd);
+                std::string data{};
+                if (s != 0 && maxb > 0) {
+                    const auto want = static_cast<std::size_t>(
+                        std::min<std::int64_t>(maxb, 1 << 20));
+                    std::string buf(want, '\0');
+                    const auto n = ::recv(static_cast<NativeSocket>(s), buf.data(),
+                                          static_cast<int>(want), 0);
+                    if (n > 0) data.assign(buf.data(), static_cast<std::size_t>(n));
+                }
+                const auto h = alloc_string(data);
+                if (ctx_.trap) return ctx_.trap;
+                push(h);
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_close: {
+                const auto fd = pop();
+                const auto s = net_socket_of(fd);
+                if (s == 0) {
+                    push(0u);
+                    return std::nullopt;
+                }
+                net_remove_socket(fd);
+                net_close_socket(static_cast<NativeSocket>(s));
+                push(1u);
+                return std::nullopt;
+            }
+            case abi::Rt::net_tcp_port: {
+                const auto fd = pop();
+                const auto s = net_socket_of(fd);
+                std::uint16_t port = 0;
+                if (s != 0) {
+                    sockaddr_storage ss{};
+                    int len = sizeof(ss);
+                    if (getsockname(static_cast<NativeSocket>(s),
+                                    reinterpret_cast<sockaddr*>(&ss), &len) == 0) {
+                        if (ss.ss_family == AF_INET) {
+                            port = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+                        } else if (ss.ss_family == AF_INET6) {
+                            port = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
+                        }
+                    }
+                }
+                push(static_cast<std::uint64_t>(port));
                 return std::nullopt;
             }
             case abi::Rt::fs_set_current_path: {

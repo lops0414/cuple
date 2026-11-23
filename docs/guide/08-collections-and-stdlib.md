@@ -175,12 +175,43 @@ t = hello, cupel
 | 可选值 | `std::optional<T>`（**T 限 `@managed`**：4 字节句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
 | 文件 | `std::fs::File`：`open` / `write` / `close` / `is_open` / `read_all` | 逐行读、seek |
 | 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |
+| 网络 | `std::net_hostname()`、`std::net_resolve(host)`（DNS）、`std::net_tcp_listen` / `connect` / `accept` / `send` / `recv` / `port` / `close` | 多 fd 轮询（poll/select 封装）、UDP、TLS |
 | 数值 | `std::sqrt` | 其余数学函数 |
 
 写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`；`std::optional<i64>` 能过泛型解析，
 但会在 sema 报"只支持 @managed"。**都不是"忘了 import"**。
 
-### 4.5 `map` 计数：`m[k] += 1` 的语义
+### 4.5 网络：TCP + DNS（v0.5 新增）
+
+网络映射是**阻塞式**的：`connect` / `accept` / `send` / `recv` 在宿主线程上同步完成，
+返回后脚本继续（与 `std::fs` 的阻塞模型一致）。句柄是 1 起的整数，`0` 表示无效。
+
+| 调用 | 签名 | 说明 |
+|---|---|---|
+| `std::net_resolve(host)` | `(string) -> std::vector<std::string>` | DNS 解析；IPv4/IPv6 地址串，去重 |
+| `std::net_tcp_listen(host, port)` | `(string, i64) -> i64` | 监听；`port = 0` 由系统选随机端口，用 `net_tcp_port` 查回 |
+| `std::net_tcp_port(fd)` | `(i64) -> i64` | `getsockname` 的实际端口（监听/连接都可用）|
+| `std::net_tcp_connect(host, port)` | `(string, i64) -> i64` | 连接；失败返回 `-1` |
+| `std::net_tcp_accept(fd)` | `(i64) -> i64` | 接受一个连接；失败返回 `-1` |
+| `std::net_tcp_send(fd, text)` | `(i64, string) -> i64` | 发送整串；返回字节数，失败 `-1` |
+| `std::net_tcp_recv(fd, max)` | `(i64, i64) -> string` | 最多读 `max` 字节；对端关闭或失败返回空串 |
+| `std::net_tcp_close(fd)` | `(i64) -> bool` | 关闭；无效句柄返回 `false` |
+
+回环最小形态（`listen(0)` + `port` 查端口，测试不占固定端口）：
+
+```cpp2
+srv := std::net_tcp_listen("127.0.0.1", 0);
+port := std::net_tcp_port(srv);
+cli := std::net_tcp_connect("127.0.0.1", port);
+peer := std::net_tcp_accept(srv);
+std::net_tcp_send(cli, "ping");
+msg := std::net_tcp_recv(peer, 16);
+```
+
+错误不静默：无效句柄的 `send` 返回 `-1`、`recv` 返回空串、`close` 返回 `false`，
+不会 trap，也不会假装成功。
+
+### 4.6 `map` 计数：`m[k] += 1` 的语义
 
 `std::map<K,V>` 是宿主侧有序表（4 字节句柄）：`m[k] += v` 对缺失键先插 0 再加；
 `for m do (kv)` 按**键序**产出 `std::pair<K,V>` 的值快照（改 kv 不改表）。

@@ -242,10 +242,19 @@ enum class Rt : std::uint8_t {
     env_names = 180,           // (i32 addr) -> ()
     env_remove = 181,          // (i32 name) -> i32
     env_has = 182,             // (i32 name) -> i32
+    // —— 网络映射（§8）：TCP 客户端/服务端 + DNS。句柄 1 起，0/-1 表示无效 ——
+    net_resolve = 183,         // (i32 host, i32 addr) -> ()
+    net_tcp_connect = 184,     // (i32 host, i64 port) -> i64
+    net_tcp_listen = 185,      // (i32 host, i64 port) -> i64
+    net_tcp_accept = 186,      // (i64 fd) -> i64
+    net_tcp_send = 187,        // (i64 fd, i32 text) -> i64
+    net_tcp_recv = 188,        // (i64 fd, i64 max) -> i32（string 句柄）
+    net_tcp_close = 189,       // (i64 fd) -> i32
+    net_tcp_port = 190,        // (i64 fd) -> i64（getsockname 的实际端口）
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::env_has) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::net_tcp_port) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -442,6 +451,14 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_append_text: return "fs_append_text";
         case Rt::fs_write_lines: return "fs_write_lines";
         case Rt::env_names: return "env_names";
+        case Rt::net_resolve: return "net_resolve";
+        case Rt::net_tcp_connect: return "net_tcp_connect";
+        case Rt::net_tcp_listen: return "net_tcp_listen";
+        case Rt::net_tcp_accept: return "net_tcp_accept";
+        case Rt::net_tcp_send: return "net_tcp_send";
+        case Rt::net_tcp_recv: return "net_tcp_recv";
+        case Rt::net_tcp_close: return "net_tcp_close";
+        case Rt::net_tcp_port: return "net_tcp_port";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
     }
@@ -623,6 +640,14 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::fs_append_text: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::fs_write_lines: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::env_names: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::net_resolve: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
+        case Rt::net_tcp_connect:
+        case Rt::net_tcp_listen: return cupel::wasm::FuncType{{V::i32, V::i64}, {V::i64}};
+        case Rt::net_tcp_accept: return cupel::wasm::FuncType{{V::i64}, {V::i64}};
+        case Rt::net_tcp_send: return cupel::wasm::FuncType{{V::i64, V::i32}, {V::i64}};
+        case Rt::net_tcp_recv: return cupel::wasm::FuncType{{V::i64, V::i64}, {V::i32}};
+        case Rt::net_tcp_close: return cupel::wasm::FuncType{{V::i64}, {V::i32}};
+        case Rt::net_tcp_port: return cupel::wasm::FuncType{{V::i64}, {V::i64}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本

@@ -57,6 +57,7 @@ cupel_add_unit_test(cupel_unit_lang
     lang/exception_test.cpp
     lang/interface_test.cpp
     lang/container_test.cpp
+    lang/net_test.cpp
     lang/gc_test.cpp
     lang/thread_test.cpp
     lang/worker_pool_test.cpp

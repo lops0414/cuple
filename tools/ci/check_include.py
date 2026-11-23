@@ -30,6 +30,11 @@ HOST_DIRS = {"src", "tools", "examples"}
 # 全局模块片段里允许的 C/系统/工具链头（前缀匹配）
 PLATFORM_HEADERS = (
     "windows.h",
+    "winsock2.h",
+    "ws2tcpip.h",
+    "netdb.h",
+    "netinet/",
+    "arpa/",
     "unistd.h",
     "sys/",
     "sanitizer/",

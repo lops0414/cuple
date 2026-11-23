@@ -184,6 +184,15 @@ enum class Builtin : std::uint8_t {
     process_sleep_ms,
     time_now_ms,
     time_unix_ms,
+    // —— 网络映射（§8）——
+    net_resolve,
+    net_tcp_connect,
+    net_tcp_listen,
+    net_tcp_accept,
+    net_tcp_send,
+    net_tcp_recv,
+    net_tcp_close,
+    net_tcp_port,
     /// `vector.resize(n)`：v0.3 只做截断（放大需要逐元素默认构造，未交付）
     vector_resize,
     /// `vector.pop_back()`：v0.3 只做 len -= 1（标量元素无析构）
@@ -3315,6 +3324,14 @@ private:
             case Builtin::fs_is_empty: return {1, 1};
             case Builtin::fs_set_current_path: return {1, 1};
             case Builtin::net_hostname: return {0, 0};
+            case Builtin::net_resolve: return {1, 1};
+            case Builtin::net_tcp_connect: return {2, 2};
+            case Builtin::net_tcp_listen: return {2, 2};
+            case Builtin::net_tcp_accept: return {1, 1};
+            case Builtin::net_tcp_send: return {2, 2};
+            case Builtin::net_tcp_recv: return {2, 2};
+            case Builtin::net_tcp_close: return {1, 1};
+            case Builtin::net_tcp_port: return {1, 1};
             case Builtin::fs_rename: return {2, 2};
             case Builtin::fs_copy_file: return {2, 2};
             case Builtin::env_get: return {1, 1};
@@ -3506,6 +3523,14 @@ private:
             case Builtin::fs_is_empty: return t_bool();
             case Builtin::fs_set_current_path: return t_bool();
             case Builtin::net_hostname: return t_prim(Prim::string_);
+            case Builtin::net_resolve: return t_vector_of(t_prim(Prim::string_));
+            case Builtin::net_tcp_connect: return t_prim(Prim::int64);
+            case Builtin::net_tcp_listen: return t_prim(Prim::int64);
+            case Builtin::net_tcp_accept: return t_prim(Prim::int64);
+            case Builtin::net_tcp_send: return t_prim(Prim::int64);
+            case Builtin::net_tcp_recv: return t_prim(Prim::string_);
+            case Builtin::net_tcp_close: return t_bool();
+            case Builtin::net_tcp_port: return t_prim(Prim::int64);
             case Builtin::fs_rename: return t_bool();
             case Builtin::fs_copy_file: return t_bool();
             case Builtin::env_get: return t_prim(Prim::string_);
@@ -4145,6 +4170,65 @@ private:
                 }
                 return t_prim(Prim::string_);
             }
+            case Builtin::net_resolve: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_resolve 需要 1 个主机名实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                return t_vector_of(t_prim(Prim::string_));
+            }
+            case Builtin::net_tcp_connect:
+            case Builtin::net_tcp_listen: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_tcp_connect/listen 需要 host + port 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::string_));
+                (void)analyze_expr(cs[2], t_prim(Prim::int64));
+                return t_prim(Prim::int64);
+            }
+            case Builtin::net_tcp_accept:
+            case Builtin::net_tcp_port: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_tcp_accept/port 需要 1 个句柄实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::int64));
+                return t_prim(Prim::int64);
+            }
+            case Builtin::net_tcp_close: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_tcp_close 需要 1 个句柄实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::int64));
+                return t_bool();
+            }
+            case Builtin::net_tcp_send: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_tcp_send 需要 fd + text 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::int64));
+                (void)analyze_expr(cs[2], t_prim(Prim::string_));
+                return t_prim(Prim::int64);
+            }
+            case Builtin::net_tcp_recv: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::net_tcp_recv 需要 fd + max_bytes 两个实参");
+                    return kInvalidTypeId;
+                }
+                (void)analyze_expr(cs[1], t_prim(Prim::int64));
+                (void)analyze_expr(cs[2], t_prim(Prim::int64));
+                return t_prim(Prim::string_);
+            }
             case Builtin::fs_set_current_path: {
                 if (cs.size() != 2) {
                     error_at(ErrCode::sema_arity_mismatch, call,
@@ -4472,6 +4556,14 @@ private:
         if (name == "std::process_sleep_ms") return Builtin::process_sleep_ms;
         if (name == "std::time_now_ms") return Builtin::time_now_ms;
         if (name == "std::time_unix_ms") return Builtin::time_unix_ms;
+        if (name == "std::net_resolve") return Builtin::net_resolve;
+        if (name == "std::net_tcp_connect") return Builtin::net_tcp_connect;
+        if (name == "std::net_tcp_listen") return Builtin::net_tcp_listen;
+        if (name == "std::net_tcp_accept") return Builtin::net_tcp_accept;
+        if (name == "std::net_tcp_send") return Builtin::net_tcp_send;
+        if (name == "std::net_tcp_recv") return Builtin::net_tcp_recv;
+        if (name == "std::net_tcp_close") return Builtin::net_tcp_close;
+        if (name == "std::net_tcp_port") return Builtin::net_tcp_port;
         if (name == "std::unexpected") return Builtin::make_unexpected;
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;

@@ -66,6 +66,10 @@ add_library(cupel_interp ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_interp PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.interp.cppm)
 target_link_libraries(cupel_interp PUBLIC cupel_core cupel_wasm cupel_abi cupel_rt)
+if(WIN32)
+    # 网络映射（§8）：socket API 在 Winsock2。
+    target_link_libraries(cupel_interp PUBLIC ws2_32)
+endif()
 
 # 宿主互操作（§9）：注册表 + 宏。只描述形状，不做编译，因此可以被前端读。
 add_library(cupel_interop ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)

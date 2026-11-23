@@ -1,11 +1,13 @@
 // ===========================================================================
 // 16_stdlib_extras.cc2 —— 标准库常用内建的综合演示（to_string / min / max / abs / string）
-// 特性：FEAT-STD-138（std::to_string）/ FEAT-STD-139（std::min·max·abs）
+// 特性：FEAT-STD-138（std::to_string）/ FEAT-STD-139（std::min·max·abs）/ FEAT-STD-028/047/048（map 成员）
 // 运行：cupel examples/16_stdlib_extras.cc2
 // 期望输出：
 //     to_string=42 2.5 true hi
 //     min_max_abs=3 5 7
 //     string=HELLO|Hello|x|hell
+//     map_size=2 has_a=true a=1
+//     set_size=3 has2=true
 // ===========================================================================
 import std;
 
@@ -25,5 +27,19 @@ main: () -> int = {
     tr := t.trim();
     rp := s.repeat(2).substr(0, 4);
     std::println("string=(up)$|(rep)$|(tr)$|(rp)$");
+
+    // map / set：下标写入、contains、size
+    m := std::map<std::string, i64>();
+    m["a"] = 1;
+    m["b"] = 2;
+    sett := std::set<i64>();
+    sett.insert(3);
+    sett.insert(1);
+    sett.insert(2);
+    has_a := m.contains("a");
+    va := m["a"];
+    has2 := sett.contains(2);
+    std::println("map_size=(m.size())$ has_a=(has_a)$ a=(va)$");
+    std::println("set_size=(sett.size())$ has2=(has2)$");
     return 0;
 }

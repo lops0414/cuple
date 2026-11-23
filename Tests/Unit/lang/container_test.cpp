@@ -3804,6 +3804,21 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STR-INTERP-004：插值表达式里可以内嵌字符串字面量（按普通字符串规则用 \" 转义）。
+CUPEL_TEST(container, interp_nested_string_escaped) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m := std::map<std::string, i64>();
+    m["a"] = 1;
+    std::println("has=(m.contains(\"a\"))$ a=(m[\"a\"])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"has=true a=1\n"});
+}
 // FEAT-VAR-001：变长参数 `xs...: T`（函数内是 vector<T>，调用点收集实参，支持空变长）。
 CUPEL_TEST(container, variadic_params) {
     auto r = run_source(R"(

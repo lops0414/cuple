@@ -36,10 +36,8 @@ main: () -> int = {
     sett.insert(3);
     sett.insert(1);
     sett.insert(2);
-    has_a := m.contains("a");
-    va := m["a"];
-    has2 := sett.contains(2);
-    std::println("map_size=(m.size())$ has_a=(has_a)$ a=(va)$");
-    std::println("set_size=(sett.size())$ has2=(has2)$");
+    // 插值里的表达式可以内嵌字符串字面量——按普通字符串规则用 \" 转义
+    std::println("map_size=(m.size())$ has_a=(m.contains(\"a\"))$ a=(m[\"a\"])$");
+    std::println("set_size=(sett.size())$ has2=(sett.contains(2))$");
     return 0;
 }

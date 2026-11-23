@@ -970,7 +970,7 @@ private:
 
     [[nodiscard]] auto param_nodes(NodeId fn) const -> std::vector<NodeId> {
         std::vector<NodeId> out;
-        for (auto c : ast_.children(fn)) {
+        for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::param) out.push_back(c);
         }
         return out;
@@ -1243,7 +1243,7 @@ private:
                 error_at(ErrCode::sema_bad_main, decl,
                          "main 的返回类型必须是 int（或 void）");
             }
-            for (auto c : ast_.children(decl)) {
+            for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
                 if (ast_.node(c).kind != NodeKind::param) continue;
                 const auto pt = ast_.node(c).b;
                 const auto t = ast_.type(pt);
@@ -1271,7 +1271,7 @@ private:
 
         scopes_.clear();
         scopes_.emplace_back();  // 参数作用域
-        for (auto c : ast_.children(fn)) {
+        for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind != NodeKind::param) continue;
             if ((ast_.node(c).flags & kFlagThisParam) != 0) {
                 // `this`：隐式接收者，类型 = 指向所属类型的指针（§2.1）
@@ -1356,7 +1356,7 @@ private:
         }
 
         // 参数默认值（v0.20）：在参数作用域内分析；当前只允许不引用名字的表达式。
-        for (auto c : ast_.children(fn)) {
+        for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind != NodeKind::param) continue;
             const auto def = ast_.node(c).first_child;
             if (def == kNoNode) continue;
@@ -1400,7 +1400,7 @@ private:
         // post(r: ...) 的 r 只在条件里可见，函数体看不到它）。
         // 必须是 bool。sret 函数的 r 直接别名隐藏形参（目的地址 = 返回对象），
         // 不另占槽；标量返回的 r 是一个普通局部，return 时用 tee 写入。
-        for (auto c : ast_.children(fn)) {
+        for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind != NodeKind::contract) continue;
             auto cs = ast_.children(c);
             const bool binding = (ast_.node(c).flags & 4u) != 0;
@@ -2035,7 +2035,7 @@ private:
             dn.type = (sn.type == kInvalidTypeId) ? kInvalidTypeId : subst_type(sn.type, subst);
             if (auto it = pinject.find(src); it != pinject.end()) dn.b = it->second;
         }
-        for (auto c : ast_.children(src)) {
+        for (auto c = ast_.node(src).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::type_param) continue;
             ast_.add_child(nid, clone_tree(c, subst, pinject));
         }
@@ -2046,7 +2046,7 @@ private:
     auto instantiate_function_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
                                    NodeId tdecl) -> TypeId {
         std::vector<std::uint32_t> tnames{};
-        for (auto c : ast_.children(tdecl)) {
+        for (auto c = ast_.node(tdecl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
         }
         const auto params = param_nodes(tdecl);
@@ -2115,7 +2115,7 @@ private:
         if (git == generic_types_.end()) return kNoType;
         const NodeId decl = git->second;
         std::vector<std::uint32_t> tnames{};
-        for (auto c : ast_.children(decl)) {
+        for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
         }
         if (tnames.size() != args.size()) {
@@ -2377,7 +2377,7 @@ private:
             case NodeKind::interp_string: {
                 // 插值串的类型是 string；子节点交替是"字面块 | 表达式"，
                 // 表达式子节点各自独立求类型（不需要上下文期望类型）。
-                for (auto c : ast_.children(e)) {
+                for (auto c = ast_.node(e).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
                     if (ast_.node(c).kind == NodeKind::string_lit) continue;
                     const auto t = analyze_expr(c, kInvalidTypeId);
                     if (t != kInvalidTypeId && ast_.type(t).prim == Prim::void_) {
@@ -3047,7 +3047,7 @@ private:
                 // `std::vector<T>{ e1, e2, ... }`：逐元素检查可赋值性。
                 const auto elem = n.b;
                 if (elem == kInvalidTypeId) return kInvalidTypeId;
-                for (auto c : ast_.children(e)) {
+                for (auto c = ast_.node(e).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
                     const auto t = analyze_expr(c, elem);
                     if (t != kInvalidTypeId && !assignable(elem, t)) {
                         error_at(ErrCode::sema_type_mismatch, c,

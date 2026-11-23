@@ -230,11 +230,11 @@ int main(int argc, char** argv) {
                      decoded ? decoded->funcs.size() : 0,
                      decoded ? decoded->imports.size() : 0,
                      decoded ? decoded->exports.size() : 0);
-        std::println("cupelc: 阶段 parse={:.1f}ms sema={:.1f}ms lower={:.1f}ms check={:.1f}ms",
-                     static_cast<double>(stages.parse) / 1e6,
-                     static_cast<double>(stages.sema) / 1e6,
-                     static_cast<double>(stages.lower) / 1e6,
-                     static_cast<double>(stages.self_check) / 1e6);
+        std::println(
+            "cupelc: 阶段 lex={:.1f}ms parse={:.1f}ms sema={:.1f}ms lower={:.1f}ms check={:.1f}ms",
+            static_cast<double>(stages.lex) / 1e6, static_cast<double>(stages.parse) / 1e6,
+            static_cast<double>(stages.sema) / 1e6, static_cast<double>(stages.lower) / 1e6,
+            static_cast<double>(stages.self_check) / 1e6);
     }
     std::println("cupelc: 已写入 {}（{} 字节）", out_path, result.wasm.size());
     return 0;

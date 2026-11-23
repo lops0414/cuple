@@ -126,6 +126,12 @@ lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch �
 仍未达到 -O1 的 120ms 预算；下一步：parse/sema 侧同样的 `children()` 分配、sema 的符号表查找、
 以及自校验（20–26ms）在基准模式下可选。
 
+**同一优化的第二批（sema 侧）**：sema 里 10 处 `for (auto c : ast_.children(...))` 递归同样改为
+`first_child/next_sibling`，sema 从 35–38ms 降到 **23–25ms**；同时把 parse 阶段拆成
+`lex`/语法两段（词法约 8ms，语法约 25–30ms）。当前 1MB 编译总耗时约 **150–170ms**
+（parse 33 + sema 24 + lower 75 + check 24），距 -O1 的 120ms 还差一段，
+主要剩余空间在 lower 的函数体降级（每函数三次预扫描遍历）与自校验。
+
 **结论（诚实记录）**：
 
 - 当前编译器只有 -O0（默认）与 `--opt`（-O1 级常量折叠），没有 -O2 档；

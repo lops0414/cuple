@@ -23,7 +23,8 @@ struct CompileOptions {
     const cupel::abi::HostSchema* host{nullptr};
     /// 可选：各阶段耗时（纳秒），供 --stats / 编译时间预算（§26）观测。
     struct StageNanos {
-        std::uint64_t parse{};
+        std::uint64_t lex{};        // 单独的词法（parse 里已含；便于定位）
+        std::uint64_t parse{};      // 词法+语法
         std::uint64_t sema{};
         std::uint64_t lower{};
         std::uint64_t self_check{};
@@ -94,7 +95,9 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
     const auto t_parse = clock();
     syntax::ParseOptions popt{};
     popt.max_depth = opt.max_depth;
-    auto parsed = syntax::parse(r.source, popt);
+    auto ts = syntax::tokenize(r.source);
+    if (opt.stages != nullptr) opt.stages->lex = elapsed_ns(t_parse, clock());
+    auto parsed = syntax::parse_tokens(std::move(ts), popt);
     if (opt.stages != nullptr) opt.stages->parse = elapsed_ns(t_parse, clock());
     r.ast = std::move(parsed.ast);
     r.diagnostics = std::move(parsed.diagnostics);

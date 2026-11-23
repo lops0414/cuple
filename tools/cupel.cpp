@@ -42,6 +42,7 @@ void usage(std::ostream& os) {
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
     std::println(os, "  --repl            从 stdin 逐行执行（基础 REPL，无跨行状态）");
     std::println(os, "  -h, --help        显示本帮助");
+    std::println(os, "  -V, --version     打印版本号");
     std::println(os, "");
     std::println(os, "输出流：stdout 只有脚本输出；诊断/反汇编/统计/提示全走 stderr。");
     std::println(os, "退出码：0 成功 / 1 运行时错误 / 2 用法错误 / 65 编译期诊断");
@@ -56,6 +57,10 @@ int main(int argc, char** argv) {
         std::string_view a{argv[i]};
         if (a == "-h" || a == "--help") {
             usage(std::cout);  // 用户主动要帮助：走 stdout，方便 `cupel -h | less`
+            return 0;
+        }
+        if (a == "--version" || a == "-V") {
+            std::println("cupel 0.1.0");
             return 0;
         }
         if (a == "--stats") {

@@ -56,6 +56,7 @@ main: () -> int = {
 | 看程序规模 | `cupel --stats x.cc2` | 执行完再打一行统计到 stderr |
 | 看字节码 | `cupel --dump-wasm x.cc2` | 把模块反汇编成 wat 打到 stderr |
 | 防死循环 | `cupel --max-steps=N x.cc2` | 把指令预算从默认的 2 亿改成 `N` |
+| 看版本 | `cupel --version` | 打印 `cupel 0.1.0` |
 
 `-h` / `--help` 打印的就是下面这份帮助（走 stdout，方便 `cupel -h | less`）：
 

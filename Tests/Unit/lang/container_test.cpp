@@ -3764,3 +3764,42 @@ main: () -> int = {
     CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(262));
     CUPEL_CHECK_EQ(h, 0x38b4310b44b3f2bdull);
 }
+
+// FEAT-ERR-002：--checked-bounds 插桩模式把越界从 trap 变成可捕获的 std::error；
+// 默认模式仍是 wasm trap（不可捕获，§23.5）。
+CUPEL_TEST(container, checked_bounds_is_catchable) {
+    const std::string src = R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    try {
+        x := v[5];
+        std::println("no-throw=(x)$");
+    } catch(e: std::error) {
+        std::println("caught=(e.message())$");
+    }
+    return 0;
+}
+)";
+    // 默认：越界 = trap
+    auto plain = run_source(src);
+    CUPEL_CHECK(plain.compiled);
+    CUPEL_CHECK(!plain.ran);
+    CUPEL_CHECK(plain.has_code(ErrCode::rt_trap));
+
+    // --checked-bounds：越界可被 catch 接住
+    driver::CompileOptions co{};
+    co.lower.checked_bounds = true;
+    auto c = driver::compile_text(src, "<checked-bounds>", co);
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()},
+                   std::string{"caught=vector 下标越界（--checked-bounds 插桩，可被 catch(e: "
+                               "std::error) 捕获）\n"});
+}

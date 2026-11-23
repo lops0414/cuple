@@ -19,6 +19,9 @@ struct LowerOptions {
     bool emit_gcmap{true};
     /// 常量折叠（快速优化路径；默认关，CLI `--opt` 打开）。
     bool fold_constants{false};
+    /// 越界插桩（§23.5，CLI `--checked-bounds`）：越界时抛 `std::error`（message 字符串），
+    /// 脚本可用 `catch(e: std::error) { e.message() }` 捕获。默认关：越界是 wasm trap（不可捕获）。
+    bool checked_bounds{false};
     /// 宿主注册表（§9）：有它才能为 `mod::f(...)` 发 import。
     /// 为空而脚本里用了宿主符号 → sema 已经报过错，这里只会遇到内部不一致。
     const cupel::abi::HostSchema* host{nullptr};
@@ -1539,6 +1542,7 @@ private:
     std::vector<std::uint32_t> scratch_locals_{};
     /// 用户元素容器深拷贝的内联循环临时槽（见 emit_vector_clone_user）。
     std::vector<std::uint32_t> clone_slots_{};
+    TypeId checked_bounds_type_{kInvalidType};
     std::vector<ValType> scratch_types_{};
     std::vector<bool> scratch_used_{};
     /// 表达式位置的容器字面量 → 存放 12 字节头的地址槽（同一个节点重复求值时复用，
@@ -3301,8 +3305,16 @@ private:
         cb_->op(WOp::i32_ge_u);
         cb_->if_(ValType::empty);
         push_ctrl();
-        emit_print_str("vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
-        cb_->unreachable();
+        if (opt_.checked_bounds) {
+            // §23.5：插桩模式显式抛 std::error（message），脚本可 catch。
+            const auto msg = intern_string(
+                "vector 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）");
+            cb_->i32_const(static_cast<std::int32_t>(msg));
+            cb_->throw_(tag_for(string_type_id()));
+        } else {
+            emit_print_str("vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
+            cb_->unreachable();
+        }
         cb_->end();
         pop_ctrl();
         // 元素地址 = ptr + ix * esize
@@ -4146,6 +4158,40 @@ private:
     }
 
     // —— 异常（§23.4）——
+
+    /// checked-bounds 的异常载荷类型：std::error 在 v0.22 就是 string。
+    /// 优先复用脚本里 catch 子句已用的 string 类型 id（保证 tag 一致），否则新建一个。
+    auto string_type_id() -> TypeId {
+        if (checked_bounds_type_ != kInvalidType) return checked_bounds_type_;
+        checked_bounds_type_ = find_catch_string_type(ast_.root());
+        if (checked_bounds_type_ == kInvalidType) {
+            cupel::syntax::TypeRef r{};
+            r.prim = Prim::string_;
+            checked_bounds_type_ = ast_.add_type(r);
+        }
+        return checked_bounds_type_;
+    }
+
+    /// 深度优先找第一个 `catch(e: string/std::error)` 的类型 id。
+    [[nodiscard]] auto find_catch_string_type(NodeId id) const -> TypeId {
+        const auto& n = ast_.node(id);
+        if (n.kind == NodeKind::try_stmt) {
+            auto cs = ast_.children(id);
+            for (std::size_t i = 1; i < cs.size(); ++i) {
+                const auto& cl = ast_.node(cs[i]);
+                if (cl.kind != NodeKind::catch_clause) continue;
+                auto inner = ast_.children(cs[i]);
+                if (!inner.empty() && ast_.type(ast_.node(inner[0]).type).prim == Prim::string_) {
+                    return ast_.node(inner[0]).type;
+                }
+            }
+        }
+        for (auto c : ast_.children(id)) {
+            const auto found = find_catch_string_type(c);
+            if (found != kInvalidType) return found;
+        }
+        return kInvalidType;
+    }
 
     /// tag 按**源类型**分配（即使两种类型都映射到 i32，也必须是不同 tag，
     /// 否则 catch 无法区分异常种类）。

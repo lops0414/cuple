@@ -20,6 +20,7 @@ struct Options {
     bool check_only{false};
     bool opt{false};
     bool opt_stats{false};
+    bool checked_bounds{false};
     bool repl{false};
     cupel::interp::RunOptions run{};
     std::vector<std::string> script_args{};
@@ -34,6 +35,7 @@ void usage(std::ostream& os) {
     std::println(os, "选项：");
     std::println(os, "  --check           只做词法/语法/语义/校验，不执行");
     std::println(os, "  --opt             常量折叠（快速优化路径的最小实现）");
+    std::println(os, "  --checked-bounds  越界插桩：越界抛 std::error，可被 catch(e: std::error) 捕获");
     std::println(os, "  --opt-stats       同 --opt，并把折叠次数打到 stderr");
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
@@ -74,6 +76,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--opt") {
             opt.opt = true;
+            continue;
+        }
+        if (a == "--checked-bounds") {
+            opt.checked_bounds = true;
             continue;
         }
         if (a == "--opt-stats") {
@@ -145,6 +151,7 @@ int main(int argc, char** argv) {
     auto compiled = cupel::driver::compile_file(opt.input, [&] {
         cupel::driver::CompileOptions co{};
         co.lower.fold_constants = opt.opt;
+    co.lower.checked_bounds = opt.checked_bounds;
         return co;
     }());
     if (!compiled.ok()) {

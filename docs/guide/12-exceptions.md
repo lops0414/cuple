@@ -53,6 +53,30 @@ program continues
 
 ## 4. 要点讲解
 
+### 4.0 越界不能 `catch` —— 除非用 `--checked-bounds`（§23.5）
+
+wasm trap（越界、除零、`unreachable`、间接调用签名不符）**不是脚本异常**，`catch` 接不住。
+这是 1:1 复刻 wasm 的硬代价，必须在写代码前就知道：`v[i]` 越界会让进程以 trap 结束，
+而不是跳到某个 `catch`。
+
+需要**可恢复**的越界检查时，用调试插桩模式：
+
+```bash
+cupel --checked-bounds app.cc2
+```
+
+此时越界会抛 `std::error`（载荷是错误消息字符串），可以正常捕获：
+
+```cpp2
+try {
+    x := v[5];
+} catch(e: std::error) {
+    std::println("越界: (e.message())$");
+}
+```
+
+插桩会改变语义与性能收支，**只用于调试，不进入基准构建**；默认模式（无插桩）越界仍是 trap。
+
 ### 4.1 载荷要求：可复制、类型要写一致
 
 载荷必须**可复制**（`@value` 类型天然满足）。而且 `catch` 的匹配按**类型**走，

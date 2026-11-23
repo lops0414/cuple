@@ -116,6 +116,7 @@ build/bench/tools/cupel-bench bench.cpp2 --iterations=9
 |---|---:|---|
 | 1 MB 源码编译（Release，含自校验）| ~150–170 ms | 其中 lower 占 ~80 ms；AST 遍历去掉 `children()` 临时 vector 后 total 从 265 ms 降下来 |
 | 1 MB 源码编译（`--no-self-check`）| ~122–130 ms | 自校验（decode+validate）约 24 ms；CI 默认开启 |
+| 331 KB / 5000 个函数 | **~37–40 ms** | 分段：parse 9 / sema 7 / lower 18（四段各 3–5ms，无单一热点）/ self-check 5 |
 | 宿主 inline 调用 | **68.1 ns/op** | 预解析导入 + 复用 `HostContext` 后从 241.9 ns 降下来；预算 <10 ns 仍未达标 |
 | 宿主 handle 方法 | **90.2 ns/op** | 同上，预算 <25 ns 未达标 |
 

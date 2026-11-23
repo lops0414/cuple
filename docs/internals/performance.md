@@ -85,6 +85,12 @@
 本机基准（worker 长跑 + 主线程分配触发 7 轮 STW）实测等待为 0µs 量级。
 Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保留未勾选项。
 
+**复测前提（2026-11-24 复核）**：`stw_runs` 只在「有 worker 在跑 **且** 主线程分配触发 GC」时才非零。
+单线程脚本（`bench/gc_stress.cc2`，`gc_runs=2`）与纯计算多线程脚本（`bench/thread_scaling.cc2`）实测
+`gc_stw_runs=0`、`gc_stw_wait_us=0`——**它们测不到 STW**，不能用来说明达标。要做 <0.5ms 的验收，
+需要一个「worker 里持续分配 + 主线程反复触发回收」的专门脚本；现有 `FEAT-GC-STW-001` 只覆盖
+「不退回 1ms 轮询」这一个下界。
+
 ## 编译时间基准（1MB 源码）
 
 日期：2026-11-24；平台 Windows / MSVC 18 Release（`cmake --build --preset release`）。

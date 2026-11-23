@@ -4239,6 +4239,24 @@ private:
             }
             case NodeKind::select_stmt: return lower_select(s);
             case NodeKind::inspect_stmt: return lower_inspect(s);
+            case NodeKind::delete_stmt: {
+                auto cs = ast_.children(s);
+                if (cs.empty()) return false;
+                const auto operand = cs[0];
+                if (ast_.node(operand).kind != NodeKind::name) {
+                    error(ErrCode::low_unsupported, operand, "delete 的操作数必须是变量");
+                    return false;
+                }
+                const auto sym = sema_.symbols[operand];
+                if (sym.kind != sema::SymKind::local) {
+                    error(ErrCode::low_unsupported, operand, "delete 只支持局部 unique_ptr");
+                    return false;
+                }
+                const auto t = ast_.node(operand).type;
+                if (ast_.type(t).prim != Prim::unique_ptr_) return false;
+                emit_delete_cell(t, [&] { cb_->local_get(sym.index); });
+                return false;
+            }
             case NodeKind::break_stmt: {
                 const auto* target = resolve_loop_target(s, "break");
                 if (target == nullptr) return false;

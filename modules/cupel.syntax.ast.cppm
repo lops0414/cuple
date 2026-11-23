@@ -62,6 +62,7 @@ enum class NodeKind : std::uint8_t {
     select_stmt,    // `select { case ... }`：children = select_case*
     // —— inspect 模式匹配（§2.4 expressions.md）——
     namespace_decl, // `n: namespace = { ... }`：a = 名字，children = 成员声明（名字已带 `n::` 前缀）
+    delete_stmt,    // 释放语句（§2.2）：提前析构 unique_ptr 指向的对象并置空，child0 = 表达式
     requires_clause,// `requires <条件>`（declarations.md）：child0 = 条件表达式
     inspect_stmt,   // `inspect (e) { is p => { ... } ... }`：children = [被检表达式, inspect_arm*]
     inspect_arm,    // 一个分支：a = InspectPatternKind，children = [模式字面量?, 块]

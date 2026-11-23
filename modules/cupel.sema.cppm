@@ -1876,6 +1876,19 @@ private:
                 }
                 return kInvalidTypeId;
             }
+            case NodeKind::delete_stmt: {
+                auto cs = ast_.children(s);
+                if (cs.empty()) {
+                    error_at(ErrCode::sema_arity_mismatch, s, "delete 需要操作数");
+                    return kInvalidTypeId;
+                }
+                const auto t = analyze_expr(cs[0], kInvalidTypeId);
+                if (t != kInvalidTypeId && ast_.type(t).prim != Prim::unique_ptr_) {
+                    error_at(ErrCode::sema_type_mismatch, cs[0],
+                             "delete 的操作数必须是 std::unique_ptr<T>");
+                }
+                return kInvalidTypeId;
+            }
             case NodeKind::inspect_stmt: {
                 // `inspect (e) { is 模式 => 块 ... }`（§2.4）：按书写顺序第一个匹配分支。
                 auto cs = ast_.children(s);

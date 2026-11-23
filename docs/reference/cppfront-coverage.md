@@ -72,7 +72,7 @@
 | 特性 | 状态 | 证据/缺口 |
 |---|---|---|
 | 保证初始化（无未初始化对象）| ✅ | 声明必须带初始化器/默认构造 |
-| `new` 堆对象 | ◐ | `new T(args)` 映射为 `std::make_unique<T>(args)`（FEAT-NEW-001，返回 unique_ptr）；`delete p` 未实现 |
+| `new` 堆对象 | ✅ | `new T(args)` 映射为 `std::make_unique<T>(args)`（FEAT-NEW-001）；`delete p` 提前析构并置空（FEAT-DEL-001）；返回的是 unique_ptr 而非裸指针（deviation） |
 
 ## 7. `namespaces.md`
 

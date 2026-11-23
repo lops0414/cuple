@@ -467,6 +467,7 @@ FEAT-STD-141	§8	`std::println`/`std::print` 的 `{:spec}` 占位：`:x`/`:b`/`:
 FEAT-STD-142	§8	`std::println` 的宽度/对齐：`{:5d}`/`{:<5d}`/`{:>5d}`/`{:^5d}` 与 `{:5x}`/`{:8.2f}`（走 str_pad）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NEW-001	§2.2	`new T(args)` 映射为 `std::make_unique<T>(args)`（语言无裸指针；`delete` 未实现）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ARROW-001	§2.1	`p->v = x`：unique_ptr 的箭头成员赋值按 pointee 的成员布局写入（含复合赋值）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-DEL-001	§2.2	`delete p;`：提前析构 unique_ptr 指向的对象并置空（幂等，靠 emit_delete_cell）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-002	§2.4	`n: namespace = { ... }`：成员名加 `n::` 前缀（不做作用域嵌套）	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

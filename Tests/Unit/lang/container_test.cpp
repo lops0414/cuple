@@ -3804,6 +3804,27 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-DEL-001：`delete p;` 提前析构 unique_ptr 指向的对象并置空（dtor 在 delete 处运行）。
+CUPEL_TEST(container, delete_stmt) {
+    auto r = run_source(R"(
+import std;
+Box: type = {
+    v: i64 = 0;
+    operator=: (move this) = { std::println("dtor"); }
+}
+main: () -> int = {
+    p := new Box();
+    p->v = 3;
+    std::println("v=(p->v)$");
+    delete p;
+    std::println("after delete");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=3\ndtor\nafter delete\n"});
+}
 // FEAT-ARROW-001：`p->v = x`（unique_ptr 的箭头成员赋值）按 pointee 布局写入。
 CUPEL_TEST(container, arrow_member_assign) {
     auto r = run_source(R"(

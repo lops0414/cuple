@@ -1260,6 +1260,17 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
 
     if (check(Tok::kw_unsafe)) co_return co_await parse_unsafe_block();
 
+    // 释放语句：提前析构 unique_ptr 指向的对象并置空（§22，与新建对象配套）
+    if (check(Tok::kw_delete)) {
+        const auto dt = take();
+        auto expr = co_await parse_expression(0);
+        if (expr == kNoNode) co_return kNoNode;
+        auto node = ast_->make(NodeKind::delete_stmt, span_of(dt));
+        ast_->add_child(node, expr);
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        co_return node;
+    }
+
     // `fiber f(args);`（§6.3）：只有语句形态，没有"fiber 表达式"——一个执行体的启动
     // 不产生可用的值。`fiber` 已在关键字表里（§2.4.6 表 1 第 1 条）。
     if (check(Tok::kw_fiber)) co_return co_await parse_fiber();

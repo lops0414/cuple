@@ -42,7 +42,7 @@
 - [ ] 一等函数值 / 闭包（当前只有内联 lambda + λ-lifting）
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
 - [x] `is` 的运行时向下判断（对象 vptr vs 目标类型方法表）
-- [ ] `new T` / `delete p`（v0.4 走 `unique_ptr`/`make_unique`）
+- [x] `new T` / `delete p`：`new` 映射 `std::make_unique<T>`（FEAT-NEW-001），`delete` 提前析构并置空（FEAT-DEL-001）；偏差（unique_ptr 而非裸指针）见 `docs/deviations.md`
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
 - [ ] §2.8 覆盖缺口清单（已交付：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入；剩余：类型参数包与 pack 展开、泛型 lambda、函数类型、virtual（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数）

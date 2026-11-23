@@ -1,0 +1,50 @@
+// ===========================================================================
+// 15_interop_advanced.cc2 —— 宿主互操作的组合用法（§9 Facade）
+// 特性：FEAT-INT-001（宿主函数）/ FEAT-INT-002（宿主类型构造 + 字段 + 方法）
+//       FEAT-INT-003（宿主常量）/ FEAT-INT-010（宿主→脚本回调）
+// 运行（宿主侧）：./build/examples/host_demo examples/15_interop_advanced.cc2
+// 运行（doc 门禁）：cupel-docexec --only=15 --host=host_demo
+// 期望输出：
+//   add(2,3)=5
+//   is_even(42)=true is_even(7)=false
+//   answer=42 negate(5)=-5
+//   EPSILON=0.0000000010
+//   norm=2.236068
+//   norm2=5.000000
+//     [log] alpha
+//     [log] beta
+//   done
+// ===========================================================================
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    // 多参数、i64 封送
+    std::println("add(2,3)=(host_demo::add(2, 3))$");
+
+    // bool 返回
+    std::println("is_even(42)=(host_demo::is_even(42))$ is_even(7)=(host_demo::is_even(7))$");
+
+    // 无参返回 + 一元
+    std::println("answer=(host_demo::answer())$ negate(5)=(host_demo::negate(5))$");
+
+    // 浮点常量（编译期落成立即数，不产生调用）
+    std::println("EPSILON=(host_demo::EPSILON:.10f)$");
+
+    // 宿主对象：构造 → 字段读写 → 方法
+    p := host_demo::Point(1.0, 2.0);
+    std::println("norm=(p.norm():.6f)$");
+    p.x = 3.0;
+    p.y = 4.0;
+    std::println("norm2=(p.norm():.6f)$");
+
+    // 宿主→脚本回调：同一个回调被宿主触发多次
+    host_demo::set_logger(:(msg: std::string) = {
+        std::println("  [log] (msg)$");
+    });
+    host_demo::run_with_logging("alpha");
+    host_demo::run_with_logging("beta");
+
+    std::println("done");
+    return 0;
+}

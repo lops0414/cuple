@@ -64,7 +64,7 @@ set_tests_properties(cupel_docs PROPERTIES LABELS "docs")
 # 注意：这里刻意**不用 CACHE 变量**。用 CACHE 的话，第一次 configure 的值会被永久
 # 记住，之后把默认值改大（新增一批示例）也不会生效——表现为"示例明明加了却没跑"，
 # 而 ctest 还是全绿。默认值只有这一处事实来源，改这里就够。
-set(CUPEL_EXAMPLES "01,02,03,04,05,06,07,08,09,11,12,13")
+set(CUPEL_EXAMPLES "01,02,03,04,05,06,07,08,09,11,12,13,14")
 add_test(NAME cupel_examples
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=${CUPEL_EXAMPLES}
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -77,6 +77,12 @@ add_test(NAME cupel_example_10_interop
          COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=10 --host=host_demo
          WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(cupel_example_10_interop PROPERTIES LABELS "examples")
+
+# 15_interop_advanced：同一宿主注册表上的组合用法（多参数/bool/常量/字段/多次回调）。
+add_test(NAME cupel_example_15_interop
+         COMMAND cupel-docexec --dir=${PROJECT_SOURCE_DIR}/examples --only=15 --host=host_demo
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_example_15_interop PROPERTIES LABELS "examples")
 
 # 真正的宿主程序（§9.2 / §9.5）：编得出来 + 跑得完 + 退出码 0。
 # 只判退出码（§18.7.10）：host_demo 在任一环节失败都会返回非 0，不再用文本匹配。

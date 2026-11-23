@@ -32,17 +32,20 @@
 | `11_operators.cc2` | 类运算符重载：算术/下标/memberwise 比较（§2.6） | FEAT-OPS-001..003 | 否 |
 | `12_generics.cc2` | 泛型：deduced 参数 / `<T: type>` / 泛型类型 `Stack<T>`（§2.9） | FEAT-GEN-001..003 | 否 |
 | `13_v020_syntax.cc2` | **v0.20 语法增量**：`elif`、参数后缀糖 `T'`/`T&`/`T&&`、省略类型 forward、常量 `'`、自由/成员重载、默认参数、`?:`、默认 copy | FEAT-ELIF-001, FEAT-PARAMSUGAR-001, FEAT-OVERLOAD-001/002, FEAT-TERNARY-001, FEAT-CONST-001, FEAT-COPY-001/002, FEAT-GEN-001 | 否 |
+| `14_concurrency_stress.cc2` | **并发压力**：2 生产者/2 消费者跨线程通道、4 线程原子累加、GC 短命对象压力、select 超时 | FEAT-THR-001/002/005/009, FEAT-CHAN-001..003, FEAT-GC-001 | 否 |
+| `15_interop_advanced.cc2` | 互操作组合用法：多参数 i64、bool 返回、浮点常量、宿主对象字段/方法、回调多次触发 | FEAT-INT-001..003, FEAT-INT-010 | **是**（`host_demo`）|
 
 手工运行（等价于 CI 的两条门禁）：
 
 ```bash
-# ① 01–09、11、12：纯脚本，进程内解释器直接跑（= ctest -R cupel_examples）
-for f in examples/0*.cc2 examples/1[123]_*.cc2; do
+# ① 01–09、11–14：纯脚本，进程内解释器直接跑（= ctest -R cupel_examples）
+for f in examples/0*.cc2 examples/1[1234]_*.cc2; do
   cupel "$f" || echo "FAILED: $f"
 done
 
-# ② 10_interop：必须挂宿主注册表（= ctest -R cupel_host_demo）
+# ② 10/15_interop：必须挂宿主注册表（= ctest -R 'cupel_example_10_interop|cupel_example_15_interop'）
 ./build/examples/host_demo examples/10_interop.cc2
+./build/examples/host_demo examples/15_interop_advanced.cc2
 ```
 
 > **10_interop 为什么不能直接 `cupel` 跑**：示例里调用的 `host_demo::sqrt` / `host_demo::Point` /

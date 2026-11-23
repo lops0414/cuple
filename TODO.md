@@ -298,7 +298,7 @@
 - [x] `docs/internals/performance.md` 补线程扩展观测（1 vs 8 线程）
 - [x] `docs/internals` 六个文档与实现同步（architecture / gc / modules / scheduler / testing / performance）
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`
-- [ ] 压力/互操作/并发示例语料扩展
+- [x] 压力/互操作/并发示例语料扩展（`14_concurrency_stress` / `15_interop_advanced`，纳入 examples 门禁）
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
 - [x] cupel-bench 输出 GC total/live/runs
 - [ ] deltablue 基准与 RSS/扩展比完整报告

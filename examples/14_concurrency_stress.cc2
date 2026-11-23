@@ -1,0 +1,92 @@
+// ===========================================================================
+// 14_concurrency_stress.cc2 —— 并发压力：多线程生产者/消费者 + 原子统计 + GC 压力
+// 特性：FEAT-THR-001（thread::spawn/join）/ FEAT-THR-002（atomic fetch_add/load/store）
+//       FEAT-THR-005（shared 全局跨执行体）/ FEAT-THR-009（多线程压测规模）
+//       FEAT-CHAN-001（有界通道）/ FEAT-CHAN-002（select 超时）/ FEAT-CHAN-003（range）
+//       FEAT-GC-001（@managed 对象）
+// 运行：cupel examples/14_concurrency_stress.cc2
+// 输出：不确定顺序，以断言为准（check(...) 全过 + 退出码 0 即通过）
+// ===========================================================================
+import std;
+
+// 每条生产者/消费者路径的工作量；总工作量 = 4 × N（通道）+ 4 × N（原子）条指令。
+N: i64' = 1000;
+
+shared produced: std::atomic<i64> = 0;
+shared consumed: std::atomic<i64> = 0;
+shared checksum: std::atomic<i64> = 0;
+
+// ---------------------------------------------------------------------------
+// 有缓冲通道的经典形态：生产者发 N 条（通道满时发送方在安全点等待），
+// 消费者收 N 条并用原子量做跨线程统计。
+// ---------------------------------------------------------------------------
+producer: (in ch: chan<i64>, base: i64) = {
+    for 0 ..< N do (i) {
+        ch <- base + i;
+        produced.fetch_add(1);
+    }
+}
+
+consumer: (in ch: chan<i64>) = {
+    for 0 ..< N do (_) {
+        v := <-ch;
+        consumed.fetch_add(1);
+        checksum.fetch_add(v);
+    }
+}
+
+// 纯原子累加：每个线程各做 N 次 fetch_add，总量必须精确（丢更新即失败）。
+worker: (n: i64) = {
+    for 0 ..< n do (_) { produced.fetch_add(1); }
+}
+
+// GC 压力：短命 @managed 对象，触发多轮并发标记/清扫。
+Node: @managed type = {
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+}
+
+main: () -> int = {
+    // --- 1) 2 生产者 + 2 消费者线程，跨线程通道 ---
+    ch := chan<i64>(128);
+    p1 := thread::spawn(producer, ch, 0);
+    p2 := thread::spawn(producer, ch, N);
+    c1 := thread::spawn(consumer, ch);
+    c2 := thread::spawn(consumer, ch);
+    p1.join(); p2.join(); c1.join(); c2.join();
+    check(produced.load() == 2 * N, "生产者总数错误");
+    check(consumed.load() == 2 * N, "消费者总数错误");
+    // 0..N-1 与 N..2N-1 的全部整数和 = N(2N-1)
+    check(checksum.load() == N * (2 * N - 1), "通道校验和错误");
+    std::println("channel: produced=(produced.load())$ consumed=(consumed.load())$");
+
+    // --- 2) 4 线程 × N 次原子累加：无丢更新 ---
+    produced.store(0);
+    t1 := thread::spawn(worker, N);
+    t2 := thread::spawn(worker, N);
+    t3 := thread::spawn(worker, N);
+    t4 := thread::spawn(worker, N);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    check(produced.load() == 4 * N, "原子累加丢更新");
+    std::println("threads: total=(produced.load())$");
+
+    // --- 3) GC 压力：5000 个短命对象（存活数为 0，回收由 runtime 调试入口驱动）---
+    i: i64 = 0;
+    while i < 5000 {
+        n := Node(i);
+        i += 1;
+    }
+    runtime.debug_gc();
+    std::println("gc: ok");
+
+    // --- 4) select 超时：空通道 + std::after 走超时分支 ---
+    empty := chan<i64>(1);
+    got := 0;
+    select {
+        case v <- empty: got += 1;
+        case <- std::after(10): got += 2;
+    }
+    check(got == 2, "select 超时分支未生效");
+    std::println("stress ok");
+    return 0;
+}

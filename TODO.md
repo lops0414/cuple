@@ -330,7 +330,7 @@
 - [x] 默认参数传递改为 copy（标量按值）
 - [x] copy 参数与值类型整体拷贝的资源成员深拷贝（vector 递归克隆 / map·set 克隆表 / 入口拷贝 + 出口析构；FEAT-COPY-002..005）
 - [x] copy 参数与用户值类型赋值调用用户自定义拷贝构造/赋值运算符（`out this, that` / `inout this, that`；FEAT-COPY-008/009）
-- [ ] `std::vector<用户类型>` 整体拷贝调用用户拷贝构造（当前整块 clone 是位拷贝）
+- [x] `std::vector<用户类型>` 整体拷贝逐元素调用用户拷贝构造（FEAT-COPY-011；嵌套 `vector<vector<用户类型>>` 的内层仍位拷贝，见 deviations）
 - [x] 成员赋值 `obj.m = v`（含容器成员的值类型）深拷贝 + 用户赋值运算符优先（FEAT-COPY-010）
 - [x] **F10** 容器元素拷贝语义：`push_back` 的嵌套 vector / pair / 值类型元素深拷贝，具名资源类型元素编译期拒绝（§22.11；FEAT-COPY-006/007）
 - [x] 类型后缀 `'`：变量声明常量（赋值编译期错误）

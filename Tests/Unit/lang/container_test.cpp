@@ -1418,6 +1418,34 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"o0=2 p0=99\n"});
 }
+// FEAT-COPY-011：std::vector<用户类型> 的整体拷贝逐元素调用用户拷贝构造，
+// 拷贝后两个容器完全独立（§22.11）。
+CUPEL_TEST(container, vector_of_user_type_copy_uses_copy_ctor) {
+    auto r = run_source(R"(
+import std;
+copies: i64 = 0;
+Box: type = {
+    id: i64 = 0;
+    operator=: (out this, that) = { id = that.id; copies += 1; }
+}
+main: () -> int = {
+    v := std::vector<Box>();
+    b := Box();
+    b.id = 1;
+    v.push_back(b);
+    b.id = 2;
+    v.push_back(b);
+    w := v;
+    std::println("copies=(copies)$ w0=(w[0].id)$ w1=(w[1].id)$");
+    v[0].id = 99;
+    std::println("v0=(v[0].id)$ w0=(w[0].id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"copies=4 w0=1 w1=2\nv0=99 w0=1\n"});
+}
 // FEAT-COPY-005：资源类型（unique_ptr）只有移动语义，copy 参数必须在编译期拒绝
 // （§22.2：两个所有者 = 两个析构）。
 CUPEL_TEST(container, copy_param_move_only_rejected) {

@@ -692,6 +692,48 @@ private:
         return false;
     }
 
+    /// 元素是"有用户拷贝构造的非托管用户类型"的 vector：整体拷贝要逐元素调 copy ctor。
+    [[nodiscard]] auto user_vector_clone_needed(TypeId t) const -> bool {
+        if (t == kInvalidType || ast_.type(t).prim != Prim::vector_) return false;
+        const auto elem = vector_elem(t);
+        if (elem == kInvalidType) return false;
+        const auto* eti = type_info(elem);
+        return eti != nullptr && !eti->is_managed && copy_ctor_of(*eti) != kNoNode;
+    }
+
+    /// 函数体内是否出现需要内联循环的容器整体拷贝（决定是否预留 clone 临时槽）。
+    [[nodiscard]] auto needs_user_vector_clone(NodeId id) const -> bool {
+        const auto& n = ast_.node(id);
+        if (n.kind == NodeKind::param && n.pass == Pass::copy &&
+            user_vector_clone_needed(n.b)) {
+            return true;
+        }
+        if (n.kind == NodeKind::decl && user_vector_clone_needed(n.b)) {
+            for (auto c : ast_.children(id)) {
+                const auto& src = ast_.node(c);
+                if (src.kind == NodeKind::vector_init) continue;
+                if ((src.kind == NodeKind::name || src.kind == NodeKind::index ||
+                     src.kind == NodeKind::member) &&
+                    user_vector_clone_needed(src.type)) {
+                    return true;
+                }
+            }
+        }
+        if (n.kind == NodeKind::assign) {
+            const auto lhs = n.first_child;
+            const auto rhs = ast_.node(lhs).next_sibling;
+            if (user_vector_clone_needed(ast_.node(lhs).type) &&
+                (ast_.node(rhs).kind == NodeKind::name || ast_.node(rhs).kind == NodeKind::index ||
+                 ast_.node(rhs).kind == NodeKind::member)) {
+                return true;
+            }
+        }
+        for (auto c : ast_.children(id)) {
+            if (needs_user_vector_clone(c)) return true;
+        }
+        return false;
+    }
+
     /// 是否有"容器整体拷贝"（需要在声明函数前登记 vector_clone 导入）。
     [[nodiscard]] auto needs_vector_clone(NodeId id) const -> bool {
         const auto& n = ast_.node(id);
@@ -1468,6 +1510,8 @@ private:
     /// 本函数若是 sret（按值返回用户类型），这里是隐藏形参（目的地址）的槽号。
     std::uint32_t sret_slot_{kNoSlot};
     std::vector<std::uint32_t> scratch_locals_{};
+    /// 用户元素容器深拷贝的内联循环临时槽（见 emit_vector_clone_user）。
+    std::vector<std::uint32_t> clone_slots_{};
     std::vector<ValType> scratch_types_{};
     std::vector<bool> scratch_used_{};
     /// 表达式位置的容器字面量 → 存放 12 字节头的地址槽（同一个节点重复求值时复用，
@@ -1854,8 +1898,102 @@ private:
         s.ok = true;
         return s;
     }
+    /// 用户类型元素的 vector 深拷贝：逐元素调用拷贝构造（§22.11）。
+    /// 调用方已压 [dst_hdr, src_hdr]；返回 false 表示该类型不需要/不能用此路径。
+    auto emit_vector_clone_user(TypeId vec_type, NodeId at) -> bool {
+        const auto elem = vector_elem(vec_type);
+        const auto* eti = type_info(elem);
+        if (eti == nullptr || eti->is_managed) return false;
+        const auto cc = copy_ctor_of(*eti);
+        if (cc == kNoNode) return false;
+        const auto f = func_index_.find(cc);
+        if (f == func_index_.end()) return false;
+        if (clone_slots_.size() < 6) {
+            error(ErrCode::low_unsupported, at,
+                  "内部错误：容器深拷贝需要 6 个临时局部，预扫描没算够");
+            return false;
+        }
+        const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        const auto dst = clone_slots_[0];
+        const auto src = clone_slots_[1];
+        const auto idx = clone_slots_[2];
+        const auto len = clone_slots_[3];
+        const auto dptr = clone_slots_[4];
+        const auto sptr = clone_slots_[5];
+        cb_->local_set(src);  // 栈顶是 src，其下是 dst
+        cb_->local_set(dst);
+        cb_->local_get(src);
+        cb_->load(WOp::i32_load, 2, kVecLenOff);
+        cb_->local_set(len);
+        cb_->local_get(src);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_set(sptr);
+        cb_->local_get(len);
+        cb_->op(WOp::i32_eqz);
+        cb_->if_(ValType::empty);
+        push_ctrl();
+        for (const auto off : {kVecPtrOff, kVecLenOff, kVecCapOff}) {
+            cb_->local_get(dst);
+            cb_->i32_const(0);
+            cb_->load(WOp::i32_store, 2, off);
+        }
+        cb_->else_();
+        cb_->local_get(dst);
+        cb_->local_get(len);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->load(WOp::i32_store, 2, kVecPtrOff);
+        cb_->local_get(dst);
+        cb_->local_get(len);
+        cb_->load(WOp::i32_store, 2, kVecLenOff);
+        cb_->local_get(dst);
+        cb_->local_get(len);
+        cb_->load(WOp::i32_store, 2, kVecCapOff);
+        cb_->local_get(dst);
+        cb_->load(WOp::i32_load, 2, kVecPtrOff);
+        cb_->local_set(dptr);
+        cb_->i32_const(0);
+        cb_->local_set(idx);
+        const int exit_level = level();
+        cb_->block(ValType::empty);
+        push_ctrl();
+        const int loop_level = level();
+        cb_->loop(ValType::empty);
+        push_ctrl();
+        cb_->local_get(idx);
+        cb_->local_get(len);
+        cb_->op(WOp::i32_ge_u);
+        cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
+        // copy_ctor(dptr + i*esize, sptr + i*esize)
+        cb_->local_get(dptr);
+        cb_->local_get(idx);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->op(WOp::i32_add);
+        cb_->local_get(sptr);
+        cb_->local_get(idx);
+        cb_->i32_const(esize);
+        cb_->op(WOp::i32_mul);
+        cb_->op(WOp::i32_add);
+        cb_->call(f->second);
+        cb_->local_get(idx);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
+        cb_->local_set(idx);
+        cb_->br(static_cast<std::uint32_t>(level() - 1 - loop_level));
+        cb_->end();
+        pop_ctrl();
+        cb_->end();
+        pop_ctrl();
+        cb_->end();
+        pop_ctrl();
+        return true;
+    }
+
     /// 调用 vector_clone：调用方已压入 dst/src 两个地址。
     auto emit_vector_clone_call(TypeId vec_type, NodeId at) -> bool {
+        if (emit_vector_clone_user(vec_type, at)) return true;
         const auto s = vec_clone_shape(vec_type);
         if (!s.ok) {
             error(ErrCode::low_unsupported, at,
@@ -2851,6 +2989,24 @@ private:
                 scratch_locals_.push_back(next_local(base, vt));
                 scratch_types_.push_back(vt);
                 scratch_used_.push_back(false);
+            }
+        }
+        // 用户元素容器深拷贝的内联循环：6 个 i32 临时槽（dst/src/i/len/dptr/sptr）。
+        clone_slots_.clear();
+        bool need_clone_slots = body != kNoNode && needs_user_vector_clone(body);
+        if (!need_clone_slots) {
+            for (auto c : ast_.children(info.decl)) {
+                if (ast_.node(c).kind != NodeKind::param) continue;
+                if (ast_.node(c).pass != Pass::copy) continue;
+                if (user_vector_clone_needed(ast_.node(c).b)) {
+                    need_clone_slots = true;
+                    break;
+                }
+            }
+        }
+        if (need_clone_slots) {
+            for (int k = 0; k < 6; ++k) {
+                clone_slots_.push_back(next_local(base, ValType::i32));
             }
         }
 

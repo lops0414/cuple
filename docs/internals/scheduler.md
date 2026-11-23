@@ -92,5 +92,19 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - `Tests/Unit/lang/thread_test.cpp`：spawn/join、shared vs thread-local、atomic、
   WorkerPool 完成计数/重复 wait/析构排空、16 线程压力。
 - 示例 08（原子/锁/条件变量/线程局部）、示例 09（fiber + chan + select）全绿。
-- 主构建 / `ctest --preset ci` / `ctest --preset asan` 均 22/22；
-  ASan 预设带 `CUPEL_GC_STRESS=1`。
+- 主构建 / `ctest --preset asan` 均 25/25（2026-11-24）；ASan 预设带 `CUPEL_GC_STRESS=1`。
+
+## 7. F4 仍是 FAIL 的证据（2026-11-24）
+
+F4 的验收要求（初稿 §6.10）是「真 M:N：迁移 + 抢占 + TSan 绿 + 8 核 ≥6.5×」。
+下面每一条都是**当前未满足**的硬证据，登记在 `TODO.md` 的 FAIL 区与 `docs/deviations.md`：
+
+| 要求 | 现状 | 证据 |
+|---|---|---|
+| 运行中执行体迁移 | ❌ 未实现 | 执行体固定在提交它的 worker 上跑完；空闲 worker 只偷「未开始」的任务 |
+| 抢占 | ❌ 未实现 | 量子只在**协作让出点**（通道/锁/join/分配）检查，纯计算循环不会被打断 |
+| TSan 绿 | ⚠️ 仅 Linux | Windows/MSVC 没有 TSan，本机不能跑；只能靠 Linux CI |
+| 8 核 ≥6.5× | ❌ 本机未达标 | 本机 6P+8E+2LP 异构核：1 worker 6.05s / 2 worker 3.99s / 4 worker 5.10s / 8 worker 9.31s（`docs/internals/performance.md`），异构核调度使扩展曲线非单调 |
+| futex wait | ⚠️ 阻塞宿主线程 | 尚未实现为「执行体让出 + 由调度器唤醒」 |
+
+结论：语言表面完整、并行能跑，但**还不是 M:N**；这些项完成前 F4 保持 FAIL，不得宣称达标。

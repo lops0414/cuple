@@ -458,6 +458,7 @@ FEAT-INSPECT-002	§2.4	`inspect` 的 `is 类型` 模式：编译期静态判定�
 FEAT-INSPECT-003	§2.4	`inspect` 运行时向下判断：unique_ptr<@interface> 的 vptr 与目标类型方法表比较	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-REQ-001	§2.4	`requires <条件>` 编译期约束：true 通过、false 拒绝、整数比较与 &&/||/! 可求值	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-VIRT-001	§2.2	`final this`（final override，等价 override）与 `virtual this` 语法接受	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-138	§8	`std::to_string(x)`：整数/浮点/布尔/字符串 → string（走 str_from_i64/str_from_f64）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-002	§2.4	`n: namespace = { ... }`：成员名加 `n::` 前缀（不做作用域嵌套）	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

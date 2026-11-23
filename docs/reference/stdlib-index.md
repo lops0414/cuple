@@ -3,7 +3,7 @@
 > 由 `tools/ci/gen_stdlib_index.py` 从 `Tests/Unit/feature_map.tsv` 生成，**勿手改**。
 > 每一行对应一条已登记的标准库能力；状态列与 feature_map 同步。
 
-共 151 条。
+共 152 条。
 
 | 特性 | 成员/能力 | 状态 | 测试 |
 |---|---|---|---|
@@ -158,3 +158,4 @@
 | `FEAT-NET-003` | 网络无效句柄的确定返回（send=-1 / recv 空串 / close=false / accept=-1） | done | `Tests/Unit/lang/net_test.cpp` |
 | `FEAT-NET-004` | std::net_poll 多 fd 就绪：连接到来时监听 fd 可读、accept 后归零、空列表为 0 | done | `Tests/Unit/lang/net_test.cpp` |
 | `FEAT-STR-INTERP-003` | 字符串插值作为值：运行期按段拼接，整数段走 str_from_i64（浮点/布尔待 §8 fmt 运行时） | done | `Tests/Unit/lang/chan_test.cpp` |
+| `FEAT-STD-138` | `std::to_string(x)`：整数/浮点/布尔/字符串 → string（走 str_from_i64/str_from_f64） | done | `Tests/Unit/lang/container_test.cpp` |

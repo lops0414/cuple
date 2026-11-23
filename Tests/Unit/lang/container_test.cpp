@@ -3804,6 +3804,23 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STD-138：`std::to_string(x)`（整数/浮点/布尔/字符串）。
+CUPEL_TEST(container, to_string_builtin) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::to_string(42);
+    b := std::to_string(2.5);
+    c := std::to_string(true);
+    d := std::to_string("hi");
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=42 b=2.5 c=true d=hi\n"});
+}
 // FEAT-VIRT-001：`final this` 等价于 override（final override）；`virtual this` 接受语法。
 CUPEL_TEST(container, final_this_is_override) {
     auto r = run_source(R"(

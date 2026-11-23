@@ -27,6 +27,7 @@
 //   inspect_type=Box
 //   ns=42
 //   req=2
+//   tostr=42 2.5
 //   inspect_poly=Circle
 // ===========================================================================
 import std;
@@ -174,6 +175,9 @@ main: () -> int = {
 
     // requires：编译期约束（false 的声明直接不可用）
     std::println("req=(req_f(1))$");
+
+    // std::to_string：整数/浮点/布尔/字符串
+    std::println("tostr=(std::to_string(42))$ (std::to_string(2.5))$");
 
     // is 类型：unique_ptr<@interface> 的运行时向下判断
     sh: std::unique_ptr<Shape> = std::make_unique<Circle>();

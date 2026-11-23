@@ -1299,6 +1299,10 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::trap)] = true;
                             break;
+                        case sema::Builtin::to_string:
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
+                            break;
                         case sema::Builtin::file_open:
                             needed_[static_cast<std::size_t>(abi::Rt::file_open)] = true;
                             break;
@@ -7420,6 +7424,41 @@ private:
                 }
                 cb_->op(WOp::f64_sqrt);
                 return ValType::f64;
+            }
+            case sema::Builtin::to_string: {
+                if (cs.size() < 2) {
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto at = ast_.type(ast_.node(cs[1]).type);
+                if (at.prim == Prim::string_) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    return ValType::i32;
+                }
+                if (at.prim == Prim::bool_) {
+                    // true / false 用两个字符串常量做条件选择
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->if_(ValType::i32);
+                    push_ctrl();
+                    cb_->i32_const(static_cast<std::int32_t>(intern_string("true")));
+                    cb_->else_();
+                    cb_->i32_const(static_cast<std::int32_t>(intern_string("false")));
+                    cb_->end();
+                    pop_ctrl();
+                    return ValType::i32;
+                }
+                if (at.prim == Prim::float64 || at.prim == Prim::float32) {
+                    const auto got = lower_expr(cs[1], ValType::f64);
+                    coerce(*cb_, got, ValType::f64);
+                    cb_->call(rt_index(abi::Rt::str_from_f64));
+                    return ValType::i32;
+                }
+                const auto got = lower_expr(cs[1], ValType::i64);
+                coerce(*cb_, got, ValType::i64);
+                cb_->call(rt_index(abi::Rt::str_from_i64));
+                return ValType::i32;
             }
             case sema::Builtin::file_open: {
                 if (cs.size() > 1) {

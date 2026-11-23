@@ -222,7 +222,7 @@ v0.1 只有 `println`/`print`/`sqrt` 三个内建；现在常见的这些都已�
 
 | 名字 | 状态 | 替代写法 |
 |---|---|---|
-| `std::to_string` | ❌ | 字符串插值 `"(x)$"` 或 `std::format` |
+| ~~`std::to_string`~~ | ✅ | `std::to_string(42)` → `"42"`（整数/浮点/布尔/字符串，FEAT-STD-138） |
 | `std::exit` / `std::abort` | ❌ | `main` 的返回值 / `throw` / trap |
 | `std::abs` / `std::min` / `std::max` | ❌ | 用 `?: ` 或 `if` 手写（wasm 指令级 f64.min/max 已存在，但没暴露成脚本内建） |
 | `sin`/`cos`/`log` 等其余数学函数 | ❌ | 暂未映射 |

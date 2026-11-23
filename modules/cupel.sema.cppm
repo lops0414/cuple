@@ -36,6 +36,7 @@ enum class Builtin : std::uint8_t {
     format_call,
     print,
     sqrt_f64,
+    to_string,  // std::to_string(x) -> string（整数/浮点/布尔/字符串）
     // 宿主句柄类型的内建操作（§8 标准库映射；§9 互操作 ABI）
     file_open,     // std::fs::File.open(path) -> File
     file_write,    // file.write(s) -> void
@@ -4149,6 +4150,24 @@ private:
                 n.type = t_prim(Prim::float64);
                 return n.type;
             }
+            case Builtin::to_string: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call, "std::to_string 需要 1 个实参");
+                    n.type = t_prim(Prim::string_);
+                    return n.type;
+                }
+                const auto at = analyze_expr(cs[1], kInvalidTypeId);
+                if (at != kInvalidTypeId) {
+                    const auto p = ast_.type(at).prim;
+                    const bool ok = p == Prim::string_ || p == Prim::bool_ || is_numeric(ast_.type(at));
+                    if (!ok) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 "std::to_string 的参数必须是数字、布尔或字符串");
+                    }
+                }
+                n.type = t_prim(Prim::string_);
+                return n.type;
+            }
             case Builtin::rethrow_ref: {
                 // `rethrow()`：保留原异常对象与身份，不产生拷贝（§23.1）
                 if (cs.size() != 1) {
@@ -4739,6 +4758,7 @@ private:
         if (name == "std::format") return Builtin::format_call;
         if (name == "std::print") return Builtin::print;
         if (name == "std::sqrt") return Builtin::sqrt_f64;
+        if (name == "std::to_string") return Builtin::to_string;
         if (name == "std::fs_exists") return Builtin::fs_exists;
         if (name == "std::fs_is_directory") return Builtin::fs_is_directory;
         if (name == "std::fs_current_path") return Builtin::fs_current_path;

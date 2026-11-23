@@ -1184,15 +1184,39 @@ private:
                 const auto spec = fmt.substr(i + 2, close - i - 2);
                 if (arg < cs.size()) {
                     const auto at = ast_.type(ast_.node(cs[arg]).type);
-                    if (spec == "x") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
-                    else if (spec == "b") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_bin)] = true;
-                    else if (spec == "o") needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_oct)] = true;
-                    else if (!spec.empty() && spec[0] == '.' && (at.prim == Prim::float64 || at.prim == Prim::float32)) {
+                    // 与 emit_print_value_spec 相同的解析：[<|>|^]?[width]?[suffix]
+                    std::size_t k = 0;
+                    if (k < spec.size() && (spec[k] == '<' || spec[k] == '>' || spec[k] == '^')) {
+                        ++k;
+                    }
+                    int width = 0;
+                    while (k < spec.size() && spec[k] >= '0' && spec[k] <= '9') {
+                        width = width * 10 + (spec[k] - '0');
+                        ++k;
+                    }
+                    const auto suffix = spec.substr(k);
+                    const bool is_float = at.prim == Prim::float64 || at.prim == Prim::float32;
+                    if (is_float && !suffix.empty() && suffix[0] == '.') {
                         needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
+                        needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
+                    } else if (!is_float &&
+                               (suffix.empty() || suffix == "d" || suffix == "x" ||
+                                suffix == "b" || suffix == "o")) {
+                        if (suffix == "x") {
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_hex)] = true;
+                        } else if (suffix == "b") {
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_bin)] = true;
+                        } else if (suffix == "o") {
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64_oct)] = true;
+                        } else {
+                            needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
+                        }
+                        needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                     } else {
                         mark_print_value(cs[arg]);
                     }
-                    if (spec == "x" || spec == "b" || spec == "o" || (!spec.empty() && spec[0] == '.')) {
+                    if (width > 0) {
+                        needed_[static_cast<std::size_t>(abi::Rt::str_pad)] = true;
                         needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                     }
                     ++arg;
@@ -9602,7 +9626,8 @@ private:
         cb_->call(rt_index(abi::Rt::print_str));
     }
 
-    /// 按说明符打印一个值：`:x`/`:b`/`:o`（整数进制）、`:.Nf`（浮点精度）。
+    /// 按说明符打印一个值：`[<|>|^]?[width]?[type]`，type 为 `x`/`b`/`o`/`d` 或浮点 `.Nf`。
+    /// 宽度通过运行时的 `str_pad` 实现（与 `std::format` 的宽度/对齐一致）。
     /// 其它说明符按普通值打印（不静默丢弃实参）。
     void emit_print_value_spec(NodeId arg, std::string_view spec) {
         if (spec.empty()) {
@@ -9610,48 +9635,77 @@ private:
             return;
         }
         const auto ref = ast_.type(ast_.node(arg).type);
+        // 解析：可选对齐、可选宽度、后缀
+        std::size_t k = 0;
+        int align = 1;  // 0=左 1=右 2=居中（str_pad 的约定）
+        if (spec[k] == '<' || spec[k] == '>' || spec[k] == '^') {
+            align = spec[k] == '<' ? 0 : (spec[k] == '^' ? 2 : 1);
+            ++k;
+        }
+        int width = 0;
+        while (k < spec.size() && spec[k] >= '0' && spec[k] <= '9') {
+            width = width * 10 + (spec[k] - '0');
+            ++k;
+        }
+        const auto suffix = spec.substr(k);
+        const auto pad_and_print = [&]() {
+            if (width > 0) {
+                cb_->i32_const(width);
+                cb_->i32_const(align);
+                cb_->call(rt_index(abi::Rt::str_pad));
+            }
+            cb_->call(rt_index(abi::Rt::print_str));
+        };
         if (ref.prim == Prim::float32 || ref.prim == Prim::float64) {
-            if (spec[0] == '.' && spec.size() > 1) {
-                int prec = 0;
+            int prec = -1;
+            if (!suffix.empty() && suffix[0] == '.') {
+                prec = 0;
                 bool ok = true;
-                for (std::size_t k = 1; k < spec.size(); ++k) {
-                    if (spec[k] == 'f' && k + 1 == spec.size()) break;  // `.2` 与 `.2f` 等价
-                    if (spec[k] < '0' || spec[k] > '9') {
+                for (std::size_t q = 1; q < suffix.size(); ++q) {
+                    if (suffix[q] == 'f' && q + 1 == suffix.size()) break;  // `.2` 与 `.2f` 等价
+                    if (suffix[q] < '0' || suffix[q] > '9') {
                         ok = false;
                         break;
                     }
-                    prec = prec * 10 + (spec[k] - '0');
+                    prec = prec * 10 + (suffix[q] - '0');
                 }
-                if (ok) {
-                    const auto want = ref.prim == Prim::float32 ? ValType::f32 : ValType::f64;
-                    const auto got = lower_expr(arg, want);
-                    coerce(*cb_, got, ValType::f64);
-                    cb_->i32_const(prec);
-                    cb_->call(rt_index(abi::Rt::str_from_f64_prec));
-                    cb_->call(rt_index(abi::Rt::print_str));
-                    return;
-                }
+                if (!ok) prec = -1;
             }
-            emit_print_value(arg);
+            const auto want = ref.prim == Prim::float32 ? ValType::f32 : ValType::f64;
+            const auto got = lower_expr(arg, want);
+            coerce(*cb_, got, ValType::f64);
+            if (prec >= 0) {
+                cb_->i32_const(prec);
+                cb_->call(rt_index(abi::Rt::str_from_f64_prec));
+            } else {
+                cb_->call(rt_index(abi::Rt::str_from_f64));
+            }
+            pad_and_print();
             return;
         }
         const bool integer = ref.prim == Prim::int8 || ref.prim == Prim::uint8 ||
                              ref.prim == Prim::int16 || ref.prim == Prim::uint16 ||
                              ref.prim == Prim::int32 || ref.prim == Prim::uint32 ||
                              ref.prim == Prim::int64 || ref.prim == Prim::uint64;
-        if (integer && spec.size() == 1 &&
-            (spec[0] == 'x' || spec[0] == 'b' || spec[0] == 'o')) {
+        if (integer && (suffix.empty() || suffix == "d" || suffix == "x" || suffix == "b" ||
+                        suffix == "o")) {
             const auto got = lower_expr(arg, ValType::i64);
             coerce(*cb_, got, ValType::i64);
-            const auto rt = spec[0] == 'x'   ? abi::Rt::str_from_i64_hex
-                            : spec[0] == 'b' ? abi::Rt::str_from_i64_bin
-                                             : abi::Rt::str_from_i64_oct;
-            cb_->call(rt_index(rt));
-            cb_->call(rt_index(abi::Rt::print_str));
+            if (suffix == "x") {
+                cb_->call(rt_index(abi::Rt::str_from_i64_hex));
+            } else if (suffix == "b") {
+                cb_->call(rt_index(abi::Rt::str_from_i64_bin));
+            } else if (suffix == "o") {
+                cb_->call(rt_index(abi::Rt::str_from_i64_oct));
+            } else {
+                cb_->call(rt_index(abi::Rt::str_from_i64));
+            }
+            pad_and_print();
             return;
         }
         emit_print_value(arg);
     }
+
 
     void emit_print_value(NodeId arg) {
         if (ast_.node(arg).kind == NodeKind::format_spec) {

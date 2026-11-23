@@ -3804,6 +3804,21 @@ main: () -> int = {
                                "std::error) 捕获）\n"});
 }
 
+// FEAT-STD-142：std::println 的 `{:spec}` 还支持宽度/对齐（str_pad）。
+CUPEL_TEST(container, println_width_align) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::println("pad=[{:5d}] left=[{:<5d}] right=[{:>5d}] center=[{:^5d}]", 42, 42, 42, 42);
+    std::println("hexpad=[{:5x}]", 255);
+    std::println("fpad=[{:8.2f}]", 2.5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"pad=[   42] left=[42   ] right=[   42] center=[ 42  ]\nhexpad=[   ff]\nfpad=[    2.50]\n"});
+}
 // FEAT-STD-141：std::println/std::print 的 `{:spec}` 占位（进制与浮点精度）。
 CUPEL_TEST(container, println_format_spec) {
     auto r = run_source(R"(

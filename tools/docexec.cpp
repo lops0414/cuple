@@ -171,6 +171,8 @@ struct host_demo {
         m.function<&host_set_logger>("set_logger");
         m.function<&host_run_logging>("run_with_logging");
         m.constant("MAX_BUFFER", 4096);
+        m.constant("Color::Red", 1);
+        m.constant("Color::Green", 2);
         m.constant("EPSILON", 1e-9);
     }
 };

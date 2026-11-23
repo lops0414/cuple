@@ -205,7 +205,8 @@ half = 2048
 | 宿主 → 脚本回调（`std::function<...>` 形参、无捕获 lambda） | ✅ | VM 回调队列在安全点执行；带捕获闭包待交付 |
 | 字符串跨边界（`std::string` 形参/返回值） | ✅ | 线性内存偏移 + `HostContext` 编组 |
 | `script_ref` / `gc::root`（宿主持有脚本对象） | ✅ | `gc::root<cupel::script_ref>` RAII 登记为强根；裸句柄是弱引用 |
-| 枚举、属性（property） | 待交付 | 用整数常量代替 |
+| 枚举值（命名空间常量） | ✅ **部分** | 宿主侧 `m.constant("Color::Red", 1)`，脚本侧 `mod::Color::Red`（整数立即数）；没有独立枚举类型、无 `is` 类型检查 |
+| 属性（property） | 待交付 | 用方法代替 |
 
 ## 5. 常见错误
 

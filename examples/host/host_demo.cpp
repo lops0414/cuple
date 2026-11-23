@@ -41,6 +41,9 @@ inline constexpr auto kRegisterHost = [](cupel::Module& m) {
         .method<&Point::norm>("norm");
 
     m.global<int>("MAX_BUFFER", 4096);
+    // 枚举跨边界（§9.2）：宿主枚举值注册成"命名空间常量"，脚本侧写 mod::Color::Red。
+    m.global<int>("Color::Red", 1);
+    m.global<int>("Color::Green", 2);
 
     // 宿主→脚本回调（std::function<void(std::string)>）
     m.function<&host_set_logger>("set_logger");

@@ -9,6 +9,7 @@
 //   is_even(42)=true is_even(7)=false
 //   answer=42 negate(5)=-5
 //   EPSILON=0.0000000010
+//   color=1 2
 //   norm=2.236068
 //   norm2=5.000000
 //     [log] alpha
@@ -30,6 +31,9 @@ main: () -> int = {
 
     // 浮点常量（编译期落成立即数，不产生调用）
     std::println("EPSILON=(host_demo::EPSILON:.10f)$");
+
+    // 枚举常量（§9.2）：宿主注册的枚举值就是"命名空间常量"，脚本侧写 mod::Color::Red
+    std::println("color=(host_demo::Color::Red)$ (host_demo::Color::Green)$");
 
     // 宿主对象：构造 → 字段读写 → 方法
     p := host_demo::Point(1.0, 2.0);

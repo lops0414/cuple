@@ -220,7 +220,7 @@ FEAT-CHAN-009	§6.3	跨 worker 通道阻塞：deque 通道表 + 自旋锁 + data
 FEAT-FIBER-001	§6.3	`fiber f(args)` 创建协作式执行体（ExecCtx + 1000 指令量子）	done	Tests/Unit/lang/chan_test.cpp	1
 FEAT-FIBER-002	§6.3	协作调度：通道满/空让出并在恢复后重试；select 无就绪时等待其它 fiber/定时器	done	Tests/Unit/lang/chan_test.cpp	2
 FEAT-INT-001	§9.2	`import cpp.<mod>;` + `mod::自由函数(...)`：形状来自注册表，调用落 thunk	done	Tests/Unit/lang/interop_test.cpp	2
-FEAT-INT-002	§9.2	宿主常量 `mod::NAME`：编译期落成立即数，运行期不产生调用	done	Tests/Unit/lang/interop_test.cpp	2
+FEAT-INT-002	§9.2	宿主常量 `mod::NAME`：编译期落成立即数；命名空间形态 `mod::Color::Red`（枚举值）同理	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-003	§9.3	标量封送：i32 符号位 / i64 原样 / bool 0-1 / f64 位模式，实参按形参转换	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-INT-004	§9.4	编译时有注册、运行期未绑 → E_LINK_0500（不静默返回 0）	done	Tests/Unit/lang/interop_test.cpp	1
 FEAT-INT-005	§9.2	形状不匹配在语义层挡掉：实参个数 / 实参类型 / 常量当函数调 / 未注册符号	done	Tests/Unit/lang/interop_test.cpp	4

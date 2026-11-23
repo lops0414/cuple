@@ -722,6 +722,22 @@ private:
                 return true;
             }
         }
+        // push_back 的元素若是容器/含容器成员的值类型，写入处要 vector_clone（§22.11）。
+        if (n.kind == NodeKind::call) {
+            const auto callee = n.first_child;
+            if (callee != kNoNode && sema_.symbols[callee].kind == sema::SymKind::builtin &&
+                static_cast<sema::Builtin>(sema_.symbols[callee].index) ==
+                    sema::Builtin::vector_push) {
+                const auto& cal = ast_.node(callee);
+                const auto vec_expr = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                const auto vec_type = vec_expr != kNoNode ? ast_.node(vec_expr).type
+                                                          : ast_.node(callee).type;
+                if (ast_.type(vec_type).prim == Prim::vector_) {
+                    const auto elem = vector_elem(vec_type);
+                    if (elem != kInvalidType && type_has_vector(elem)) return true;
+                }
+            }
+        }
         for (auto c : ast_.children(id)) {
             if (needs_vector_clone(c)) return true;
         }
@@ -1977,16 +1993,6 @@ private:
         cb_->load(WOp::i32_store, 2, 0);
     }
 
-    /// 把一个容器的 12 字节头清零（ptr/len/cap 三格）：移交所有权后源对象要变成
-    /// "空容器"，否则它的析构会把同一批元素再析构一次。参数是**存着头部地址的局部槽**。
-    void emit_zero_vector_header(std::uint32_t addr_slot) {
-        for (const auto off : {kVecPtrOff, kVecLenOff, kVecCapOff}) {
-            cb_->local_get(addr_slot);
-            cb_->i32_const(0);
-            cb_->load(WOp::i32_store, 2, off);
-        }
-    }
-
     /// 析构容器：len 个元素逆序调用用户析构，然后把 len 清零（幂等）。
     void emit_vector_destroy(TypeId vec_type, std::uint32_t vec_slot,
                              std::uint32_t iter_slot) {
@@ -2117,6 +2123,17 @@ private:
                                     (eti == nullptr || elem_is_managed) &&
                                     (elem_prim != Prim::user || elem_is_managed);
         const auto elem_vt = sema::to_valtype(ast_.type(elem));
+        // 实参是否是临时值（字面量/构造调用/make_unique）：只有临时值可以安全移动。
+        const bool is_temporary = elem_expr != kNoNode && [&] {
+            switch (ast_.node(elem_expr).kind) {
+                case NodeKind::vector_init:
+                case NodeKind::brace_init:
+                case NodeKind::make_unique:
+                case NodeKind::call:
+                case NodeKind::default_init: return true;
+                default: return false;
+            }
+        }();
 
         const auto va = scratch_local(ValType::i32);
         const auto ea = scratch_local(ValType::i32);
@@ -2205,40 +2222,30 @@ private:
         cb_->i32_const(esize);
         cb_->op(WOp::i32_mul);
         cb_->op(WOp::i32_add);
+        if (!elem_is_scalar) cb_->local_set(ns);  // ns 在扩容结束后闲置：存元素目的地址
         if (elem_is_scalar) {
             // 标量元素：就地求值（want = 元素类型），按宽度存进元素块
             const auto got = lower_expr(elem_expr, elem_vt);
             coerce(*cb_, got, elem_vt);
             cb_->load(store_op(vector_elem_size(elem), elem_prim),
                       log2_align(vector_elem_size(elem)), 0);
-        } else if (elem_is_pair) {
-            // pair 元素：整块按 sizeof 拷贝（源是 pair 地址，值语义快照）
-            cb_->local_get(ea);
-            cb_->i32_const(esize);
-            cb_->call(rt_index(abi::Rt::mem_copy));
-        } else if (elem_is_vector) {
-            // 嵌套容器：整块搬 12 字节头，然后把源头的三格清零——所有权转交给容器。
-            // 不清零的话源临时对象析构时会把同一批元素再析构一次（双重销毁），
-            // 这与上面 unique_ptr 分支"存指针 + 源置空"是同一条规则。
-            cb_->local_get(ea);
-            cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
-            cb_->call(rt_index(abi::Rt::mem_copy));
-            emit_zero_vector_header(ea);
-        } else if (ast_.type(elem).prim == Prim::unique_ptr_) {
-            // 独占句柄：元素就是 4 字节指针，直接存值（不做拷贝构造）
-            cb_->local_get(ea);
-            cb_->load(WOp::i32_store, 2, 0);
-            // 源若是具名变量，把它置空 —— 所有权转交给容器（move 语义）
-            if (elem_expr != kNoNode && ast_.node(elem_expr).kind == NodeKind::name &&
-                sema_.symbols[elem_expr].kind == sema::SymKind::local) {
-                cb_->local_get(sema_.symbols[elem_expr].index);
-                cb_->i32_const(0);
-                cb_->load(WOp::i32_store, 2, 0);
+        } else if (elem_prim == Prim::unique_ptr_) {
+            // 资源类型只有移动语义（§22.2/§22.11）：push_back 只接受临时对象
+            // （make_unique(...)）；具名变量隐式转移会留下悬垂源，编译期拒绝。
+            if (!is_temporary) {
+                error(ErrCode::low_unsupported, call,
+                      "push_back 的资源类型元素只能传临时对象（make_unique(...)）；"
+                      "具名 unique_ptr 不能隐式转移所有权");
+                return;
             }
+            cb_->local_get(ns);
+            cb_->local_get(ea);  // ea 存的是指针值，不是对象地址
+            cb_->load(WOp::i32_store, 2, 0);
         } else {
-            cb_->local_get(ea);
             const auto cc = eti != nullptr ? copy_ctor_of(*eti) : kNoNode;
             if (cc != kNoNode) {
+                cb_->local_get(ns);
+                cb_->local_get(ea);
                 if (auto f = func_index_.find(cc); f != func_index_.end()) {
                     cb_->call(f->second);
                 } else {
@@ -2246,9 +2253,13 @@ private:
                     cb_->call(rt_index(abi::Rt::mem_copy));
                 }
             } else {
-                // 没有用户拷贝构造：@value 的逐位语义
-                cb_->i32_const(esize);
-                cb_->call(rt_index(abi::Rt::mem_copy));
+                // 没有用户拷贝构造：按元素自身拷贝语义深拷贝（§22.11）——
+                // vector 递归克隆、pair 递归、值类型成员递归；不再整块搬头/清源，
+                // 源对象保持完整（两个所有者不能共享同一缓冲）。
+                if (!emit_copy_value([&] { cb_->local_get(ns); },
+                                     [&] { cb_->local_get(ea); }, elem, call)) {
+                    return;
+                }
             }
         }
         // len += 1

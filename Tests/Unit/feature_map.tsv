@@ -252,7 +252,7 @@ RT-EH-004	§23.4	catch 子句按书写顺序匹配第一个 tag 相同的子句	
 STD-VECTOR-004	§8	用户类型元素的下标访问给出元素地址（`vs[0].x` 不再恒为 0）	done	Tests/Unit/lang/container_test.cpp	1
 STD-VECTOR-005	§8	聚合元素整体赋值按 sizeof(T) 位搬（不写坏 f64 后半截）	done	Tests/Unit/lang/container_test.cpp	1
 STD-VECTOR-006	§8	`c := vs[0]` 按 @value 值语义拷贝构造，改副本不影响元素	done	Tests/Unit/lang/container_test.cpp	1
-STD-VECTOR-007	§8	容器套容器：外层元素是内层容器的 12 字节头（ptr/len/cap）；两层下标与整体搬移、push_back 移交所有权（源清零）、表达式位置字面量；内层元素带析构责任即编译错误	done	Tests/Unit/lang/container_test.cpp	7
+STD-VECTOR-007	§8	容器套容器：外层元素是内层容器的 12 字节头（ptr/len/cap）；两层下标、push_back 按元素语义深拷贝（源保持完整）、表达式位置字面量；内层元素带析构责任即编译错误	done	Tests/Unit/lang/container_test.cpp	7
 FEAT-STD-004	§8	`std::map<std::string, 标量>`：宿主侧有序表句柄、`m[k] += v`（缺失键插 0）、size、`for m do (kv)` 产出 `std::pair` 快照	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-005	§8	`string.split_whitespace()` → `std::vector<std::string>`（12 字节头落帧内临时槽）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-006	§8	`vector.resize(n)`：v0.3 只做截断（len = min(len, n)）	done	Tests/Unit/lang/container_test.cpp	1
@@ -409,6 +409,8 @@ FEAT-COPY-002	§2.1	copy 参数的 vector 独立深拷贝：改元素/扩容不�
 FEAT-COPY-003	§22.11	copy 参数的 map/set 克隆新表：写入不写穿调用者	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-004	§22.11	值类型整体拷贝对 vector 成员递归深拷贝（含嵌套值类型）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-005	§22.2	资源类型（unique_ptr）作为 copy 参数在编译期拒绝（move-only）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-006	§22.11	含 vector 成员的值类型作为容器元素时 push_back 逐成员深拷贝	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-COPY-007	§22.2	push_back 具名 unique_ptr 元素编译期拒绝（仅接受 make_unique 临时对象）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

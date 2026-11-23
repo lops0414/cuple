@@ -310,7 +310,7 @@ main: () -> int = {
 
 // §8 容器套容器：外层元素是**内层容器的 12 字节头**（ptr/len/cap）。
 // 曾经在 sema 就被拒（"元素类型暂不支持"），现在通了——验证尺寸、两层下标、
-// 通过外层元素改写内层（别名语义）、以及 push_back 的所有权移交。
+// 通过外层元素改写内层，以及 push_back 的元素深拷贝（§22.11）。
 CUPEL_TEST(container, nested_vector_basic) {
     auto r = run_source(R"(
 import std;
@@ -331,9 +331,9 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"rows=2 r0=3 r1=2\ng10=10 g02=3\n"});
 }
 
-// push_back 对嵌套容器是**所有权移交**（move）：源容器的头被清零，之后是空容器。
-// 若改成浅拷贝（别名），两个头指向同一块 buffer，析构就会重复跑一遍元素析构。
-CUPEL_TEST(container, nested_vector_push_moves_header) {
+// push_back 的元素按**自身拷贝语义**深拷贝（§22.11）：源容器保持完整，
+// 行与源完全独立——改容器里的行不影响源，改源也不影响行（不是别名、不是搬头）。
+CUPEL_TEST(container, nested_vector_push_deep_copies) {
     auto r = run_source(R"(
 import std;
 
@@ -341,17 +341,66 @@ main: () -> int = {
     g: std::vector<std::vector<i64>>;
     a: std::vector<i64> = std::vector<i64>{ 1, 2 };
     g.push_back(a);
-    std::println("moved-out size=(a.size())$");
+    std::println("source size=(a.size())$");
     g[0].push_back(9);
-    std::println("row size=(g[0].size())$ last=(g[0][2])$");
+    a.push_back(7);
+    std::println("row size=(g[0].size())$ last=(g[0][2])$ src=(a.size())$");
     return 0;
 }
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.output, std::string{"moved-out size=0\nrow size=3 last=9\n"});
+    CUPEL_CHECK_EQ(r.output, std::string{"source size=2\nrow size=3 last=9 src=3\n"});
 }
 
+// FEAT-COPY-006：元素是"含 vector 成员的值类型"时，push_back 逐成员深拷贝：
+// 容器里的对象与源对象完全独立（§22.11 值类型元素的拷贝语义）。
+CUPEL_TEST(container, push_back_value_type_with_vector_deep) {
+    auto r = run_source(R"(
+import std;
+Box: type = { xs: std::vector<i64> = {}; }
+main: () -> int = {
+    g := std::vector<Box>();
+    b := Box();
+    b.xs.push_back(1);
+    g.push_back(b);
+    g[0].xs.push_back(2);
+    b.xs.push_back(3);
+    std::println("g0=(g[0].xs.size())$ b=(b.xs.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"g0=2 b=2\n"});
+}
+// FEAT-COPY-007：资源类型是 move-only，push_back 只接受临时对象（make_unique）；
+// 具名 unique_ptr 的隐式转移会让源变成悬垂，编译期拒绝（§22.2 / §22.11）。
+CUPEL_TEST(container, push_back_named_unique_ptr_rejected) {
+    auto r = run_source(R"(
+import std;
+Shape: @interface type = { area: (this) -> f64; }
+Circle: type = {
+    this: Shape = ();
+    r: f64 = 0.0;
+    operator=: (out this, radius: f64) = { r = radius; }
+    area: (override this) -> f64 = { return r; }
+}
+main: () -> int = {
+    p := std::make_unique<Circle>(1.0);
+    xs := std::vector<std::unique_ptr<Shape>>();
+    xs.push_back(p);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    bool said{false};
+    for (const auto& d : r.diagnostics) {
+        if (d.message.find("具名 unique_ptr 不能隐式转移") != std::string::npos) said = true;
+    }
+    CUPEL_CHECK(said);
+}
 // 外层扩容（cap 4 → 8）必须整块搬 12 字节头；若按 4 字节搬，
 // 第 1 行的 len/cap 会被写进第 2 行的 ptr 里，读出来是野指针。
 CUPEL_TEST(container, nested_vector_survives_realloc) {
@@ -387,7 +436,7 @@ main: () -> int = {
 }
 
 // 表达式位置的容器字面量：`g.push_back(std::vector<i64>{ 1, 2 })`。
-// 头先建在帧内地址槽，再整块移交——之前这种写法直接报"该表达式尚未实现"。
+// 头先建在帧内地址槽，再按元素拷贝语义深拷贝——之前这种写法直接报"该表达式尚未实现"。
 CUPEL_TEST(container, nested_vector_inline_literal) {
     auto r = run_source(R"(
 import std;

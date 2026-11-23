@@ -346,7 +346,39 @@ public:
     void bind_host(const abi::HostSchema* schema, abi::HostInvoker invoker) {
         host_schema_ = schema;
         host_invoker_ = std::move(invoker);
+        init_host_ctx();
         resolve_host_imports();
+    }
+
+    /// 构造一次 HostContext（捕获 this 的 6 个回调），之后每次宿主调用复用。
+    void init_host_ctx() {
+        host_ctx_ = abi::HostContext{};
+        host_ctx_.read_string = [this](std::uint32_t hdr) -> std::string {
+            std::string_view v{};
+            if (!str_view(hdr, v)) return {};
+            return std::string{v};
+        };
+        host_ctx_.alloc_string = [this](std::string_view s) { return alloc_string(s); };
+        host_ctx_.post_callback = [this](std::uint32_t func,
+                                          std::span<const std::uint64_t> a) {
+            PendingCallback cb{};
+            cb.func = func;
+            cb.args.assign(a.begin(), a.end());
+            ctx_.pending_callbacks.push_back(std::move(cb));
+        };
+        host_ctx_.root_handle = [this](std::uint32_t h) {
+            std::lock_guard lk(gc_thread_->mu);
+            shared_->gc_roots.insert(h);
+        };
+        host_ctx_.unroot_handle = [this](std::uint32_t h) {
+            std::lock_guard lk(gc_thread_->mu);
+            shared_->gc_roots.erase(h);
+        };
+        host_ctx_.is_live = [this](std::uint32_t h) {
+            std::lock_guard lk(gc_thread_->mu);
+            const auto it = shared_->gc_index.find(h);
+            return it != shared_->gc_index.end() && !shared_->gc_objects[it->second].freed;
+        };
     }
 
     /// 预解析全部 `cpp.*` 导入：限定名与符号指针缓存到导入下标上。
@@ -514,6 +546,8 @@ private:
     /// （§9.8 调用开销预算的第一刀）。
     std::vector<std::string> import_qualified_{};
     std::vector<const abi::HostSymbol*> import_syms_{};
+    /// 宿主调用的上下文：bind_host 时构造一次，之后只切换 TLS 指针。
+    abi::HostContext host_ctx_{};
     [[nodiscard]] auto chan_of(std::uint32_t handle) -> ChanObj* {
         if (handle == 0 || handle > shared_->chans.size()) return nullptr;
         return &shared_->chans[handle - 1];
@@ -2014,36 +2048,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         for (std::size_t i = nargs; i-- > 0;) aptr[i] = pop();
         std::uint64_t r{};
         try {
-            r = [&]() -> std::uint64_t {
-            abi::HostContext ctx{};
-            ctx.read_string = [this](std::uint32_t hdr) -> std::string {
-                std::string_view v{};
-                if (!str_view(hdr, v)) return {};
-                return std::string{v};
-            };
-            ctx.alloc_string = [this](std::string_view s) { return alloc_string(s); };
-            ctx.post_callback = [this](std::uint32_t func,
-                                       std::span<const std::uint64_t> a) {
-                PendingCallback cb{};
-                cb.func = func;
-                cb.args.assign(a.begin(), a.end());
-                ctx_.pending_callbacks.push_back(std::move(cb));
-            };
-            ctx.root_handle = [this](std::uint32_t h) {
-                std::lock_guard lk(gc_thread_->mu);
-                shared_->gc_roots.insert(h);
-            };
-            ctx.unroot_handle = [this](std::uint32_t h) {
-                std::lock_guard lk(gc_thread_->mu);
-                shared_->gc_roots.erase(h);
-            };
-            ctx.is_live = [this](std::uint32_t h) {
-                std::lock_guard lk(gc_thread_->mu);
-                const auto it = shared_->gc_index.find(h);
-                return it != shared_->gc_index.end() && !shared_->gc_objects[it->second].freed;
-            };
+            // HostContext 只在 bind_host 时构造一次（6 个 std::function 逐调用构造
+            // 是 §9.8 预算里剩余的主要固定成本），这里只切换 TLS 指针。
             auto* prev = abi::tls_host_ctx;
-            abi::tls_host_ctx = &ctx;
+            abi::tls_host_ctx = &host_ctx_;
             std::uint64_t out{};
             try {
                 out = host_invoker_(mod, imp.name,
@@ -2053,8 +2061,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 throw;
             }
             abi::tls_host_ctx = prev;
-            return out;
-        }();
+            r = out;
         } catch (const std::exception& ex) {
             abi::tls_host_ctx = nullptr;
             return failure(ErrCode::rt_trap, SourcePos{},

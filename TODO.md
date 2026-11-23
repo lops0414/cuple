@@ -87,6 +87,7 @@
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore（当前为登记的性能边界）
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
+- [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
 - [ ] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms，需专用基准）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）

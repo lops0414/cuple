@@ -431,6 +431,9 @@ private:
         std::unordered_map<std::uint32_t, std::uint32_t> gc_index{};
         std::vector<std::uint32_t> gc_free{};
         std::vector<FinalizerJob> gc_jobs{};
+        /// finalizer 队列长度（原子发布）：安全点在每条指令上先读它，
+        /// 队列为空时不再每指令去抢 `gc_thread_->mu`（22 worker 下的热点）。
+        std::atomic<std::uint32_t> gc_jobs_pending{0};
         std::uint64_t gc_total_bytes{};
         std::uint64_t gc_live_bytes{};
         std::uint32_t gc_runs{};
@@ -478,6 +481,8 @@ private:
     /// thread 型任务的 token 标记（低位是 thread_tasks 下标）。
     static constexpr std::uint32_t kThreadTokenBit = 0x4000'0000u;
     std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
+    /// mutator 进度的本地刻度：每 64 条指令才发布一次 steps（跨核 RMW 太贵）。
+    std::uint32_t gc_tick_{0};
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
@@ -1604,6 +1609,7 @@ void Vm::gc_mark_worker() {
                         o.pending_final = true;
                         shared_->gc_live_bytes = shared_->gc_live_bytes > o.size ? shared_->gc_live_bytes - o.size : 0;
                         shared_->gc_jobs.push_back(FinalizerJob{o.fin, o.offset});
+                        shared_->gc_jobs_pending.fetch_add(1, std::memory_order_release);
                     } else {
                         gc_release_block(o.offset);
                     }
@@ -1794,7 +1800,10 @@ void Vm::gc_stw_collect() {
 
 void Vm::gc_safe_point() {
     // 延迟的 GC：最后一个 worker 结束后的安全点补做一轮（根集此时是静止的）。
-    if (shared_->workers_active.load(std::memory_order_acquire) == 0 &&
+    // 快路径只读一次 relaxed 标记：每指令一次跨核 atomic exchange 在 8+ worker 下
+    // 会把这行 cache line 变成串行点（实测 8 worker 比 1 worker 还慢）。
+    if (shared_->gc_deferred.load(std::memory_order_relaxed) &&
+        shared_->workers_active.load(std::memory_order_acquire) == 0 &&
         shared_->gc_deferred.exchange(false, std::memory_order_acq_rel)) {
         gc_start_async();
     }
@@ -1806,12 +1815,17 @@ void Vm::gc_safe_point() {
     }
     if (ctx_.finalizer_active) return;
 
+    // 快路径：没有待跑 finalizer 时连锁都不碰（安全点是每指令路径）。
+    // relaxed 足够：真正取任务时仍会拿锁并在锁内重查队列。
+    if (shared_->gc_jobs_pending.load(std::memory_order_relaxed) == 0) return;
+
     FinalizerJob job{};
     {
         std::lock_guard lk(gc_thread_->mu);
-        if (shared_->gc_jobs.empty()) return;
+        if (shared_->gc_jobs.empty()) return;  // 计数可能领先于可见队列：下一轮再取
         job = shared_->gc_jobs.front();
         shared_->gc_jobs.erase(shared_->gc_jobs.begin());
+        shared_->gc_jobs_pending.fetch_sub(1, std::memory_order_acq_rel);
     }
     const auto imported = module_.imported_func_count();
     const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
@@ -4346,6 +4360,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.exns.clear();
     ctx_.trap.reset();
     stats_ = {};
+    gc_tick_ = 0;
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
     gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
     struct VmScope {
@@ -4357,6 +4372,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     {
         std::lock_guard lk(gc_thread_->mu);
         shared_->gc_jobs.clear();
+        shared_->gc_jobs_pending.store(0, std::memory_order_release);
         gc_thread_->goal_bytes = opt.gc_goal_bytes;
     }
     ctx_.finalizer_active = false;
@@ -4410,7 +4426,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             start_host_callback();
         }
         // 异步 GC 的"mutator 进度"：标记线程用它判定本轮是否与执行重叠。
-        gc_thread_->steps.fetch_add(1, std::memory_order_relaxed);
+        // 每 64 条指令发布一次：每条一次跨核 atomic RMW 在 8+ worker 时是主要争用点。
+        if ((++gc_tick_ & 63u) == 0) {
+            gc_thread_->steps.fetch_add(64, std::memory_order_relaxed);
+        }
         // 标记期的安全点 assist：mutator 每个指令顺带分摊 1 个对象（§5.2）。
         if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);
         auto& fr = ctx_.frames.back();

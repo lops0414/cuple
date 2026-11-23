@@ -160,6 +160,7 @@ build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需�
 | `check_feature_map.py` | 每个 `CUPEL_TEST` 都有归属、数量一致 | "有用例但没人知道它测的是哪条特性"等于没有 |
 | `check_hygiene.py` | §18.7.9 的禁止清单 | 见下 |
 | `check_links.py` | `docs/**/*.md` 与根 `README.md` 的相对链接必须指向存在的文件（`_template.md` 的占位符跳过）| 文档里指向已改名文件，读者点进去就是 404 |
+| `check_feat_refs.py` | 文档/示例里出现的 `FEAT-...` 编号必须在 `feature_map.tsv` 里登记（通配 `FEAT-STR-*` 与区间 `..` 跳过）| 挂着不存在的编号，读者按图索骥会扑空 |
 | `tools/gate/feature_links.py` | 每个 `examples/*.cc2` 头部的特性编号都必须在 `feature_map.tsv` 里且为 `done`；README 清单要列出该文件 | 示例是规范：头部的特性编号回链断了，示例就退化成宣传材料 |
 
 `check_hygiene.py` 的禁止清单（命中即失败）：

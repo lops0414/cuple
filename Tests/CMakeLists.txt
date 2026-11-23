@@ -123,6 +123,11 @@ if(Python3_Interpreter_FOUND)
                          ${PROJECT_SOURCE_DIR})
         set_tests_properties(cupel_ci_${gate} PROPERTIES LABELS "ci" TIMEOUT 120)
     endforeach()
+    # 文档/示例里引用的 FEAT 编号必须在账本里真实存在（悬空引用会让读者按图索骥扑空）
+    add_test(NAME cupel_ci_feat_refs
+             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/check_feat_refs.py
+                     ${PROJECT_SOURCE_DIR})
+    set_tests_properties(cupel_ci_feat_refs PROPERTIES LABELS "ci" TIMEOUT 120)
     # §8 标准库成员索引：docs/reference/stdlib-index.md 必须与 feature_map 的 §8 行一致
     add_test(NAME cupel_ci_stdlib_index
              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/ci/gen_stdlib_index.py

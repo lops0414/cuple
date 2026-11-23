@@ -49,6 +49,30 @@ CUPEL_TEST(lang, blocked_host_waits_is_zero_for_pure_compute) {
     CUPEL_CHECK(rc.has_value());
     CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
 }
+// FEAT-F4-OBS-002：多 fiber + 有缓冲通道（收发都会遇到满/空）不应阻塞宿主线程。
+// 这是协作式调度覆盖良好的证据：让出点是「执行体挂起」，不是「线程睡下去」。
+CUPEL_TEST(lang, blocked_host_waits_zero_for_fiber_chan) {
+    const auto src = std::string{R"(
+import std;
+producer: (in ch: chan<i64>) = { for 0 ..< 5 do (i) { ch <- i; } }
+main: () -> int = {
+    ch := chan<i64>(2);
+    total := 0;
+    fiber producer(ch);
+    for 0 ..< 5 do (i) { v := <-ch; total += v; }
+    return total;
+}
+)"};
+    auto r = cupel::driver::compile_text(src, "obs2.cc2");
+    CUPEL_CHECK(r.ok());
+    auto vm = cupel::interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    if (rc.has_value()) CUPEL_CHECK_EQ(*rc, 10);
+    CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
+}
 // FEAT-F5-DIFF-001：fast 与 full 两条路径的产物逐字节一致（当前 fast = full，门禁先立起来）。
 CUPEL_TEST(lang, fast_full_diff_same_output) {
     cupel::driver::CompileOptions full{};

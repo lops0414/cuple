@@ -84,3 +84,31 @@
 单元测试 `FEAT-GC-STW-001` 断言 worker 活跃时的等待 < 20ms（防退回轮询）；
 本机基准（worker 长跑 + 主线程分配触发 7 轮 STW）实测等待为 0µs 量级。
 Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保留未勾选项。
+
+## 编译时间基准（1MB 源码）
+
+日期：2026-11-24；平台 Windows / MSVC 18 Release（`cmake --build --preset release`）。
+
+**方法**：生成约 1 MB 源码（约 1.6 万个 `(i64) -> i64` 函数 + 50 个调用），用 release 构建的 `cupelc` 编译到 wasm，取 3 次中位数：
+
+| 运行 | 耗时 |
+|---|---:|
+| 1 | 331 ms |
+| 2 | 265 ms |
+| 3 | 268 ms |
+| 中位 | **268 ms** |
+
+**结论（诚实记录）**：
+
+- 当前编译器只有 -O0（默认）与 `--opt`（-O1 级常量折叠），没有 -O2 档；
+- 初稿 §26 的预算「-O1 ≤ 120ms」在 -O0 下就已 268ms，**未达标**；「-O2 ≤ 400ms」虽在数字内，但没有 -O2 档可对照，不能据此宣称达标；
+- 待办：前端单遍直发（F5）、AST 物化开销削减、降低每函数固定成本（符号表/帧槽预扫描），达标前 TODO「编译时间预算」保持未勾。
+
+**复现**：
+
+```powershell
+# 干净会话里 PATH 可能没有 ninja/cl，需显式指定（从 build/CMakeCache.txt 抄路径）
+cmake --preset release '-DCMAKE_MAKE_PROGRAM=<ninja.exe>' '-DCMAKE_CXX_COMPILER=<cl.exe>'
+cmake --build --preset release
+cupelc build/bench_1mb.cc2 -o build/bench_out.wasm
+```

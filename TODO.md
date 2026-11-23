@@ -44,7 +44,8 @@
 - [x] `is` 的运行时向下判断（对象 vptr vs 目标类型方法表）
 - [ ] `new T` / `delete p`（v0.4 走 `unique_ptr`/`make_unique`）
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
-- [ ] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（别名/using/namespace/template/concept/…）
+- [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
+- [ ] §2.8 覆盖缺口清单（raw string/数字分隔符/pack、类型与对象别名、requires/variadic、`x..f()`、inspect、泛型 lambda、函数类型、implicit、virtual/override/final、namespace/using、new、unchecked_*、其余元函数）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
 
 ## 2. 字节码与执行（§3 / §7）

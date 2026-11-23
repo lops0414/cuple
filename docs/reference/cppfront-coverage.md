@@ -1,0 +1,116 @@
+# cppfront §2.8 覆盖核对表
+
+> 适用版本：v0.20 ｜ 来源：`ref/cppfront/docs/cpp2` 十个 md × 初稿 §2.8 覆盖矩阵
+> 口径：✅ 已实现且有 `Tests/Unit/feature_map.tsv` 的 done 行；◐ 部分覆盖；❌ 未实现/未登记。
+> 本表只做**核对**：❌ 项是施工缺口，不代表初稿失效；每项的账本位置见「证据/缺口」列。
+
+## 1. `common.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| `main` 入口 | ✅ | FEAT-MAIN-001 |
+| 注释 / 列表与尾逗号 / 上下文关键字 / 基本类型表 / 类型限定符 | ✅ | lexer/parser 语法测试 |
+| 字符串转义 | ✅ | `lex_string_test.cpp` |
+| raw string（`R"..."`）| ❌ | 未实现；字面量只有普通字符串 |
+| 数字分隔符（`1_000`）| ❌ | 未实现（`lex_number_test.cpp` 无此用例）|
+| 前缀/后缀一元、二元优先级表 | ✅ | `pratt_precedence_test.cpp` |
+| 三元 `?:` | ✅ | FEAT-TERNARY-001 |
+| `...` pack 展开 | ❌ | TODO「pack 展开与 requires/variadic」 |
+
+## 2. `declarations.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| 统一声明 `name: type = value` / `name := value` | ✅ | parser + sema 测试 |
+| 类型别名 `name :== ...` | ❌ | 未实现 |
+| 对象别名 `name : type == ...` | ❌ | 未实现 |
+| 参数默认值 | ✅ | FEAT-OVERLOAD-002 / 默认参数用例 |
+| `requires` 尾随约束 | ❌ | TODO「concept 定义与 is 约束」 |
+| 可变参数 `name...` / `Ts...: type` | ❌ | TODO「pack 展开与 requires/variadic」 |
+
+## 3. `expressions.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| UFCS：`f(x)` / `x.f()` | ◐ | 自由调用与成员调用都有；`x..f()`（仅成员）未实现 |
+| `_` 通配与显式丢弃 | ✅ | parser 支持 `_` 参数/丢弃 |
+| `is` 类型/值查询 | ✅ | 静态与运行时向下判断（feature_map `is` 相关行）|
+| `as` 安全转换 | ◐ | `s as i64` 与数值转换可用；完整转换族未系统覆盖 |
+| `inspect` 模式匹配 | ❌ | parser 无 `inspect` 关键字 |
+| `..<` / `..=` | ✅ | `for 0 ..< n` 用例 |
+| `$` 捕获与字符串插值 | ✅ | FEAT-STR-INTERP-001 |
+
+## 4. `functions.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| 参数修饰 `in/copy/inout/out/move/forward` | ◐ | v0.20 已支持 in/copy/inout/out/move/forward；个别组合仍拒绝 |
+| deduced 参数 `(x)` / `(x: _)` | ✅ | FEAT-GEN-001 |
+| 约束 `(x: _ is C)` | ❌ | 未实现 |
+| 显式类型表 `<T: type, U: type>` | ✅ | FEAT-GEN-002 |
+| 返回类型推导 `-> _` | ✅ | FEAT-GEN-001/004（按第一个参数推导 + 一致性拒绝）|
+| `-> forward _` / `-> forward_ref _` | ❌ | 未实现 |
+| 泛型 lambda | ❌ | 未实现 |
+| 返回 `->` 与语句函数 | ✅ | parser/sema 测试 |
+| 函数类型（一等函数值）| ❌ | TODO「一等函数值 / 闭包」 |
+| 控制流全集 | ✅ | 各控制流用例 |
+| definite last-use 自动 `move` | ◐ | 部分场景（move 参数/返回值），完整 last-use 分析未交付 |
+
+## 5. `types.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| `this` 参数 | ✅ | 成员函数用例 |
+| `this: Base` 继承 | ✅ | `@interface` + 用户类型基类 |
+| `virtual` / `override` / `final` | ◐ | `@interface` 生成虚派发；三个关键字本身未实现 |
+| `implicit` 转换控制 | ❌ | 未实现 |
+| `operator=` 三形态与生成规则 | ✅ | FEAT-COPY-008/009 |
+| `operator<=>` / `operator==` | ✅ | FEAT-SEM-VAL-001 |
+
+## 6. `objects.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| 保证初始化（无未初始化对象）| ✅ | 声明必须带初始化器/默认构造 |
+| `new` 堆对象 | ❌ | TODO「`new T` / `delete p`」 |
+
+## 7. `namespaces.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| `namespace` 嵌套与限定 | ❌ | 未实现（模块系统替代）|
+| `using` | ❌ | 未实现 |
+
+## 8. `contracts.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| `pre` / `post` / `assert` | ✅ | FEAT-CONTRACT-001 |
+| 契约组 | ◐ | 多个 pre/post 可用；契约组命名/聚合未系统覆盖 |
+| violation handler | ✅ | 违反打印消息后陷阱（`--contracts` 选项未实现）|
+
+## 9. `safety.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| 整数混合符号比较编译期拒绝 | ◐ | 部分比较规则；未系统核对 |
+| 除零运行期检查 | ✅ | `E_RT_0401` |
+| 空解引用检查 | ✅ | `E_RT_0400` / bad_handle |
+| `unchecked_cmp_*` / `unchecked_div` / `unchecked_dereference` | ❌ | 未实现/未登记 |
+
+## 10. `metafunctions.md`
+
+| 特性 | 状态 | 证据/缺口 |
+|---|---|---|
+| `@` 应用机制 | ✅ | `@value` / `@interface` / `@managed` |
+| `@value` 成员生成 | ✅ | FEAT-VAL-001..005 |
+| `@interface` 虚表生成 | ✅ | FEAT-IFACE-001 |
+| `@managed` GC 语义 | ✅ | FEAT-GC-001 |
+| 其余内建元函数全集 | ❌ | TODO「编译期反射/元函数」 |
+
+## 11. 结论
+
+- ✅ 项：已在 feature_map 有 done 行，示例/测试有证据。
+- ◐ 项：部分覆盖，需逐条补测试或补齐语法。
+- ❌ 项：初稿 §2.8 要求「全量实现」，这些是**施工缺口**；已在 `TODO.md` 单列盘点项跟踪。
+- 本表与 `Tests/Unit/feature_map.tsv` 的缺口（矩阵有、tsv 无）以 ❌/◐ 行标注，补实现时同步补 tsv 行。

@@ -278,6 +278,16 @@ struct SharedState { ... };  // 不认识 FiberState
 **所以跨 worker 队列的第一步是把 `FiberState` 从 `Vm` 里提出来**（变成 `interp` 命名空间的独立类型），
 这样 `SharedState` 才能持有 `std::deque<std::unique_ptr<FiberState>>` 并让 worker 用原子/信号量竞争取走。
 
+**2026-11-24 实测：不能「整段剪切」**
+
+`ExnObject`（139 行）到 `FiberState`（283 行）之间**夹着 `Vm` 的方法声明**（`match_catch`、
+`host_file_is_open`、`gc_mark_roots_of` 等）和 `CtrlFrame` 等类型——一次性剪切会把它们一起搬出类外，
+编译报出「非成员函数上不允许修饰符 / Vm 未声明」等一串错误。改动已回退。
+
+**正确的做法**：逐个小块搬，每搬一个就编译一次——顺序应为
+`CtrlFrame` → `ExnObject` → `Handler` → `Frame` → `PendingCallback` → `ExecCtx` → `FiberState`，
+每次只切「结构体定义」本身，绝不跨越中间的成员函数声明。
+
 ### 10.7 落地顺序（建议）
 
 | 步 | 内容 | 可验证 |

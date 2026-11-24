@@ -191,10 +191,25 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 | 全 return 推导 | ✅ **FEAT-GEN-005**（真语义）| — | — |
 | 类型参数包 | 语法 + 守卫（**FEAT-PACK-001**）；`SubstEntry` 机制（`pack`/`is_pack`）| 展开 | ①`parse_param_list` 接受类型后的 `...`（`xs: Ts...`）；②`clone_tree` 后按 `pack` 把 param 节点展开成 N 个；③调用点 arity 放宽 |
 | concept | 使用侧语法 + 守卫（**FEAT-CONCEPT-000**）| 定义语法 + 求值 | ①新增 `NodeKind::concept_decl` 与解析分支（`concept` 在声明位置目前被当类型名报错）；②类型谓词 `T is X` 的 AST 与求值 |
-| 函数类型 | 语法 + 守卫（**FEAT-FNVAL-000**）；`call_indirect` 已有（vtable 在用）| 值表示 + 调用 | ①lower 建 funcref table（`build_vtables` 旁）+ `func_slot_` 映射；②sema 允许「函数名 → function_ 类型」；③`f(x)` 走 `call_indirect` |
+| 函数类型 | 语法 + 守卫（**FEAT-FNVAL-000**）；`call_indirect(type, table)` 已支持 | 值表示 + 调用 | ①`ElemSegment` 加 `table_index`（见下方实测）；②lower 建 funcref table + `func_slot_`；③sema 允许函数名转 function_ 类型；④`f(x)` 走 `call_indirect(sig, 1)` |
 | 特化 / 偏特化 | 未开始 | 全部 | 依赖 pack 的展开机制 |
 
 **轮次估算**（按每轮约 60 分钟的节奏）：pack 展开 2–3 轮；concept 2–3 轮；函数值 2–3 轮；特化 2 轮。
+
+**2026-11-24 实测：函数值卡在 elem 段的 table index**
+
+尝试：在 `build_vtables()` 之后建第二张 funcref table（每个用户函数一槽，`func_slot_` 记录槽号）。
+编译通过、`examples/01_hello.cc2` 正常，但 `container.is_operator_dynamic_downcast` **运行时失败**。
+
+原因：`ElemSegment` 只有 `{offset, funcs}`，**没有 table index**——新表的 elem 段被写进了 table 0，
+**覆盖了 vtable 的槽**，于是虚派发跳到错误的函数。改动已整体回退（不留破坏）。
+
+**修复路径（下一步）**：
+
+1. `ElemSegment` 增加 `table_index`（默认 0）；
+2. 编码器写 `tableidx`，解码器读回；
+3. `validate` 校验表索引与函数索引范围；
+4. 之后 lower 才能安全地建第二张 table，函数值的 `i32.const slot` 与 `call_indirect(sig, 1)` 才能接上。
 
 ## 7. 执行顺序建议
 

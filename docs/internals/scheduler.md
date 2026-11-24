@@ -209,3 +209,44 @@ struct PendingWait {
 - `blocked_host_waits` 在并发基准里从 N 降到 **0**（`--stats` 可看）；
 - 现有 27 项门禁全绿；
 - 单执行体场景不需要让出（没有其它可运行执行体时仍可阻塞宿主线程或直接 trap）。
+
+## 10. 执行体迁移的可行性清单（F4 前置，2026-11-24）
+
+迁移 = 把一个 `ExecCtx`（fiber/线程的全部解释器状态）从 worker A 搬到 worker B。
+先核对**数据结构里有没有不可搬迁的东西**（指向栈内存的裸指针、线程局部地址等）。
+
+### 10.1 `Frame`（调用帧）
+
+| 字段 | 类型 | 可搬迁 | 理由 |
+|---|---|---|---|
+| `fn` | `const wasm::Func*` | ✅ | 指向 `module_.funcs`，模块级只读、所有 worker 共享 |
+| `pc` | `u32` | ✅ | 纯索引 |
+| `local_base` / `ctrl_base` / `stack_base` | `u32` | ✅ | 相对 `ExecCtx` 的**下标**，不是地址 |
+
+### 10.2 `ExecCtx`（执行体状态）
+
+| 字段 | 可搬迁 | 说明 |
+|---|---|---|
+| `stack` / `stack_tags` | ✅ | `vector<uint64_t>` / `<uint8_t>`，值语义 |
+| `locals` / `local_tags` | ✅ | 同上 |
+| `ctrls` / `frames` / `handlers` / `exns` | ✅ | 全值结构（见下） |
+| `pending_callbacks` | ✅ | `{func, vector<uint64_t>}`，纯值 |
+| `trap` / 各类 `bool`/`u32` | ✅ | 标量 |
+
+### 10.3 内含指针的两个结构（都指向**模块**，不是栈）
+
+| 结构 | 指针字段 | 指向 | 结论 |
+|---|---|---|---|
+| `Handler` | `const wasm::CatchTable* table` | `module_` 里的捕获表（只读） | ✅ 可跨 worker |
+| `Frame` | `const wasm::Func* fn` | `module_.funcs`（只读） | ✅ 可跨 worker |
+
+**结论：`ExecCtx` 里没有指向「本线程栈内存」的裸指针**——迁移的**数据结构障碍不存在**，
+整份 `ExecCtx` 可以 move 到另一个 worker。
+
+### 10.4 迁移还剩下的两个真问题
+
+1. **调度器**：现在的 fiber 队列是「main 跑完再按顺序跑」，需要改成 per-worker 的 work-stealing 队列，
+   并支持「把队列里的 `ExecCtx` 交出/取回」；
+2. **GC 根**：`ExecCtx` 的 `stack`/`locals` 是 GC 根。迁移后根会出现在「另一个 worker 的 ctx」里，
+   STW 的根扫描必须覆盖**所有 worker 的当前 ctx + 队列里待跑的执行体**——这就是 F4 与「多线程 GC」
+   必须一起做的原因。

@@ -184,6 +184,18 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 
 **验收**：`FNVAL-001`（函数名作值 + 调用）、`FNVAL-002`（无捕获 lambda 作值）（均为计划编号）。
 
+## 6.5 实施状态（2026-11-24，精确到断点）
+
+| 项 | 已交付 | 剩余 | 下一步断点 |
+|---|---|---|---|
+| 全 return 推导 | ✅ **FEAT-GEN-005**（真语义）| — | — |
+| 类型参数包 | 语法 + 守卫（**FEAT-PACK-001**）；`SubstEntry` 机制（`pack`/`is_pack`）| 展开 | ①`parse_param_list` 接受类型后的 `...`（`xs: Ts...`）；②`clone_tree` 后按 `pack` 把 param 节点展开成 N 个；③调用点 arity 放宽 |
+| concept | 使用侧语法 + 守卫（**FEAT-CONCEPT-000**）| 定义语法 + 求值 | ①新增 `NodeKind::concept_decl` 与解析分支（`concept` 在声明位置目前被当类型名报错）；②类型谓词 `T is X` 的 AST 与求值 |
+| 函数类型 | 语法 + 守卫（**FEAT-FNVAL-000**）；`call_indirect` 已有（vtable 在用）| 值表示 + 调用 | ①lower 建 funcref table（`build_vtables` 旁）+ `func_slot_` 映射；②sema 允许「函数名 → function_ 类型」；③`f(x)` 走 `call_indirect` |
+| 特化 / 偏特化 | 未开始 | 全部 | 依赖 pack 的展开机制 |
+
+**轮次估算**（按每轮约 60 分钟的节奏）：pack 展开 2–3 轮；concept 2–3 轮；函数值 2–3 轮；特化 2 轮。
+
 ## 7. 执行顺序建议
 
 | 轮次 | 内容 | 可验证产出 |

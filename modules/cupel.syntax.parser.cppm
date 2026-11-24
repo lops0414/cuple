@@ -729,14 +729,28 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
         take();                      // =
         NodeId body = kNoNode;
         if (check(Tok::identifier) && kind(1) == Tok::kw_is) {
-            // `T is X`：类型谓词（concept 的核心形态）
-            const auto tp = take();
-            take();  // is
-            const auto ty = parse_type();
-            if (ty == kInvalidType) co_return kNoNode;
-            body = ast_->make(NodeKind::is_type_test, span_of(tp));
-            ast_->node(body).a = ast_->intern(ts_.text_of(tp));
-            ast_->node(body).b = ty;
+            // `T is X`（可与 `&&`/`||` 组合）：类型谓词是 concept 的核心形态
+            auto atom = [&]() -> NodeId {
+                const auto tp = take();
+                take();  // is
+                const auto ty = parse_type();
+                if (ty == kInvalidType) return kNoNode;
+                auto n = ast_->make(NodeKind::is_type_test, span_of(tp));
+                ast_->node(n).a = ast_->intern(ts_.text_of(tp));
+                ast_->node(n).b = ty;
+                return n;
+            };
+            body = atom();
+            while (body != kNoNode && (check(Tok::amp_amp) || check(Tok::pipe_pipe))) {
+                const auto opk = take();
+                const auto rhs = atom();
+                if (rhs == kNoNode) co_return kNoNode;
+                auto bin = ast_->make(NodeKind::binary, span_of(opk));
+                ast_->node(bin).op = (opk.kind == Tok::amp_amp) ? Op::logical_and : Op::logical_or;
+                ast_->add_child(bin, body);
+                ast_->add_child(bin, rhs);
+                body = bin;
+            }
         } else {
             body = co_await parse_expression(0);
         }

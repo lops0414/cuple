@@ -4042,6 +4042,32 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-CONCEPT-004：组合类型谓词 `T is i32 || T is f64`。
+CUPEL_TEST(container, concept_combined_predicate) {
+    auto r = run_source(R"(
+import std;
+NumOrBool: concept = T is i32 || T is f64;
+f: <T: NumOrBool>(x: T) -> T = { return x; }
+main: () -> int = {
+    std::println("(f(1))$ (f(2.5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2.5\n"});
+
+    auto bad = run_source(R"(
+import std;
+NumOrBool: concept = T is i32 || T is f64;
+f: <T: NumOrBool>(x: T) -> T = { return x; }
+main: () -> int = {
+    y := f("s");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+}
 // FEAT-CONCEPT-003：类型谓词 `T is X` 的 concept 求值（i32 通过、f64 拒绝）。
 CUPEL_TEST(container, concept_type_predicate) {
     auto ok = run_source(R"(

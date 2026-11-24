@@ -50,7 +50,8 @@
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
 - [x] §2.8 覆盖缺口清单（已交付部分）：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入
 - [ ] §2.8 覆盖缺口清单（剩余部分）：类型参数包与 pack 展开、泛型 lambda、函数类型、virtual（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数
-- [ ] concept 定义与 `is` 约束（使用侧 `<T: C>` 语法就绪 FEAT-CONCEPT-000；定义语法 `C: concept = ...` 与求值待做）—— 实施方案见 `docs/internals/generics-plan.md` §3
+- [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
+- [ ] concept 的组合条件（`T is i32 || T is f64`）与 `sizeof(T)` 谓词 —— 见 `docs/internals/generics-plan.md` §3.0
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
 
 ## 2. 字节码与执行（§3 / §7）

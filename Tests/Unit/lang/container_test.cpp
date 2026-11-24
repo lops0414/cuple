@@ -3978,6 +3978,19 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-FNVAL-000：函数类型 `(T) -> R` 语法被接受；值表示未实现，声明处明确拒绝。
+CUPEL_TEST(container, function_type_syntax_and_guard) {
+    auto r = run_source(R"(
+import std;
+apply: (f: (i64) -> i64, x: i64) -> i64 = { return x; }
+main: () -> int = {
+    std::println("(apply(1, 2))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-CONCEPT-000：`<T: C>` 约束语法被接受；求值需要类型层表达式，当前明确拒绝。
 CUPEL_TEST(container, concept_constraint_syntax_and_guard) {
     auto r = run_source(R"(

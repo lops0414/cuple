@@ -511,6 +511,31 @@ auto Parser::parse_type() -> TypeId {
             t.pointee = inner;
             return ast_->add_type(t);
         }
+        case Tok::l_paren: {
+            // 函数类型 `(T1, T2) -> R`（§2.8）：参数类型列表 + 返回类型。
+            take();  // '('
+            std::vector<TypeId> params;
+            if (!check(Tok::r_paren)) {
+                for (;;) {
+                    auto p = parse_type();
+                    if (p == kInvalidType) return kInvalidType;
+                    params.push_back(p);
+                    if (!match(Tok::comma)) break;
+                }
+            }
+            if (!expect(Tok::r_paren)) return kInvalidType;
+            if (!expect(Tok::arrow)) {
+                report(ErrCode::syn_unexpected_token, peek(), "函数类型需要 `-> 返回类型`");
+                return kInvalidType;
+            }
+            auto ret = parse_type();
+            if (ret == kInvalidType) return kInvalidType;
+            params.push_back(ret);
+            TypeRef t{};
+            t.prim = Prim::function_;
+            t.args = ast_->add_type_args(std::move(params));
+            return ast_->add_type(t);
+        }
         case Tok::kw_const: {
             take();
             return parse_type();  // v0.1：const 只作标记，不改变类型标识

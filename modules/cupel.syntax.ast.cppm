@@ -153,6 +153,9 @@ optional_,
     chan_,
     /// 宿主类型实例（§9.3 handle 路径）：4 字节句柄；`pointee` = `mod::Class` 名字。
     host_object_,
+    /// 函数类型 `(T1, T2) -> R`（§2.8 / generics-plan §6）：`args` 依次是参数类型
+    /// 与最后一个返回类型。值表示（funcref table 槽 + call_indirect）尚未实现。
+    function_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。

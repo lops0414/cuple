@@ -1055,6 +1055,14 @@ private:
     void check_declared_type(TypeId t, NodeId at) {
         if (t == kInvalidType) return;
         const auto r = ast_.type(t);
+        if (r.prim == Prim::function_) {
+            // 函数类型的**语法**已接受；值表示（funcref table 槽 + call_indirect）未实现，
+            // 所以现在明确拒绝，避免把它当成「什么都通」的类型参与匹配。
+            error_at(ErrCode::sema_type_mismatch, at,
+                     "函数类型还不能作为声明类型使用（值表示与 call_indirect 尚未实现，"
+                     "见 docs/internals/generics-plan.md §6）");
+            return;
+        }
         if (r.prim == Prim::pointer) {
             if (r.pointee != kInvalidType) check_declared_type(r.pointee, at);
             return;

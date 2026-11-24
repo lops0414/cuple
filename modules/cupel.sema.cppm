@@ -2677,6 +2677,20 @@ private:
                         n.type = expected;
                         return expected;
                     }
+                    // 没有期望类型（如 `f := dbl;`）：按声明本身构造函数类型，
+                    // 这样函数值可以存进变量、再间接调用。
+                    if (expected == kInvalidTypeId) {
+                        const auto decl = f->second.front();
+                        std::vector<TypeId> sig{};
+                        for (auto p : param_nodes(decl)) sig.push_back(ast_.node(p).b);
+                        sig.push_back(ast_.node(decl).b);
+                        TypeRef fr{};
+                        fr.prim = Prim::function_;
+                        fr.args = ast_.add_type_args(std::move(sig));
+                        const auto ft = ast_.add_type(fr);
+                        n.type = ft;
+                        return ft;
+                    }
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }

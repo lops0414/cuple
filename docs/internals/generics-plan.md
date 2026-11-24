@@ -217,7 +217,12 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 5. ✅ 解释器按 `table_index` 分离装载（`table_funcs_` / `funcref_funcs_`）；
 6. ✅ golden 快照与 `opt_golden_snapshot`（262 → 284 字节、hash 更新）。
 
-**剩余**：`f(x)` 走 `call_indirect(sig, 1)`。
+**剩余**：捕获闭包（环境指针）、嵌套函数类型（`() -> ((i64) -> i64)` 这种返回值，
+`parse_type` 的 `(` 分支会把内层 `(i64)` 当参数表、遇 `->` 失败）。
+
+**✅ `FEAT-FNVAL-003`（2026-11-24）**：函数值可存进变量——`f := dbl;` 时没有期望类型，
+sema 的 name 分支改为**按函数声明自身构造函数类型**（参数类型 + 返回类型），于是 `f` 有 `function_` 类型、
+`f(21)` 走既有的间接调用路径。`apply(dbl,21)=42`、`f := dbl; f(21)=42` 都通过。
 
 **2026-11-24 实测：间接调用的 sema 分支未命中**
 

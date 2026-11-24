@@ -3979,6 +3979,24 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-FNVAL-003：函数值存进变量（`f := dbl`）后间接调用。
+//
+// 注意：`() -> ((i64) -> i64)` 这种嵌套函数类型返回值目前**不支持**（parse_type 的 `(` 分支
+// 会把内层 `(i64)` 当作参数表，遇到 `->` 就失败）——登记在 generics-plan.md 的剩余项里。
+CUPEL_TEST(container, function_value_in_variable) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+main: () -> int = {
+    f := dbl;
+    std::println("(f(21))$ (f(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 10\n"});
+}
 // FEAT-FNVAL-002：通过函数值间接调用（`call_indirect`，表 1 = funcref）。
 CUPEL_TEST(container, function_value_indirect_call) {
     auto r = run_source(R"(

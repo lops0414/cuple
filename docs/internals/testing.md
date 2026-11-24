@@ -163,10 +163,15 @@ build/tools/cupel-docexec.exe --dir=examples --only=10 --host=host_demo   # 需�
 | `check_feat_refs.py` | 文档/示例里出现的 `FEAT-...` 编号必须在 `feature_map.tsv` 里登记（通配 `FEAT-STR-*` 与区间 `..` 跳过）| 挂着不存在的编号，读者按图索骥会扑空 |
 
 **已知缺口**（2026-11-24 实测，见 `bytecode.md` §10）：编译器日常只发射 **58 种助记符**
-（190 个操作码的约 30%）；`br_table`、`f32.*` 全套、`f64` 子宽 load、`memory.atomic.wait32/64`
+（190 个操作码的约 30%）；`f32.*` 全套、`f64` 子宽 load、`memory.atomic.wait32/64`
 等指令**解释器支持但没有脚本层触发**，也就没有测试走过那些解释器分支。
-`select_stmt`（通道多路复用）编成顺序 `if` 链而非 `br_table`，是给「编译器覆盖 + 解释器覆盖」
-一起收缺口的第一个候选。
+
+**`br_table` 的情况不同，要单独说**：它不是「没测试」，而是**解码器直接拒绝**——
+`wasm.binary.cppm:958` 读完标签表后 `r.fail(ErrCode::wasm_bad_opcode)`（注释写着「v0.1 不降低 br_table」）。
+所以编译器发不出来（自校验会失败）、解释器里那个 `case wasm::Op::br_table` 是**不可达代码**。
+这是「wasm-spec core 全量一致性」（TODO §3 第 56 项）的**实质缺口**，补它需要：
+`Instr` 增加标签表旁路池（当前只有 `op/a/b` 三个 u32）→ 解码/编码 → 校验 → 解释器接线，
+再让 `select_stmt` 用它替换顺序 `if` 链。这是一轮做不完的活。
 | `tools/gate/feature_links.py` | 每个 `examples/*.cc2` 头部的特性编号都必须在 `feature_map.tsv` 里且为 `done`；README 清单要列出该文件 | 示例是规范：头部的特性编号回链断了，示例就退化成宣传材料 |
 
 `check_hygiene.py` 的禁止清单（命中即失败）：

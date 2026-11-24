@@ -278,6 +278,11 @@ lower 实际发射的常用指令与文档映射：
 **这意味着**：「全部 190 个操作码可执行」是**解释器的**能力口径；**编译器发射的**口径要窄得多。
 没有专门的测试去触发解释器独有的分支，是登记在 `docs/internals/testing.md` 的已知缺口。
 
+**例外：`br_table` 连解码都不支持**。`wasm.binary.cppm:958` 读完标签表直接
+`r.fail(ErrCode::wasm_bad_opcode)`（「v0.1 不降低 br_table」），所以解释器里那个
+`case wasm::Op::br_table` 是**不可达代码**。它属于「wasm-spec core 一致性」缺口（TODO 第 56 项），
+不是测试缺口——补它要给 `Instr` 加标签表旁路池并打通解码/编码/校验/解释器四处。
+
 ## 11. 相关文档
 
 - 指令的全量 opcode 表：`modules/cupel.wasm.types.cppm`（`enum class Op`）+ 规范附录

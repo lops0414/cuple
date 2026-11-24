@@ -88,6 +88,10 @@ auto read_file(const std::string& path) -> std::optional<std::string> {
 }
 
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {
+    // F5 的第一步（诚实的边界）：`fast` 目前**只跳过产物自校验**（decode + validate），
+    // 不改变产物字节；真正的「单遍直发、不物化 AST」是独立里程碑。
+    // 跳过校验换来的是约 12% 的编译时间，代价是「产物编码错误不再被当场发现」。
+    if (opt.fast) opt.self_check = false;
     CompileResult r{};
     r.source = std::make_shared<SourceFile>(std::move(text), std::move(name));
     const auto clock = [] { return std::chrono::steady_clock::now(); };

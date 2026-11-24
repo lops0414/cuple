@@ -294,6 +294,8 @@ private:
     bool main_finished_{false};
     void save_current_fiber();
     auto switch_to_runnable() -> bool;
+    /// F4-b2e 协作量子计数：每 1024 条指令检查一次「是否该让出」。
+    std::uint32_t quantum_tick_{0};
     [[nodiscard]] auto has_other_runnable() const -> bool;
     auto fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs,
                       bool is_thread) -> std::uint32_t;
@@ -4889,6 +4891,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         if (fr.pc >= fr.fn->code.size()) {
             trap_now(ErrCode::rt_trap, "pc 超出函数体范围（缺少 end）");
             break;
+        }
+
+        // F4-b2e：抢占式安全点——协作量子每 1024 条指令检查一次，纯计算循环
+        // （没有通道/锁/join）也能被调度器打断。让出时 pc 不动，恢复后重放本条指令。
+        if ((++quantum_tick_ & 1023u) == 0 && has_other_runnable()) {
+            if (switch_to_runnable()) continue;
         }
 
         const auto ins = fr.fn->code[fr.pc];

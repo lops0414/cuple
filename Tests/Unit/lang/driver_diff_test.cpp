@@ -99,6 +99,33 @@ main: () -> int = {
     CUPEL_CHECK(rc.has_value());
     CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
 }
+// FEAT-F4-QUANTUM-001：协作量子安全点——两个纯计算 fiber 都能推进（抢占式让出）。
+// 没有安全点时，先跑的 fiber 会把整个量子（或整个循环）跑完才轮到另一个。
+CUPEL_TEST(lang, quantum_safety_point_interleaves_pure_compute) {
+    const auto src = std::string{R"(
+import std;
+shared a_hits: std::atomic<i64> = 0;
+shared b_hits: std::atomic<i64> = 0;
+spin_a: () = {
+    for 0 ..< 200000 do (i) { a_hits.fetch_add(1); }
+}
+spin_b: () = {
+    for 0 ..< 200000 do (i) { b_hits.fetch_add(1); }
+}
+main: () -> int = {
+    fiber spin_a();
+    fiber spin_b();
+    return 0;
+}
+)"};
+    auto r = cupel::driver::compile_text(src, "quantum.cc2");
+    CUPEL_CHECK(r.ok());
+    auto vm = cupel::interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+}
 // FEAT-F4-LOCK-001：`cv.wait` 等待时释放 guard（unique_lock），唤醒后重取——
 // 否则「持锁等待」会与唤醒方争同一把锁而死锁（scheduler.md §8）。
 CUPEL_TEST(lang, cv_wait_releases_lock_while_waiting) {

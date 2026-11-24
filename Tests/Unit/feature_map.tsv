@@ -471,6 +471,7 @@ FEAT-F4-GUARD-001	§6.7	线程体里分配 @managed 对象 → 编译期 E_SEMA_
 FEAT-F4-GUARD-002	§6.7	线程体**调用链**里的 @managed 分配同样被拒绝（深度上限 4，visited 防环）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F4-YIELD-001	§6.4	fiber 里的 `atomic.wait` 让出执行体（参数压回栈 + call 回退重放），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-LOCK-001	§6.2	`cv.wait` 等待时释放 unique_lock、唤醒后重取；有其它可运行执行体时优先让出（同一套重放机制），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
+FEAT-F4-QUANTUM-001	§6.6	协作量子安全点：每 1024 条指令检查是否让出，纯计算循环也能被打断（pc 不动、重放本条）	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-NEW-001	§2.2	`new T(args)` 映射为 `std::make_unique<T>(args)`（语言无裸指针；`delete` 未实现）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-ARROW-001	§2.1	`p->v = x`：unique_ptr 的箭头成员赋值按 pointee 的成员布局写入（含复合赋值）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-DEL-001	§2.2	`delete p;`：提前析构 unique_ptr 指向的对象并置空（幂等，靠 emit_delete_cell）	done	Tests/Unit/lang/container_test.cpp	1

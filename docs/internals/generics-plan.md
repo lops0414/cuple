@@ -243,9 +243,24 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 结论：探测条件没问题，**问题在控制流**——这段代码要么被放在某个更早的 `return`/分支之后，
 要么 `E_SEMA_0203` 来自 call 分支之外的路径（例如 `analyze_call` 的另一个入口）。
 
-**下一步**：在分支体里加 `[dbg] entered indirect-call branch` 打印，并给所有 `sema_call_non_function`
-报错点编号，确认实际走的是哪一条路径；之后再接 lower 的 `call_indirect`（签名用
-`funcref_sig_index(TypeId)`：function_ 的 `args` 前 N-1 项当参数、末项当返回）。
+**2026-11-24 三次实测：分支**确实进入**，但同一个 call 被分析了两次**
+
+```
+[dbg] probe f sk=1 pr=35 fn=35
+[dbg] ENTERED indirect call     ← 分支进了、return 了
+[dbg] probe apply sk=2 pr=0
+[dbg] probe std::println sk=3 pr=0
+E_SEMA_0203 调用目标不是函数    ← 仍报错（位置 3:52 = f(x) 的 f）
+```
+
+`probe f` 只打印一次、`ENTERED` 只打印一次，说明第一次分析走的是新分支并正确返回；
+但随后仍有一条诊断，来自 **3070-3072 的兜底路径**（`functions_` 里没有 `f` 而 `lookup` 命中局部变量 →
+「'f' 不是函数」）。也就是说**同一个 `f(x)` 节点被分析了第二次**，且第二次没有走新分支。
+
+**下一步**：查第二次分析的来源（候选：`analyze_block` 的 value_position 路径、`return` 语句被所属块的
+`analyze_expr` 再求值一遍、或 `check_call_args` 之外的重复分析），在 `analyze_function` 里给每个
+`analyze_expr` 调用点编号打印即可定位；定位后加「已分析过就跳过」的幂等保护，再接 lower 的
+`call_indirect`（签名用 `funcref_sig_index(TypeId)`）。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

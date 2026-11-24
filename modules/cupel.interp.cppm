@@ -286,8 +286,14 @@ private:
         bool is_thread{false};
         std::vector<std::uint64_t> globals{};
         std::uint32_t waiting_on{0};
+        /// F4 迁移的身份追踪：全局唯一的执行体 id 与「当前在哪个 worker 上跑」。
+        /// 迁移落地后，`worker_id` 会在换出/换入时更新，可用它验证「执行体真的换了 worker」。
+        std::uint64_t id{0};
+        std::uint32_t worker_id{0};
     };
     std::vector<FiberState> fibers_{};
+    /// 执行体 id 分配器（F4 迁移追踪；从 1 开始，0 留给「无」）。
+    std::uint64_t next_fiber_id_{1};
     /// 非 thread 执行体（main/fiber）共享的全局视图。
     std::vector<std::uint64_t> base_globals_{};
     /// `shared` 全局的共享单元（所有执行体读写同一格；§6.3）。
@@ -1287,6 +1293,8 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         f.ctx.locals[i] = load_mem(args, i * 8u, 8);
     }
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
+    f.id = next_fiber_id_++;
+    f.worker_id = 0;
     fibers_.push_back(std::move(f));
     return static_cast<std::uint32_t>(fibers_.size());
 }
@@ -4847,7 +4855,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
 
     auto result = std::uint64_t{0};
     fibers_.clear();
-    fibers_.push_back(FiberState{});
+    {
+        FiberState main_fiber{};
+        main_fiber.id = next_fiber_id_++;
+        main_fiber.worker_id = 0;
+        fibers_.push_back(std::move(main_fiber));
+    }
     current_fiber_ = 0;
     main_finished_ = false;
     main_result_ = 0;

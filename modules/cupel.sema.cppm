@@ -783,7 +783,9 @@ private:
                     if (ast_.node(m).kind == NodeKind::type_param) is_generic = true;
                 }
                 if (is_generic) {
-                    generic_types_.emplace(n.a, c);
+                    // 同名多声明（主模板 + 带 `requires` 的特化）按声明顺序收集，
+                    // 实例化时优先选满足条件的特化（FEAT-SPEC-002）。
+                    generic_types_[n.a].push_back(c);
                     continue;
                 }
                 if (types_by_name_.contains(n.a)) {
@@ -2459,7 +2461,34 @@ private:
         if (auto it = generic_inst_.find(key); it != generic_inst_.end()) return it->second;
         const auto git = generic_types_.find(ref.pointee);
         if (git == generic_types_.end()) return kNoType;
-        const NodeId decl = git->second;
+        // 选声明：优先「带 requires 且条件满足」的特化，否则用主模板（无 requires 的那个）。
+        NodeId decl = kNoNode;
+        NodeId fallback = kNoNode;
+        for (const auto cand : git->second) {
+            NodeId cond = kNoNode;
+            for (auto c = ast_.node(cand).first_child; c != kNoNode;
+                 c = ast_.node(c).next_sibling) {
+                if (ast_.node(c).kind == NodeKind::requires_clause) {
+                    cond = ast_.node(c).first_child;
+                    break;
+                }
+            }
+            if (cond == kNoNode) {
+                if (fallback == kNoNode) fallback = cand;
+                continue;
+            }
+            if (eval_concept(cond, args.empty() ? kInvalidTypeId : args.front())) {
+                decl = cand;
+                break;
+            }
+        }
+        if (decl == kNoNode) decl = fallback;
+        if (decl == kNoNode) {
+            error_at(ErrCode::sema_type_mismatch, ast_.node(ast_.root()).first_child,
+                     std::format("类型 '{}' 没有匹配的声明（特化条件都不满足）",
+                                 ast_.name_text(ref.pointee)));
+            return kNoType;
+        }
         std::vector<std::uint32_t> tnames{};
         for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
@@ -5336,7 +5365,7 @@ private:
 
     /// 泛型函数/类型模板（§2.9）：声明名 → 声明；实例化后追加进 func_order_
     std::unordered_map<std::uint32_t, NodeId> templates_{};
-    std::unordered_map<std::uint32_t, NodeId> generic_types_{};
+    std::unordered_map<std::uint32_t, std::vector<NodeId>> generic_types_{};
     /// 泛型类型实例键（`Stack<i64>` 的类型实参 id 串）→ 具体类型下标
     std::unordered_map<std::string, std::uint32_t> generic_inst_{};
     std::unordered_map<std::uint32_t, std::uint32_t> globals_by_name_{};

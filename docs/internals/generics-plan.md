@@ -221,10 +221,14 @@ Box: <T: type> type requires T is i32 = { w: T; };  // 特化
 
 **后续步骤**：
 
-1. `parse_type_decl` 接受 `requires <条件>`（与函数同一条解析路径）；
-2. `collect_types` 允许**同名多声明**，按「是否有 requires、条件是什么」分组；
-3. `instantiate_generic_type` 匹配时**优先选满足条件的特化**，都不满足再用主模板；
-4. 报错时说明「没有匹配的特化」。
+1. ✅ `parse_type_decl` 接受 `requires <条件>`（FEAT-SPEC-001）；
+2. ✅ `generic_types_` 改为 `vector<NodeId>`，同名多声明按声明顺序收集；
+3. ◐ `instantiate_generic_type` 已按「优先满足条件的特化、否则主模板」挑选，但**实测没选中特化**：
+   `Box<i32>()` 与 `Box<f64>()` 都走了主模板（两者的 `kind()` 都返回 1）。
+   下一步要在挑选处打印 `cond`、`args.front()`、`eval_concept` 的返回值，确认是条件没取到还是求值返回 false；
+4. ✅ 没有匹配时报「类型 'X' 没有匹配的声明（特化条件都不满足）」。
+
+**当前状态**：语法与分组已交付且**无回归**（主门禁 27/27），但特化的**选择**还没生效。
 
 **语法**（cppfront 用 `requires` 约束表达特化，没有 `template<>`）：
 

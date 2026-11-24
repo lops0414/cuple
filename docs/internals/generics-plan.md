@@ -114,6 +114,20 @@ concept 的体需要**类型层表达式**：`T is i64`、`sizeof(T)`、`T is nu
 
 ## 3. concept 定义与 `<T: C>` 约束
 
+### 3.0 最小实现路径（2026-11-24 细化）
+
+| 步 | 内容 | 落点 |
+|---|---|---|
+| 1 | **语法**：`C: concept = (T: type) -> bool = { return T is i64; }`（简写 `C: concept = T is i64;` 也可）| `parse_declaration` 的声明分支（`concept` 是上下文关键字，按名字识别）|
+| 2 | **AST**：`NodeKind::concept_decl`（`a`=名字、child0=类型参数、child1=条件）；条件里的 `T is X` 用新节点 `NodeKind::is_type_test`（`a`=`T` 的 intern、`b`=目标 `TypeId`）| `cupel.syntax.ast.cppm` |
+| 3 | **解析 `T is X`**：现有 `is` 只出现在 `inspect` 的 arm 里，需要一个独立的「类型谓词」解析入口（`parse_type_predicate`），只接受 `名字 is 类型` 与 `&&`/`\|\|`/`!` 组合 | `cupel.syntax.parser.cppm` |
+| 4 | **sema 注册**：`concepts_[名字] = decl` | `cupel.sema.cppm` |
+| 5 | **求值**：`<T: C>` 实例化时 `eval_concept(decl, actual_type)`：`is_type_test` → `actual_type == b`；`&&`/`\|\|`/`!` 递归 | 同上 |
+| 6 | **错误**：不满足时报「类型 `int64` 不满足约束 `Small`」 | `ErrCode::sema_type_mismatch` |
+
+**为什么先写字面量 `true`/`false` 也有价值**：它打通「定义 → 注册 → 求值 → 报错」整条链路，
+之后把条件从「常量布尔」换成「类型谓词」只是替换求值器的一处 switch。
+
 **语法**（按 cppfront）：
 
 ```cpp2

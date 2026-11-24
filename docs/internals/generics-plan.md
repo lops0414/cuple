@@ -303,12 +303,32 @@ modules/cupel.lower.cppm:6584: error(ErrCode::sema_call_non_function, callee, "�
 
 同时该改动让 `gc.managed_is_reference_semantics` 与 `cupel_unit_host` 回归失败，**已整体回退**。
 
-**下一步**：
+**2026-11-24 六次实测：找到了运行时根因——`call_indirect` 的执行层不区分 table index**
 
-1. 把 `build_funcref_table()` 移到 `func_index_` 填满之后（encode 之前）；
-2. 查清上述两个回归用例的失败原因（大概率是「局部变量类型是 function_」的误判，需加上
-   「这个局部变量确实由函数类型的形参/声明引入」的判据）；
-3. 再接 `call_indirect` 的端到端测试。
+重新加上 sema/lower 两侧改动后，打印显示表**建对了**：
+
+```
+[dbg] funcref: funcs=3 slots=3 func_index=3
+```
+
+（`sema_.funcs` 3 个、`slots` 3 个、`func_index_` 3 个 —— `build_funcref_table` 完全正常，
+不存在「时机太早」的问题。）编码端 `encode_tables()` 也正确遍历所有表。
+
+但运行时仍报 `E_RT_0400 call_indirect 表槽 1 越界（表大小 0）`。追到 `interp` 的 `call_indirect`
+执行分支：它拿 `slot` 去查 **`table_funcs_`（表 0 = vtable）**，**完全不看指令里的 table index**。
+
+也就是说：lower 发的是 `call_indirect(sig, table=1)`，而解释器只认表 0——两者对不上。
+
+**下一步（明确且收敛）**：
+
+1. `interp` 的 `call_indirect` 执行分支按指令里的 table index 选 `table_funcs_` / `funcref_funcs_`
+   （`Instr` 是否携带 table index 需要确认；没有就补上，从解码一路带到执行）；
+2. 之后 `apply(dbl, 21)` 就能端到端跑通；
+3. 再查本轮看到的两个回归用例（`gc.managed_is_reference_semantics`、`cupel_unit_host`）。
+
+**调试方法上的教训**（用户提醒）：一直靠手工打印猜路径效率太低，**应该直接用
+`std::stacktrace::current()` 打印调用栈**——一处打印就能看清是谁在报错、走了哪条路径。
+本轮已把这条写进工具箱，后续定位优先用它。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

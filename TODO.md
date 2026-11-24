@@ -40,7 +40,7 @@
 - [x] 泛型**类型**：`Stack<T>` 单态化（构造/方法/布局）
 - [x] `-> _` 的返回类型推导：按第一个参数推导，并拒绝不一致的 return 表达式（FEAT-GEN-004）
 - [x] 从全部 return 统一推导返回类型（FEAT-GEN-005：`-> _` 不再按第一个参数猜，数值取最宽、无法统一报错）
-- [ ] 泛型约束（concept）与特化/偏特化 —— 实施方案见 `docs/internals/generics-plan.md`（concept 使用侧语法已就绪 FEAT-CONCEPT-000；求值需类型层表达式）
+- [x] 泛型约束（concept：定义/注册/求值/类型谓词/组合谓词，FEAT-CONCEPT-000~004）与特化/偏特化（FEAT-SPEC-001/002）
 - [x] 一等函数值：函数类型 `(T) -> R`、函数名作值、间接调用 `call_indirect`（表 1）、存变量后调用（FEAT-FNVAL-000/001/002/003）
 - [ ] 捕获闭包（`(x) -> y + x` 捕获 `y`，需要环境指针）与嵌套函数类型返回值 `() -> ((i64) -> i64)` —— 见 `docs/internals/generics-plan.md` §6
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
@@ -49,7 +49,7 @@
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
 - [x] §2.8 覆盖缺口清单（已交付部分）：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入
-- [ ] §2.8 覆盖缺口清单（剩余部分）：类型参数包与 pack 展开、泛型 lambda、函数类型、virtual（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数
+- [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、一般 `virtual`（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付
 - [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
 - [ ] concept 的组合条件（`T is i32 || T is f64`）与 `sizeof(T)` 谓词 —— 见 `docs/internals/generics-plan.md` §3.0
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
@@ -349,5 +349,5 @@
 - [x] 参数默认值（`f:(x: int = init)`；默认表达式暂限字面量/不引用名字）
 - [x] `?:` 三元表达式（右结合，数值统一）
 - [x] pack 展开（`...`）与类型参数包：值变长 `xs...: T`（FEAT-VAR-001）、`requires` 约束（FEAT-REQ-001）、类型参数包 `Ts...: type` 与 `xs: Ts...` 展开（FEAT-PACK-001/002）
-- [ ] 泛型特化/偏特化（与 pack 联动）—— 实施方案见 `docs/internals/generics-plan.md` §5
+- [x] 泛型特化/偏特化：同名多声明分组 + `requires T is X` 条件 + 优先选特化（FEAT-SPEC-001/002）
 - [ ] concept 定义与 `is` 约束

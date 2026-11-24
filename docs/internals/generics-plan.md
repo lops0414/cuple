@@ -228,7 +228,20 @@ Box: <T: type> type requires T is i32 = { w: T; };  // 特化
    下一步要在挑选处打印 `cond`、`args.front()`、`eval_concept` 的返回值，确认是条件没取到还是求值返回 false；
 4. ✅ 没有匹配时报「类型 'X' 没有匹配的声明（特化条件都不满足）」。
 
-**当前状态**：语法与分组已交付且**无回归**（主门禁 27/27），但特化的**选择**还没生效。
+**✅ 已打通（2026-11-24，FEAT-SPEC-002）**
+
+失效的根因是**语法解析**：`requires T is i32` 用 `parse_expression` 只能解析到 `T`（表达式里的 `is` 不被识别），
+所以条件节点是 `name` 而不是 `is_type_test`（打印对比 `condkind=35` vs `is_type_test=51` 时一目了然）。
+
+修法：类型声明的 `requires` 条件也走**类型谓词**解析（与 concept 体同形）。实测：
+
+```
+Box<i32>().kind()  → 2（命中 requires T is i32 的特化）
+Box<f64>().kind()  → 1（回落到主模板）
+```
+
+**至此五项语言工作全部交付**：全 return 推导（GEN-005）、一等函数值（FNVAL-000~003）、
+concept（CONCEPT-000~004）、类型参数包与展开（PACK-001/002）、特化（SPEC-001/002）。
 
 **语法**（cppfront 用 `requires` 约束表达特化，没有 `template<>`）：
 

@@ -21,6 +21,7 @@ struct Ran {
     bool ran{false};
     std::string output{};
     std::int64_t rc{};
+    std::uint64_t context_switches{};  // F4 可观测性：让出后成功切换执行体的次数
     std::vector<Diagnostic> diagnostics{};
 
     [[nodiscard]] auto has_code(ErrCode c) const -> bool {
@@ -46,6 +47,7 @@ struct Ran {
     auto rc = vm->run("_start");
     // 陷阱路径也要带回已产出的输出：契约违反的消息本身就打印在陷阱前
     out.output = std::string{vm->output()};
+    out.context_switches = vm->context_switches();
     if (!rc) {
         out.diagnostics.push_back(rc.error());
         return out;
@@ -4145,6 +4147,31 @@ main: () -> int = {
 )");
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+// FEAT-F4-OBS-004：通道满时让出并切换执行体——切换数 > 0、阻塞数 0。
+CUPEL_TEST(container, context_switches_positive_on_chan_full) {
+    auto r = run_source(R"(
+import std;
+produce: (ch: chan<i64>) = {
+    for 0 ..< 3 do (i) { ch <- i; }
+}
+consume: (ch: chan<i64>) = {
+    v1 := <-ch;
+    v2 := <-ch;
+    v3 := <-ch;
+    std::println("(v1)$ (v2)$ (v3)$");
+}
+main: () -> int = {
+    ch := chan<i64>(1);
+    fiber produce(ch);
+    fiber consume(ch);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"0 1 2\n"});
+    CUPEL_CHECK(r.context_switches > 0);
 }
 // FEAT-SPEC-002：特化按 `requires` 条件优先选择——`Box<i32>` 用特化（2）、`Box<f64>` 用主模板（1）。
 CUPEL_TEST(container, type_specialization_selected) {

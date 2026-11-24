@@ -152,6 +152,25 @@ public:
     [[nodiscard]] static auto make_fiber() -> std::unique_ptr<FiberState> {
         return std::make_unique<FiberState>();
     }
+    /// F4 跨 worker 交接的**待取池**：放进去的是执行体的裸指针，所有权随之转移。
+    /// 交接是低频事件（只在 worker 空闲/负载不均时发生），所以这里用互斥量保护；
+    /// 热路径（每次让出）不走它，符合 AGENTS §0.1「热路径必须轻量」。
+    void steal_push(FiberState* f) {
+        std::lock_guard lk(*steal_mu_);
+        steal_pool_.push_back(f);
+    }
+    /// 从待取池取一个执行体；空池返回 nullptr（调用方继续用本地队列）。
+    [[nodiscard]] auto steal_take() -> FiberState* {
+        std::lock_guard lk(*steal_mu_);
+        if (steal_pool_.empty()) return nullptr;
+        auto* f = steal_pool_.front();
+        steal_pool_.pop_front();
+        return f;
+    }
+    [[nodiscard]] auto steal_pool_size() -> std::size_t {
+        std::lock_guard lk(*steal_mu_);
+        return steal_pool_.size();
+    }
     /// F4 可观测性：执行体切换次数（让出后成功切到另一个可运行执行体）。
     [[nodiscard]] auto context_switches() const noexcept -> std::uint64_t {
         return shared_ ? shared_->context_switches.load(std::memory_order_relaxed) : 0;
@@ -320,6 +339,10 @@ private:
     std::vector<std::unique_ptr<FiberState>> fibers_{};
     /// 执行体 id 分配器（F4 迁移追踪；从 1 开始，0 留给「无」）。
     std::uint64_t next_fiber_id_{1};
+    /// F4 跨 worker 待取池（裸指针 + 所有权转移；低频，用互斥量保护）。
+    std::deque<FiberState*> steal_pool_{};
+    /// 用 shared_ptr 包一层：`Vm` 是可移动类型，而 `std::mutex` 不可移动/拷贝。
+    std::shared_ptr<std::mutex> steal_mu_{std::make_shared<std::mutex>()};
     /// 非 thread 执行体（main/fiber）共享的全局视图。
     std::vector<std::uint64_t> base_globals_{};
     /// `shared` 全局的共享单元（所有执行体读写同一格；§6.3）。

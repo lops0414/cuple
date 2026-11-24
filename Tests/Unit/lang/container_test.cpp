@@ -4148,6 +4148,26 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-F4-MIGRATE-002：跨 worker 待取池的 push/take（裸指针 + 所有权转移，低频路径）。
+CUPEL_TEST(container, steal_pool_push_and_take) {
+    auto c = driver::compile_text(R"(
+import std;
+main: () -> int = { return 0; }
+)", "<steal>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    CUPEL_CHECK_EQ(vm->steal_pool_size(), static_cast<std::size_t>(0));
+    CUPEL_CHECK(vm->steal_take() == nullptr);   // 空池
+    auto f = interp::Vm::make_fiber();
+    auto* raw = f.get();
+    vm->steal_push(raw);
+    CUPEL_CHECK_EQ(vm->steal_pool_size(), static_cast<std::size_t>(1));
+    CUPEL_CHECK(vm->steal_take() == raw);       // 取回同一个执行体
+    CUPEL_CHECK_EQ(vm->steal_pool_size(), static_cast<std::size_t>(0));
+}
 // FEAT-F4-MIGRATE-001：执行体可被摘出再放回（迁移的前提），槽位与运行结果都不受影响。
 CUPEL_TEST(container, fiber_can_be_taken_and_adopted) {
     auto c = driver::compile_text(R"(

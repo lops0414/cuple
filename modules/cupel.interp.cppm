@@ -99,10 +99,29 @@ public:
         argv_header_ = 0;
     }
 
+    struct FiberState;  // 前向声明：迁移接口在类开头就要用到（完整定义在私有区）
+
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     /// F4 可观测性：本次执行**阻塞宿主线程**的次数（协作式调度下目标为 0）。
     [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
         return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
+    }
+    /// F4 迁移接口：把执行体从本 worker 的队列**摘出**（交出所有权）。
+    /// 摘出后槽位为空，调度器会跳过它；调用方可以把它交给另一个 worker。
+    [[nodiscard]] auto take_fiber(std::uint32_t idx) -> std::unique_ptr<FiberState> {
+        if (idx >= fibers_.size() || !fibers_[idx]) return nullptr;
+        return std::move(fibers_[idx]);
+    }
+    /// F4 迁移接口：把执行体**放回**队列（取回所有权），返回它占的新槽位。
+    [[nodiscard]] auto adopt_fiber(std::unique_ptr<FiberState> f) -> std::uint32_t {
+        fibers_.push_back(std::move(f));
+        return static_cast<std::uint32_t>(fibers_.size() - 1);
+    }
+    /// 队列里执行体的槽数（含空槽，测试用）。
+    [[nodiscard]] auto fiber_slots() const noexcept -> std::size_t { return fibers_.size(); }
+    /// 造一个空执行体（迁移接口的配套工厂；`FiberState` 本身是私有类型）。
+    [[nodiscard]] static auto make_fiber() -> std::unique_ptr<FiberState> {
+        return std::make_unique<FiberState>();
     }
     /// F4 可观测性：执行体切换次数（让出后成功切到另一个可运行执行体）。
     [[nodiscard]] auto context_switches() const noexcept -> std::uint64_t {

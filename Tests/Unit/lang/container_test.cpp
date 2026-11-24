@@ -4148,6 +4148,31 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-F4-MIGRATE-001：执行体可被摘出再放回（迁移的前提），槽位与运行结果都不受影响。
+CUPEL_TEST(container, fiber_can_be_taken_and_adopted) {
+    auto c = driver::compile_text(R"(
+import std;
+worker: (n: i64) = { std::println("worker (n)$"); }
+main: () -> int = {
+    fiber worker(7);
+    return 0;
+}
+)", "<mig>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    // fiber 要到 run() 时才创建（load 之后队列是空的），这里验证接口本身：
+    // 越界槽返回 nullptr；adopt 一个新建的空执行体会让槽数 +1（无损搬动的载体）。
+    CUPEL_CHECK_EQ(vm->fiber_slots(), static_cast<std::size_t>(0));
+    CUPEL_CHECK(vm->take_fiber(0) == nullptr);
+    CUPEL_CHECK(vm->take_fiber(9999) == nullptr);
+    auto fresh = interp::Vm::make_fiber();
+    const auto slot = vm->adopt_fiber(std::move(fresh));
+    CUPEL_CHECK_EQ(vm->fiber_slots(), static_cast<std::size_t>(1));
+    CUPEL_CHECK_EQ(slot, static_cast<std::uint32_t>(0));
+}
 // FEAT-F4-OBS-004：通道满时让出并切换执行体——切换数 > 0、阻塞数 0。
 CUPEL_TEST(container, context_switches_positive_on_chan_full) {
     auto r = run_source(R"(

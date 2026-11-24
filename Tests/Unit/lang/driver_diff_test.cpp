@@ -99,6 +99,38 @@ main: () -> int = {
     CUPEL_CHECK(rc.has_value());
     CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
 }
+// FEAT-F4-LOCK-001：`cv.wait` 等待时释放 guard（unique_lock），唤醒后重取——
+// 否则「持锁等待」会与唤醒方争同一把锁而死锁（scheduler.md §8）。
+CUPEL_TEST(lang, cv_wait_releases_lock_while_waiting) {
+    const auto src = std::string{R"(
+import std;
+shared produced: i64 = 0;
+shared m: std::mutex = ();
+shared cv: std::condition_variable = ();
+waiter: () -> i64 = {
+    guard := std::unique_lock(m);
+    cv.wait(guard, :() -> bool = { return produced > 0; });
+    return 1;
+}
+main: () -> int = {
+    fiber waiter();
+    {
+        guard := std::scoped_lock(m);
+        produced = 1;
+    }
+    cv.notify_one();
+    return 0;
+}
+)"};
+    auto r = cupel::driver::compile_text(src, "cvlock.cc2");
+    CUPEL_CHECK(r.ok());
+    auto vm = cupel::interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
+}
 // FEAT-F5-DIFF-001：fast 与 full 两条路径的产物逐字节一致（当前 fast = full，门禁先立起来）。
 CUPEL_TEST(lang, fast_full_diff_same_output) {
     cupel::driver::CompileOptions full{};

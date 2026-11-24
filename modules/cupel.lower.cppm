@@ -1508,6 +1508,8 @@ private:
                             break;
                         case sema::Builtin::cv_wait:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_wait)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_unlock)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::mutex_lock)] = true;
                             break;
                         case sema::Builtin::cv_notify_one:
                             needed_[static_cast<std::size_t>(abi::Rt::cv_notify)] = true;
@@ -6944,9 +6946,20 @@ private:
                 cb_->br(static_cast<std::uint32_t>(level() - 1 - exit_level));
                 cb_->end();
                 pop_ctrl();
+                // cv 语义：等待时释放 guard（句柄即互斥量本身，见 lock_new），
+                // 唤醒后重新加锁再回去求值谓词。不加这两步就会「持锁等待」，
+                // 让出时会与唤醒方争同一把锁而死锁（scheduler.md §8）。
+                if (cs.size() > 1) {
+                    (void)lower_expr(cs[1], ValType::i32);
+                    cb_->call(rt_index(abi::Rt::mutex_unlock));
+                }
                 (void)lower_expr(recv, ValType::i32);
                 cb_->i32_const(0);  // ready=false：真正阻塞/让出
                 cb_->call(rt_index(abi::Rt::cv_wait));
+                if (cs.size() > 1) {
+                    (void)lower_expr(cs[1], ValType::i32);
+                    cb_->call(rt_index(abi::Rt::mutex_lock));
+                }
                 cb_->br(0);  // 重新求值谓词
                 cb_->end();
                 pop_ctrl();

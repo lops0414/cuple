@@ -1177,7 +1177,19 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
     // 同名的多个泛型类型声明按条件分组，实例化时优先选满足条件的那个。
     if (check(Tok::identifier) && ts_.text_of(peek()) == "requires") {
         const auto rt = take();
-        auto cond = co_await parse_expression(kAssignBp);
+        NodeId cond = kNoNode;
+        // 类型特化的条件通常是类型谓词 `T is X`（与 concept 体同形）。
+        if (check(Tok::identifier) && kind(1) == Tok::kw_is) {
+            const auto tp = take();
+            take();  // is
+            const auto ty = parse_type();
+            if (ty == kInvalidType) co_return kNoNode;
+            cond = ast_->make(NodeKind::is_type_test, span_of(tp));
+            ast_->node(cond).a = ast_->intern(ts_.text_of(tp));
+            ast_->node(cond).b = ty;
+        } else {
+            cond = co_await parse_expression(kAssignBp);
+        }
         if (cond == kNoNode) co_return kNoNode;
         auto rc = ast_->make(NodeKind::requires_clause, span_of(rt));
         ast_->add_child(rc, cond);

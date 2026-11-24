@@ -2477,7 +2477,9 @@ private:
                 if (fallback == kNoNode) fallback = cand;
                 continue;
             }
-            if (eval_concept(cond, args.empty() ? kInvalidTypeId : args.front())) {
+            // 条件对「第一个类型实参」求值（cupel 的特化就按这一位匹配）。
+            const bool pass = eval_concept(cond, args.empty() ? kInvalidTypeId : args.front());
+            if (pass) {
                 decl = cand;
                 break;
             }

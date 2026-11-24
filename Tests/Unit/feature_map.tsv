@@ -470,7 +470,8 @@ FEAT-STD-144	§8	`std::to_f64(s)`：字符串解析为 f64（小数/负号/科�
 FEAT-GEN-005	§2.9	`-> _` 从**全部 return 表达式**推导返回类型（数值取最宽者，无法统一则报错）；不再按第一个参数猜	done	Tests/Unit/lang/container_test.cpp	2
 FEAT-PACK-001	§2.9	类型参数包 `Ts...: type` 语法接受；把包当单个类型用时给明确诊断（展开位置尚未实现）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-PACK-002	§2.9	类型包展开 `xs: Ts...`：按实参个数展开成 N 个具体类型的参数（N=3/0/1 均可编译运行）	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-SPEC-001	§2.9	类型声明的 `requires` 条件（特化）语法接受、同名多声明可共存、实例化按「优先满足条件的特化、否则主模板」挑选（选择逻辑待调）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-SPEC-001	§2.9	类型声明的 `requires` 条件（特化）语法接受、同名多声明可共存、实例化按「优先满足条件的特化、否则主模板」挑选	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-SPEC-002	§2.9	特化选择正确性：`Box<i32>` 命中特化（kind=2）、`Box<f64>` 用主模板（kind=1）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-000	§2.9	`<T: C>` concept 约束语法接受；求值需要类型层表达式，当前明确拒绝而非静默忽略	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-001	§2.9	`C: concept = <常量布尔>;` 定义语法接受（注册与求值下一步接）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-002	§2.9	concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报「类型不满足约束」	done	Tests/Unit/lang/container_test.cpp	1

@@ -162,8 +162,15 @@ public:
                  c = ast_.node(c).next_sibling) {
                 if (ast_.node(c).kind == NodeKind::param &&
                     (ast_.node(c).flags & kFlagVariadic) != 0) {
-                    variadic_funcs_.insert(info.decl);
-                    break;
+                    // 类型包展开形参（`xs: Ts...`）在实例化时已被 expand_pack_params
+                    // 展开成 N 个普通参数（flags 清掉），所以这里的「变长」只指
+                    // 值变长（`xs...: T`）——它的类型是**具体类型**而不是类型包名。
+                    const auto pt = ast_.node(c).b;
+                    const bool concrete = pt != kInvalidType;
+                    if (concrete) {
+                        variadic_funcs_.insert(info.decl);
+                        break;
+                    }
                 }
             }
         }

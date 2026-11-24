@@ -1361,6 +1361,10 @@ private:
                 continue;
             }
             auto ptype = ast_.node(c).b;
+            // 类型包形参：模板声明本身没有具体类型，实例化时由 expand_pack_params 展开
+            if (ptype == kInvalidTypeId && (ast_.node(c).flags & kFlagVariadic) != 0) {
+                continue;
+            }
             if (ptype == kInvalidTypeId) {
                 // cpp2 的特殊成员函数允许省略类型：`operator=: (out this, that)`
                 // 里的 `that` 就是同类对象（§2.1：@value 生成的四个特殊函数同形）。
@@ -2274,6 +2278,48 @@ private:
         return nid;
     }
 
+    /// 展开类型包形参：把「类型是类型包名」的 param 节点替换成 N 个具体类型的 param。
+    void expand_pack_params(NodeId clone, const SubstMap& subst) {
+        NodeId prev = kNoNode;
+        NodeId target = kNoNode;
+        for (auto c = ast_.node(clone).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind != NodeKind::param) { prev = c; continue; }
+            const auto pt = ast_.node(c).b;
+            if (pt == kInvalidTypeId) { prev = c; continue; }
+            const auto pr = ast_.type(pt);
+            if (pr.prim != Prim::user || pr.args != 0) { prev = c; continue; }
+            const auto it = subst.find(pr.pointee);
+            if (it == subst.end() || !it->second.is_pack) { prev = c; continue; }
+            target = c;
+            break;
+        }
+        if (target == kNoNode) return;
+        const auto pr = ast_.type(ast_.node(target).b);
+        const auto& pack = subst.at(pr.pointee).pack;
+        const auto after = ast_.node(target).next_sibling;
+        const Node tmpl = ast_.node(target);
+        NodeId first_new = kNoNode;
+        NodeId last_new = kNoNode;
+        for (std::size_t i = 0; i < pack.size(); ++i) {
+            const auto np = ast_.make(NodeKind::param, tmpl.span);
+            {
+                auto& d = ast_.node(np);
+                d.a = tmpl.a;
+                d.b = pack[i];
+                d.pass = tmpl.pass;
+                d.flags = static_cast<std::uint16_t>(tmpl.flags & ~kFlagVariadic);
+                d.next_sibling = kNoNode;
+            }
+            if (first_new == kNoNode) { first_new = np; } else { ast_.node(last_new).next_sibling = np; }
+            last_new = np;
+        }
+        if (first_new == kNoNode) {
+            if (prev == kNoNode) { ast_.node(clone).first_child = after; } else { ast_.node(prev).next_sibling = after; }
+            return;
+        }
+        if (prev == kNoNode) { ast_.node(clone).first_child = first_new; } else { ast_.node(prev).next_sibling = first_new; }
+        ast_.node(last_new).next_sibling = after;
+    }
     /// 在调用点实例化一个泛型函数（编译期单态化：克隆声明 + 类型替换 + 排队分析）。
     auto instantiate_function_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
                                    NodeId tdecl) -> TypeId {
@@ -2321,6 +2367,13 @@ private:
                 std::ranges::find(tnames, pr.pointee) != tnames.end()) {
                 const auto ti = static_cast<std::size_t>(
                     std::ranges::find(tnames, pr.pointee) - tnames.begin());
+                // 类型包展开形参：收集剩余实参类型进包
+                if (ti < tpack.size() && tpack[ti]) {
+                    std::vector<TypeId> pack{};
+                    for (std::size_t k = i; k < argt.size(); ++k) pack.push_back(argt[k]);
+                    subst.emplace(pr.pointee, SubstEntry{kInvalidTypeId, std::move(pack), true});
+                    break;
+                }
                 // `T is X` 与常量布尔体的 concept 求值（此处 `at` 是实参类型）
                 if (ti < tconcept.size() && tconcept[ti] != 0) {
                     const auto cname = tconcept[ti];
@@ -2357,6 +2410,7 @@ private:
         TypeId ret = ret_pending ? kInvalidTypeId : subst_type(ast_.node(tdecl).b, subst);
 
         const auto clone = clone_tree(tdecl, subst, pinject);
+        expand_pack_params(clone, subst);
         if (!ret_pending) ast_.node(clone).b = ret;
         if (ret_pending) deduced_ret_funcs_.insert(clone);
         ast_.add_child(ast_.root(), clone);

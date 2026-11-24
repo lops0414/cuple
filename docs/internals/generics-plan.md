@@ -217,7 +217,17 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 5. ✅ 解释器按 `table_index` 分离装载（`table_funcs_` / `funcref_funcs_`）；
 6. ✅ golden 快照与 `opt_golden_snapshot`（262 → 284 字节、hash 更新）。
 
-**剩余**：sema 放行 `function_` 形参与「函数名转值」、`f(x)` 走 `call_indirect(sig, 1)`。
+**剩余**：`f(x)` 走 `call_indirect(sig, 1)`。
+
+**2026-11-24 实测：间接调用的 sema 分支未命中**
+
+按「call 分支入口处先探测 callee 是不是 function_ 类型局部变量」插入判断后，`apply(dbl, 21)` 里
+`return f(x)` 仍报 `E_SEMA_0203 调用目标不是函数`——说明探测条件没成立（`ft.prim` 或 symbol kind 与预期不符），
+分支被跳过、落到原有的「按名字找函数」路径。改动已回退。
+
+**下一步**：在该分支加临时打印（`ft.prim` 的数值、`symbols[cs[0]].kind`、`ast_.node(cs[0]).type`）定位，
+再改条件；确认后接 lower 的 `call_indirect`（签名叫 `funcref_sig_index(TypeId)`：把 function_ 的
+`args` 前 N-1 项当参数、末项当返回，注册成 FuncType）。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

@@ -268,6 +268,16 @@ lower 实际发射的常用指令与文档映射：
 
 未发射但解释器支持的指令（编译器不产生、但语义完整）：`br_table` 的 deep 形态、部分冗余转换。
 
+**实测覆盖（2026-11-24）**：把全部 `examples/*.cc2` 编到 wat，实际出现的助记符共 **58 种**
+（上表七组的核心指令 + `unreachable`/`select`/`throw_ref`/`try_table` 等）。也就是说：
+190 个操作码里，编译器**日常发射的约 30%**；其余覆盖来自：
+
+- 解释器支持但示例不触发的指令（`br_table`、`f32.*`、`memory.atomic.wait32/64`、`f64.load8/16` 等子宽）；
+- 金样语料 `Tests/golden/` 与 `tools/cupel-wat` 的反汇编对不上时兜底。
+
+**这意味着**：「全部 190 个操作码可执行」是**解释器的**能力口径；**编译器发射的**口径要窄得多。
+没有专门的测试去触发解释器独有的分支，是登记在 `docs/internals/testing.md` 的已知缺口。
+
 ## 11. 相关文档
 
 - 指令的全量 opcode 表：`modules/cupel.wasm.types.cppm`（`enum class Op`）+ 规范附录

@@ -727,7 +727,19 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
         take();                      // :
         take();                      // concept
         take();                      // =
-        auto body = co_await parse_expression(0);
+        NodeId body = kNoNode;
+        if (check(Tok::identifier) && kind(1) == Tok::kw_is) {
+            // `T is X`：类型谓词（concept 的核心形态）
+            const auto tp = take();
+            take();  // is
+            const auto ty = parse_type();
+            if (ty == kInvalidType) co_return kNoNode;
+            body = ast_->make(NodeKind::is_type_test, span_of(tp));
+            ast_->node(body).a = ast_->intern(ts_.text_of(tp));
+            ast_->node(body).b = ty;
+        } else {
+            body = co_await parse_expression(0);
+        }
         if (body == kNoNode) co_return kNoNode;
         if (!expect(Tok::semicolon)) co_return kNoNode;
         auto node = ast_->make(NodeKind::concept_decl, span_of(cname));

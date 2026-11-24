@@ -64,6 +64,7 @@ enum class NodeKind : std::uint8_t {
     namespace_decl, // `n: namespace = { ... }`：a = 名字，children = 成员声明（名字已带 `n::` 前缀）
     delete_stmt,    // 释放语句（§2.2）：提前析构 unique_ptr 指向的对象并置空，child0 = 表达式
     concept_decl,   // `C: concept = <expr>;`（§2.9）：a = 名字，child0 = 条件表达式
+    is_type_test,   // `T is X`（concept 条件）：a = 类型参数名，b = 目标类型
     requires_clause,// `requires <条件>`（declarations.md）：child0 = 条件表达式
     inspect_stmt,   // `inspect (e) { is p => { ... } ... }`：children = [被检表达式, inspect_arm*]
     inspect_arm,    // 一个分支：a = InspectPatternKind，children = [模式字面量?, 块]

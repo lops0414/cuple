@@ -4042,6 +4042,33 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-CONCEPT-003：类型谓词 `T is X` 的 concept 求值（i32 通过、f64 拒绝）。
+CUPEL_TEST(container, concept_type_predicate) {
+    auto ok = run_source(R"(
+import std;
+OnlyInt: concept = T is i32;
+f: <T: OnlyInt>(x: T) -> T = { return x; }
+main: () -> int = {
+    std::println("(f(1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1\n"});
+
+    auto bad = run_source(R"(
+import std;
+OnlyInt: concept = T is i32;
+f: <T: OnlyInt>(x: T) -> T = { return x; }
+main: () -> int = {
+    y := f(2.5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-CONCEPT-002：concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报错。
 CUPEL_TEST(container, concept_constraint_evaluated) {
     auto ok = run_source(R"(

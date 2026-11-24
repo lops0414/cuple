@@ -1555,6 +1555,27 @@ private:
         scopes_.clear();
     }
 
+    /// concept 求值：`is_type_test` 比较实参类型；`&&`/`||`/`!` 递归；其余走常量布尔。
+    auto eval_concept(NodeId e, TypeId actual) -> bool {
+        if (e == kNoNode) return false;
+        const auto& n = ast_.node(e);
+        if (n.kind == NodeKind::is_type_test) return actual == n.b;
+        if (n.kind == NodeKind::unary && n.op == Op::logical_not) {
+            return !eval_concept(n.first_child, actual);
+        }
+        if (n.kind == NodeKind::binary &&
+            (n.op == Op::logical_and || n.op == Op::logical_or)) {
+            const auto lhs = n.first_child;
+            const auto rhs = ast_.node(lhs).next_sibling;
+            const bool l = eval_concept(lhs, actual);
+            if (n.op == Op::logical_and) return l && eval_concept(rhs, actual);
+            return l || eval_concept(rhs, actual);
+        }
+        bool ok = false;
+        const bool v = eval_const_bool(e, ok);
+        return ok && v;
+    }
+
     /// 收集 concept 声明（`C: concept = <条件>;`）：名字 → 声明节点。
     void collect_concepts() {
         for (auto c = ast_.node(ast_.root()).first_child; c != kNoNode;
@@ -2258,10 +2279,12 @@ private:
                                    NodeId tdecl) -> TypeId {
         std::vector<std::uint32_t> tnames{};
         std::vector<bool> tpack{};
+        std::vector<std::uint32_t> tconcept{};  // 每个类型参数的约束名（0 = 无）
         for (auto c = ast_.node(tdecl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind != NodeKind::type_param) continue;
             tnames.push_back(ast_.node(c).a);
             tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
+            tconcept.push_back(ast_.node(c).b);
             // `<T: C>`：查 concept 表并求值（条件暂时是常量布尔；类型谓词 `T is X` 见
             // generics-plan.md §3.0 的第 3、5 步）。
             if (ast_.node(c).b != kInvalidTypeId) {
@@ -2273,14 +2296,8 @@ private:
                                          ast_.name_text(cname)));
                     return kInvalidTypeId;
                 }
-                const auto cond = ast_.node(cit->second).first_child;
-                bool ok = false;
-                const bool pass = eval_const_bool(cond, ok);
-                if (!ok || !pass) {
-                    error_at(ErrCode::sema_type_mismatch, tdecl,
-                             std::format("类型不满足约束 '{}'", ast_.name_text(cname)));
-                    return kInvalidTypeId;
-                }
+                // 求值推迟到参数循环（那里才有实参类型 `at`）：这里只做「已定义」检查。
+                (void)cit;
             }
         }
         const auto params = param_nodes(tdecl);
@@ -2304,6 +2321,23 @@ private:
                 std::ranges::find(tnames, pr.pointee) != tnames.end()) {
                 const auto ti = static_cast<std::size_t>(
                     std::ranges::find(tnames, pr.pointee) - tnames.begin());
+                // `T is X` 与常量布尔体的 concept 求值（此处 `at` 是实参类型）
+                if (ti < tconcept.size() && tconcept[ti] != 0) {
+                    const auto cname = tconcept[ti];
+                    const auto cit = concepts_.find(cname);
+                    if (cit == concepts_.end()) {
+                        error_at(ErrCode::sema_type_mismatch, tdecl,
+                                 std::format("未定义的 concept 约束 '{}'",
+                                             ast_.name_text(cname)));
+                        return kInvalidTypeId;
+                    }
+                    const auto cond = ast_.node(cit->second).first_child;
+                    if (at != kInvalidTypeId && !eval_concept(cond, at)) {
+                        error_at(ErrCode::sema_type_mismatch, tdecl,
+                                 std::format("类型不满足约束 '{}'", ast_.name_text(cname)));
+                        return kInvalidTypeId;
+                    }
+                }
                 if (ti < tpack.size() && tpack[ti]) {
                     // 类型包（`Ts...: type`）目前只在语法层被接受：展开位置还没实现，
                     // 所以「把包当单个类型用」必须明确报错，不能静默当成普通参数。

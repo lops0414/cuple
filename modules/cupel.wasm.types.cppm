@@ -344,6 +344,9 @@ struct Func {
     std::vector<Instr> code{};
     std::vector<CtrlInfo> ctrl{};
     std::vector<CatchTable> catches{};  // try_table 的 catch 表
+    /// `br_table` 的标签表旁路池：`Instr.a` 是这里的下标，`Instr.b` 是 default 标签。
+    /// 每条 br_table 占一项，末尾元素即 default（与 wasm 的编码顺序一致）。
+    std::vector<std::vector<std::uint32_t>> br_tables{};
     ConstPool consts{};
     std::vector<ValType> local_types_flat{};  // 参数 + 局部，便于运行期建帧
 

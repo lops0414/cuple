@@ -338,6 +338,44 @@ auto validate(const WasmModule& module) -> Status {
                     if (op == Op::br) enter_unreachable();
                     break;
                 }
+                case Op::br_table: {
+                    // 索引是 i32；每个标签（含末尾 default）都要能解析到目标，
+                    // 且所有标签的目标签名必须一致（wasm 的 br_table 规则）。
+                    if (!pop_expect(ValType::i32)) return fail_at(pc, "br_table 索引不是 i32");
+                    if (ins.a >= f.br_tables.size()) {
+                        return fail_at(pc, "br_table 标签表下标越界");
+                    }
+                    const auto& labels = f.br_tables[ins.a];
+                    if (labels.empty()) return fail_at(pc, "br_table 标签表为空");
+                    ValType want = ValType::empty;
+                    std::uint32_t want_arity = 0;
+                    bool first = true;
+                    for (const auto lab : labels) {
+                        const ControlFrame* target = nullptr;
+                        std::uint32_t depth = lab;
+                        for (auto it = ctrl.rbegin(); it != ctrl.rend(); ++it) {
+                            if (it->is_try) continue;
+                            if (depth == 0) {
+                                target = &*it;
+                                break;
+                            }
+                            --depth;
+                        }
+                        if (target == nullptr) return fail_at(pc, "br_table 标签深度越界");
+                        if (first) {
+                            want = target->result;
+                            want_arity = target->arity;
+                            first = false;
+                        } else if (target->arity != want_arity || target->result != want) {
+                            return fail_at(pc, "br_table 各标签的结果类型不一致");
+                        }
+                        if (!poly && stack.size() < target->height + target->arity) {
+                            return fail_at(pc, "br_table 目标缺少结果值");
+                        }
+                    }
+                    enter_unreachable();
+                    break;
+                }
                 case Op::return_: {
                     if (!poly) {
                         if (stack.size() < f.type.results.size()) return fail_at(pc, "return 缺少返回值");

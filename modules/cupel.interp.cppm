@@ -5988,10 +5988,37 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;
                 break;
 
-            case wasm::Op::br_table:
-                trap_now(ErrCode::rt_trap,
-                         std::format("{} 在 v0.1 未实现（解码阶段本应拒绝）", wasm::op_name(ins.op)));
+            case wasm::Op::br_table: {
+                // 索引取标签表里的第 idx 项；越界落到末尾的 default（wasm 语义）。
+                // 跳转复用 do_br，但 ins 是 const，所以这里手动按同一套规则算落点。
+                const auto idx = pop_u32();
+                if (ins.a >= fr.fn->br_tables.size()) {
+                    trap_now(ErrCode::rt_trap, "br_table 标签表下标越界");
+                    break;
+                }
+                const auto& labels = fr.fn->br_tables[ins.a];
+                if (labels.empty()) {
+                    trap_now(ErrCode::rt_trap, "br_table 标签表为空");
+                    break;
+                }
+                const auto label = (idx + 1 < labels.size()) ? labels[idx] : labels.back();
+                if (label >= ctx_.ctrls.size() - fr.ctrl_base) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("br_table 标签深度 {} 越界", label));
+                    break;
+                }
+                const auto cidx = ctx_.ctrls.size() - 1 - label;
+                const auto height = ctx_.ctrls[cidx].height;
+                const auto arity = ctx_.ctrls[cidx].info->arity;
+                const auto is_loop = ctx_.ctrls[cidx].info->kind == wasm::CtrlInfo::Kind::loop;
+                std::uint64_t saved_value = 0;
+                if (arity == 1 && ctx_.stack.size() > height) saved_value = pop();
+                while (ctx_.stack.size() > height) pop();
+                while (ctx_.ctrls.size() > cidx + 1) ctx_.ctrls.pop_back();
+                if (arity == 1) push(saved_value);
+                fr.pc = is_loop ? ctx_.ctrls[cidx].info->jump_pc : ctx_.ctrls[cidx].info->end_pc + 1;
                 break;
+            }
         }
 
         if (ctx_.trap) break;

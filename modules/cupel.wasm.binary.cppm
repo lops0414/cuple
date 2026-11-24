@@ -831,6 +831,8 @@ struct RawInstr {
     std::int64_t imm{};
     double fimm{};
     ValType blocktype{ValType::empty};
+    /// `br_table` 的标签表（含末尾 default）；其它指令为空。
+    std::vector<std::uint32_t> label_table{};
 };
 
 /// 待回填的分支目标：br/br_if 的落点，或 try_table 里 catch 子句的落点。
@@ -952,11 +954,23 @@ struct OpenStruct {
             case Imm::const_f32: raw.fimm = r.f32(); break;
             case Imm::const_f64: raw.fimm = r.f64(); break;
             case Imm::br_table: {
+                // 标签表进旁路池：Instr.a = 池下标，Instr.b = default 标签。
                 const auto n = r.u32();
-                for (std::uint32_t i = 0; i < n; ++i) (void)r.u32();
-                (void)r.u32();
-                r.fail(ErrCode::wasm_bad_opcode);  // v0.1 不降低 br_table
-                return false;
+                if (!r.ok()) return false;
+                if (n > 100'000u) {
+                    why = std::format("br_table 的标签数 {} 过大（位于 pc {}）", n, f.code.size());
+                    r.fail(ErrCode::wasm_bad_opcode);
+                    return false;
+                }
+                raw.label_table.clear();
+                raw.label_table.reserve(n + 1u);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    raw.label_table.push_back(r.u32());
+                    if (!r.ok()) return false;
+                }
+                raw.label_table.push_back(r.u32());  // default 标签（末尾）
+                if (!r.ok()) return false;
+                break;
             }
         }
         if (!r.ok()) return false;
@@ -984,6 +998,23 @@ struct OpenStruct {
             case Op::throw_ref: {
                 Instr ins{};
                 ins.op = Op::throw_ref;
+                emit(ins);
+                break;
+            }
+            case Op::br_table: {
+                // 标签表进旁路池：a = 池下标（供解释器/校验取标签），b = default 标签。
+                if (raw.label_table.empty()) {
+                    why = std::format("br_table 缺少标签表（位于 pc {}）", f.code.size());
+                    r.fail(ErrCode::wasm_bad_opcode);
+                    return false;
+                }
+                const auto pool = static_cast<std::uint32_t>(f.br_tables.size());
+                const auto default_label = raw.label_table.back();
+                f.br_tables.push_back(raw.label_table);
+                Instr ins{};
+                ins.op = Op::br_table;
+                ins.a = pool;
+                ins.b = default_label;
                 emit(ins);
                 break;
             }

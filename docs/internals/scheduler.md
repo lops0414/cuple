@@ -125,7 +125,7 @@ sema 的 `run()` 末尾被拒（FEAT-F4-GUARD-001/002）。
 | `chan` 发送（满）/ 接收（空）| 有其它可运行执行体 → **让出**；否则若有 worker/thread 在跑 → 阻塞宿主线程；都没有 → trap | `interp` 的 `chan_send`/`chan_recv` |
 | `select` | **让出**（重试语义）；只有定时分支且无其它执行体 → 睡到截止点 | `select_wait` |
 | `join` | **让出**（`waiting_on` 标记），并在无其它可运行执行体时直接报错 | `fiber_join` |
-| `cv.wait` | 有 worker/thread 在跑 → **阻塞宿主线程**；否则有其它执行体 → 让出；否则直接返回。**注意**：让出前必须释放 `unique_lock`（cv 语义），而当前 `cv_wait` 不碰锁——直接改让出会导致「持锁让出 → 对方抢不到锁」的死锁，所以这一项要先补锁释放/重取 | `cv_wait` |
+| `cv.wait` | 有 worker/thread 在跑 → **阻塞宿主线程**；否则有其它执行体 → 让出；否则直接返回。**注意**：让出前必须释放 `unique_lock`（cv 语义），而当前 `cv_wait` 不碰锁——直接改让出会导致「持锁让出 → 对方抢不到锁」的死锁。**修复路径**：给 `unique_lock` 增加一对宿主操作（`lock_release` / `lock_reacquire`，句柄即 mutex 句柄），在 `cv_wait` 前后各调一次；`lower` 的 `cv_wait` 降级（谓词循环内）在调用 `Rt::cv_wait` 前插 release、之后插 reacquire。这条做通之后，`cv.wait` 的让出才是安全的 | `cv_wait` |
 | `memory.atomic.wait` | **fiber 场景已让出**（参数压回栈 + `call` 回退重放，FEAT-F4-YIELD-001）；thread 执行体里没有其它可运行执行体，仍阻塞宿主线程 | `atomic_wait` |
 | `futex`（线性内存） | **阻塞宿主线程**（同上）| `futex_wait` |
 | `std::thread::sleep` 等定时 | **阻塞宿主线程** | `after`/`select` 定时分支 |

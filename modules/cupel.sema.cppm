@@ -1056,11 +1056,9 @@ private:
         if (t == kInvalidType) return;
         const auto r = ast_.type(t);
         if (r.prim == Prim::function_) {
-            // 函数类型的**语法**已接受；值表示（funcref table 槽 + call_indirect）未实现，
-            // 所以现在明确拒绝，避免把它当成「什么都通」的类型参与匹配。
-            error_at(ErrCode::sema_type_mismatch, at,
-                     "函数类型还不能作为声明类型使用（值表示与 call_indirect 尚未实现，"
-                     "见 docs/internals/generics-plan.md §6）");
+            // 函数类型已可用：值是 funcref 表的槽号（i32），调用走 call_indirect。
+            // 参数与返回类型也要各自可声明。
+            for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
             return;
         }
         if (r.prim == Prim::pointer) {
@@ -2672,6 +2670,13 @@ private:
                                              ast_.name_text(name)));
                     }
                     result_.symbols[e] = Symbol{SymKind::func, f->second.front()};
+                    // 期望类型是函数类型时，函数名就是一个**函数值**（funcref 槽号）：
+                    // 类型直接取期望的签名（arity/类型匹配留待 assignable 检查）。
+                    if (expected != kInvalidTypeId &&
+                        ast_.type(expected).prim == Prim::function_) {
+                        n.type = expected;
+                        return expected;
+                    }
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }

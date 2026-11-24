@@ -3979,6 +3979,22 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-FNVAL-001：函数名作为值（funcref 槽号）传给函数类型的形参。
+CUPEL_TEST(container, function_name_as_value) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+apply: (f: (i64) -> i64, x: i64) -> i64 = { return x; }
+main: () -> int = {
+    y := apply(dbl, 21);
+    std::println("(y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"21\n"});
+}
 // FEAT-FNVAL-000：函数类型 `(T) -> R` 语法被接受；值表示未实现，声明处明确拒绝。
 CUPEL_TEST(container, function_type_syntax_and_guard) {
     auto r = run_source(R"(

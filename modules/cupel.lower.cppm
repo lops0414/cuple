@@ -5393,6 +5393,18 @@ private:
                             return ValType::f64;
                     }
                 }
+                // 函数名作为值：值是 funcref 表的槽号（i32），调用走 call_indirect。
+                if (sym.kind == sema::SymKind::func) {
+                    const auto it = func_slot_.find(sym.index);
+                    if (it == func_slot_.end()) {
+                        error(ErrCode::low_unsupported, e,
+                              "函数值缺少 funcref 表槽位（内部错误）");
+                        cb_->i32_const(0);
+                        return ValType::i32;
+                    }
+                    cb_->i32_const(static_cast<std::int32_t>(it->second));
+                    return ValType::i32;
+                }
                 if (sym.kind != sema::SymKind::local) {
                     error(ErrCode::low_unsupported, e, "该标识符不能作为值使用");
                     cb_->i32_const(0);

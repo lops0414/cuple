@@ -213,9 +213,9 @@ int main(int argc, char** argv) {
     if (opt.stats) {
         const auto& st = vm->run_stats();
         std::println(std::cerr, "[cupel] 指令 {}，调用栈峰值 {}，操作数栈峰值 {}，内存 {} 字节，"
-                              "阻塞宿主线程 {} 次",
+                              "阻塞宿主线程 {} 次，执行体切换 {} 次",
                      st.steps, st.max_frames, st.peak_stack, vm->memory_size(),
-                     vm->blocked_host_waits());
+                     vm->blocked_host_waits(), vm->context_switches());
         std::println(std::cerr,
                      "[cupel] 编译耗时：词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
                      "自校验 {:.1f}ms",

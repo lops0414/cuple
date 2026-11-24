@@ -104,6 +104,10 @@ public:
     [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
         return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
     }
+    /// F4 可观测性：执行体切换次数（让出后成功切到另一个可运行执行体）。
+    [[nodiscard]] auto context_switches() const noexcept -> std::uint64_t {
+        return shared_ ? shared_->context_switches.load(std::memory_order_relaxed) : 0;
+    }
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
@@ -469,6 +473,9 @@ private:
         /// 协作式调度的目标是 0；这个计数让「哪些路径真的阻塞了」从推测变成可测数据，
         /// 也让 F4 改造前后可以直接对比（`--stats` 会打印）。
         alignas(64) std::atomic<std::uint64_t> blocked_host_waits{0};
+        /// F4 可观测性：**执行体切换次数**（让出 → 选另一个可运行执行体）。
+        /// 迁移/抢占落地前后，这个数字是判断「调度器真的在切换」的直接依据。
+        alignas(64) std::atomic<std::uint64_t> context_switches{0};
         /// GC 事件纪元：stop 请求 / deferred / finalizer 入队时 +1。
         /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
         /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。
@@ -5065,7 +5072,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     if (ctx_.yield_requested) {
                         ctx_.yield_requested = false;
                         --fr.pc;
-                        if (switch_to_runnable()) continue;
+                        if (switch_to_runnable()) {
+                            shared_->context_switches.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
                         ++fr.pc;
                     }
                     break;
@@ -5142,7 +5152,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     if (ctx_.yield_requested) {
                         ctx_.yield_requested = false;
                         --fr.pc;
-                        if (switch_to_runnable()) continue;
+                        if (switch_to_runnable()) {
+                            shared_->context_switches.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
                         ++fr.pc;
                     }
                     break;

@@ -471,6 +471,7 @@ FEAT-GEN-005	§2.9	`-> _` 从**全部 return 表达式**推导返回类型（数
 FEAT-PACK-001	§2.9	类型参数包 `Ts...: type` 语法接受；把包当单个类型用时给明确诊断（展开位置尚未实现）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-000	§2.9	`<T: C>` concept 约束语法接受；求值需要类型层表达式，当前明确拒绝而非静默忽略	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-001	§2.9	`C: concept = <常量布尔>;` 定义语法接受（注册与求值下一步接）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CONCEPT-002	§2.9	concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报「类型不满足约束」	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-000	§2.8	函数类型 `(T1, T2) -> R` 语法与声明接受（值表示：funcref 表槽号 i32）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-001	§2.8	函数名作为值传给函数类型形参（lower 生成 `i32.const 槽号`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-002	§2.8	通过函数值间接调用：`f(x)` → call_indirect(sig, 表 1)，两个不同函数各走一次	done	Tests/Unit/lang/container_test.cpp	1

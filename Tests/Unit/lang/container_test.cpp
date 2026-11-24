@@ -4042,6 +4042,34 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-CONCEPT-002：concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报错。
+CUPEL_TEST(container, concept_constraint_evaluated) {
+    auto ok = run_source(R"(
+import std;
+Always: concept = true;
+f: <T: Always>(x: T) -> T = { return x; }
+main: () -> int = {
+    y := f(1);
+    std::println("(y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1\n"});
+
+    auto bad = run_source(R"(
+import std;
+Never: concept = false;
+g: <T: Never>(x: T) -> T = { return x; }
+main: () -> int = {
+    y := g(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-CONCEPT-001：`C: concept = <常量布尔>;` 定义语法被接受（求值待接）。
 CUPEL_TEST(container, concept_definition_syntax) {
     auto r = run_source(R"(

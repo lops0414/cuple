@@ -404,6 +404,7 @@ public:
         collect_types();
         collect_functions();
         collect_globals();
+        collect_concepts();
         check_main();
         // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
         for (std::size_t fi = 0; fi < func_order_.size(); ++fi) {
@@ -1554,6 +1555,15 @@ private:
         scopes_.clear();
     }
 
+    /// 收集 concept 声明（`C: concept = <条件>;`）：名字 → 声明节点。
+    void collect_concepts() {
+        for (auto c = ast_.node(ast_.root()).first_child; c != kNoNode;
+             c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind != NodeKind::concept_decl) continue;
+            concepts_[ast_.node(c).a] = c;
+        }
+    }
+
     /// 收集函数体里所有 `return` 表达式的类型（`-> _` 推导用，GEN-005）。
     void collect_return_types(NodeId fn, std::vector<TypeId>& out) {
         std::vector<NodeId> stack{};
@@ -2252,14 +2262,25 @@ private:
             if (ast_.node(c).kind != NodeKind::type_param) continue;
             tnames.push_back(ast_.node(c).a);
             tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
-            // `<T: C>`：约束名已解析进语法，但求值需要「类型层表达式」（generics-plan.md §3）。
-            // 现在明确拒绝，避免把带约束的泛型当成无约束的静默实例化。
+            // `<T: C>`：查 concept 表并求值（条件暂时是常量布尔；类型谓词 `T is X` 见
+            // generics-plan.md §3.0 的第 3、5 步）。
             if (ast_.node(c).b != kInvalidTypeId) {
-                error_at(ErrCode::sema_type_mismatch, tdecl,
-                         std::format("类型参数的 concept 约束 '{}' 还不能求值（需要类型层表达式，"
-                                     "见 docs/internals/generics-plan.md §3）",
-                                     ast_.name_text(ast_.node(c).b)));
-                return kInvalidTypeId;
+                const auto cname = ast_.node(c).b;
+                const auto cit = concepts_.find(cname);
+                if (cit == concepts_.end()) {
+                    error_at(ErrCode::sema_type_mismatch, tdecl,
+                             std::format("未定义的 concept 约束 '{}'",
+                                         ast_.name_text(cname)));
+                    return kInvalidTypeId;
+                }
+                const auto cond = ast_.node(cit->second).first_child;
+                bool ok = false;
+                const bool pass = eval_const_bool(cond, ok);
+                if (!ok || !pass) {
+                    error_at(ErrCode::sema_type_mismatch, tdecl,
+                             std::format("类型不满足约束 '{}'", ast_.name_text(cname)));
+                    return kInvalidTypeId;
+                }
             }
         }
         const auto params = param_nodes(tdecl);
@@ -5236,6 +5257,8 @@ private:
     std::unordered_set<NodeId> thread_bodies_{};
     /// 已分析过的函数声明（立即分析 + run() 循环会重复遇到同一个 clone）
     std::unordered_set<NodeId> analyzed_{};
+    /// concept 声明：名字 → 节点（条件在 child0）
+    std::unordered_map<std::uint32_t, NodeId> concepts_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> type_by_decl_{};          // 声明 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> func_owner_{};            // 成员函数 → 类型下标

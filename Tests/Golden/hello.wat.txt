@@ -5,6 +5,9 @@
   (import "cupel" "print_str" (func $0 (i32) -> ()))
   (import "cupel" "print_nl" (func $1 () -> ()))
   (memory 1 17)
+  (table $0 0 0 funcref)
+  (table $1 2 2 funcref)
+  (elem (i32.const 1) $2)
   (func $2 (type $t2)
     i32.const 1024
     call $0
@@ -16,5 +19,5 @@
   )
   (export "_start" (func 2))
   (export "main" (func 2))
-  (data (i32.const 1024) "16 bytes")
+  (data (i32.const 1024) "16 bytes" 11 1819043176 1969430639 7103856)
 )

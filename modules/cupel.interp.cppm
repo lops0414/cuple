@@ -582,7 +582,9 @@ private:
     static constexpr std::uint32_t kNoCallback = 0xFFFF'FFFFu;
     /// thread 型任务的 token 标记（低位是 thread_tasks 下标）。
     static constexpr std::uint32_t kThreadTokenBit = 0x4000'0000u;
-    std::vector<std::uint32_t> table_funcs_{};  // 函数表内容（call_indirect 的目标）
+    std::vector<std::uint32_t> table_funcs_{};  // 表 0：vtable（虚派发的 call_indirect 目标）
+    /// 表 1：funcref（函数值 `(T) -> R` 的槽）。槽 0 是「空函数值」。
+    std::vector<std::uint32_t> funcref_funcs_{};
     /// mutator 进度的本地刻度：每 64 条指令才发布一次 steps（跨核 RMW 太贵）。
     std::uint32_t gc_tick_{0};
     /// 已处理到的 GC 事件纪元（每指令比较，避免重复进入安全点）。
@@ -988,15 +990,28 @@ auto Vm::instantiate() -> Status {
 
     // 3.5) 函数表：元素段把函数索引写进槽位，其余槽保持"未初始化"
     table_funcs_.clear();
+    funcref_funcs_.clear();
     if (!module_.tables.empty()) {
         table_funcs_.assign(module_.tables[0].min, kNoFunc);
+        if (module_.tables.size() > 1) funcref_funcs_.assign(module_.tables[1].min, kNoFunc);
         for (const auto& seg : module_.elems) {
-            if (static_cast<std::uint64_t>(seg.offset) + seg.funcs.size() > table_funcs_.size()) {
+            std::vector<std::uint32_t>* slots = nullptr;
+            if (seg.table_index == 0) {
+                slots = &table_funcs_;
+            } else if (seg.table_index == 1) {
+                slots = &funcref_funcs_;
+            } else {
                 return failure(ErrCode::wasm_bad_section, SourcePos{},
-                               "元素段越出函数表范围");
+                               std::format("元素段指向不存在的表 {}", seg.table_index));
+            }
+            if (static_cast<std::uint64_t>(seg.offset) + seg.funcs.size() > slots->size()) {
+                return failure(ErrCode::wasm_bad_section, SourcePos{},
+                               std::format("元素段越出函数表范围（表 {}，偏移 {}，{} 项，表大小 {}）",
+                                           seg.table_index, seg.offset, seg.funcs.size(),
+                                           slots->size()));
             }
             for (std::size_t i = 0; i < seg.funcs.size(); ++i) {
-                table_funcs_[seg.offset + i] = seg.funcs[i];
+                (*slots)[seg.offset + i] = seg.funcs[i];
             }
         }
     }

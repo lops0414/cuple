@@ -187,6 +187,7 @@ public:
         }
         funcs_declared_ = true;
         build_vtables();
+        build_funcref_table();
 
         // 1.5) 模块级变量（§6.3）：0 号索引留给帧指针，用户全局从 1 开始。
         // 帧指针的基址要等数据段与帧大小定下来才知道，所以这里只占位、稍后回填。
@@ -3868,11 +3869,15 @@ private:
                 }
             }
         }
-        if (entries.empty()) return;
+        // 表 0 恒为 vtable：即使没有虚函数也建一张空表，保证「表 1 = funcref」的编号稳定
+        // （否则没有 @interface 的模块里 funcref 会变成表 0，装载时被当成 vtable）。
         (void)mb_.add_table(cupel::wasm::Table{cupel::wasm::ValType::funcref,
                                                static_cast<std::uint32_t>(slots.size()),
                                                static_cast<std::uint32_t>(slots.size())});
-        (void)mb_.add_elem(cupel::wasm::ElemSegment{0, 0, slots});  // table 0（vtable）
+        if (!slots.empty()) {
+            (void)mb_.add_elem(cupel::wasm::ElemSegment{0, 0, slots});
+        }
+        if (entries.empty()) return;  // table 0（vtable）
         for (const auto& e : entries) {
             vtable_addr_[e.type_index] = kDataBase + static_cast<std::uint32_t>(vt_blob_.size());
             for (std::size_t k = 0; k < sema_.types[e.type_index].vtable.size(); ++k) {
@@ -3881,6 +3886,27 @@ private:
         }
         // 方法表要 4 字节对齐（字符串池紧跟其后）
         while (vt_blob_.size() % 4 != 0) vt_blob_.push_back(0);
+    }
+
+    /// 函数值（`(T) -> R`）的载体：**第二张** table，每个用户函数一槽。
+    /// 槽 0 保留为空（`call_indirect` 到它会 trap）。elem 段用 `table_index = funcref_table_`。
+    void build_funcref_table() {
+        // 槽 0 保持**未初始化**（elem 段从偏移 1 开始）：call_indirect 到它会 trap，
+        // 正好表示「空函数值」。若从 0 开始填，槽 0 会被当成「函数索引 0」，语义错误。
+        std::vector<std::uint32_t> slots{};
+        std::uint32_t slot = 1;
+        (void)slot;
+        for (const auto& info : sema_.funcs) {
+            if (info.decl == kNoNode) continue;
+            const auto f = func_index_.find(info.decl);
+            if (f == func_index_.end()) continue;
+            func_slot_[info.decl] = static_cast<std::uint32_t>(slots.size()) + 1u;  // 槽 0 留空
+            slots.push_back(f->second);
+        }
+        if (slots.empty()) return;
+        const auto total = static_cast<std::uint32_t>(slots.size()) + 1u;  // + 槽 0
+        funcref_table_ = mb_.add_table(cupel::wasm::Table{cupel::wasm::ValType::funcref, total, total});
+        (void)mb_.add_elem(cupel::wasm::ElemSegment{funcref_table_, 1, slots});
     }
 
     /// 对象构造完成后写 vptr（只有带基类、且方法表已建好的类型才有）。
@@ -9900,6 +9926,10 @@ private:
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 
     std::unordered_map<NodeId, std::uint32_t> func_index_{};
+    /// 函数声明 → funcref table 槽号（函数值 `(T) -> R` 的值表示）
+    std::unordered_map<NodeId, std::uint32_t> func_slot_{};
+    /// 函数值用的 table 下标（vtable 用 0，这里是 1）
+    std::uint32_t funcref_table_{0};
     /// 形参表里有变长参数（`xs...: T`）的函数：调用点要先构造 vector<T>。
     std::unordered_set<NodeId> variadic_funcs_{};
     std::unordered_map<NodeId, cupel::wasm::FuncType> func_types_{};

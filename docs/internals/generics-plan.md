@@ -211,8 +211,13 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
    解码器两种形态都接受（其它 flags 明确报错）；
 3. ✅ 解释器加载：表 0（vtable）与表 1（funcref）**分开装载**，elem 段按 `table_index` 落到各自数组；
    装载期越界诊断会带表号/偏移/大小（`funcref_funcs_` 成员）；
-4. ⏳ 启用第二张表的 **lower 侧**：建表后 golden 快照会变（262 → 279 字节、hash 变化），
-   需要同时更新 `Tests/Golden/*`；建议与「函数值真正接上调用」同一轮做，避免为一张闲置的表改快照。
+4. ✅ **已启用**（2026-11-24）：lower 建 funcref 表（槽 0 留空、elem 从偏移 1 开始）；
+   表 0 **恒建**（即使没有虚函数也建一张空表），保证「表 1 = funcref」的编号稳定——
+   否则没有 `@interface` 的模块里 funcref 会落到表 0，装载时被当成 vtable；
+5. ✅ 解释器按 `table_index` 分离装载（`table_funcs_` / `funcref_funcs_`）；
+6. ✅ golden 快照与 `opt_golden_snapshot`（262 → 284 字节、hash 更新）。
+
+**剩余**：sema 放行 `function_` 形参与「函数名转值」、`f(x)` 走 `call_indirect(sig, 1)`。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

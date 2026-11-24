@@ -288,6 +288,16 @@ struct SharedState { ... };  // 不认识 FiberState
 `CtrlFrame` → `ExnObject` → `Handler` → `Frame` → `PendingCallback` → `ExecCtx` → `FiberState`，
 每次只切「结构体定义」本身，绝不跨越中间的成员函数声明。
 
+**2026-11-24 补充：连搬两个也会出错**
+
+搬 `PendingCallback` + `ExecCtx` 时（一次两块）编译报 `CtrlFrame 未声明`——因为插入点选在了
+`CtrlFrame` 注释锚点**之前**，`ExecCtx` 于是用到了尚未定义的 `CtrlFrame`；改成插到 `Frame` 之后，
+又因为剪切边界算错产生语法错误（`意外的标记 struct`）。
+
+**教训**：一次只搬**一块**，且插入点必须选在它**所有依赖之后**。已交付的四块
+（`CtrlFrame`/`ExnObject`/`Handler`/`Frame`）是逐块搬成功的；剩下三块也必须一块一块来。
+改动已回退，编译与 27 项门禁保持绿。
+
 ### 10.7 落地顺序（建议）
 
 | 步 | 内容 | 可验证 |

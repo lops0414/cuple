@@ -319,6 +319,22 @@ struct SharedState { ... };  // 不认识 FiberState
 本项（跨 worker 队列）在 F4 里属于「运行中迁移」的前置；如果连续两轮仍不能稳定推进，
 我会把 F4 的剩余部分（迁移 + 抢占 + 8 核扩展性）整理成**书面豁免申请**交给你决定。
 
+### 10.9 待取池：已改用 MPMC 无锁队列（用户提供）
+
+`SharedState::steal_pool` 现在是 `mpmc_queue<void*>`（Michael-Scott 链表 + `std::atomic<std::shared_ptr<node>>`），
+替换了原先的 `deque + mutex`。按用户指点补了两个方向：
+
+| 方法 | 语义 | 使用方 |
+|---|---|---|
+| `pop()` | 头部取（FIFO）| 偷执行体的 worker |
+| `pop_back()` | 尾部取（LIFO）| victim 自己（缓存友好）|
+| `pop_chunk` / `pop_back_chunk` | 批量取 | 减少 CAS 竞争 |
+
+**已知待办**：`mpmc_queue` 写在 `export namespace cupel::interp`（45–979 行）内，但测试模块里
+`cupel::interp::mpmc_queue<int>` 报 `C2039 不是 cupel::interp 的成员`。原因待查（`Vm` 定义在 984 行之后的
+**非 export** 命名空间里却能访问，说明导出方式另有机制）。在查清之前，两端取的逻辑**没有单元测试守护**——
+下一轮优先解决：要么把它提到独立模块（`cupel.core.mpmc.cppm`，最干净），要么查清 `cupel.cppm` 的导出方式。
+
 ### 10.7 落地顺序（建议）
 
 | 步 | 内容 | 可验证 |

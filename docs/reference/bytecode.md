@@ -248,7 +248,27 @@ end
 | wasm GC | `@managed` 的回收在宿主对象表里做，不依赖引擎的 GC 提案 |
 | 多内存 / 多表 | 单内存模型足够；数据/帧区/堆用偏移区分 |
 
-## 10. 相关文档
+## 10. 指令覆盖表
+
+`modules/cupel.wasm.types.cppm` 的 `Op` 枚举共 **190** 个操作码（Core 2.0 + EH + threads 提案）；
+解释器 `cupel.interp.cppm` 的分派覆盖 **263** 个 `case`（一个 case 可能处理多个操作码，
+如 `memory_atomic_wait32/64` 合并、算术指令成组处理）——**全部 190 个操作码都可执行**。
+
+lower 实际发射的常用指令与文档映射：
+
+| 组 | 指令 | 对应文档 |
+|---|---|---|
+| 控制流 | `block/loop/if/else/end/br/br_if/br_table/return` | §3 控制流映射 |
+| 异常 | `try_table/throw/throw_ref/catch*/delegate` | §5 异常映射 |
+| 调用 | `call/call_indirect`（vtable 方法表，§4 数据布局）| §4 |
+| 访存 | `i32/i64/f32/f64 load/store`（含 8/16/32 位子宽）| §4 数据布局 |
+| 栈 | `local_get/set/tee/global_get/set/drop/select` | §2 栈与帧 |
+| 数值 | i32/i64/f32/f64 全套比较、算术、转换、位扩展 | [guide/15](../guide/15-bytecode-and-wasm.md) |
+| 原子 | `memory_atomic_notify/wait32/wait64`（futex，§6.4）| [guide/09](../guide/09-concurrency.md) |
+
+未发射但解释器支持的指令（编译器不产生、但语义完整）：`br_table` 的 deep 形态、部分冗余转换。
+
+## 11. 相关文档
 
 - 指令的全量 opcode 表：`modules/cupel.wasm.types.cppm`（`enum class Op`）+ 规范附录
 - 读 wat 的入门：[指南 15 · 字节码与 wasm](../guide/15-bytecode-and-wasm.md)

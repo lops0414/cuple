@@ -863,6 +863,8 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     std::vector<std::uint32_t> type_params{};
     /// 与 `type_params` 平行：该类型参数是否是**类型包**（`Ts...: type`）。
     std::vector<bool> type_params_pack{};
+    /// 与 `type_params` 平行：约束名（`<T: C>` 的 `C`）；0 表示无约束（`<T: type>`）。
+    std::vector<std::uint32_t> type_params_concept{};
     if (check(Tok::lt)) {
         take();  // '<'
         for (;;) {
@@ -874,11 +876,17 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             type_params.push_back(tp_name);
             type_params_pack.push_back(match(Tok::ellipsis));  // `Ts...: type`
             if (!expect(Tok::colon)) co_return kNoNode;
-            if (!check(Tok::kw_type)) {
-                report(ErrCode::syn_unexpected_token, peek(), "类型参数目前只支持 `<T: type>`");
+            if (check(Tok::kw_type)) {
+                take();  // type
+                type_params_concept.push_back(0);
+            } else if (check(Tok::identifier)) {
+                // `<T: C>`：C 是 concept/约束名（语法就绪；求值见 generics-plan.md §3）
+                type_params_concept.push_back(ast_->intern(ts_.text_of(take())));
+            } else {
+                report(ErrCode::syn_unexpected_token, peek(),
+                       "类型参数只支持 `<T: type>` 或 `<T: 约束名>`");
                 co_return kNoNode;
             }
-            take();  // type
             if (!match(Tok::comma)) break;
         }
         if (!expect(Tok::gt)) co_return kNoNode;
@@ -891,6 +899,9 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             for (std::size_t i = 0; i < type_params.size(); ++i) {
                 auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
                 ast_->node(p).a = type_params[i];
+                if (i < type_params_concept.size() && type_params_concept[i] != 0) {
+                    ast_->node(p).b = type_params_concept[i];  // 约束名（0 = 无约束）
+                }
                 if (i < type_params_pack.size() && type_params_pack[i]) {
                     ast_->node(p).flags |= kFlagVariadic;  // 类型包
                 }
@@ -907,6 +918,9 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         for (std::size_t i = 0; i < type_params.size(); ++i) {
             auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
             ast_->node(p).a = type_params[i];
+            if (i < type_params_concept.size() && type_params_concept[i] != 0) {
+                ast_->node(p).b = type_params_concept[i];  // 约束名（0 = 无约束）
+            }
             if (i < type_params_pack.size() && type_params_pack[i]) {
                 ast_->node(p).flags |= kFlagVariadic;  // 类型包
             }

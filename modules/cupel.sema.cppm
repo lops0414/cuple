@@ -2243,9 +2243,17 @@ private:
         std::vector<std::uint32_t> tnames{};
         std::vector<bool> tpack{};
         for (auto c = ast_.node(tdecl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
-            if (ast_.node(c).kind == NodeKind::type_param) {
-                tnames.push_back(ast_.node(c).a);
-                tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
+            if (ast_.node(c).kind != NodeKind::type_param) continue;
+            tnames.push_back(ast_.node(c).a);
+            tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
+            // `<T: C>`：约束名已解析进语法，但求值需要「类型层表达式」（generics-plan.md §3）。
+            // 现在明确拒绝，避免把带约束的泛型当成无约束的静默实例化。
+            if (ast_.node(c).b != kInvalidTypeId) {
+                error_at(ErrCode::sema_type_mismatch, tdecl,
+                         std::format("类型参数的 concept 约束 '{}' 还不能求值（需要类型层表达式，"
+                                     "见 docs/internals/generics-plan.md §3）",
+                                     ast_.name_text(ast_.node(c).b)));
+                return kInvalidTypeId;
             }
         }
         const auto params = param_nodes(tdecl);

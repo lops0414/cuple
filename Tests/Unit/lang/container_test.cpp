@@ -3978,6 +3978,19 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-CONCEPT-000：`<T: C>` 约束语法被接受；求值需要类型层表达式，当前明确拒绝。
+CUPEL_TEST(container, concept_constraint_syntax_and_guard) {
+    auto r = run_source(R"(
+import std;
+f: <T: Small>(x: T) -> T = { return x; }
+main: () -> int = {
+    y := f(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-PACK-001：类型参数包 `Ts...: type` 语法被接受；把包当单个类型用会明确报错（展开未实现）。
 CUPEL_TEST(container, type_pack_syntax_and_guard) {
     // 1) 声明但不使用：编译通过

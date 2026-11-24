@@ -2173,12 +2173,22 @@ private:
     }
 
     /// §2.9 泛型：把类型里的类型参数替换成具体类型。
-    [[nodiscard]] auto subst_type(TypeId t, const std::unordered_map<std::uint32_t, TypeId>& subst)
-        -> TypeId {
+    /// 类型参数替换：普通参数放 single；类型包（`Ts...: type`）放 pack。
+    /// 包必须在展开位置消费（`Ts...`），这里遇到包直接报「不能当单个类型用」由调用方兜底。
+    struct SubstEntry {
+        TypeId single{kInvalidTypeId};
+        std::vector<TypeId> pack{};
+        bool is_pack{false};
+    };
+    using SubstMap = std::unordered_map<std::uint32_t, SubstEntry>;
+
+    [[nodiscard]] auto subst_type(TypeId t, const SubstMap& subst) -> TypeId {
         if (t == kInvalidTypeId) return t;
         const TypeRef r = ast_.type(t);
         if (r.prim == Prim::user && r.args == 0) {
-            if (auto it = subst.find(r.pointee); it != subst.end()) return it->second;
+            if (auto it = subst.find(r.pointee); it != subst.end()) {
+                return it->second.is_pack ? kInvalidTypeId : it->second.single;
+            }
         }
         if (r.args != 0) {
             const auto args = ast_.type_args_at(r.args);
@@ -2206,7 +2216,7 @@ private:
     }
 
     /// 深拷贝一棵声明子树，同时做类型替换；pinject 用于给省略类型的参数落具体类型。
-    auto clone_tree(NodeId src, const std::unordered_map<std::uint32_t, TypeId>& subst,
+    auto clone_tree(NodeId src, const SubstMap& subst,
                     const std::unordered_map<NodeId, TypeId>& pinject) -> NodeId {
         const Node sn = ast_.node(src);  // 拷贝：make/递归会让节点池重分配
         const auto nid = ast_.make(sn.kind, sn.span);
@@ -2239,7 +2249,7 @@ private:
         for (std::size_t i = 1; i < cs.size(); ++i) {
             argt.push_back(analyze_expr(cs[i], kInvalidTypeId));
         }
-        std::unordered_map<std::uint32_t, TypeId> subst{};
+        SubstMap subst{};
         std::unordered_map<NodeId, TypeId> pinject{};
         std::vector<TypeId> effective{};
         for (std::size_t i = 0; i < params.size(); ++i) {
@@ -2253,7 +2263,7 @@ private:
             const TypeRef pr = ast_.type(pt);
             if (pr.prim == Prim::user && pr.args == 0 &&
                 std::ranges::find(tnames, pr.pointee) != tnames.end()) {
-                subst.emplace(pr.pointee, at);
+                subst.emplace(pr.pointee, SubstEntry{at, {}, false});
             }
             effective.push_back(subst_type(pt, subst));
         }
@@ -2321,8 +2331,10 @@ private:
                      "泛型类型的实参个数与类型参数表不一致");
             return kNoType;
         }
-        std::unordered_map<std::uint32_t, TypeId> subst{};
-        for (std::size_t i = 0; i < tnames.size(); ++i) subst.emplace(tnames[i], args[i]);
+        SubstMap subst{};
+        for (std::size_t i = 0; i < tnames.size(); ++i) {
+            subst.emplace(tnames[i], SubstEntry{args[i], {}, false});
+        }
         const auto clone = clone_tree(decl, subst, {});
         std::string disp{ast_.name_text(ref.pointee)};
         disp += "<";

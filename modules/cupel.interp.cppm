@@ -291,7 +291,7 @@ private:
         std::uint64_t id{0};
         std::uint32_t worker_id{0};
     };
-    std::vector<FiberState> fibers_{};
+    std::vector<std::unique_ptr<FiberState>> fibers_{};
     /// 执行体 id 分配器（F4 迁移追踪；从 1 开始，0 留给「无」）。
     std::uint64_t next_fiber_id_{1};
     /// 非 thread 执行体（main/fiber）共享的全局视图。
@@ -1172,12 +1172,12 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
 
 void Vm::save_current_fiber() {
     if (current_fiber_ < fibers_.size()) {
-        if (fibers_[current_fiber_].is_thread) {
-            fibers_[current_fiber_].globals = globals_;
+        if (fibers_[current_fiber_]->is_thread) {
+            fibers_[current_fiber_]->globals = globals_;
         } else {
             base_globals_ = globals_;
         }
-        fibers_[current_fiber_].ctx = std::move(ctx_);
+        fibers_[current_fiber_]->ctx = std::move(ctx_);
     }
 }
 
@@ -1186,18 +1186,18 @@ auto Vm::switch_to_runnable() -> bool {
     if (was_done) {
         // 当前执行体已结束：先落盘并标记 done，等待它的 join 才能被唤醒。
         save_current_fiber();
-        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = true;
+        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->done = true;
     }
     // 先找目标；找不到且当前未结束时绝不能动 ctx_（否则调用方持有的 fr 引用会悬垂）。
     std::size_t target = fibers_.size();
     for (std::size_t k = 1; k < fibers_.size(); ++k) {
         const auto idx = (current_fiber_ + k) % fibers_.size();
         if (idx == current_fiber_) continue;
-        const auto& f = fibers_[idx];
+        const auto& f = *fibers_[idx];
         if (f.done || f.ctx.frames.empty()) continue;
         if (f.waiting_on != 0) {
             const auto t = f.waiting_on - 1;
-            if (t < fibers_.size() && !fibers_[t].done) continue;
+            if (t < fibers_.size() && !fibers_[t]->done) continue;
         }
         target = idx;
         break;
@@ -1206,9 +1206,9 @@ auto Vm::switch_to_runnable() -> bool {
 
     if (!was_done) {
         save_current_fiber();
-        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].done = false;
+        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->done = false;
     }
-    auto& f = fibers_[target];
+    auto& f = *fibers_[target];
     if (f.waiting_on != 0) f.waiting_on = 0;
     current_fiber_ = static_cast<std::uint32_t>(target);
     ctx_ = std::move(f.ctx);
@@ -1225,11 +1225,11 @@ auto Vm::switch_to_runnable() -> bool {
 auto Vm::has_other_runnable() const -> bool {
     for (std::size_t i = 0; i < fibers_.size(); ++i) {
         if (i == current_fiber_) continue;
-        const auto& f = fibers_[i];
+        const auto& f = *fibers_[i];
         if (f.done || f.ctx.frames.empty()) continue;
         if (f.waiting_on != 0) {
             const auto t = f.waiting_on - 1;
-            if (t < fibers_.size() && !fibers_[t].done) continue;
+            if (t < fibers_.size() && !fibers_[t]->done) continue;
         }
         return true;
     }
@@ -1295,7 +1295,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
     f.id = next_fiber_id_++;
     f.worker_id = 0;
-    fibers_.push_back(std::move(f));
+    fibers_.push_back(std::make_unique<FiberState>(std::move(f)));
     return static_cast<std::uint32_t>(fibers_.size());
 }
 
@@ -1605,7 +1605,9 @@ void Vm::gc_mark_roots_of(Vm& v) {
         }
         for (const auto& e : v.ctx_.exns) gc_mark_word(e.payload);
     // 挂起 fiber 的根：fiber 被换出后 ctx 不在 ctx_ 里，只扫当前 ctx 会漏。
-    for (const auto& f : v.fibers_) {
+    for (const auto& fp : v.fibers_) {
+        if (!fp) continue;
+        const auto& f = *fp;
         for (auto w : f.ctx.locals) gc_mark_word(w);
         for (auto w : f.ctx.stack) gc_mark_word(w);
         for (const auto& e : f.ctx.exns) gc_mark_word(e.payload);
@@ -2610,8 +2612,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return std::nullopt;
                 }
                 const auto idx = token == 0 ? 0xFFFF'FFFFu : token - 1u;
-                if (idx >= fibers_.size() || fibers_[idx].done) {
-                    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].waiting_on = 0;
+                if (idx >= fibers_.size() || fibers_[idx]->done) {
+                    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->waiting_on = 0;
                     push(0);
                     return std::nullopt;
                 }
@@ -2619,7 +2621,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return failure(ErrCode::rt_trap, SourcePos{},
                                    "join 等待的执行体永远不会结束（没有其它可运行执行体）");
                 }
-                if (current_fiber_ < fibers_.size()) fibers_[current_fiber_].waiting_on = token;
+                if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->waiting_on = token;
                 push(static_cast<std::uint64_t>(token));
                 ctx_.yield_requested = true;
                 return std::nullopt;
@@ -4859,7 +4861,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         FiberState main_fiber{};
         main_fiber.id = next_fiber_id_++;
         main_fiber.worker_id = 0;
-        fibers_.push_back(std::move(main_fiber));
+        fibers_.push_back(std::make_unique<FiberState>(std::move(main_fiber)));
     }
     current_fiber_ = 0;
     main_finished_ = false;

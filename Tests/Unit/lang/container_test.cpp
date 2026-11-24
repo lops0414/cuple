@@ -4158,7 +4158,7 @@ Box: <T: type> type requires T is i32 = {
 }
 main: () -> int = { return 0; }
 )");
-    // 语法接受、同名声明共存；匹配逻辑（优先选特化）下一步接
+    // 语法接受、同名声明共存（分组与挑选框架已就绪，选择逻辑还在调）
     CUPEL_CHECK(r.compiled);
 }
 // FEAT-PACK-002：类型包展开 `xs: Ts...` 端到端——按实参个数展开成 N 个具体类型的参数。

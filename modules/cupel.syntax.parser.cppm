@@ -671,8 +671,11 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         // 变长参数 `xs...: T`：函数内 xs 是 std::vector<T>（调用点把实参收进容器）
         const bool variadic = match(Tok::ellipsis);
         TypeId type = kInvalidType;
+        bool type_pack = false;
         if (match(Tok::colon)) {
             type = parse_type();
+            // 类型参数包展开 `xs: Ts...`：`...` 在**类型之后**（值变长 `xs...: T` 的 `...` 在名字之后）。
+            if (match(Tok::ellipsis)) type_pack = true;
             // v0.20 参数后缀糖：T' = in，T& = inout，T&& = move。
             if (match(Tok::apostrophe)) {
                 pass = Pass::in;
@@ -684,6 +687,9 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         }
         auto p = ast_->make(NodeKind::param, span_of(start_tok));
         if (variadic) ast_->node(p).flags |= kFlagVariadic;
+        // 类型包展开 `xs: Ts...`：复用 kFlagVariadic（flags 的 16 位已满）；
+        // sema 靠「形参类型是包名」与值变长 `xs...: T`（具体类型）区分。
+        if (type_pack) ast_->node(p).flags |= kFlagVariadic;
         ast_->node(p).a = ast_->intern(ts_.text_of(name_tok));
         ast_->node(p).b = type;
         ast_->node(p).pass = pass;

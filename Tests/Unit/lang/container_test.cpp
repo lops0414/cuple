@@ -4146,6 +4146,20 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-PACK-002：类型包展开形参 `xs: Ts...` 的语法（`...` 在类型之后）。
+CUPEL_TEST(container, type_pack_param_syntax) {
+    // 语法被接受；展开尚未实现，所以实例化时仍报「包不能当单个类型用」
+    auto r = run_source(R"(
+import std;
+show: <Ts...: type>(xs: Ts...) -> i64 = { return 0; }
+main: () -> int = {
+    std::println("(show(1, 2.5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);  // 展开实现后这里会变成 compiled
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-PACK-001：类型参数包 `Ts...: type` 语法被接受；把包当单个类型用会明确报错（展开未实现）。
 CUPEL_TEST(container, type_pack_syntax_and_guard) {
     // 1) 声明但不使用：编译通过

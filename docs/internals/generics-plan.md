@@ -186,8 +186,25 @@ Pair: <A: type, B: type> type = { ... }
 推断：`analyze_function` 会对**模板声明本身**（`show` 未实例化的那份）也走一遍参数类型检查，
 此时 `xs` 的类型仍是包名 `Ts`（`kInvalidTypeId` 或未知类型），于是报「参数缺少类型」。
 
-**下一步**：在 `analyze_function` 里跳过「类型是包名」的形参类型检查（或整个跳过模板声明的分析——
-它本来就不该产生 wasm 函数）；之后 `show(1, 2.5)` 与 `show()` 才能验证。
+**2026-11-24 三次实测：sema 已通，卡在 lower 的预扫描**
+
+用 `std::stacktrace` 定位「参数缺少类型」的路径，确认是 `run()` → `analyze_function` 在处理**模板声明本身**
+（`show` 未实例化的那份），`xs` 带 `kFlagVariadic`、类型无效。
+
+修法：`analyze_function` 里遇到「`kFlagVariadic` 且类型无效」的形参**跳过类型检查**（展开时会被替换成
+N 个具体类型的参数）。
+
+结果：**sema 通过**，进入 lower 后报：
+
+```
+E_LOW_0300 内部错误：变长调用需要 1 个临时局部，预扫描没算够
+```
+
+即 lower 的 `prescan_locals` 仍把该函数当成「值变长调用」（需要 1 个 vector 临时局部），而实例化后的
+克隆其实已经**展开成 N 个普通参数**、不需要临时。下一步要在预扫描里按「形参是否已展开」区分，
+而不是只看 `kFlagVariadic`。
+
+**进展小结**：pack 展开这条链已经走到 sema 全通、lower 只差预扫描一处。改动已回退，主门禁 27/27。
 
 ## 5. 特化 / 偏特化
 

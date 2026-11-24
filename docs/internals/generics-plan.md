@@ -1,0 +1,146 @@
+# 泛型四项的实施方案（pack / concept / 特化 / 一等函数）
+
+> 2026-11-24 制定。目标是把 TODO 里剩下的四项泛型工作拆成可验证的小步。
+> 顺序按**依赖关系**排：后面的项依赖前面的基础设施。
+
+## 0. 现状盘点
+
+| 能力 | 现状 | 证据 |
+|---|---|---|
+| 泛型**函数** `<T: type>` | ✅ 单态化克隆（`instantiate_function_call`）| `FEAT-GEN-001` |
+| 泛型**类型** `Stack<T>` | ✅ 单态化（`instantiate_generic_type` + `clone_tree`）| `FEAT-GEN-003` |
+| deduced 参数（参数省略类型）| ✅ | `FEAT-GEN-001` |
+| 返回类型 `-> _` | ◐ **按第一个参数**推导；return 不一致时报错 | `FEAT-GEN-004` |
+| 变长**值**参数 `xs...: T` | ✅ 形参变成 `std::vector<T>` | `FEAT-VAR-001` |
+| 编译期约束 `requires <expr>` | ✅ 常量布尔表达式（`&&`/`\|\|`/`!`/比较）| `FEAT-REQ-001` |
+| 内联 lambda + λ-lifting | ✅ 无捕获 lambda 提升为子函数 | `FEAT-LAMBDA-001` |
+
+缺的四项：**类型参数包**、**concept**、**特化/偏特化 + 全 return 推导**、**一等函数值**。
+
+## 1. 依赖关系
+
+```text
+全 return 推导（小，独立）
+        │
+        ▼
+concept 定义 + <T: C> 约束（中，需要类型谓词）
+        │
+        ▼
+类型参数包 Ts...: type + ... 展开（大，需要类型列表替换）
+        │
+        ▼
+特化/偏特化（大，需要「先匹配、再实例化」的规则）
+
+一等函数值（独立于我，但要 funcref table + call_indirect）
+```
+
+**理由**：
+
+- **全 return 推导**不改任何共享结构，只动 `analyze_function` 的返回类型确定时机；
+- **concept** 要能在约束表达式里写类型谓词（`T is i64`），这需要 sema 已经有「类型的静态属性」概念；
+- **类型参数包**要求 `subst`（名字→TypeId）扩展成「名字→TypeId 列表」，影响 `clone_tree`/`subst_type` 全部调用点；
+- **特化**要求实例化前先「匹配最特化的候选」，是 pack 之上的匹配算法；
+- **一等函数值**与泛型无关，但工作量独立且大（table + 调用约定）。
+
+## 2. 全 return 统一推导
+
+**目标**：`f: (a: i64, b: i64) -> _ = { ... }` 的类型由**全部 return 表达式**决定，而不是第一个参数。
+
+**难点（本轮已定位）**：`analyze_function` 在**分析函数体之前**就要确定返回类型（sret 判断、`slot_types` 布局、`FuncInfo.return_type`），
+而推导需要函数体的 return 类型——鸡生蛋。
+
+**方案**：实例化克隆后，先做一遍**轻量 return 扫描**：
+
+1. 建一个最小作用域，声明形参（只需名字与类型，不建槽）；
+2. 遍历函数体 AST 的 `return_stmt`，对每个 return 表达式调 `analyze_expr`（用现有分析器，副作用是符号表/诊断）；
+3. 收集类型集合 → 全一致则用它；都是数值则取最宽者（i32<i64<f64）；否则报错「请显式标注返回类型」；
+4. 再走正式 `analyze_function`（此时返回类型已定，sret/布局都正确）。
+
+**风险**：第 2 步会让 `return` 表达式被分析两次（第二次在正式分析里）。需要确认 `analyze_expr` 的两次调用是幂等的——
+若发现副作用（如重复登记 lambda 实例），就把第 2 步限制为「只看 AST 的字面量/名字/调用返回类型」，不做完整分析。
+
+**验收**：`FEAT-GEN-005`：`-> _` 的两条 return 路径类型一致时推导成功；不一致时报错；与第一个参数类型无关。
+
+## 3. concept 定义与 `<T: C>` 约束
+
+**语法**（按 cppfront）：
+
+```cpp2
+Small: concept = (T: type) -> bool = { return T.size() <= 4; }
+f: <T: Small>(x: T) -> T = { return x; }
+```
+
+**最小可行子集**：concept 体允许「类型谓词」原子：`T is i64`、`T is std::vector`、`sizeof(T) <= N`。
+需要 sema 先有 `is_type_predicate(expr)` 与 `size_of_type(type)`。
+
+**步骤**：
+
+1. parser：`name: concept = (T: type) -> bool = { ... }` → `NodeKind::concept_decl`；
+2. sema：注册 concept（名字 → 声明）；`<T: C>` 的 `C` 若是 concept → 实例化时**用实参类型代入**求值；
+3. 求值失败 → 报错（带 concept 名与失败原因）。
+
+**验收**：`FEAT-CONCEPT-001`。
+
+## 4. 类型参数包 `Ts...: type` 与 `...` 展开
+
+**语法**：
+
+```cpp2
+first_of: <Ts...: type>(xs: Ts...) -> _ = { ... }
+Pair: <A: type, B: type> type = { ... }
+```
+
+**核心改动**：`subst`（`unordered_map<uint32, TypeId>`）→ `unordered_map<uint32, vector<TypeId>>`；
+`subst_type` 遇到包名时**要求**上下文是展开位置；`clone_tree` 处理 `type_param` 的 variadic 标记。
+
+**步骤**：
+
+1. parser：`<Ts...: type>` 接受 `...`（已有 `kFlagVariadic`）；
+2. sema：`tnames` 区分「普通参数」与「包参数」；实例化时按位置收集剩余类型进包；
+3. `subst_type`：包名在非展开位置 → 报错「类型包必须展开」；
+4. 展开位置：`Ts...` 在类型实参列表、参数列表、`...` 在调用实参列表。
+
+**验收**：`FEAT-PACK-001`（类型包）、`FEAT-PACK-002`（实参展开）。
+
+## 5. 特化 / 偏特化
+
+**语法**（cppfront 用 `requires` 约束表达特化，没有 `template<>`）：
+
+```cpp2
+Stack: <T: type> type = { ... };          // 主模板
+Stack: <T: type> type requires T is i64 = { ... };  // 特化
+```
+
+**步骤**：
+
+1. 类型注册时，同名的多个声明按 `requires` 条件分组；
+2. 实例化时**先匹配最特化**（按「约束强度」排序——先精确、再约束、最后主模板）；
+3. 都不匹配 → 报错。
+
+**验收**：`FEAT-SPEC-001`。
+
+## 6. 一等函数值 / 闭包
+
+**语义**：`f: (i64) -> i64` 是类型；函数名/无捕获 lambda 可赋给它；`f(x)` 通过 `call_indirect` 调用。
+
+**步骤**：
+
+1. `Prim::function_` + `parse_type` 接受 `(T) -> R`；
+2. `Func` 池 + funcref table：所有「可取值为函数值」的函数登记一个槽；
+3. 函数值表达式 = `i32.const <table 槽>`；
+4. 调用 = `local.get f; <args>; call_indirect(type_idx)`（校验：签名匹配）；
+5. 捕获闭包 → 需要环境指针（第二阶段，先不做）。
+
+**验收**：`FEAT-FNVAL-001`（函数名作值 + 调用）、`FEAT-FNVAL-002`（无捕获 lambda 作值）。
+
+## 7. 执行顺序建议
+
+| 轮次 | 内容 | 可验证产出 |
+|---|---|---|
+| 1 | 全 return 推导（§2）| `FEAT-GEN-005` |
+| 2–3 | concept（§3）| `FEAT-CONCEPT-001` |
+| 4–6 | 类型参数包（§4）| `FEAT-PACK-001/002` |
+| 7–8 | 特化（§5）| `FEAT-SPEC-001` |
+| 9–11 | 一等函数值（§6）| `FEAT-FNVAL-001/002` |
+
+每轮都要求：主/ASan 门禁绿、`feature_map` 登记、文档同步。

@@ -176,8 +176,18 @@ Pair: <A: type, B: type> type = { ... }
 编译失败：`expand_pack_params` 的插入锚点命中了**另一处同名注释**，函数被插进了别的函数体内部，
 报 `it`/`subst` 未声明。改动已整体回退，主门禁 27/27。
 
-**下一步（机械但要点准）**：把 `expand_pack_params` 定义放在 `eval_concept` 之前（类成员区，
-与 `clone_tree` 同级），确认锚点唯一后再插；随后验证 `show(1, 2.5)` 与 `show()`。
+**2026-11-24 二次实测：位置修对了，编译通过，但 sema 还剩一处**
+
+把 `expand_pack_params` 移到 `clone_tree` **之后**（`SubstMap` 定义之后，否则类型不可见）后：
+
+- **编译通过**（不再有 `error C`）；
+- 但 `show(1, 2.5)` 报 `E_SEMA_0201 参数缺少类型`（位置在 `show` 的 `xs: Ts...` 上）。
+
+推断：`analyze_function` 会对**模板声明本身**（`show` 未实例化的那份）也走一遍参数类型检查，
+此时 `xs` 的类型仍是包名 `Ts`（`kInvalidTypeId` 或未知类型），于是报「参数缺少类型」。
+
+**下一步**：在 `analyze_function` 里跳过「类型是包名」的形参类型检查（或整个跳过模板声明的分析——
+它本来就不该产生 wasm 函数）；之后 `show(1, 2.5)` 与 `show()` 才能验证。
 
 ## 5. 特化 / 偏特化
 

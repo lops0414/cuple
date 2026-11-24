@@ -60,6 +60,24 @@ struct RunStats {
     std::uint32_t peak_stack{};
 };
 
+/// 展开处理器：进入 try_table 时压栈，异常按「最内层优先」匹配。
+struct Handler {
+    const wasm::CatchTable* table{};
+    std::uint32_t frame_index{};
+    std::uint32_t ctrl_depth{};
+    std::uint32_t local_size{};
+    std::uint32_t stack_size{};
+    std::uint32_t end_pc{};
+};
+
+/// 调用帧。
+struct Frame {
+    const wasm::Func* fn{};
+    std::uint32_t pc{};
+    std::uint32_t local_base{};
+    std::uint32_t ctrl_base{};
+    std::uint32_t stack_base{};
+};
 /// 控制帧：块/循环/if 的进入信息（跨 worker 队列需要，提到命名空间层）。
 struct CtrlFrame {
     const wasm::CtrlInfo* info{};
@@ -164,24 +182,9 @@ private:
 
     // ExnObject 已提到命名空间层
 
-    /// 展开处理器：进入 try_table 时压栈，异常按"最内层优先"匹配。
-    struct Handler {
-        const wasm::CatchTable* table{};
-        std::uint32_t frame_index{};  // 所属调用帧在 ctx_.frames 中的下标
-        std::uint32_t ctrl_depth{};   // 进入时的 ctx_.ctrls 大小
-        std::uint32_t local_size{};   // 进入时的 ctx_.locals 大小
-        std::uint32_t stack_size{};   // 进入时的操作数栈高度
-        std::uint32_t end_pc{};       // try_table 的 end 指令下标
-    };
+    // Handler 已提到命名空间层
 
-    /// 调用帧。
-    struct Frame {
-        const wasm::Func* fn{};
-        std::uint32_t pc{};
-        std::uint32_t local_base{};  // 在 ctx_.locals 中的起点
-        std::uint32_t ctrl_base{};   // 在 ctx_.ctrls 中的起点
-        std::uint32_t stack_base{};  // 进入时的操作数栈高度（返回值落到这里）
-    };
+    // Frame 已提到命名空间层
 
     /// 托管对象（§5 GC）：对象头 16 字节 + 载荷。句柄 = 载荷的线性内存偏移。
     struct GcObject {

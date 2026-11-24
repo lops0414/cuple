@@ -348,5 +348,6 @@
 - [x] 成员函数重载（跳过 this，类型/默认值决议，歧义报错）
 - [x] 参数默认值（`f:(x: int = init)`；默认表达式暂限字面量/不引用名字）
 - [x] `?:` 三元表达式（右结合，数值统一）
-- [ ] pack 展开（`...`）与类型参数包（已交付：值参数变长 `xs...: T`（FEAT-VAR-001）、`requires <条件>` 编译期约束（FEAT-REQ-001）；剩余：类型参数包 `Ts...: type` 与 `...` pack 展开、与泛型特化联动）—— 实施方案见 `docs/internals/generics-plan.md` §4
+- [x] pack 展开（`...`）与类型参数包：值变长 `xs...: T`（FEAT-VAR-001）、`requires` 约束（FEAT-REQ-001）、类型参数包 `Ts...: type` 与 `xs: Ts...` 展开（FEAT-PACK-001/002）
+- [ ] 泛型特化/偏特化（与 pack 联动）—— 实施方案见 `docs/internals/generics-plan.md` §5
 - [ ] concept 定义与 `is` 约束

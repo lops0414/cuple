@@ -206,7 +206,25 @@ E_LOW_0300 内部错误：变长调用需要 1 个临时局部，预扫描没算
 
 **进展小结**：pack 展开这条链已经走到 sema 全通、lower 只差预扫描一处。改动已回退，主门禁 27/27。
 
-## 5. 特化 / 偏特化
+## 5. 特化 / 偏特化 —— 下一步（前置已齐）
+
+**2026-11-24 状态**：pack 展开已打通（FEAT-PACK-001/002），concept 求值（含 `T is X`）也已可用，
+特化的两个前置都具备了。
+
+**语法缺口**：`requires` 目前只接在**函数声明**的返回类型之后（`parser.cppm:1075` 附近），
+**类型声明**（`parse_type_decl`）还不接受它。要做的第一步是把它也接上：
+
+```cpp2
+Box: <T: type> type = { v: T; };                    // 主模板
+Box: <T: type> type requires T is i32 = { w: T; };  // 特化
+```
+
+**后续步骤**：
+
+1. `parse_type_decl` 接受 `requires <条件>`（与函数同一条解析路径）；
+2. `collect_types` 允许**同名多声明**，按「是否有 requires、条件是什么」分组；
+3. `instantiate_generic_type` 匹配时**优先选满足条件的特化**，都不满足再用主模板；
+4. 报错时说明「没有匹配的特化」。
 
 **语法**（cppfront 用 `requires` 约束表达特化，没有 `template<>`）：
 

@@ -5397,6 +5397,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     trap_now(ErrCode::rt_oob, "memory.atomic.wait32 地址溢出");
                     break;
                 }
+                // F4：有其它可运行执行体时让出（参数压回栈、不推进 pc → 恢复后重放本指令）。
+                // 与 atomic.wait 同一套「恢复即重试」语义；单执行体才退回阻塞宿主线程。
+                if (has_other_runnable()) {
+                    push(addr64);
+                    push(expected);
+                    push(static_cast<std::uint64_t>(static_cast<std::int64_t>(timeout)));
+                    ctx_.yield_requested = true;
+                    break;
+                }
                 push(futex_wait(static_cast<std::uint32_t>(addr64), expected, false, timeout));
                 if (ctx_.trap) break;
                 ++fr.pc;
@@ -5409,6 +5418,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto addr64 = static_cast<std::uint64_t>(base) + ins.a;
                 if (addr64 > 0xFFFF'FFFFu) {
                     trap_now(ErrCode::rt_oob, "memory.atomic.wait64 地址溢出");
+                    break;
+                }
+                if (has_other_runnable()) {
+                    push(addr64);
+                    push(expected);
+                    push(static_cast<std::uint64_t>(static_cast<std::int64_t>(timeout)));
+                    ctx_.yield_requested = true;
                     break;
                 }
                 push(futex_wait(static_cast<std::uint32_t>(addr64), expected, true, timeout));

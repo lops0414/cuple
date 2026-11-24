@@ -127,7 +127,7 @@ sema 的 `run()` 末尾被拒（FEAT-F4-GUARD-001/002）。
 | `join` | **让出**（`waiting_on` 标记），并在无其它可运行执行体时直接报错 | `fiber_join` |
 | `cv.wait` | 有 worker/thread 在跑 → **阻塞宿主线程**；否则有其它执行体 → 让出；否则直接返回。**注意**：让出前必须释放 `unique_lock`（cv 语义），而当前 `cv_wait` 不碰锁——直接改让出会导致「持锁让出 → 对方抢不到锁」的死锁。**已修复**（FEAT-F4-LOCK-001）：`unique_lock` 的句柄就是 mutex 句柄，`lower` 的 `cv_wait` 降级在谓词循环里于 `Rt::cv_wait` 前后各插一次 `mutex_unlock`/`mutex_lock`——等待者不再持锁，唤醒方可正常抢锁。**并已改为优先让出**（同属 FEAT-F4-LOCK-001）：有其它可运行执行体时压回 `(cv, 0)` 并 yield，单执行体才退回阻塞宿主线程 | `cv_wait` |
 | `memory.atomic.wait` | **fiber 场景已让出**（参数压回栈 + `call` 回退重放，FEAT-F4-YIELD-001）；thread 执行体里没有其它可运行执行体，仍阻塞宿主线程 | `atomic_wait` |
-| `futex`（线性内存） | **阻塞宿主线程**（同上）| `futex_wait` |
+| `futex`（线性内存） | **有其它可运行执行体时已让出**（参数压回栈、不推进 pc → 重放本指令）；单执行体仍阻塞宿主线程 | `futex_wait` |
 | `std::thread::sleep` 等定时 | **阻塞宿主线程** | `after`/`select` 定时分支 |
 | GC STW 停车 | 阻塞 worker 线程（**设计必要**：所有 worker 必须停在同一 epoch）| `gc_park_sem_` |
 

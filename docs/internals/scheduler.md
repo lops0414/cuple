@@ -250,3 +250,39 @@ struct PendingWait {
 2. **GC 根**：`ExecCtx` 的 `stack`/`locals` 是 GC 根。迁移后根会出现在「另一个 worker 的 ctx」里，
    STW 的根扫描必须覆盖**所有 worker 的当前 ctx + 队列里待跑的执行体**——这就是 F4 与「多线程 GC」
    必须一起做的原因。
+
+### 10.5 现状：单 worker 内的「执行体换入换出」已经具备
+
+`switch_to_runnable()` 做的就是一次换出 + 换入：
+
+```cpp
+save_current_fiber();          // ctx_ → fibers_[cur].ctx（move）
+auto& f = *fibers_[target];
+ctx_ = std::move(f.ctx);       // fibers_[target].ctx → ctx_（move）
+f.ctx = ExecCtx{};             // 源槽清空
+```
+
+加上 `take_fiber`/`adopt_fiber`（FEAT-F4-MIGRATE-001），**在同一个 worker 内部把执行体摘出、放进另一个槽、
+再装回来**这条链路是通的。缺的不是「怎么搬状态」，而是「搬到另一个 worker」。
+
+### 10.6 跨 worker 队列的下一层障碍
+
+要让执行体跨 worker，需要一个**共享的待取队列**（work-stealing 的 victim 队列），而它必须放在
+`SharedState`（所有 worker 共享）里。但 `FiberState` 目前是 **`Vm` 的私有嵌套类型**：
+
+```cpp
+class Vm { struct FiberState { ... }; std::vector<std::unique_ptr<FiberState>> fibers_; };
+struct SharedState { ... };  // 不认识 FiberState
+```
+
+**所以跨 worker 队列的第一步是把 `FiberState` 从 `Vm` 里提出来**（变成 `interp` 命名空间的独立类型），
+这样 `SharedState` 才能持有 `std::deque<std::unique_ptr<FiberState>>` 并让 worker 用原子/信号量竞争取走。
+
+### 10.7 落地顺序（建议）
+
+| 步 | 内容 | 可验证 |
+|---|---|---|
+| 1 | `FiberState` 提到命名空间层（纯重构，不改语义）| 396 用例全绿 |
+| 2 | `SharedState` 加 `std::deque<std::unique_ptr<FiberState>> steal_pool` + 计数信号量 | 单测：push/take |
+| 3 | worker 在本地队列空时去 `steal_pool` 取 | `--stats` 的 `worker_id` 变化 |
+| 4 | GC 根扫描覆盖 `steal_pool` 里的执行体 | GC 压力测试 |

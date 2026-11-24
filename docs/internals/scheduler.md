@@ -330,10 +330,18 @@ struct SharedState { ... };  // 不认识 FiberState
 | `pop_back()` | 尾部取（LIFO）| victim 自己（缓存友好）|
 | `pop_chunk` / `pop_back_chunk` | 批量取 | 减少 CAS 竞争 |
 
-**已知待办**：`mpmc_queue` 写在 `export namespace cupel::interp`（45–979 行）内，但测试模块里
-`cupel::interp::mpmc_queue<int>` 报 `C2039 不是 cupel::interp 的成员`。原因待查（`Vm` 定义在 984 行之后的
-**非 export** 命名空间里却能访问，说明导出方式另有机制）。在查清之前，两端取的逻辑**没有单元测试守护**——
-下一轮优先解决：要么把它提到独立模块（`cupel.core.mpmc.cppm`，最干净），要么查清 `cupel.cppm` 的导出方式。
+**⚠️ 已放弃该实现（用户判断，2026-11-24）**：`mpmc_queue` 基于 `std::atomic<std::shared_ptr<node>>`，
+而**这个特化在 MSVC 上是用锁表实现的、不保证 lock-free**（libstdc++/libc++ 的 `atomic<shared_ptr>` 也
+并非处处无锁）。用一个「看起来无锁、实际有锁」的容器，既没换来性能，又增加了一层隐藏同步——
+与选用它的初衷（避免锁竞争）相悖。**已整体回退**：模块文件删除、`SharedState` 恢复原状、主门禁 27/27。
+
+**下一步（F4 待取池的正确做法）**：
+
+1. **优先自己写环形 MPMC**（定长 `std::vector<T>` + 原子 head/tail 索引 + 序列号防 ABA，
+   即 Vyukov 有界队列）：内存连续、真 lock-free、无 `shared_ptr` 分配；
+2. 或者接受「低频路径用互斥量」——交接只在 worker 空闲/负载不均时发生，热路径（每次让出）不走它，
+   这是 AGENTS §0.1 允许的；
+3. 两端取的需求（victim 从尾、偷的人从头）在**有界环形**上天然支持：头尾各一个索引。
 
 ### 10.7 落地顺序（建议）
 

@@ -280,9 +280,35 @@ E_SEMA_0203 调用目标不是函数    ← 仍报错（位置 3:52 = f(x) 的 f
 最可能是 `analyze_expr(cs[0], …)` 这一步在分析 callee 时**重入了同一个 call 节点**（例如 `cs[0]` 与
 `e` 的关系在某些 AST 形态下不是「callee ↔ call」而是别的），于是在内层走到了 3070。
 
-**下一步（确定性动作）**：在分支体里打印 `e` 与 `cs[0]`，并给 `analyze_expr` 加**重入计数**
-（`analyzing_call_` 集合，进 call 分支时 insert、返回时 erase，重复进入即打印）；这能一次性区分
-「内层重入」与「外层继续」。确认后接 lower 的 `call_indirect`。
+**2026-11-24 五次实测：找到了——报错来自 lower，不是 sema**
+
+在前几轮的打印里，`ENTERED` 出现过、`FALLBACK` 却从没出现。用 `grep 调用目标不是函数` 全模块搜索：
+
+```
+modules/cupel.lower.cppm:6584: error(ErrCode::sema_call_non_function, callee, "调用目标不是函数");
+```
+
+**这条文案只存在于 lower**（sema 的对应报错文案是 `'f' 不是函数`）。也就是说：
+
+- sema 的间接调用分支**一直是好的**（`ENTERED` 出现、正确返回了函数类型的返回类型）；
+- 报错来自 **`lower_call`** 的兜底：callee 的 symbol 不是 `SymKind::func` → 「调用目标不是函数」。
+
+**前四轮一直在 sema 里找，方向错了。**教训：错误码的**文案**要全仓库 grep，不能只看手边那个模块——
+`ErrCode` 是共享的，lower 复用 `sema_call_non_function` 完全合法。
+
+**本轮 lower 侧的实测进展**：补了 `funcref_sig_index(TypeId)` 与 `lower_call` 的间接调用分支
+（栈序 `[实参..., funcref]` + `call_indirect(sig, funcref_table_)`）后，sema/lower 都通过，
+进展到**运行时**：`E_RT_0400 call_indirect 表槽 1 越界（表大小 0）`——说明 funcref 表没被登记
+（`build_funcref_table` 里 `func_index_` 当时还没填满，`slots.empty()` 提前返回）。
+
+同时该改动让 `gc.managed_is_reference_semantics` 与 `cupel_unit_host` 回归失败，**已整体回退**。
+
+**下一步**：
+
+1. 把 `build_funcref_table()` 移到 `func_index_` 填满之后（encode 之前）；
+2. 查清上述两个回归用例的失败原因（大概率是「局部变量类型是 function_」的误判，需加上
+   「这个局部变量确实由函数类型的形参/声明引入」的判据）；
+3. 再接 `call_indirect` 的端到端测试。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

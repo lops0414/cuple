@@ -167,6 +167,18 @@ Pair: <A: type, B: type> type = { ... }
 
 **验收**：`PACK-001`（类型包）、`PACK-002`（实参展开）（均为计划编号）。
 
+**2026-11-24 实测：展开函数插错了位置**
+
+试写了一版：参数循环里按「形参是类型包 + `tpack[ti]`」把**剩余实参类型**收进
+`SubstEntry{is_pack=true}` 并 `break`；`clone_tree` 之后调 `expand_pack_params(clone, subst)`，
+把该 param 节点替换成 N 个（空包则摘掉）。
+
+编译失败：`expand_pack_params` 的插入锚点命中了**另一处同名注释**，函数被插进了别的函数体内部，
+报 `it`/`subst` 未声明。改动已整体回退，主门禁 27/27。
+
+**下一步（机械但要点准）**：把 `expand_pack_params` 定义放在 `eval_concept` 之前（类成员区，
+与 `clone_tree` 同级），确认锚点唯一后再插；随后验证 `show(1, 2.5)` 与 `show()`。
+
 ## 5. 特化 / 偏特化
 
 **语法**（cppfront 用 `requires` 约束表达特化，没有 `template<>`）：

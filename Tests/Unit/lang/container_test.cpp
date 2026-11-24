@@ -1,4 +1,4 @@
-// 容器 + 契约 + lambda（§2.1 / §8 / FEAT-STD-001..002 / FEAT-CONTRACT-001 /
+﻿// 容器 + 契约 + lambda（§2.1 / §8 / FEAT-STD-001..002 / FEAT-CONTRACT-001 /
 // FEAT-LAMBDA-001）。同样是"源码 → 编译 → VM 执行"全通路：标量元素的存储宽度、
 // 排序比较器的调用序、契约检查点的落点，都只有真跑一遍才看得见。
 import std;

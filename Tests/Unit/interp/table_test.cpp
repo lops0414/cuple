@@ -50,7 +50,7 @@ namespace {
     mb.add_export("_start", ExternKind::func, f_start);
 
     (void)mb.add_table(Table{ValType::funcref, 2, 2});
-    (void)mb.add_elem(ElemSegment{0, {f_add, f_dbl}});
+    (void)mb.add_elem(ElemSegment{0, 0, {f_add, f_dbl}});  // table 0
     return mb.finish();
 }
 

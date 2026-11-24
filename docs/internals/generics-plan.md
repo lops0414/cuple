@@ -204,12 +204,15 @@ Stack: <T: type> type requires T is i64 = { ... };  // 特化
 原因：`ElemSegment` 只有 `{offset, funcs}`，**没有 table index**——新表的 elem 段被写进了 table 0，
 **覆盖了 vtable 的槽**，于是虚派发跳到错误的函数。改动已整体回退（不留破坏）。
 
-**修复路径（下一步）**：
+**修复路径（第 1–2 步已交付，2026-11-24）**：
 
-1. `ElemSegment` 增加 `table_index`（默认 0）；
-2. 编码器写 `tableidx`，解码器读回；
-3. `validate` 校验表索引与函数索引范围；
-4. 之后 lower 才能安全地建第二张 table，函数值的 `i32.const slot` 与 `call_indirect(sig, 1)` 才能接上。
+1. ✅ `ElemSegment` 增加 `table_index`（默认 0）；
+2. ✅ 编码器：`table_index == 0` 写 flags=0（MVP 形态，vtable 走这条），否则写 flags=2 + `tableidx` + `elemkind`；
+   解码器两种形态都接受（其它 flags 明确报错）；
+3. ⏳ `validate` 校验表索引与函数索引范围（现在靠解码期拒绝非法形态兜底）；
+4. ⏳ 之后 lower 才能安全地建第二张 table，函数值的 `i32.const slot` 与 `call_indirect(sig, 1)` 才能接上。
+
+主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 
 ## 7. 执行顺序建议
 

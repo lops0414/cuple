@@ -3872,7 +3872,7 @@ private:
         (void)mb_.add_table(cupel::wasm::Table{cupel::wasm::ValType::funcref,
                                                static_cast<std::uint32_t>(slots.size()),
                                                static_cast<std::uint32_t>(slots.size())});
-        (void)mb_.add_elem(cupel::wasm::ElemSegment{0, slots});
+        (void)mb_.add_elem(cupel::wasm::ElemSegment{0, 0, slots});  // table 0（vtable）
         for (const auto& e : entries) {
             vtable_addr_[e.type_index] = kDataBase + static_cast<std::uint32_t>(vt_blob_.size());
             for (std::size_t k = 0; k < sema_.types[e.type_index].vtable.size(); ++k) {

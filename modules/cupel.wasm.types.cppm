@@ -387,6 +387,7 @@ struct Table {
 /// 元素段（elem section，id 9）：把函数索引写进表的连续槽位。
 /// v0.1 只支持 MVP 形态（tableidx = 0、i32.const 偏移、显式函数索引列表）。
 struct ElemSegment {
+    std::uint32_t table_index{};  // 目标表（0 = vtable；1 = 函数值表）
     std::uint32_t offset{};
     std::vector<std::uint32_t> funcs{};
 };

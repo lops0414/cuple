@@ -435,10 +435,21 @@ auto ModuleBuilder::encode_elems() const -> std::vector<std::byte> {
     std::vector<std::byte> body;
     push_u32(body, static_cast<std::uint32_t>(elems_.size()));
     for (const auto& e : elems_) {
-        push_u32(body, 0);  // tableidx（v0.1 只有 0 号表）
-        body.push_back(static_cast<std::byte>(Op::i32_const));
-        push_s32(body, static_cast<std::int32_t>(e.offset));
-        body.push_back(static_cast<std::byte>(Op::end));
+        if (e.table_index == 0) {
+            // flags=0：active，目标固定是 0 号表（MVP 形态，vtable 走这条）
+            push_u32(body, 0);
+            body.push_back(static_cast<std::byte>(Op::i32_const));
+            push_s32(body, static_cast<std::int32_t>(e.offset));
+            body.push_back(static_cast<std::byte>(Op::end));
+        } else {
+            // flags=2：active + tableidx + elemkind（函数值表等 0 号以外的表）
+            push_u32(body, 2);
+            push_u32(body, e.table_index);
+            body.push_back(static_cast<std::byte>(Op::i32_const));
+            push_s32(body, static_cast<std::int32_t>(e.offset));
+            body.push_back(static_cast<std::byte>(Op::end));
+            body.push_back(std::byte{0x00});  // elemkind = funcref
+        }
         push_u32(body, static_cast<std::uint32_t>(e.funcs.size()));
         for (auto f : e.funcs) push_u32(body, f);
     }
@@ -1383,13 +1394,19 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             case kSectionElem: {
                 const auto n = sub.u32();
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
-                    // v0.1 只解 MVP 形态：tableidx=0 + i32.const 偏移 + 函数索引列表
-                    const auto table_idx = sub.u32();
-                    if (table_idx != 0) {
-                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                                "v0.1 的元素段只支持 0 号表");
-                    }
+                    // flags=0：active + 0 号表（MVP 形态）；flags=2：active + tableidx + elemkind。
                     ElemSegment e{};
+                    const auto elem_flags = sub.u32();
+                    if (elem_flags == 0) {
+                        e.table_index = 0;
+                    } else if (elem_flags == 2) {
+                        e.table_index = sub.u32();
+                        (void)sub.u8();  // elemkind（0 = funcref）
+                    } else {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                std::format("不支持的 elem 段形态 flags={}",
+                                                            elem_flags));
+                    }
                     const auto opb = sub.u8();
                     if (opb != static_cast<std::uint8_t>(Op::i32_const)) {
                         return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},

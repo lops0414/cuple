@@ -1401,7 +1401,7 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         e.table_index = 0;
                     } else if (elem_flags == 2) {
                         e.table_index = sub.u32();
-                        (void)sub.u8();  // elemkind（0 = funcref）
+                        // 注意顺序：elemkind 在偏移表达式**之后**（wasm：flags, tableidx, expr, elemkind, vec）
                     } else {
                         return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
                                                 std::format("不支持的 elem 段形态 flags={}",
@@ -1417,6 +1417,7 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
                                                 "元素段偏移表达式缺少 end");
                     }
+                    if (elem_flags == 2) (void)sub.u8();  // elemkind（0 = funcref）
                     const auto cnt = sub.u32();
                     for (std::uint32_t k = 0; k < cnt && sub.ok(); ++k) {
                         e.funcs.push_back(sub.u32());

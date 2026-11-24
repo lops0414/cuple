@@ -1316,6 +1316,8 @@ private:
     }
 
     void analyze_function(NodeId fn, std::uint32_t owner) {
+        // 幂等：泛型实例化会「立即分析」克隆，run() 的循环稍后还会再遇到同一个 clone。
+        if (!analyzed_.insert(fn).second) return;
         FuncInfo info{};
         info.decl = fn;
         info.return_type = ast_.node(fn).b;
@@ -1441,6 +1443,29 @@ private:
             }
         }
 
+        // `-> _`（GEN-005）：先用一遍轻量扫描收集所有 return 的类型，再定返回类型——
+        // 否则 sret 判断与槽布局会在错误的类型上定型。扫描期的诊断全部丢弃（正式分析会重报）。
+        if (ast_.node(fn).b == kInvalidTypeId) {
+            const auto diag_mark = result_.diagnostics.size();
+            std::vector<TypeId> rets{};
+            collect_return_types(fn, rets);
+            if (result_.diagnostics.size() > diag_mark) result_.diagnostics.resize(diag_mark);
+            TypeId common = kInvalidTypeId;
+            for (const auto t : rets) {
+                if (t == kInvalidTypeId) continue;
+                common = (common == kInvalidTypeId) ? t : common_numeric(common, t);
+            }
+            if (common != kInvalidTypeId) {
+                ast_.node(fn).b = common;
+                current_return_ = common;
+                cur_func().return_type = common;
+            } else if (!rets.empty()) {
+                // 各 return 的类型无法统一（如 i64 与 string）：必须报错，不能猜一个。
+                error_at(ErrCode::sema_type_mismatch, fn,
+                         "`-> _` 的返回类型无法从全部 return 表达式统一（请显式标注返回类型）");
+            }
+        }
+
         // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
         // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
         // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
@@ -1521,6 +1546,45 @@ private:
         }
         current_func_index_ = kNoFuncIndex;
         scopes_.clear();
+    }
+
+    /// 收集函数体里所有 `return` 表达式的类型（`-> _` 推导用，GEN-005）。
+    void collect_return_types(NodeId fn, std::vector<TypeId>& out) {
+        std::vector<NodeId> stack{};
+        for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            const auto k = ast_.node(c).kind;
+            if (k == NodeKind::param || k == NodeKind::contract) continue;
+            stack.push_back(c);
+        }
+        while (!stack.empty()) {
+            const auto n = stack.back();
+            stack.pop_back();
+            if (ast_.node(n).kind == NodeKind::return_stmt) {
+                const auto e = ast_.node(n).first_child;
+                out.push_back(e == kNoNode ? kInvalidTypeId : analyze_expr(e, kInvalidTypeId));
+                continue;
+            }
+            for (auto c = ast_.node(n).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+                stack.push_back(c);
+            }
+        }
+    }
+
+    /// 若干 return 类型的公共类型：全同 → 自身；都是数值 → 最宽者；否则无法统一。
+    [[nodiscard]] auto common_numeric(TypeId a, TypeId b) -> TypeId {
+        if (a == b) return a;
+        const auto ta = ast_.type(a);
+        const auto tb = ast_.type(b);
+        if (!is_numeric(ta) || !is_numeric(tb)) return kInvalidTypeId;
+        const auto rank = [](Prim p) {
+            switch (p) {
+                case Prim::float64: return 3;
+                case Prim::int64:
+                case Prim::uint64: return 2;
+                default: return 1;
+            }
+        };
+        return rank(ta.prim) >= rank(tb.prim) ? a : b;
     }
 
     /// 是否允许隐式转换。规则（§2.2）：同类型恒可；数值之间允许宽度变化；
@@ -1750,13 +1814,6 @@ private:
                     }
                 } else if (e == kNoNode) {
                     error_at(ErrCode::sema_missing_return, s, "return 缺少返回值");
-                } else if (current_func_index_ != kNoFuncIndex &&
-                           deduced_ret_funcs_.contains(cur_func().decl) &&
-                           t != kInvalidTypeId && t != current_return_) {
-                    error_at(ErrCode::sema_type_mismatch, s,
-                             std::format("`-> _` 按第一个参数推导返回类型为 {}，但 return 表达式是 {}；"
-                                         "请显式标注返回类型",
-                                         tname(current_return_), tname(t)));
                 } else if (!assignable(current_return_, t)) {
                     error_at(ErrCode::sema_type_mismatch, s,
                              std::format("返回值应为 {}，实际 {}", tname(current_return_), tname(t)));
@@ -2200,22 +2257,14 @@ private:
             }
             effective.push_back(subst_type(pt, subst));
         }
-        TypeId ret = ast_.node(tdecl).b;
-        if (ret == kInvalidTypeId) {
-            // `-> _`：v0.1 用"第一个参数的实际类型"（示例里的 larger(a,b)）
-            if (effective.empty() || effective.front() == kInvalidTypeId) {
-                error_at(ErrCode::sema_type_mismatch, tdecl,
-                         "`-> _` 的返回类型无法推导（没有可用参数）");
-                return kInvalidTypeId;
-            }
-            ret = effective.front();
-        } else {
-            ret = subst_type(ret, subst);
-        }
+        // `-> _`（GEN-005）：**不再**用「第一个参数类型」猜——把返回类型留空，
+        // 克隆后立即分析函数体，由全部 return 表达式推导（见下面的立即分析）。
+        const bool ret_pending = ast_.node(tdecl).b == kInvalidTypeId;
+        TypeId ret = ret_pending ? kInvalidTypeId : subst_type(ast_.node(tdecl).b, subst);
 
         const auto clone = clone_tree(tdecl, subst, pinject);
-        ast_.node(clone).b = ret;
-        if (ast_.node(tdecl).b == kInvalidTypeId) deduced_ret_funcs_.insert(clone);
+        if (!ret_pending) ast_.node(clone).b = ret;
+        if (ret_pending) deduced_ret_funcs_.insert(clone);
         ast_.add_child(ast_.root(), clone);
         if (result_.symbols.size() < ast_.node_count()) result_.symbols.resize(ast_.node_count());
         func_order_.push_back(clone);
@@ -2227,6 +2276,27 @@ private:
                 error_at(ErrCode::sema_type_mismatch, cs[i + 1],
                          std::format("第 {} 个实参应为 {}，实际 {}", i + 1, tname(want),
                                      tname(argt[i])));
+            }
+        }
+        // `-> _`：立即分析克隆（拿推导出的返回类型），再回填调用点。
+        // 分析会重置分析器状态（作用域/当前函数/返回类型），所以先保存再恢复。
+        if (ret_pending) {
+            auto saved_scopes = std::move(scopes_);
+            const auto saved_return = current_return_;
+            const auto saved_type = current_type_;
+            const auto saved_func_index = current_func_index_;
+            const bool saved_unsafe = in_unsafe_;
+            analyze_function(clone, owner_type_of(clone));
+            scopes_ = std::move(saved_scopes);
+            current_return_ = saved_return;
+            current_type_ = saved_type;
+            current_func_index_ = saved_func_index;
+            in_unsafe_ = saved_unsafe;
+            ret = ast_.node(clone).b;
+            if (ret == kInvalidTypeId) {
+                error_at(ErrCode::sema_type_mismatch, tdecl,
+                         "`-> _` 的返回类型无法从 return 表达式推导（请显式标注）");
+                return kInvalidTypeId;
             }
         }
         ast_.node(call).type = ret;
@@ -5072,6 +5142,8 @@ private:
     std::vector<NodeId> func_order_{};
     /// `thread::spawn(f, ...)` 的 f：线程体集合（`run()` 末尾统一检查，见 check_thread_bodies）
     std::unordered_set<NodeId> thread_bodies_{};
+    /// 已分析过的函数声明（立即分析 + run() 循环会重复遇到同一个 clone）
+    std::unordered_set<NodeId> analyzed_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> type_by_decl_{};          // 声明 → 类型下标
     std::unordered_map<NodeId, std::uint32_t> func_owner_{};            // 成员函数 → 类型下标

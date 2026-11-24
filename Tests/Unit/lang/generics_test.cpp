@@ -141,13 +141,29 @@ main: () -> int = {
 
 // FEAT-GEN-004：`-> _` 按第一个参数推导返回类型后，return 表达式类型必须与之一致，
 // 不能用隐式转换静默截断（曾静默把 f64 转成 i32）。
-CUPEL_TEST(generics, deduced_return_mismatch_rejected) {
+// FEAT-GEN-005：`-> _` 从全部 return 统一推导——i64 与 f64 统一为 f64（以前会被拒绝）。
+CUPEL_TEST(generics, deduced_return_unifies_numeric) {
     auto r = run_source(R"(
 import std;
 larger: (a, b) -> _ = { if a < b { return b; } return a; }
 main: () -> int = {
     x := larger(3, 2.5);
     std::println("(x)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n"});
+}
+
+// FEAT-GEN-005：无法统一的返回类型（i64 与 string）仍然必须报错。
+CUPEL_TEST(generics, deduced_return_incompatible_rejected) {
+    auto r = run_source(R"(
+import std;
+mix: (flag: bool) -> _ = { if flag { return 1; } return "x"; }
+main: () -> int = {
+    y := mix(true);
     return 0;
 }
 )");

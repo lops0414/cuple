@@ -3978,6 +3978,40 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-GEN-005：`-> _` 从**全部 return 表达式**推导返回类型（不再按第一个参数猜）。
+CUPEL_TEST(container, deduced_return_from_all_returns) {
+    auto r = run_source(R"(
+import std;
+pick: (a: i64, b: f64, flag: bool) -> _ = {
+    if flag { return b; }
+    return a;
+}
+same: (x: i64) -> _ = { return x + 1; }
+main: () -> int = {
+    std::println("(pick(1, 2.5, true))$ (pick(3, 4.5, false))$ (same(6))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2.5 3 7\n"});
+}
+
+// FEAT-GEN-005：返回类型无法统一时（i64 与 string）必须报错，而不是静默挑一个。
+CUPEL_TEST(container, deduced_return_conflict_is_error) {
+    auto r = run_source(R"(
+import std;
+mix: (flag: bool) -> _ = {
+    if flag { return 1; }
+    return "x";
+}
+main: () -> int = {
+    y := mix(true);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+}
 // FEAT-STD-144：`std::to_f64(s)` 字符串解析（小数/负号/科学计数法）。
 CUPEL_TEST(container, to_f64_builtin) {
     auto r = run_source(R"(

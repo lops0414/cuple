@@ -60,6 +60,17 @@ struct RunStats {
     std::uint32_t peak_stack{};
 };
 
+/// 控制帧：块/循环/if 的进入信息（跨 worker 队列需要，提到命名空间层）。
+struct CtrlFrame {
+    const wasm::CtrlInfo* info{};
+    std::uint32_t height{};
+};
+
+/// 异常对象（§23.4）：tag + 参数（v0.1 恰好一个 64 位槽）。
+struct ExnObject {
+    std::uint32_t tag{};
+    std::uint64_t payload{};
+};
 /// 虚拟机：一个实例 = 一份独立的线性内存 + 全局变量 + 执行栈。
 /// 多个实例可以并存（§6.3 实例隔离），同一实例不适合并发调用。
 class Vm {
@@ -149,16 +160,9 @@ public:
 
 private:
     /// 控制帧：一个进入中的 block/loop/if。height 用于 br 时恢复操作数栈。
-    struct CtrlFrame {
-        const wasm::CtrlInfo* info{};
-        std::uint32_t height{};
-    };
+    // CtrlFrame 已提到命名空间层（跨 worker 队列需要）
 
-    /// 异常对象（§23.4）：tag + 参数（v0.1 恰好一个 64 位槽）。
-    struct ExnObject {
-        std::uint32_t tag{};
-        std::uint64_t payload{};
-    };
+    // ExnObject 已提到命名空间层
 
     /// 展开处理器：进入 try_table 时压栈，异常按"最内层优先"匹配。
     struct Handler {

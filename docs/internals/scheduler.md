@@ -126,7 +126,7 @@ sema 的 `run()` 末尾被拒（FEAT-F4-GUARD-001/002）。
 | `select` | **让出**（重试语义）；只有定时分支且无其它执行体 → 睡到截止点 | `select_wait` |
 | `join` | **让出**（`waiting_on` 标记），并在无其它可运行执行体时直接报错 | `fiber_join` |
 | `cv.wait` | 有 worker/thread 在跑 → **阻塞宿主线程**；否则有其它执行体 → 让出；否则直接返回 | `cv_wait` |
-| `memory.atomic.wait` | **阻塞宿主线程**（返回 void，参数无返回值栈位，无法让出重放）| `atomic_wait` |
+| `memory.atomic.wait` | **fiber 场景已让出**（参数压回栈 + `call` 回退重放，FEAT-F4-YIELD-001）；thread 执行体里没有其它可运行执行体，仍阻塞宿主线程 | `atomic_wait` |
 | `futex`（线性内存） | **阻塞宿主线程**（同上）| `futex_wait` |
 | `std::thread::sleep` 等定时 | **阻塞宿主线程** | `after`/`select` 定时分支 |
 | GC STW 停车 | 阻塞 worker 线程（**设计必要**：所有 worker 必须停在同一 epoch）| `gc_park_sem_` |

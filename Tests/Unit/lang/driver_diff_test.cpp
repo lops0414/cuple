@@ -73,6 +73,32 @@ main: () -> int = {
     if (rc.has_value()) CUPEL_CHECK_EQ(*rc, 10);
     CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
 }
+// FEAT-F4-YIELD-001：fiber 里的 `atomic.wait` 让出执行体，不阻塞宿主线程。
+// 让出实现：把 (gi, expected, timeout) 压回栈 + yield；`call` 指令回退重放同一条调用。
+CUPEL_TEST(lang, atomic_wait_yields_not_blocks) {
+    const auto src = std::string{R"(
+import std;
+shared flag: std::atomic<i64> = 0;
+waiter: () -> i64 = {
+    flag.wait(0);
+    return flag.load();
+}
+main: () -> int = {
+    fiber waiter();
+    flag.store(1);
+    flag.notify_all();
+    return 0;
+}
+)"};
+    auto r = cupel::driver::compile_text(src, "yield.cc2");
+    CUPEL_CHECK(r.ok());
+    auto vm = cupel::interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
+}
 // FEAT-F5-DIFF-001：fast 与 full 两条路径的产物逐字节一致（当前 fast = full，门禁先立起来）。
 CUPEL_TEST(lang, fast_full_diff_same_output) {
     cupel::driver::CompileOptions full{};

@@ -3255,14 +3255,25 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::atomic_wait: {
-                // F4 边界：这里阻塞的是**宿主线程**，不是执行体让出。原因是本指令
-                // 返回 void（参数没有返回值栈位可承载），让出后无法把
-                // (gi, expected, timeout) 原样放回去重试——协作式让出要求
-                // 「恢复后能重新执行同一条指令」，而 chan/select 能这么做是因为
-                // 它们有返回值槽。要做成让出，需要调度器侧保存「挂起指令 + 参数」。
+                // F4：有其它可运行执行体时**让出**，而不是阻塞宿主线程。
+                // 做法是把 (gi, expected, timeout) 原样压回操作数栈再 yield——
+                // `call` 指令处理 yield 时会 `--fr.pc` 回退，恢复后重放同一条调用，
+                // 于是本指令被重新执行（此时值可能已变或 notify 已发生）。
+                // 语义上是轮转重试：没有等待队列，靠调度器把执行体重新选回来。
                 const auto timeout = as_i32(pop());
                 const auto expected = as_i64(pop());
                 const auto gi = as_u32(pop());
+                if (gi < shared_->shared_values.size()) {
+                    const auto cur = std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
+                                         .load(std::memory_order_acquire);
+                    if (static_cast<std::int64_t>(cur) == expected && has_other_runnable()) {
+                        push(static_cast<std::uint64_t>(gi));
+                        push(static_cast<std::uint64_t>(expected));
+                        push(static_cast<std::uint64_t>(static_cast<std::int64_t>(timeout)));
+                        ctx_.yield_requested = true;
+                        return std::nullopt;
+                    }
+                }
                 auto sem = atomic_sem_of(gi);
                 while (true) {
                     if (gi >= shared_->shared_values.size()) return std::nullopt;

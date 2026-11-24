@@ -2241,8 +2241,12 @@ private:
     auto instantiate_function_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
                                    NodeId tdecl) -> TypeId {
         std::vector<std::uint32_t> tnames{};
+        std::vector<bool> tpack{};
         for (auto c = ast_.node(tdecl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
-            if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
+            if (ast_.node(c).kind == NodeKind::type_param) {
+                tnames.push_back(ast_.node(c).a);
+                tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
+            }
         }
         const auto params = param_nodes(tdecl);
         std::vector<TypeId> argt{};
@@ -2263,6 +2267,17 @@ private:
             const TypeRef pr = ast_.type(pt);
             if (pr.prim == Prim::user && pr.args == 0 &&
                 std::ranges::find(tnames, pr.pointee) != tnames.end()) {
+                const auto ti = static_cast<std::size_t>(
+                    std::ranges::find(tnames, pr.pointee) - tnames.begin());
+                if (ti < tpack.size() && tpack[ti]) {
+                    // 类型包（`Ts...: type`）目前只在语法层被接受：展开位置还没实现，
+                    // 所以「把包当单个类型用」必须明确报错，不能静默当成普通参数。
+                    error_at(ErrCode::sema_type_mismatch, tdecl,
+                             std::format("类型参数包 '{}' 还不能当单个类型使用（展开尚未实现，"
+                                         "见 docs/internals/generics-plan.md §4）",
+                                         ast_.name_text(pr.pointee)));
+                    return kInvalidTypeId;
+                }
                 subst.emplace(pr.pointee, SubstEntry{at, {}, false});
             }
             effective.push_back(subst_type(pt, subst));

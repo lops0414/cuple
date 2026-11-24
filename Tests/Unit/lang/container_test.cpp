@@ -3978,6 +3978,33 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-PACK-001：类型参数包 `Ts...: type` 语法被接受；把包当单个类型用会明确报错（展开未实现）。
+CUPEL_TEST(container, type_pack_syntax_and_guard) {
+    // 1) 声明但不使用：编译通过
+    auto ok = run_source(R"(
+import std;
+unused: <Ts...: type>(a: i64, b: i64) -> i64 = { return a + b; }
+main: () -> int = {
+    std::println("(unused(1, 2))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"3\n"});
+
+    // 2) 把包当单个类型用：必须拒绝（而不是静默当成普通类型参数）
+    auto bad = run_source(R"(
+import std;
+f: <Ts...: type>(x: Ts) -> i64 = { return 1; }
+main: () -> int = {
+    y := f(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-GEN-005：`-> _` 从**全部 return 表达式**推导返回类型（不再按第一个参数猜）。
 CUPEL_TEST(container, deduced_return_from_all_returns) {
     auto r = run_source(R"(

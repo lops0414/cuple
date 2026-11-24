@@ -861,6 +861,8 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
 
     // `<T: type>` 类型参数表（§2.9）：函数与泛型类型共用同一形态。
     std::vector<std::uint32_t> type_params{};
+    /// 与 `type_params` 平行：该类型参数是否是**类型包**（`Ts...: type`）。
+    std::vector<bool> type_params_pack{};
     if (check(Tok::lt)) {
         take();  // '<'
         for (;;) {
@@ -868,7 +870,9 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
                 error_expected(Tok::identifier);
                 co_return kNoNode;
             }
-            type_params.push_back(ast_->intern(ts_.text_of(take())));
+            const auto tp_name = ast_->intern(ts_.text_of(take()));
+            type_params.push_back(tp_name);
+            type_params_pack.push_back(match(Tok::ellipsis));  // `Ts...: type`
             if (!expect(Tok::colon)) co_return kNoNode;
             if (!check(Tok::kw_type)) {
                 report(ErrCode::syn_unexpected_token, peek(), "类型参数目前只支持 `<T: type>`");
@@ -884,9 +888,12 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     if (!in_type_body_ && (check(Tok::at) || check(Tok::kw_type))) {
         auto td = co_await parse_type_decl(name, name_tok);
         if (td != kNoNode) {
-            for (auto tp : type_params) {
+            for (std::size_t i = 0; i < type_params.size(); ++i) {
                 auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
-                ast_->node(p).a = tp;
+                ast_->node(p).a = type_params[i];
+                if (i < type_params_pack.size() && type_params_pack[i]) {
+                    ast_->node(p).flags |= kFlagVariadic;  // 类型包
+                }
                 ast_->add_child(td, p);
             }
         }
@@ -897,9 +904,12 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     if (check(Tok::l_paren)) {
         auto fn = ast_->make(NodeKind::func_decl, span_of(name_tok));
         ast_->node(fn).a = name;
-        for (auto tp : type_params) {
+        for (std::size_t i = 0; i < type_params.size(); ++i) {
             auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
-            ast_->node(p).a = tp;
+            ast_->node(p).a = type_params[i];
+            if (i < type_params_pack.size() && type_params_pack[i]) {
+                ast_->node(p).flags |= kFlagVariadic;  // 类型包
+            }
             ast_->add_child(fn, p);
         }
         if (!co_await parse_param_list(fn)) co_return kNoNode;

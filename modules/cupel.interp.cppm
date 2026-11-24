@@ -4639,6 +4639,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         return std::nullopt;
                     }
                     if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                        // 与 chan_send 对齐：这条路径阻塞的是宿主线程，计数要记上。
+                        shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                         c->data_sem->acquire();
                         continue;
                     }

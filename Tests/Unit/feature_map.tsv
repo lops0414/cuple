@@ -474,7 +474,7 @@ FEAT-SPEC-001	§2.9	类型声明的 `requires` 条件（特化）语法接受、
 FEAT-SPEC-002	§2.9	特化选择正确性：`Box<i32>` 命中特化（kind=2）、`Box<f64>` 用主模板（kind=1）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F4-OBS-004	§6.6	通道满时让出并切换执行体：切换数 > 0、阻塞数 0（输出仍为 0 1 2）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F4-MIGRATE-001	§6.6	执行体队列的「摘出/放回」接口：越界槽返回 nullptr、adopt 后槽数 +1	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-F4-MIGRATE-002	§6.6	跨 worker 待取池 push/take：空池 take 返回 nullptr、取回的正是放入的同一个执行体	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-F4-MIGRATE-002	§6.6	跨 worker 待取池 push/take（SharedState 共享）：空池 take 返回 nullptr、取回同一执行体	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-000	§2.9	`<T: C>` concept 约束语法接受；求值需要类型层表达式，当前明确拒绝而非静默忽略	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-001	§2.9	`C: concept = <常量布尔>;` 定义语法接受（注册与求值下一步接）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-002	§2.9	concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报「类型不满足约束」	done	Tests/Unit/lang/container_test.cpp	1

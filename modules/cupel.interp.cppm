@@ -156,20 +156,23 @@ public:
     /// 交接是低频事件（只在 worker 空闲/负载不均时发生），所以这里用互斥量保护；
     /// 热路径（每次让出）不走它，符合 AGENTS §0.1「热路径必须轻量」。
     void steal_push(FiberState* f) {
-        std::lock_guard lk(*steal_mu_);
-        steal_pool_.push_back(f);
+        if (!shared_) return;
+        std::lock_guard lk(shared_->steal_mu);
+        shared_->steal_pool.push_back(f);
     }
     /// 从待取池取一个执行体；空池返回 nullptr（调用方继续用本地队列）。
     [[nodiscard]] auto steal_take() -> FiberState* {
-        std::lock_guard lk(*steal_mu_);
-        if (steal_pool_.empty()) return nullptr;
-        auto* f = steal_pool_.front();
-        steal_pool_.pop_front();
+        if (!shared_) return nullptr;
+        std::lock_guard lk(shared_->steal_mu);
+        if (shared_->steal_pool.empty()) return nullptr;
+        auto* f = static_cast<FiberState*>(shared_->steal_pool.front());
+        shared_->steal_pool.pop_front();
         return f;
     }
     [[nodiscard]] auto steal_pool_size() -> std::size_t {
-        std::lock_guard lk(*steal_mu_);
-        return steal_pool_.size();
+        if (!shared_) return 0;
+        std::lock_guard lk(shared_->steal_mu);
+        return shared_->steal_pool.size();
     }
     /// F4 可观测性：执行体切换次数（让出后成功切到另一个可运行执行体）。
     [[nodiscard]] auto context_switches() const noexcept -> std::uint64_t {
@@ -339,10 +342,7 @@ private:
     std::vector<std::unique_ptr<FiberState>> fibers_{};
     /// 执行体 id 分配器（F4 迁移追踪；从 1 开始，0 留给「无」）。
     std::uint64_t next_fiber_id_{1};
-    /// F4 跨 worker 待取池（裸指针 + 所有权转移；低频，用互斥量保护）。
-    std::deque<FiberState*> steal_pool_{};
-    /// 用 shared_ptr 包一层：`Vm` 是可移动类型，而 `std::mutex` 不可移动/拷贝。
-    std::shared_ptr<std::mutex> steal_mu_{std::make_shared<std::mutex>()};
+    // 待取池在 SharedState 里（所有 worker 共享）——见 SharedState::steal_pool。
     /// 非 thread 执行体（main/fiber）共享的全局视图。
     std::vector<std::uint64_t> base_globals_{};
     /// `shared` 全局的共享单元（所有执行体读写同一格；§6.3）。
@@ -531,6 +531,10 @@ private:
         /// F4 可观测性：**执行体切换次数**（让出 → 选另一个可运行执行体）。
         /// 迁移/抢占落地前后，这个数字是判断「调度器真的在切换」的直接依据。
         alignas(64) std::atomic<std::uint64_t> context_switches{0};
+        /// F4 跨 worker 待取池：所有 worker 共享（`FiberState` 是 Vm 私有类型，所以存 void*）。
+        /// 交接是低频事件，用互斥量保护；热路径（每次让出）不走它。
+        std::deque<void*> steal_pool{};
+        std::mutex steal_mu{};
         /// GC 事件纪元：stop 请求 / deferred / finalizer 入队时 +1。
         /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
         /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。

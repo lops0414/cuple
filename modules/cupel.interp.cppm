@@ -4475,6 +4475,15 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto ready = as_u32(pop());
                 const auto cv = as_u32(pop());
                 if (ready != 0) return std::nullopt;
+                // F4：**先看有没有别的可运行执行体**——有就让出（参数压回栈，call 指令
+                // 回退重放）。前提是等待者已经释放了 unique_lock（FEAT-F4-LOCK-001），
+                // 否则会「持锁让出 → 唤醒方抢不到锁」而死锁。
+                if (has_other_runnable()) {
+                    push(static_cast<std::uint64_t>(cv));
+                    push(0);
+                    ctx_.yield_requested = true;
+                    return std::nullopt;
+                }
                 if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
                     shared_->threads_pending.load(std::memory_order_acquire) > 0) {
                     shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);

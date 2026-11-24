@@ -71,7 +71,14 @@ concept 定义 + <T: C> 约束（中，需要类型谓词）
 而**调用点的表达式类型立刻要用它**（`ast_.node(call).type = ret`）——于是实例化必须**立即分析函数体**才能拿到类型，
 而函数体分析又可能触发新的泛型实例化（递归）。这就是「鸡生蛋」的准确位置。
 
-可行路线（下一轮从这里选）：
+**进展（2026-11-24）**：路线 1 的**前置重构已完成**——`current_func_` 从 `FuncInfo*` 改为
+`current_func_index_` + `cur_func()` 访问器（27 处机械替换），原因是「立即分析」会让
+`result_.funcs` 重分配、裸指针失效。主/ASan 27/27 保持绿。
+
+下一步（路线 1 的实施）：`instantiate_function_call` 里克隆后立即 `analyze_function(clone)`，
+拿到推导出的返回类型再回填调用点；配一个 `analyzed_` 集合防重入（同一声明只分析一次）。
+
+可行路线（从这里选）：
 
 1. **递归实例化**：`instantiate_function_call` 里克隆后立刻 `analyze_function(clone)`，拿到 `b` 再回填调用点。
    需要防重入（同一声明 + 同一组实参只实例化一次）与深度上限；

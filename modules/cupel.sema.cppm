@@ -703,10 +703,10 @@ private:
             error_at(ErrCode::sema_duplicate_symbol, decl,
                      std::format("同一作用域内重复声明 '{}'", ast_.name_text(name)));
         }
-        const auto slot = static_cast<std::uint32_t>(current_func_->slot_types.size());
-        current_func_->slot_types.push_back(to_valtype(ast_.type(type)));
-        current_func_->slot_ast_types.push_back(type);
-        current_func_->local_count = static_cast<std::uint32_t>(current_func_->slot_types.size());
+        const auto slot = static_cast<std::uint32_t>(cur_func().slot_types.size());
+        cur_func().slot_types.push_back(to_valtype(ast_.type(type)));
+        cur_func().slot_ast_types.push_back(type);
+        cur_func().local_count = static_cast<std::uint32_t>(cur_func().slot_types.size());
         scope.names.emplace(name, SlotBinding{slot, type, is_param, is_const});
         result_.symbols[decl] = Symbol{SymKind::local, slot};
         return slot;
@@ -1321,7 +1321,7 @@ private:
         info.return_type = ast_.node(fn).b;
         info.owner_type = owner;
         result_.funcs.push_back(std::move(info));
-        current_func_ = &result_.funcs.back();
+        current_func_index_ = static_cast<std::uint32_t>(result_.funcs.size()) - 1u;
         current_return_ = ast_.node(fn).b;
         current_type_ = owner;
 
@@ -1335,7 +1335,7 @@ private:
                     error_at(ErrCode::sema_type_mismatch, c, "this 只能出现在成员函数里");
                     continue;
                 }
-                if (current_func_->param_count != 0) {
+                if (cur_func().param_count != 0) {
                     error_at(ErrCode::sema_type_mismatch, c, "this 必须是第一个参数");
                 }
                 if (!param_nodes(fn).empty() && param_nodes(fn)[0] != c) {
@@ -1347,7 +1347,7 @@ private:
                                     ? t_user(current_type_)
                                     : t_ptr(t_user(current_type_));
                 ast_.node(c).b = pt;
-                ++current_func_->param_count;
+                ++cur_func().param_count;
                 declare(ast_.node(c).a, pt, true, c);
                 continue;
             }
@@ -1369,12 +1369,12 @@ private:
                 ast_.node(c).b = ptype;
             }
             check_declared_type(ptype, c);
-            ++current_func_->param_count;
+            ++cur_func().param_count;
             // 特殊成员函数的 `that` 是**引用语义**：若按默认 copy 深拷贝，拷贝构造/赋值
             // 会递归调用自身（copy ctor 的 that 再拷贝 → 无限递归）。
             if (current_type_ != kNoType && ast_.node(c).pass == Pass::copy) {
-                const auto ps = param_nodes(current_func_->decl);
-                if (ast_.name_text(ast_.node(current_func_->decl).a) == "operator=") {
+                const auto ps = param_nodes(cur_func().decl);
+                if (ast_.name_text(ast_.node(cur_func().decl).a) == "operator=") {
                     if (ps.size() >= 2 && ps[1] == c) ast_.node(c).pass = Pass::in;
                 }
             }
@@ -1447,14 +1447,14 @@ private:
         if ((ast_.type(current_return_).prim == Prim::user &&
              !is_managed_type(current_return_)) ||
             ast_.type(current_return_).prim == Prim::vector_) {
-            current_func_->has_sret = true;
-            current_func_->sret_type = current_return_;
-            current_func_->sret_slot = current_func_->param_count;
-            ++current_func_->param_count;
-            current_func_->slot_types.push_back(cupel::wasm::ValType::i32);
-            current_func_->slot_ast_types.push_back(t_ptr(current_return_));
-            current_func_->local_count = static_cast<std::uint32_t>(
-                current_func_->slot_types.size());
+            cur_func().has_sret = true;
+            cur_func().sret_type = current_return_;
+            cur_func().sret_slot = cur_func().param_count;
+            ++cur_func().param_count;
+            cur_func().slot_types.push_back(cupel::wasm::ValType::i32);
+            cur_func().slot_ast_types.push_back(t_ptr(current_return_));
+            cur_func().local_count = static_cast<std::uint32_t>(
+                cur_func().slot_types.size());
         }
 
         // 契约条件（§2.1）：pre/post 在独立作用域里分析（条件可以引用形参；
@@ -1467,11 +1467,11 @@ private:
             const bool binding = (ast_.node(c).flags & 4u) != 0;
             scopes_.push_back(Scope{});
             if (binding) {
-                if (current_func_->has_sret) {
+                if (cur_func().has_sret) {
                     scopes_.back().names.emplace(
                         ast_.node(c).a,
-                        SlotBinding{current_func_->sret_slot, current_return_, false});
-                    result_.symbols[c] = Symbol{SymKind::local, current_func_->sret_slot};
+                        SlotBinding{cur_func().sret_slot, current_return_, false});
+                    result_.symbols[c] = Symbol{SymKind::local, cur_func().sret_slot};
                 } else {
                     declare(ast_.node(c).a, current_return_, false, c);
                 }
@@ -1519,7 +1519,7 @@ private:
                 }
             }
         }
-        current_func_ = nullptr;
+        current_func_index_ = kNoFuncIndex;
         scopes_.clear();
     }
 
@@ -1750,8 +1750,8 @@ private:
                     }
                 } else if (e == kNoNode) {
                     error_at(ErrCode::sema_missing_return, s, "return 缺少返回值");
-                } else if (current_func_ != nullptr &&
-                           deduced_ret_funcs_.contains(current_func_->decl) &&
+                } else if (current_func_index_ != kNoFuncIndex &&
+                           deduced_ret_funcs_.contains(cur_func().decl) &&
                            t != kInvalidTypeId && t != current_return_) {
                     error_at(ErrCode::sema_type_mismatch, s,
                              std::format("`-> _` 按第一个参数推导返回类型为 {}，但 return 表达式是 {}；"
@@ -5077,7 +5077,11 @@ private:
     std::unordered_map<NodeId, std::uint32_t> func_owner_{};            // 成员函数 → 类型下标
     std::uint32_t current_type_{kNoType};
     std::vector<Scope> scopes_{};
-    FuncInfo* current_func_{};
+    /// 当前正在分析的函数：存**下标**而不是指针——立即分析（递归实例化）会让
+    /// `result_.funcs` 重分配，指针会失效（docs/internals/generics-plan.md §2）。
+    static constexpr std::uint32_t kNoFuncIndex = 0xFFFF'FFFFu;
+    std::uint32_t current_func_index_{kNoFuncIndex};
+    [[nodiscard]] auto cur_func() -> FuncInfo& { return result_.funcs[current_func_index_]; }
     /// `-> _` 实例化的函数：返回类型只按第一个参数推导，return 表达式类型必须
     /// 与它**完全一致**（不能用 assignable 的隐式转换，否则会静默截断）。
     std::unordered_set<NodeId> deduced_ret_funcs_{};

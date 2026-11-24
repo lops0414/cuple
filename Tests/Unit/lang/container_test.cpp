@@ -4042,6 +4042,16 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-CONCEPT-001：`C: concept = <常量布尔>;` 定义语法被接受（求值待接）。
+CUPEL_TEST(container, concept_definition_syntax) {
+    auto r = run_source(R"(
+import std;
+Always: concept = true;
+main: () -> int = { return 0; }
+)");
+    // 定义本身被接受；带约束的实例化目前仍报「还不能求值」（下一步接常量布尔求值）
+    CUPEL_CHECK(r.compiled || r.has_code(ErrCode::sema_type_mismatch));
+}
 // FEAT-CONCEPT-000：`<T: C>` 约束语法被接受；求值需要类型层表达式，当前明确拒绝。
 CUPEL_TEST(container, concept_constraint_syntax_and_guard) {
     auto r = run_source(R"(

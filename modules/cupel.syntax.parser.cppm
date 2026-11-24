@@ -719,6 +719,22 @@ auto Parser::parse_file() -> coro::Task<NodeId> {
 
 auto Parser::parse_item() -> coro::Task<NodeId> {
     DepthGuard g{this};
+    // `C: concept = <expr>;`（§2.9）：concept 是上下文关键字（按名字识别）。
+    // 条件暂时只接受常量布尔表达式；类型谓词 `T is X` 见 generics-plan.md §3.0。
+    if (check(Tok::identifier) && kind(1) == Tok::colon && kind(2) == Tok::identifier &&
+        ts_.text_of(peek(2)) == "concept" && kind(3) == Tok::eq) {
+        const auto cname = take();   // C
+        take();                      // :
+        take();                      // concept
+        take();                      // =
+        auto body = co_await parse_expression(0);
+        if (body == kNoNode) co_return kNoNode;
+        if (!expect(Tok::semicolon)) co_return kNoNode;
+        auto node = ast_->make(NodeKind::concept_decl, span_of(cname));
+        ast_->node(node).a = ast_->intern(ts_.text_of(cname));
+        ast_->add_child(node, body);
+        co_return node;
+    }
     // `using n::f;`（顶层）：导入短名，后续表达式里的 `f` 解析成 `n::f`
     if (check(Tok::identifier) && ts_.text_of(peek()) == "using" &&
         kind(1) == Tok::identifier) {

@@ -3933,6 +3933,21 @@ private:
         return mb_.add_type(std::move(ft));
     }
 
+    /// 函数类型的 wasm 签名索引：`args` 前 N-1 项是参数、末项是返回。
+    auto funcref_sig_index(TypeId fn_type) -> std::uint32_t {
+        cupel::wasm::FuncType ft{};
+        const auto args = ast_.type_args_at(ast_.type(fn_type).args);
+        if (!args.empty()) {
+            for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+                ft.params.push_back(sema::to_valtype(ast_.type(args[i])));
+            }
+            if (!is_void(ast_, args.back())) {
+                ft.results.push_back(sema::to_valtype(ast_.type(args.back())));
+            }
+        }
+        return mb_.add_type(std::move(ft));
+    }
+
     [[nodiscard]] auto sret_type_of(NodeId decl) const -> TypeId {
         auto it = sret_funcs_.find(decl);
         return it == sret_funcs_.end() ? kInvalidType : it->second;
@@ -6579,6 +6594,27 @@ private:
             scopes_.back().push_back(oi);
             cb_->local_get(o.ptr_slot);
             return ValType::i32;
+        }
+        // 函数类型的局部变量：间接调用（`call_indirect` 从栈顶弹 funcref，再弹实参）。
+        if (sym.kind == sema::SymKind::local &&
+            ast_.type(ast_.node(callee).type).prim == Prim::function_) {
+            const auto fn_type = ast_.node(callee).type;
+            const auto sig = ast_.type_args_at(ast_.type(fn_type).args);
+            if (sig.empty()) {
+                error(ErrCode::low_unsupported, callee, "函数类型缺少签名");
+                emit_default(want);
+                return want;
+            }
+            for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
+                const auto want_vt = sema::to_valtype(ast_.type(sig[i]));
+                const auto got = lower_expr(cs[i + 1], want_vt);
+                coerce(*cb_, got, want_vt);
+            }
+            cb_->local_get(sym.index);  // funcref 槽号
+            cb_->call_indirect(funcref_sig_index(fn_type), funcref_table_);
+            const auto ret = sig.back();
+            return ast_.type(ret).prim == Prim::void_ ? ValType::empty
+                                                      : sema::to_valtype(ast_.type(ret));
         }
         if (sym.kind != sema::SymKind::func) {
             error(ErrCode::sema_call_non_function, callee, "调用目标不是函数");

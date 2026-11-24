@@ -3979,6 +3979,22 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-FNVAL-002：通过函数值间接调用（`call_indirect`，表 1 = funcref）。
+CUPEL_TEST(container, function_value_indirect_call) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+add3: (x: i64) -> i64 = { return x + 3; }
+apply: (f: (i64) -> i64, x: i64) -> i64 = { return f(x); }
+main: () -> int = {
+    std::println("(apply(dbl, 21))$ (apply(add3, 39))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 42\n"});
+}
 // FEAT-FNVAL-001：函数名作为值（funcref 槽号）传给函数类型的形参。
 CUPEL_TEST(container, function_name_as_value) {
     auto r = run_source(R"(

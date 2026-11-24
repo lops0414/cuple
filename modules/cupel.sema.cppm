@@ -2944,6 +2944,36 @@ private:
             case NodeKind::call: {
                 auto cs = ast_.children(e);
                 if (cs.empty()) return kInvalidTypeId;
+                // `f(x)`：callee 是函数类型的局部变量 → 间接调用（lower 走 call_indirect）。
+                // 只对**局部变量**走这条路：类型名/函数名/模板名的构造与调用不能先 analyze_expr，
+                // 否则类型名会被当成「未声明的标识符」报错（构造调用因此回归）。
+                if (ast_.node(cs[0]).kind == NodeKind::name &&
+                    lookup(ast_.node(cs[0]).a).has_value()) {
+                    (void)analyze_expr(cs[0], kInvalidTypeId);
+                    if (result_.symbols[cs[0]].kind == SymKind::local &&
+                        ast_.type(ast_.node(cs[0]).type).prim == Prim::function_) {
+                        const auto ft = ast_.type(ast_.node(cs[0]).type);
+                        const auto sig = ast_.type_args_at(ft.args);
+                        const auto nargs = cs.size() - 1;
+                        if (sig.empty() || nargs + 1 != sig.size()) {
+                            error_at(ErrCode::sema_arity_mismatch, e,
+                                     std::format("函数值需要 {} 个实参，实际 {}",
+                                                 sig.empty() ? 0 : sig.size() - 1, nargs));
+                            return kInvalidTypeId;
+                        }
+                        for (std::size_t i = 0; i < nargs; ++i) {
+                            const auto got = analyze_expr(cs[i + 1], sig[i]);
+                            if (got != kInvalidTypeId && !assignable(sig[i], got)) {
+                                error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                                         std::format("第 {} 个实参应为 {}，实际 {}", i + 1,
+                                                     tname(sig[i]), tname(got)));
+                            }
+                        }
+                        const auto ret = sig.back();
+                        ast_.node(e).type = ret;
+                        return ret;
+                    }
+                }
                 // 显式泛型调用（`n.b` 是类型实参）：v1 只支持 unchecked_narrow<T>(x) 与
                 // unchecked_cast<T>(x)，语义等同 `x as T`（显式标注不安全转换）。
                 if (n.b != kInvalidTypeId) {

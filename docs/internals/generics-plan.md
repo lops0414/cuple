@@ -319,12 +319,34 @@ modules/cupel.lower.cppm:6584: error(ErrCode::sema_call_non_function, callee, "�
 
 也就是说：lower 发的是 `call_indirect(sig, table=1)`，而解释器只认表 0——两者对不上。
 
-**下一步（明确且收敛）**：
+**✅ 已打通（2026-11-24，FEAT-FNVAL-002）**
 
-1. `interp` 的 `call_indirect` 执行分支按指令里的 table index 选 `table_funcs_` / `funcref_funcs_`
-   （`Instr` 是否携带 table index 需要确认；没有就补上，从解码一路带到执行）；
-2. 之后 `apply(dbl, 21)` 就能端到端跑通；
-3. 再查本轮看到的两个回归用例（`gc.managed_is_reference_semantics`、`cupel_unit_host`）。
+1. `interp` 的 `call_indirect` 按 `ins.b`（table index）选表：表 0 = `table_funcs_`（vtable），
+   表 1 = `funcref_funcs_`；越界诊断也带上表号与表大小；
+2. sema 的间接调用探测**必须先判断是不是局部变量**（`lookup(name)` 命中）——否则 `Guard("x")`
+   这类**类型名构造调用**会被 `analyze_expr` 当成「未声明的标识符」，造成
+   `exc.dtors_run_in_lifo_order_during_unwind` 与 `cupel_unit_host` 回归；
+3. 端到端：`apply(dbl, 21)` → **42**、`apply(add3, 39)` → **42**（两个不同函数、两次间接调用）。
+
+主/ASan **27/27**，`cupel_unit_lang` **386** 用例，`feature_map` 491 条 / 737 用例。
+
+## 6.6 函数值：一条「查错方向」的记录（教训）
+
+这一段 bug 一共花了 6 轮，前 4 轮都错在**在同一模块里找**。事后看，四次都能用一句话避免：
+
+| 轮次 | 错误假设 | 真相 |
+|---|---|---|
+| 1 | 实例化预设了返回类型 → 改 `analyze_function` | 与返回类型无关 |
+| 2 | 语义分析的分支条件不成立 | 条件一直成立 |
+| 3 | 同一个 call 被分析两次 | 只分析一次 |
+| 4 | 分支进入后又产生诊断 | 诊断来自 **lower**，不是 sema |
+| 5 | lower 的间接调用分支写对了 | 写对了，但**执行层**（interp）不区分 table index |
+| 6 | — | 修 interp + 收窄 sema 探测（只认局部变量），一次通过 |
+
+两条可迁移的教训：
+
+1. **`ErrCode` 是共享枚举**——看到错误码先 `grep` 文案全仓库，别假设它只出自手边那个模块；
+2. **用 `std::stacktrace::current()` 打印调用栈**（用户提醒），比逐个分支加打印快一个数量级。
 
 **调试方法上的教训**（用户提醒）：一直靠手工打印猜路径效率太低，**应该直接用
 `std::stacktrace::current()` 打印调用栈**——一处打印就能看清是谁在报错、走了哪条路径。

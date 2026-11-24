@@ -5106,12 +5106,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     trap_now(ErrCode::rt_trap, std::format("表索引 {} 越界", ins.b));
                     break;
                 }
-                if (slot >= table_funcs_.size()) {
-                    trap_now(ErrCode::rt_trap, std::format("call_indirect 表槽 {} 越界（表大小 {}）",
-                                                           slot, table_funcs_.size()));
+                // 按指令里的 table index 选表（表 0 = vtable，表 1 = funcref）。
+                const auto& slot_table = (ins.b == 0) ? table_funcs_ : funcref_funcs_;
+                if (slot >= slot_table.size()) {
+                    trap_now(ErrCode::rt_trap, std::format(
+                                                  "call_indirect 表槽 {} 越界（表 {} 大小 {}）",
+                                                  slot, ins.b, slot_table.size()));
                     break;
                 }
-                const auto target = table_funcs_[slot];
+                const auto target = slot_table[slot];
                 const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
                 if (target >= total) {
                     trap_now(ErrCode::rt_trap,

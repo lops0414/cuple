@@ -4146,6 +4146,21 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+// FEAT-SPEC-001：类型声明的 `requires` 条件（特化）语法被接受；同名多声明可共存。
+CUPEL_TEST(container, type_specialization_syntax) {
+    auto r = run_source(R"(
+import std;
+Box: <T: type> type = {
+    v: T = 0;
+}
+Box: <T: type> type requires T is i32 = {
+    w: T = 0;
+}
+main: () -> int = { return 0; }
+)");
+    // 语法接受、同名声明共存；匹配逻辑（优先选特化）下一步接
+    CUPEL_CHECK(r.compiled);
+}
 // FEAT-PACK-002：类型包展开 `xs: Ts...` 端到端——按实参个数展开成 N 个具体类型的参数。
 CUPEL_TEST(container, type_pack_expands_params) {
     auto r = run_source(R"(

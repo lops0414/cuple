@@ -1173,6 +1173,16 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         }
     }
     if (!expect(Tok::kw_type)) co_return kNoNode;
+    // `requires <条件>`（类型特化）：与函数声明同一条解析路径。
+    // 同名的多个泛型类型声明按条件分组，实例化时优先选满足条件的那个。
+    if (check(Tok::identifier) && ts_.text_of(peek()) == "requires") {
+        const auto rt = take();
+        auto cond = co_await parse_expression(kAssignBp);
+        if (cond == kNoNode) co_return kNoNode;
+        auto rc = ast_->make(NodeKind::requires_clause, span_of(rt));
+        ast_->add_child(rc, cond);
+        ast_->add_child(node, rc);
+    }
     if (match(Tok::semicolon)) {  // 前置声明
         ast_->node(node).flags |= kFlagForward;
         co_return node;

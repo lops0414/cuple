@@ -41,7 +41,8 @@
 - [x] `-> _` 的返回类型推导：按第一个参数推导，并拒绝不一致的 return 表达式（FEAT-GEN-004）
 - [x] 从全部 return 统一推导返回类型（FEAT-GEN-005：`-> _` 不再按第一个参数猜，数值取最宽、无法统一报错）
 - [ ] 泛型约束（concept）与特化/偏特化 —— 实施方案见 `docs/internals/generics-plan.md`（concept 使用侧语法已就绪 FEAT-CONCEPT-000；求值需类型层表达式）
-- [ ] 一等函数值 / 闭包（当前只有内联 lambda + λ-lifting）—— 实施方案见 `docs/internals/generics-plan.md` §6
+- [x] 一等函数值：函数类型 `(T) -> R`、函数名作值、间接调用 `call_indirect`（表 1）、存变量后调用（FEAT-FNVAL-000/001/002/003）
+- [ ] 捕获闭包（`(x) -> y + x` 捕获 `y`，需要环境指针）与嵌套函数类型返回值 `() -> ((i64) -> i64)` —— 见 `docs/internals/generics-plan.md` §6
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
 - [x] `is` 的运行时向下判断（对象 vptr vs 目标类型方法表）
 - [x] `new T` / `delete p`：`new` 映射 `std::make_unique<T>`（FEAT-NEW-001），`delete` 提前析构并置空（FEAT-DEL-001）；偏差（unique_ptr 而非裸指针）见 `docs/deviations.md`

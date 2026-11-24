@@ -257,10 +257,32 @@ E_SEMA_0203 调用目标不是函数    ← 仍报错（位置 3:52 = f(x) 的 f
 但随后仍有一条诊断，来自 **3070-3072 的兜底路径**（`functions_` 里没有 `f` 而 `lookup` 命中局部变量 →
 「'f' 不是函数」）。也就是说**同一个 `f(x)` 节点被分析了第二次**，且第二次没有走新分支。
 
-**下一步**：查第二次分析的来源（候选：`analyze_block` 的 value_position 路径、`return` 语句被所属块的
-`analyze_expr` 再求值一遍、或 `check_call_args` 之外的重复分析），在 `analyze_function` 里给每个
-`analyze_expr` 调用点编号打印即可定位；定位后加「已分析过就跳过」的幂等保护，再接 lower 的
-`call_indirect`（签名用 `funcref_sig_index(TypeId)`）。
+**2026-11-24 四次实测：call 只分析一次；带打印时分支出效果，去掉打印又不进**
+
+给 `case NodeKind::call:` 入口加节点编号打印后：
+
+```
+[dbg] call e=16 callee=f        ← 只有这一次
+[dbg] call e=21 callee=apply
+[dbg] call e=26 callee=std::println
+```
+
+所以「同一 call 被分析两次」的假设**不成立**——`f(x)` 只被分析一次。
+
+但两种形态的结果互相矛盾：
+
+| 形态 | 结果 |
+|---|---|
+| 分支里带 `[dbg] ENTERED` 打印 | 打印出现（进了分支），但 `E_SEMA_0203` **仍然报出** |
+| 去掉打印的同一分支 | 不打印、直接走 3070 兜底报错 |
+
+**这说明真正的问题既不是「条件不成立」也不是「分析两次」，而是「分支进入后仍有诊断产生」**——
+最可能是 `analyze_expr(cs[0], …)` 这一步在分析 callee 时**重入了同一个 call 节点**（例如 `cs[0]` 与
+`e` 的关系在某些 AST 形态下不是「callee ↔ call」而是别的），于是在内层走到了 3070。
+
+**下一步（确定性动作）**：在分支体里打印 `e` 与 `cs[0]`，并给 `analyze_expr` 加**重入计数**
+（`analyzing_call_` 集合，进 call 分支时 insert、返回时 erase，重复进入即打印）；这能一次性区分
+「内层重入」与「外层继续」。确认后接 lower 的 `call_indirect`。
 
 主/ASan 27/27 保持绿（vtable 仍走 flags=0，行为不变）。
 

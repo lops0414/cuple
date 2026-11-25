@@ -238,3 +238,19 @@ preset 的 `binaryDir` 是 `build/${presetName}`，而门禁跑的是 `build`—
 - 模块与依赖纪律：[modules.md](modules.md)
 - 错误码全表：[../reference/errors.md](../reference/errors.md)
 - 设计章节：§18（测试）、§18.7（致命断言设施）、§20（文档纪律）、§21（插桩与抑制）
+
+## 2026-11-26：ASan 抓到分区堆的毒化窗口
+
+分区堆（§14 阶段 A）落地后跑 `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`）时，
+`cupel_unit_lang` 在 `LinearMemory::write` 上报 **use-after-poison**：
+worker 线程写自己刚分配的对象时，地址落在**有效区内**却带毒化影子。
+
+根因是 `LinearMemory::reserve` 的顺序：为了把“未暴露的容量”也毒化，先
+`poison(raw_, capacity_)` 再 `unpoison(raw_, size_bytes())`。多 worker 并发访存时，
+这两步之间存在一个窗口：另一个线程正写有效区，就会撞上毒化。
+修法：只毒化 `[size_bytes, capacity)`，有效区在任何时刻都不被毒化
+（新增页在 `unpoison` 后才 `memset`）。
+
+**结论**：这类“顺序窗口”缺陷只有 ASan + 并发用例才能暴露；普通构建
+（`build/`）全绿不代表没有内存问题。分区堆之后的每次并发改动都必须补跑
+`build/asan` 全套（本次修后 27/27、58s 全绿）。

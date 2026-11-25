@@ -143,8 +143,13 @@ private:
         }
         pages_ = pages;
         used_ = want;
-        san::poison(raw_, capacity_);
+        // 只毒化**未暴露**的容量，绝不先毒化整块再解锁有效页：
+        // 多 worker 并发访存时，那个“先毒化”的窗口会让另一个线程写有效区时
+        // 撞上 ASan 的 use-after-poison（2026-11-26 实测 FEAT-F4-GC-001 路径复现）。
         san::unpoison(raw_, size_bytes());
+        if (capacity_ > size_bytes()) {
+            san::poison(raw_ + size_bytes(), capacity_ - size_bytes());
+        }
     }
 
     void release() noexcept {

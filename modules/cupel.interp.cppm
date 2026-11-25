@@ -157,22 +157,32 @@ public:
     /// 热路径（每次让出）不走它，符合 AGENTS §0.1「热路径必须轻量」。
     void steal_push(FiberState* f) {
         if (!shared_) return;
-        shared_->steal_pool.push(static_cast<void*>(f));
+        // 交接是低频事件（只在 worker 空闲/负载不均时发生），热路径（每次让出）不走这里；
+        // 与 worker 间共享的待取池用互斥量保护最简单、也足够快。
+        std::lock_guard lk(shared_->steal_mu);
+        shared_->steal_pool.push_back(static_cast<void*>(f));
     }
     /// 从待取池取一个执行体；空池返回 nullptr（调用方继续用本地队列）。
     [[nodiscard]] auto steal_take() -> FiberState* {
         if (!shared_) return nullptr;
-        auto item = shared_->steal_pool.pop();
-        if (!item) return nullptr;
-        return static_cast<FiberState*>(*item);
+        std::lock_guard lk(shared_->steal_mu);
+        if (shared_->steal_pool.empty()) return nullptr;
+        auto* f = shared_->steal_pool.front();
+        shared_->steal_pool.pop_front();
+        return static_cast<FiberState*>(f);
     }
-    /// 一次取走一批（`pop_chunk` 减少 CAS 竞争；迁移落地时 worker 用它批量补货）。
+    /// 一次取走一批（迁移落地时 worker 用它批量补货）。
     void steal_take_chunk(std::vector<void*>& out, std::size_t max = 16) {
         if (!shared_) return;
-        shared_->steal_pool.pop_chunk(out, max);
+        std::lock_guard lk(shared_->steal_mu);
+        while (out.size() < max && !shared_->steal_pool.empty()) {
+            out.push_back(shared_->steal_pool.front());
+            shared_->steal_pool.pop_front();
+        }
     }
     [[nodiscard]] auto steal_pool_size() -> std::size_t {
         if (!shared_) return 0;
+        std::lock_guard lk(shared_->steal_mu);
         return shared_->steal_pool.size();
     }
     /// F4 可观测性：执行体切换次数（让出后成功切到另一个可运行执行体）。
@@ -486,142 +496,7 @@ private:
 #pragma warning(push)
 #pragma warning(disable : 4324)  // alignas(64) 隔离 cache line 造成的填充是预期的
 #endif
-    /// MPMC 无锁队列（Michael-Scott 链表；`std::atomic<std::shared_ptr<node>>`）。
-/// 提供方：用户给出的 utils 实现，直接采用——跨 worker 交接执行体是低频但并发的路径，
-/// 用无锁队列比「deque + mutex」更符合 AGENTS §0.1「热路径/并发路径必须轻量」。
-/// 注意：`pop_chunk`/`pop_all` 用于一次取走一批（减少竞争）。
-template <typename T>
-class mpmc_queue {
-public:
-    struct node {
-        T value;
-        std::atomic<std::shared_ptr<node>> next{nullptr};
-        /// 反向指针：work-stealing 需要「从尾部取」（本地 LIFO），单链表做不到，
-        /// 所以这里维护双向链。
-        std::atomic<std::shared_ptr<node>> prev{nullptr};
-        explicit node(T&& val) : value(std::move(val)) {}
-        node() : value{} {}
-    };
-
-private:
-    alignas(64) std::atomic<std::shared_ptr<node>> head;
-    alignas(64) std::atomic<std::shared_ptr<node>> tail;
-    alignas(64) std::atomic<std::int64_t> m_size{0};
-
-public:
-    mpmc_queue() {
-        auto dummy = std::make_shared<node>();
-        head.store(dummy, std::memory_order_relaxed);
-        tail.store(dummy, std::memory_order_relaxed);
-    }
-    ~mpmc_queue() {
-        while (pop()) {}
-    }
-    mpmc_queue(const mpmc_queue&) = delete;
-    auto operator=(const mpmc_queue&) -> mpmc_queue& = delete;
-    [[nodiscard]] auto size() const -> std::size_t {
-        const auto s = m_size.load(std::memory_order_relaxed);
-        return s < 0 ? 0 : static_cast<std::size_t>(s);
-    }
-    [[nodiscard]] auto empty() const -> bool {
-        return head.load(std::memory_order_relaxed) == tail.load(std::memory_order_relaxed);
-    }
-    template <typename U>
-    void push(U&& val) {
-        auto new_node = std::make_shared<node>(std::forward<U>(val));
-        auto old_tail = tail.load(std::memory_order_relaxed);
-        new_node->prev.store(old_tail, std::memory_order_relaxed);
-        for (;;) {
-            auto next_node = old_tail->next.load(std::memory_order_acquire);
-            if (old_tail == tail.load(std::memory_order_relaxed)) {
-                if (next_node == nullptr) {
-                    std::shared_ptr<node> null_node = nullptr;
-                    if (old_tail->next.compare_exchange_weak(null_node, new_node,
-                                                            std::memory_order_release,
-                                                            std::memory_order_relaxed)) {
-                        tail.compare_exchange_strong(old_tail, new_node,
-                                                     std::memory_order_release,
-                                                     std::memory_order_relaxed);
-                        m_size.fetch_add(1, std::memory_order_relaxed);
-                        return;
-                    }
-                } else {
-                    tail.compare_exchange_strong(old_tail, next_node,
-                                                 std::memory_order_release,
-                                                 std::memory_order_relaxed);
-                }
-            }
-            old_tail = tail.load(std::memory_order_relaxed);
-        }
-    }
-    [[nodiscard]] auto pop() -> std::optional<T> {
-        auto old_head = head.load(std::memory_order_relaxed);
-        for (;;) {
-            auto old_tail = tail.load(std::memory_order_relaxed);
-            auto next_node = old_head->next.load(std::memory_order_acquire);
-            if (old_head == head.load(std::memory_order_relaxed)) {
-                if (old_head == old_tail) {
-                    if (next_node == nullptr) return std::nullopt;
-                    tail.compare_exchange_strong(old_tail, next_node,
-                                                 std::memory_order_release,
-                                                 std::memory_order_relaxed);
-                } else if (next_node) {
-                    if (head.compare_exchange_strong(old_head, next_node,
-                                                     std::memory_order_release,
-                                                     std::memory_order_relaxed)) {
-                        T val = std::move(next_node->value);
-                        m_size.fetch_sub(1, std::memory_order_relaxed);
-                        old_head->next.store(nullptr, std::memory_order_release);
-                        return val;
-                    }
-                }
-            }
-            old_head = head.load(std::memory_order_relaxed);
-        }
-    }
-    /// 从**尾部**取（LIFO）：work-stealing 里 victim 自己的取法（最近入队的更可能还在缓存里）。
-    [[nodiscard]] auto pop_back() -> std::optional<T> {
-        for (;;) {
-            auto t = tail.load(std::memory_order_relaxed);
-            auto h = head.load(std::memory_order_relaxed);
-            if (t == h) return std::nullopt;  // 只有 dummy 节点：空
-            auto p = t->prev.load(std::memory_order_acquire);
-            if (!p || p == h) return std::nullopt;
-            std::shared_ptr<node> expected = t;
-            if (p->next.compare_exchange_strong(expected, nullptr,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_relaxed)) {
-                tail.compare_exchange_strong(t, p, std::memory_order_release,
-                                             std::memory_order_relaxed);
-                T val = std::move(t->value);
-                m_size.fetch_sub(1, std::memory_order_relaxed);
-                return val;
-            }
-        }
-    }
-    /// 从尾部取一批（prefetch 用；顺序与 `pop_back` 一致）。
-    void pop_back_chunk(std::vector<T>& chunk, std::size_t chunk_size = 256) {
-        std::size_t count = 0;
-        while (count < chunk_size) {
-            auto item = pop_back();
-            if (!item) break;
-            chunk.push_back(std::move(*item));
-            ++count;
-        }
-    }
-    void pop_chunk(std::vector<T>& chunk, std::size_t chunk_size = 256) {
-        std::size_t count = 0;
-        while (count < chunk_size) {
-            auto item = pop();
-            if (!item) break;
-            chunk.push_back(std::move(*item));
-            ++count;
-        }
-    }
-    void pop_all(std::vector<T>& batch) {
-        while (auto item = pop()) batch.push_back(std::move(*item));
-    }
-};
+    
 struct SharedState {
         rt::LinearMemory memory{};
         std::uint32_t heap_top{};
@@ -671,7 +546,8 @@ struct SharedState {
         /// F4 跨 worker 待取池：所有 worker 共享（`FiberState` 是 Vm 私有类型，所以存 void*）。
         /// 用 MPMC 无锁队列（用户提供的 utils 实现）：交接虽是低频事件，但多 worker 并发读写，
         /// 无锁结构避免了「持锁时长」与「锁竞争」两类问题。
-        mpmc_queue<void*> steal_pool{};
+        std::deque<void*> steal_pool{};
+        std::mutex steal_mu{};
         /// GC 事件纪元：stop 请求 / deferred / finalizer 入队时 +1。
         /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
         /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。

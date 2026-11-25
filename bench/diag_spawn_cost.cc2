@@ -1,0 +1,22 @@
+// 诊断：只做 spawn/join、任务体为空，测“每线程克隆模块 + 调度”的固定开销。
+import std;
+
+noop: (n: i64) -> i64 = { return n; }
+
+main: () -> int = {
+    m0 := std::time_now_ms();
+    t1 := thread::spawn(noop, 1);
+    t2 := thread::spawn(noop, 2);
+    t3 := thread::spawn(noop, 3);
+    t4 := thread::spawn(noop, 4);
+    t5 := thread::spawn(noop, 5);
+    t6 := thread::spawn(noop, 6);
+    t7 := thread::spawn(noop, 7);
+    t8 := thread::spawn(noop, 8);
+    m1 := std::time_now_ms();
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    m2 := std::time_now_ms();
+    std::println("spawn_span=(m1 - m0)$ms total=(m2 - m0)$ms");
+    return 0;
+}

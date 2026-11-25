@@ -1,0 +1,29 @@
+// 诊断：8 个任务各自的开始/结束墙钟（毫秒），用来区分“任务本身变慢”还是
+// “提交/克隆/唤醒等调度开销占了大头”。
+import std;
+
+work: (n: i64, tag: i64) = {
+    t0 := std::time_now_ms();
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    t1 := std::time_now_ms();
+    std::println("task (tag)$ start=(t0)$ end=(t1)$ dur=(t1 - t0)$ acc=(acc)$");
+}
+
+main: () -> int = {
+    m0 := std::time_now_ms();
+    t1 := thread::spawn(work, 200000, 1);
+    t2 := thread::spawn(work, 200000, 2);
+    t3 := thread::spawn(work, 200000, 3);
+    t4 := thread::spawn(work, 200000, 4);
+    t5 := thread::spawn(work, 200000, 5);
+    t6 := thread::spawn(work, 200000, 6);
+    t7 := thread::spawn(work, 200000, 7);
+    t8 := thread::spawn(work, 200000, 8);
+    m1 := std::time_now_ms();
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    m2 := std::time_now_ms();
+    std::println("spawn_span=(m1 - m0)$ total=(m2 - m0)$");
+    return 0;
+}

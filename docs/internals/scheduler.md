@@ -370,3 +370,61 @@ struct SharedState { ... };  // 不认识 FiberState
 | 2 | `SharedState` 加 `std::deque<std::unique_ptr<FiberState>> steal_pool` + 计数信号量 | 单测：push/take |
 | 3 | worker 在本地队列空时去 `steal_pool` 取 | `--stats` 的 `worker_id` 变化 |
 | 4 | GC 根扫描覆盖 `steal_pool` 里的执行体 | GC 压力测试 |
+
+## 11. 迁移的最后一步：`resume_fiber`（设计，未实现）
+
+前面几步已经就位：`ExecCtx` 可搬迁（无指向栈的裸指针）、队列是 `unique_ptr`（可交出）、
+`take_fiber`/`adopt_fiber` 接口、`SharedState::steal_pool`（`deque + mutex`，低频）。
+
+**还差的一步**：让 worker 在空闲时把池里的执行体**接着跑下去**。当前 `Vm::invoke(func_index, args)`
+是「按函数索引新建一个执行体并跑到返回」，而 stolen 的执行体是**已有 `ctx`（pc、帧、操作数栈）**，
+不能走 `invoke`。
+
+### 11.1 需要的新入口
+
+```cpp
+/// 把已有执行体的状态装进 ctx_ 并继续执行，直到它让出/结束。
+auto resume_fiber(FiberState& f, RunOptions opt) -> Result<std::uint64_t>;
+```
+
+实现要点（按现有代码结构）：
+
+1. `ctx_ = std::move(f.ctx)`；`f.ctx = ExecCtx{}`（与 `switch_to_runnable` 同一手法）；
+2. 让 `exec(...)` 支持「ctx 已就绪、不需要重新压帧」的入口——现有 `exec` 会自己建首帧，
+   所以要么加一个 `exec_resume()` 变体，要么给 `exec` 加 `bool ctx_ready` 参数；
+3. 跑完/让出后把 `ctx_` 装回 `f.ctx`（`save_current_fiber()` 已做）。
+
+### 11.2 接到 worker 的关键改动
+
+`thread_spawn` 里 worker 的 lambda 现在是：
+
+```cpp
+shared->workers_active.fetch_add(1);
+(void)worker->invoke(fidx, argv);     // 跑完就准备退出
+```
+
+改成：
+
+```cpp
+do {
+    (void)worker->invoke(fidx, argv);
+    // 还有别的 worker 在跑、且池里有执行体 -> 接着跑（这就是「迁移」）
+    if (auto* stolen = worker->steal_take()) {
+        auto owned = std::unique_ptr<FiberState>(stolen);   // 所有权从池转移过来
+        (void)worker->resume_fiber(*owned, {});
+        fidx = 0; argv = {};                                 // 后续循环不再走 invoke
+        continue;
+    }
+    break;
+} while (true);
+```
+
+### 11.3 为什么这一步比前面都危险
+
+- `exec()` 是解释器主循环，**任何**「从非零起点继续」的改动都要面对：`frames`/`ctrls`/`handlers` 的基数、
+  异常展开的边界、GC 安全点；
+- 迁移过来的执行体，其 `globals` 视图（`base_globals_` vs `is_thread`）必须与目标 worker 一致；
+- 失败时的回滚很难：跑到一半的 ctx 既不在原 worker、也不在新 worker。
+
+**建议**：先只做「**空闲 worker 接手**」（不抢占、不迁移运行中的），这是迁移的安全子集；
+`resume_fiber` 跑通后，再考虑「运行中让出 → 交出」的完整迁移。

@@ -76,6 +76,18 @@ cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"
    并行标记（worker 活跃时仍 defer，恢复单线程时补做）。做完后用上面两个基准复测，
    验收标准：`thread_alloc_scaling` 在 4 worker 时 ≥2.5×，且 `gc_mu` 不再出现在分配热路径。
 
+## CI 里的可信扩展比（`perf-scaling` job，2026-11-26）
+
+本机是 6P+8E+2LP 的异构核，6.5× 在这里不可能达成。为此在 `.github/workflows/ci.yml`
+增加了 **`perf-scaling`** job：ubuntu-24.04（同构核）、`bench` preset（Release、无
+sanitizer/覆盖率/LTO），对 `thread_scaling_independent` 与 `thread_alloc_scaling`
+分别跑 `CUPEL_WORKERS=1/2/4`，用 `--json` 的 `run_ns`（只含执行）打印数值，再跑
+`stw_park` 打印停车等待。
+
+- 它**不是硬门禁**：runner 的核数不同，硬阈值会误报；它的作用是**沉淀可信数据**，
+  供 §6.10 的 8 核 6.5× 验收与 TSan/扩展比讨论使用。
+- 解读数据时仍遵守上面的公平性规则（任务数 = worker 数）。
+
 ## 扩展比测量的公平性规则（2026-11-26）
 
 `thread_scaling_independent.cc2` 固定 8 个任务。**任务数必须等于 worker 数**才是公平比较：

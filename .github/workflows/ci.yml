@@ -93,3 +93,31 @@ jobs:
         run: cmake --build --preset coverage
       - name: 测试
         run: ctest --preset coverage
+
+  perf-scaling:
+    # §6.10 扩展比：同构核 Linux 机器上跑 bench 预设（Release、无插桩），
+    # 打印两把尺子的 run_ns 与相对 1 worker 的加速比。**不作为硬门禁**（不同 runner 的
+    # 核数不同），但把可信数据沉淀到 CI 日志里，便于判断 F4 的 6.5× 是否达成。
+    # 注意：任务数必须等于 worker 数，否则理想加速比本来就不是 W×（见 performance.md）。
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset bench：Release、无 sanitizer/覆盖率/LTO）
+        run: cmake --preset bench
+      - name: 构建基准工具
+        run: cmake --build --preset bench --target cupel-bench cupel
+      - name: 扩展比实测（worker = 1..4）
+        run: |
+          set -e
+          echo "## 同构核扩展比（run_ns，只含执行）"
+          for name in thread_scaling_independent thread_alloc_scaling; do
+            for w in 1 2 4; do
+              out=$(CUPEL_WORKERS=$w ./build/bench/tools/cupel-bench bench/$name.cc2 --iterations=3 --json)
+              run_ns=$(printf '%s' "$out" | python3 -c "import json,sys; print(json.load(sys.stdin)['run_ns'])")
+              echo "- $name workers=$w run_ns=$run_ns"
+            done
+          done
+          echo "## STW 停车等待（worker 活跃期回收）"
+          CUPEL_WORKERS=4 ./build/bench/tools/cupel-bench bench/stw_park.cc2 --iterations=2

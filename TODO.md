@@ -93,7 +93,7 @@
 - [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
 - [x] **F4-GC** GC 数据面互斥量收拢到 `SharedState::gc_mu`（此前每 Vm 一把锁保护共享 vector，4 worker 并发分配即堆损坏）；线程体里分配 `@managed` 解除编译期拒绝（FEAT-F4-GC-001/002）
 - [ ] TLAB 分配与 per-P 屏障缓冲
-- [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore（当前为登记的性能边界）
+- [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore：2026-11-25 起是 `SharedState::gc_mu` **一把全局锁**，`gc_alloc` 全程持锁——`bench/thread_alloc_scaling` 实测 80 万次分配 1→4 worker 仅 1.15×（≈GIL），必须改为按 worker 分区堆
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
 - [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
 - [ ] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms，需专用基准）
@@ -137,7 +137,7 @@
 - [ ] 多线程 GC 协同、写屏障原子化
 - [x] 多线程压测用例（8 线程 × 5 万原子累加）
 - [ ] TSan CI 实跑 / `guarded_by` 标注
-- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×；本机为异构核 6P+8E+2LP，实测 2 worker 1.52×、4/8 更低，须在同构核 Linux 验收，见 performance.md）
+- [ ] 线程性能目标（§6.10：8 核 ≥ 6.5×；2026-11-25 用新基准 `bench/thread_scaling_independent` 实测 1→2 worker 1.76×、1→4 1.98×、8 worker 1.57×，本机异构核 6P+8E+2LP，须在同构核 Linux 验收；分配路径仍被 `gc_mu` 串行化，见 performance.md）
 - [x] worker 池大小可配置：默认 `hardware_concurrency()`、`CUPEL_WORKERS=N` 覆盖、上限 64（FEAT-SCHED-004）
 
 ## 6. 标准库（§8）

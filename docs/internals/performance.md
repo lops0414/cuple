@@ -16,6 +16,39 @@
 - `gc_live_bytes` 是进程结束时仍未回收的堆字节；后续可在脚本末尾显式 `runtime.debug_gc()` 观察回收后归零。
 - 复现：`build/tools/cupel-bench.exe bench/<name>.cc2 --iterations=3 --json`。
 
+## 2026-11-25 复测：两个专门的扩展性基准（bench/thread_scaling_independent、bench/thread_alloc_scaling）
+
+旧基准（`thread_scaling.cc2`）让 8 个线程对**同一个** shared 原子 `fetch_add`，测的是
+cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"分配路径有没有被全局串行化"。
+为此新增两个**可复现**的基准（均已入 `bench/`）：
+
+| 基准 | 每个线程做的事 | 共享写 |
+|---|---|---|
+| `thread_scaling_independent.cc2` | 8 × 200,000 次局部整数循环（`acc = (acc*31+i) % 1000003`）| 只写 1 次 `sink` |
+| `thread_alloc_scaling.cc2` | 8 × 100,000 次 `Node()`（`@managed`，含字段写）| 只写 1 次 `sink` |
+
+测量（`build/bench/tools/cupel.exe`，Release 无插桩；`CUPEL_WORKERS` 控制池大小；取 2 次最好值）：
+
+| worker 数 | 独立计算 | 相对 1 worker | 并发分配（80 万次）| 相对 1 worker |
+|---:|---:|---:|---:|---:|
+| 1 | 318 ms | 1.00× | 45 ms | 1.00× |
+| 2 | 181 ms | **1.76×** | 38 ms | 1.18× |
+| 4 | 161 ms | **1.98×** | 39 ms | 1.15× |
+| 8 | 203 ms | 1.57× | 54 ms | 0.83× |
+
+**读数与结论**：
+
+1. **独立计算**真的有并行（1.76×/1.98×），但离 §6.10 的 8 核 ≥6.5× 差得远；4 worker 之后
+   不再上升、8 worker 回落。本机是 6P+8E+2LP 的异构核，Windows 调度会把线程放到 E/LP-E 核，
+   绝对扩展比不能作为达标证据（需要同构核 Linux 复测）。
+2. **并发分配基本不扩展（≈1×），worker 越多越慢**——这是分配路径上的**全局串行点**：
+   `gc_alloc` 全程持 `SharedState::gc_mu`（2026-11-25 为修堆损坏把锁从"每 Vm 一把"收拢成
+   一把全局锁的**权宜之计**）。这与"真·多线程"的要求冲突，**不得**作为最终形态。
+3. 因此 F4 的下一个必做项是**按 worker 分区的堆**：每个 worker 有独立的 bump arena +
+   对象表/自由表/索引分区，分配只碰本分区（无全局锁）；GC 侧改为分区根扫描 +
+   并行标记（worker 活跃时仍 defer，恢复单线程时补做）。做完后用上面两个基准复测，
+   验收标准：`thread_alloc_scaling` 在 4 worker 时 ≥2.5×，且 `gc_mu` 不再出现在分配热路径。
+
 ## 线程扩展观测（2026-11）
 
 > 测量机：Intel Core Ultra 7 155H（Meteor Lake，**16 核 22 线程：6 P-core + 8 E-core +

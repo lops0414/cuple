@@ -1,0 +1,41 @@
+// 基准：**多 worker 并发分配 @managed** 的扩展性（2026-11-25 新增）。
+//
+// 这是判断「GC 分配路径是否被一把全局锁串行化（GIL 化）」的直尺：
+// 8 个线程各自分配 2 万个短命 Node（全部留在局部变量里，不等 join 就已不可达），
+// 结束时只写一次 shared 原子。若 worker 数增加而耗时几乎不变（加速比 ≈1），
+// 说明分配路径上有全局串行点——这正是要拆掉的东西。
+import std;
+
+Node: @managed type = {
+    value: i64 = 0;
+    next: i64 = 0;
+}
+
+shared sink: std::atomic<i64> = 0;
+
+alloc_loop: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) {
+        node := Node();
+        node.value = i;
+        node.next = i + 1;
+        acc = acc + node.value % 7;
+    }
+    return acc;
+}
+
+main: () -> int = {
+    t1 := thread::spawn(alloc_loop, 100000);
+    t2 := thread::spawn(alloc_loop, 100000);
+    t3 := thread::spawn(alloc_loop, 100000);
+    t4 := thread::spawn(alloc_loop, 100000);
+    t5 := thread::spawn(alloc_loop, 100000);
+    t6 := thread::spawn(alloc_loop, 100000);
+    t7 := thread::spawn(alloc_loop, 100000);
+    t8 := thread::spawn(alloc_loop, 100000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    sink.store(1);
+    std::println("done");
+    return 0;
+}

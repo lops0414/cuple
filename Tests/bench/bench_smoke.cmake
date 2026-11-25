@@ -3,7 +3,7 @@ if(NOT DEFINED BENCH OR NOT DEFINED BENCH_DIR)
     message(FATAL_ERROR "需要 -DBENCH=... -DBENCH_DIR=...")
 endif()
 
-set(scripts fib method_call binary_trees thread_scaling thread_scaling_independent thread_alloc_scaling gc_stress)
+set(scripts fib method_call binary_trees thread_scaling thread_scaling_independent thread_alloc_scaling gc_stress stw_park)
 foreach(name IN LISTS scripts)
     execute_process(
         COMMAND "${BENCH}" "${BENCH_DIR}/${name}.cc2" --iterations=1 --json

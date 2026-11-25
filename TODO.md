@@ -97,7 +97,7 @@
 - [ ] GC 控制面剩余同步：`gc_mu` 现在只保护 finalizer 队列/灰色队列/根集（低频），待做灰色队列无锁化与并行标记（阶段 B）
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
 - [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
-- [ ] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms，需专用基准）
+- [x] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms）：专用基准 `bench/stw_park.cc2`（worker 长跑分配 + 主线程高频触发回收）实测 48 轮 STW，`gc_stw_wait_us` 与新增的历史最大值 `gc_stw_max_us` 均 **0 µs**（2026-11-26，纳入 `cupel_bench_smoke`）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）

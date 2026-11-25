@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
         std::println(R"(  "gc_runs": {},)", gc.runs);
         std::println(R"(  "gc_stw_runs": {},)", gc.stw_runs);
         std::println(R"(  "gc_stw_wait_us": {},)", gc.stw_wait_us);
+        std::println(R"(  "gc_stw_max_us": {},)", gc.stw_max_us);
         std::println(R"(  "rss_kb": {},)", rss_kb());
         std::println(R"(  "iterations": {},)", iterations);
         std::println(R"(  "exit_code": {})", last_rc);
@@ -165,7 +166,8 @@ int main(int argc, char** argv) {
     std::println("模块大小       {} 字节", bytes);
     std::println("GC 总量/存活   {} / {} 字节（{} 轮）", gc.total_bytes, gc.live_bytes,
                  gc.runs);
-    std::println("STW 停车等待   {} µs（{} 轮）", gc.stw_wait_us, gc.stw_runs);
+    std::println("STW 停车等待   {} µs（{} 轮，最大 {} µs）", gc.stw_wait_us, gc.stw_runs,
+                 gc.stw_max_us);
     std::println("RSS            {} KB", rss_kb());
     if (run_med > 0) {
         const auto mips = static_cast<double>(steps) * 1e9 / static_cast<double>(run_med) / 1e6;

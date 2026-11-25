@@ -1,0 +1,34 @@
+// 基准：worker 活跃期间主线程触发回收 → 走停止世界（STW）停车协议。
+// 用途：复测 TODO 的「Mark/Sweep termination 的 STW 硬目标（< 0.5ms）」，
+// 并给出 `gc_stw_runs` / `gc_stw_wait_us` 的真实样本（单线程脚本测不到这两个数）。
+//
+// 形态：一个 worker 长跑分配（保持 workers_active > 0），主线程同时高频分配、
+// 反复越过 GOGC 目标 → 每次触发都会请求停车、等所有执行体到齐。
+import std;
+
+Node: @managed type = {
+    value: i64 = 0;
+}
+
+busy: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) {
+        node := Node();
+        node.value = i;
+        s = s + node.value % 7;
+    }
+    return s;
+}
+
+main: () -> int = {
+    t := thread::spawn(busy, 400000);
+    s: i64 = 0;
+    for 0 ..< 400000 do (i) {
+        node := Node();
+        node.value = i;
+        s = s + node.value % 5;
+    }
+    t.join();
+    std::println("(s % 1000)$");
+    return 0;
+}

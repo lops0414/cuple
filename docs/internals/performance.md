@@ -145,6 +145,11 @@ cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"
 本机基准（worker 长跑 + 主线程分配触发 7 轮 STW）实测等待为 0µs 量级。
 Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保留未勾选项。
 
+**2026-11-26 复测（达标）**：新增专用基准 `bench/stw_park.cc2`（一个 worker 长跑分配保持
+`workers_active>0`，主线程同时高频分配、反复越过 GOGC 目标），`cupel-bench --iterations=3` 实测
+**48 轮 STW，`gc_stw_wait_us` 最近值 0 µs、历史最大 `gc_stw_max_us` 0 µs**（新加的 max 字段就是
+防止"恰好很短的那一轮"掩盖问题）。RSS 8.5 MB、存活 332 KB、1680 万条指令。
+
 **复测前提（2026-11-24 复核）**：`stw_runs` 只在「有 worker 在跑 **且** 主线程分配触发 GC」时才非零。
 单线程脚本（`bench/gc_stress.cc2`，`gc_runs=2`）与纯计算多线程脚本（`bench/thread_scaling.cc2`）实测
 `gc_stw_runs=0`、`gc_stw_wait_us=0`——**它们测不到 STW**，不能用来说明达标。要做 <0.5ms 的验收，

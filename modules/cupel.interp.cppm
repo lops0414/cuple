@@ -237,6 +237,7 @@ public:
         std::uint64_t assist_marks{};  ///< 分配者/安全点分摊的标记对象数
         std::uint64_t assist_calls{};  ///< 分摊入口被调用的次数（诊断）
         std::uint64_t stw_wait_us{};   ///< 最近一次"停车到齐"的等待耗时（微秒）
+        std::uint64_t stw_max_us{};    ///< 历史最大等待（微秒，STW 硬目标用）
         std::uint32_t stw_runs{};      ///< 进入停止世界的轮数
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
@@ -609,6 +610,9 @@ struct SharedState {
         alignas(64) std::counting_semaphore<1000000> park_ready{0};
         /// 最近一次 STW 等待耗时（微秒）与轮数，供 gc_stats()/基准观测。
         std::atomic<std::uint64_t> gc_last_stw_us{0};
+        /// 历史最大"停车到齐"等待（微秒）：STW 硬目标（<0.5ms）用它做验收，
+        /// 只看"最近一次"会被恰好很短的那一轮掩盖。
+        std::atomic<std::uint64_t> gc_max_stw_us{0};
         std::atomic<std::uint32_t> gc_stw_runs{0};
         /// cv 等待用信号量（按全局 cv 句柄懒创建；b2d 接 notify/wait）。
         std::unordered_map<std::uint32_t, std::shared_ptr<std::counting_semaphore<1000000>>> cv_sems{};
@@ -1922,6 +1926,7 @@ auto Vm::gc_stats() -> GcStats {
                    gc_thread_->assist_marks,
                    gc_thread_->assist_calls,
                    shared_->gc_last_stw_us.load(std::memory_order_relaxed),
+                   shared_->gc_max_stw_us.load(std::memory_order_relaxed),
                    shared_->gc_stw_runs.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
@@ -2260,6 +2265,13 @@ void Vm::gc_stw_collect() {
                                                              stw_begin)
             .count());
     shared_->gc_last_stw_us.store(stw_us, std::memory_order_relaxed);
+    {
+        auto prev = shared_->gc_max_stw_us.load(std::memory_order_relaxed);
+        while (stw_us > prev &&
+               !shared_->gc_max_stw_us.compare_exchange_weak(prev, stw_us,
+                                                             std::memory_order_relaxed)) {
+        }
+    }
     shared_->gc_stw_runs.fetch_add(1, std::memory_order_relaxed);
     if (stopped) {
         gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记

@@ -554,3 +554,31 @@ if (shared_->workers_active.load() < worker_capacity() && steal_pool_size() == 0
 **验收**：`--stats` 的「执行体切换」或新增的「接手次数」> 0，且 `worker_id` 出现非零值。
 
 **这一步做完，F4 的「迁移」才算真的发生**——前面所有工作都是打通「能不能搬」，这一步是「搬不搬」。
+
+### 13.5 策略 A 的前置：`waiting_on` 现在是「本地下标」，跨 Vm 会失效
+
+`FiberState::waiting_on` 存的是**本 Vm `fibers_` 里的下标**（0 表示不在等）：
+
+```cpp
+std::uint32_t waiting_on{0};
+// switch_to_runnable 里：
+const auto t = f.waiting_on - 1;
+if (t < fibers_.size() && !fibers_[t]->done) continue;   // 等的人还没结束 -> 跳过
+```
+
+一旦 fiber 被交给另一个 worker（另一个 `Vm`），**下标在新 Vm 里毫无意义**：
+轻则跳到错误的对象、重则越界。`join()` 的语义会直接坏掉。
+
+**修法**：`waiting_on` 改成**全局执行体 id**（`FiberState::id` 已经是全局唯一的），
+检查处改为「在本 Vm 里按 id 找到那个执行体；找不到就当作『不在本 worker』——说明它被迁移走了，
+此时保守地继续等待（或由主执行体统一判断）」。
+
+### 13.6 本轮已修的一处（`fork_for_thread` 漏了 `base_globals_`）
+
+```cpp
+vm.globals_ = globals_;
+// 缺：vm.base_globals_ = base_globals_;
+```
+
+`resume_fiber` 对 fiber 执行体设 `globals_ = base_globals_`，而 worker 的 `base_globals_` 是空的
+——接手过来的 fiber 会**看不到任何全局变量**。已在 `fork_for_thread` 补上复制。

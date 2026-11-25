@@ -1048,6 +1048,9 @@ auto Vm::fork_for_thread() const -> Vm {
     vm.host_schema_ = host_schema_;
     vm.host_invoker_ = host_invoker_;
     vm.globals_ = globals_;
+    // F4 迁移：worker 接手 fiber 执行体时，`resume_fiber` 会把 `globals_` 设成 `base_globals_`，
+    // 这里必须一并复制，否则接手过来的 fiber 看不到任何全局变量。
+    vm.base_globals_ = base_globals_;
     vm.argv_ = argv_;
     vm.argv_header_ = 0;
     for (std::size_t i = 0; i < vm.globals_.size(); ++i) {

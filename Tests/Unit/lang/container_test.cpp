@@ -4837,3 +4837,23 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"3 true true false"} + nl + "2 false" + nl);
 }
+
+// FEAT-STD-148：`for s do (v)` 支持 `std::set<f64>`（元素以位型存放，迭代时还原为 f64，按值排序）。
+CUPEL_TEST(container, set_f64_iteration) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s: std::set<f64> = {};
+    s.insert(2.5);
+    s.insert(1.5);
+    s.insert(1.6);
+    for s do (v) { std::println("(v:.1f)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.5"} + nl + "1.6" + nl + "2.5" + nl);
+}

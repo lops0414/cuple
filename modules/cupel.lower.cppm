@@ -5083,6 +5083,10 @@ private:
             cb_->local_get(va);
             cb_->local_get(iv);
             cb_->call(rt_index(abi::Rt::set_value_at));
+            // f64 元素以位型存放（见 lower_set_elem）：迭代时按位型还原回 f64。
+            if (sema::to_valtype(ast_.type(ast_.node(cs[1]).type)) == ValType::f64) {
+                cb_->op(WOp::f64_reinterpret_i64);
+            }
             cb_->local_set(sym.index);
         } else if (map_range) {
             // 循环变量是一份 pair 快照：key 写偏移 0，value 写第二字段偏移；

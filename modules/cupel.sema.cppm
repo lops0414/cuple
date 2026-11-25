@@ -3166,6 +3166,11 @@ private:
                 }
                 const auto name = cn.a;
 
+                // `thread(f, args...)`：`thread` 是类，这是它的构造写法；
+                // 与 `thread::spawn(f, args...)` 完全等价（后者是语法糖，两者都必须支持）。
+                if (ast_.name_text(name) == "thread") {
+                    return analyze_builtin_call(e, Builtin::thread_spawn, cs, expected);
+                }
                 // 宿主句柄类型的构造：std::mutex() / std::unique_lock(m)
                 if (is_host_type_name(name)) return analyze_host_ctor(e, callee, cs);
 

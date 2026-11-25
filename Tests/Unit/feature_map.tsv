@@ -209,6 +209,7 @@ FEAT-THR-010	§6.4	std::atomic::wait / notify_one / notify_all（信号量阻塞
 FEAT-THR-011	§6.4	std::atomic::exchange / compare_exchange（原子读改写）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-012	§6.4	std::atomic::fetch_sub（返回旧值）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-013	§6.4	std::atomic::fetch_and / fetch_or / fetch_xor（返回旧值）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-014	§6	`thread(f, args...)` 构造写法与 `thread::spawn` 等价（thread 是类，两者都支持）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-PANIC-001	§18.7	`panic([msg])`：打印可选消息后 trap 终止	done	Tests/Unit/lang/exception_test.cpp	1
 FEAT-ERR-BT-001	§18.7	panic/trap 的逻辑回溯（帧索引）	done	Tests/Unit/lang/exception_test.cpp	1
 FEAT-CHAN-001	§6.3	`chan<T>(cap)`：容量/长度查询、容量是硬上限、元素类型限整数/bool	done	Tests/Unit/lang/chan_test.cpp	4

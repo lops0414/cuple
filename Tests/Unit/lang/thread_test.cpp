@@ -53,6 +53,24 @@ struct Ran {
 
 }  // namespace
 
+// FEAT-THR-014：`thread(f, args...)` 与 `thread::spawn(f, args...)` 两种写法等价。
+CUPEL_TEST(thread, thread_ctor_is_sugar_for_spawn) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) = { std::println("worker (n)$"); }
+main: () -> int = {
+    t1 := thread(work, 1);      // 构造式：thread 是类
+    t2 := thread::spawn(work, 2);  // 语法糖
+    t1.join();
+    t2.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("worker 1\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("worker 2\n") != std::string::npos);
+}
 // FEAT-THR-001：spawn 创建执行体并返回 token；join 等待它结束（协作式调度）。
 CUPEL_TEST(thread, spawn_runs_function_and_join) {
     auto r = run_source(R"(

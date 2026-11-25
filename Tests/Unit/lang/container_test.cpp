@@ -3763,10 +3763,10 @@ main: () -> int = {
         h ^= static_cast<std::uint8_t>(b);
         h *= 1099511628211ull;
     }
-    // 262 → 284：恒建 vtable 表 + funcref 表 + elem 段；284 → 323：println 的输出事务
-    // 增加 out_begin/out_end 两个导入（2026-11-26）。
-    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(323));
-    CUPEL_CHECK_EQ(h, 0xbf4e0b888d268f2aull);
+    // 262 → 284：恒建 vtable 表 + funcref 表 + elem 段；284 → 323：println 输出事务
+    // 增加 out_begin/out_end；323 → 349：插值作为值登记 str_from_f64（2026-11-26）。
+    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(349));
+    CUPEL_CHECK_EQ(h, 0xe7e5fcabe256c201ull);
 }
 
 // FEAT-ERR-002：--checked-bounds 插桩模式把越界从 trap 变成可捕获的 std::error；
@@ -4984,4 +4984,23 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"1 true -1 false"} + nl);
+}
+
+// FEAT-STD-153：插值作为**值**时支持 f64 段（`s := "v=(x)$"`）。
+// 旧实现只允许字符串/整数段，浮点直接报 E_LOW_0300。
+CUPEL_TEST(container, interp_value_supports_f64) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    x: f64 = 1.5;
+    s := "v=(x)$ ok";
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=1.5 ok"} + nl);
 }

@@ -1073,6 +1073,7 @@ private:
         // 多登记两个导入无害（未用到的 import 不影响语义），换来"不漏导入"。
         if (uses_kind(ast_.root(), NodeKind::interp_string)) {
             needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
@@ -5385,9 +5386,15 @@ private:
                             const auto got = lower_expr(c, ValType::i64);
                             coerce(*cb_, got, ValType::i64);
                             cb_->call(rt_index(abi::Rt::str_from_i64));
+                        } else if (t.prim == Prim::float64) {
+                            // f64 段：格式化文本（与 print 的 str_from_f64 同一路径），
+                            // 2026-11-26 起插值作为**值**也支持浮点。
+                            const auto got = lower_expr(c, ValType::f64);
+                            coerce(*cb_, got, ValType::f64);
+                            cb_->call(rt_index(abi::Rt::str_from_f64));
                         } else {
                             error(ErrCode::low_unsupported, c,
-                                  "字符串插值的值目前只支持字符串与整数（浮点/布尔随 §8 交付）");
+                                  "字符串插值的值目前只支持字符串/整数/浮点（布尔待交付）");
                             emit_default(ValType::i32);
                         }
                     }

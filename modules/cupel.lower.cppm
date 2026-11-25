@@ -5139,6 +5139,11 @@ private:
                 // f64 键以格式化文本存表：迭代时解析回 f64 再按 8 字节写入 pair 字段。
                 cb_->call(rt_index(abi::Rt::str_to_f64));
                 cb_->load(WOp::f64_store, 3, 0);
+            } else if (kprim == Prim::bool_) {
+                // bool 键以 "0"/"1" 文本存表：解析成 i64 后再收窄回 1 字节布尔字段。
+                cb_->call(rt_index(abi::Rt::str_to_i64));
+                cb_->op(WOp::i32_wrap_i64);
+                cb_->load(WOp::i32_store8, 0, 0);
             } else {
                 cb_->load(WOp::i32_store, 2, 0);
             }

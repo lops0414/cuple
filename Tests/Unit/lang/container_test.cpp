@@ -5044,3 +5044,23 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"2 false true"} + nl);
 }
+
+// FEAT-STD-156：`for m do (kv)` 支持 `map<bool, V>`（键以 "0"/"1" 文本存表，
+// 迭代时解析回收窄成 1 字节布尔字段；按文本序 false → true）。
+CUPEL_TEST(container, map_bool_iteration) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    b: std::map<bool, i64> = {};
+    b[true] = 1;
+    b[false] = 2;
+    for b do (kv) { std::println("(kv.first)$:(kv.second)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"false:2"} + nl + "true:1" + nl);
+}

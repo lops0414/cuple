@@ -91,6 +91,7 @@
 - [x] `cupel.gcmap` 自定义节：对象字段位图 + vector<managed> 递归 trace（对象/容器已精确）
 - [x] **F3** 根集合精确：对象/容器/全局/局部 + 操作数栈动态句柄标记（栈位图不再保守）
 - [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
+- [x] **F4-GC** GC 数据面互斥量收拢到 `SharedState::gc_mu`（此前每 Vm 一把锁保护共享 vector，4 worker 并发分配即堆损坏）；线程体里分配 `@managed` 解除编译期拒绝（FEAT-F4-GC-001/002）
 - [ ] TLAB 分配与 per-P 屏障缓冲
 - [ ] 按 AGENTS 0.1 把 GC 控制面的 `recursive_mutex` 拆成 atomic/semaphore（当前为登记的性能边界）
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
@@ -329,7 +330,7 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 跑在 `hardware_concurrency` 个 worker 上（`CUPEL_WORKERS` 可覆盖），本地队列 + work stealing，支持共享全局/chan/cv/futex/join/atomic 与 STW GC；仍缺运行中执行体迁移/抢占，TSan 未全绿；§6.10 扩展目标未达成（2 worker 1.52×，4+ 更低）| `docs/deviations.md`、`docs/internals/scheduler.md` §7 | 实现运行中迁移/抢占式安全点，F4-b2e 验收；**另：多 worker 下的 `@managed` 分配会堆损坏（0xC0000374，4×400 次稳定复现），需先落多线程 GC 协同** |
+| F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 跑在 `hardware_concurrency` 个 worker 上（`CUPEL_WORKERS` 可覆盖），本地队列 + work stealing，支持共享全局/chan/cv/futex/join/atomic 与 STW GC；仍缺运行中执行体迁移/抢占，TSan 未全绿；§6.10 扩展目标未达成（2 worker 1.52×，4+ 更低）| `docs/deviations.md`、`docs/internals/scheduler.md` §7 | 实现运行中迁移/抢占式安全点，F4-b2e 验收；多 worker 分配堆损坏已修（F4-GC，2026-11-25），迁移通路仍需策略 A 接线 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；**fast/full 差分门禁已建立**（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；**收益上限测算**：单遍直发预计把 39ms 降到 ~26ms，1MB 可到 100–110ms < 120ms 预算（见 `docs/internals/performance.md`）| `docs/deviations.md` | **BLOCKED**：需要把语义检查从「二次遍历 AST」改为「解析时就地检查」，是本项目最大的一次架构改动，超出本 run 剩余轮次 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）

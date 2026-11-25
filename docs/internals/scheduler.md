@@ -95,26 +95,41 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - 主构建 / `ctest --preset asan` 均 25/25（2026-11-24）；ASan 预设带 `CUPEL_GC_STRESS=1`。
 
 
-**2026-11-24 新证据：多 worker 下的 `@managed` 分配会堆损坏（0xC0000374）**
+**2026-11-24 新证据：多 worker 下的 `@managed` 分配会堆损坏（0xC0000374）—— 已于 2026-11-25 修复**
 
 写 STW 基准时发现的：4 个 `thread::spawn` 各自循环 `Node()`（`@managed` 类型）+ 主线程也分配，
 程序直接以 **0xC0000374（堆损坏）** 退出；把规模降到 4×400 次仍然复现。字符串分配走线性内存堆，
 不触发该问题（所以早期的并发基准没暴露它）。
 
+**根因**（2026-11-25 定位）：GC 数据面（`gc_objects` / `gc_index` / `gc_free` / `gc_jobs`）住在
+**共享的** `SharedState` 里，而保护它的 `std::recursive_mutex` 却挂在**每个 `Vm` 的**
+`gc_thread_->mu` 上。4 个 worker = 4 把互不相干的锁保护同一个 vector，并发 `push_back`
+就是裸的数据竞争——不是"偶发的 GC 时序问题"，而是必然的堆损坏。
+
+**修法**：锁跟着数据走。`SharedState::gc_mu` 成为数据面的唯一锁，`gc_thread_->mu` 删除；
+`force_collect`/`gc_stats`/屏障/宿主 root 等 20 处调用点统一改到共享锁。单 worker 下仍是
+同一把无争用递归锁（`host_alloc` 在临界区内递归），性能路径不变。
+`GC 触发的发起权`没有变：`gc_start_async` 在 `workers_active > 0` 时只记 deferred，
+所以 worker 不会自行开标记线程——真正需要多线程 GC（每线程根、并行标记、原子屏障）的
+部分仍是 TODO §6.7 的剩余项。
+
+**编译期防呆已撤销**：`E_SEMA_0201`（线程体里分配 `@managed`）与其调用链检查（原 GUARD-001/002
+用例，已删除）不再需要；取而代之的是回归用例 **FEAT-F4-GC-001**
+（4 worker × 400 次分配）与 **FEAT-F4-GC-002**（线程体 + 调用链分配后 join），
+位于 `Tests/Unit/lang/scheduler_test.cpp`。
+
 另外，`shared` 全局**无法**持有 `@managed` 引用：模块级变量的初值只允许标量字面量
 （`E_SEMA_0201 模块级变量初值必须是整型/浮点/布尔字面量`），所以「主线程与 worker 共享托管句柄」
-这条路径从一开始就不存在。**F4 的 GC 跨线程风险入口因此只有一条：线程体内分配**——它已在
-sema 的 `run()` 末尾被拒（FEAT-F4-GUARD-001/002）。
+这条路径从一开始就不存在。**F4 的 GC 跨线程入口因此只剩「线程体内分配」**——现在它是合法的。
 
-**编译期防呆的实现时机（踩过的坑）**：在 `thread::spawn(f, ...)` 的分析处记录「f 是线程体」，然后
+**（历史记录）编译期防呆的实现时机（踩过的坑）**：在 `thread::spawn(f, ...)` 的分析处记录「f 是线程体」，然后
 想在 `analyze_ctor_call` 里判断「当前函数是不是线程体」——**不生效**，因为 `func_order_` 会先分析
 `f` 本身、后分析调用它的 `main`，等 `main` 把 `f` 记进集合时，`f` 的函数体早已分析完。
 正确做法是在 `run()` 末尾对所有线程体做一次补充遍历（或在 `collect_functions` 之后先扫一遍
 `thread::spawn` 收集），而不是依赖「分析顺带发现」。
 
-这与 §8 的阻塞点清单相互印证：**多线程 GC 协同（每线程根、并行标记、原子屏障，TODO §6.7）尚未落地**，
-`@managed` 的分配路径目前只在单线程/单 worker 场景下可靠。F4 的「TSan 全绿 + 多线程 GC」验收必须以
-修掉这个为前提——它不是「偶发」，而是稳定可复现的堆损坏。
+**仍未落地**：多线程 GC 协同（每线程根、并行标记、原子屏障，TODO §6.7）、TLAB。
+F4 的「TSan 全绿 + 8 核 ≥6.5×」验收仍以这些为前提。
 ## 7.5 执行体切换计数（F4 可观测性）
 
 `SharedState::context_switches` 统计「让出后成功切到另一个可运行执行体」的次数，`--stats` 会打印
@@ -469,25 +484,23 @@ gc_join();
 
 **还差两步**：
 
-### 12.1 前置：GC 数据面线程安全（未做）
+### 12.1 前置：GC 数据面线程安全（✅ 2026-11-25 已完成）
 
-`SharedState` 里的 GC 数据面是无锁 `vector`：
+`SharedState` 里的 GC 数据面（对象表/索引/自由表/finalizer 队列）是共享容器，原先由**每 Vm 一份**的
+`gc_thread_->mu` 保护——等于没有保护：两个 worker 并发分配就是两把不同的锁改同一个 vector，
+实测堆损坏（§"2026-11-24 新证据"）。现已改为 `SharedState::gc_mu` 唯一锁（`gc_thread_->mu` 删除），
+并删除「线程体禁止分配 `@managed`」的编译期拒绝（原 GUARD-001/002），改用正向回归
+FEAT-F4-GC-001/002（`Tests/Unit/lang/scheduler_test.cpp`）。
 
-```cpp
-std::vector<GcObject> gc_objects;   // 对象表
-std::vector<...> gc_index;         // 索引
-std::vector<...> gc_free;          // 自由表
-std::vector<...> gc_jobs;          // finalizer 队列
-```
+仍存的边界：多线程 GC 协同（每线程根/并行标记/原子屏障）未落地，worker 活跃期间 GC 只记 deferred；
+`gc_mu` 是一把全局递归锁（AGENTS §0.1 例外，已登记 `docs/deviations.md`），TLAB 排在多线程 GC 之后。
 
-主执行体与 worker 的 `exec` **同时**跑会并发读写这些 vector —— 这是**数据竞争**，不是逻辑问题。
-所以 `worker->steal_and_resume(...)` 现在**不能**接进 worker lambda：一旦接上，两个执行体同时分配/标记就会崩。
+**当初评估的三种方案**（留档）：
 
-**可选方案**（按代价递增）：
-
-1. **worker 不分配**：接手执行体时设一个「禁止分配」标志，需要分配就退回主执行体（语义受限但安全）；
-2. **GC 数据面加锁**（一把大锁）：简单、正确，但每次分配都要加锁 —— 与 §0.1 冲突，需登记 deviation；
-3. **分区 GC**：每个 worker 一段独立堆区，对象不跨区引用（需要写屏障/分区表）—— 工作量最大，但是正解。
+1. **worker 不分配**：接手执行体时设一个「禁止分配」标志——语义受限，且接手的就是任意脚本代码；
+2. **GC 数据面加锁**（一把大锁）：采用此方案。每次分配都要加锁，但单 worker 下是同一把无争用锁，
+   与改造前成本相同；跨 worker 的争用只在真正并发分配时出现；
+3. **分区 GC**：每个 worker 一段独立堆区（需要写屏障/分区表）—— 多线程 GC 落地时的正解。
 
 ### 12.2 之后：worker lambda 接入
 

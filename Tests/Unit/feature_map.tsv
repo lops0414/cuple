@@ -485,8 +485,8 @@ FEAT-FNVAL-000	§2.8	函数类型 `(T1, T2) -> R` 语法与声明接受（值表
 FEAT-FNVAL-001	§2.8	函数名作为值传给函数类型形参（lower 生成 `i32.const 槽号`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-002	§2.8	通过函数值间接调用：`f(x)` → call_indirect(sig, 表 1)，两个不同函数各走一次	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-003	§2.8	函数值存变量（`f := dbl`）后间接调用（嵌套函数类型返回值尚不支持）	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-F4-GUARD-001	§6.7	线程体里分配 @managed 对象 → 编译期 E_SEMA_0201（多 worker 下会堆损坏，§6.7 未落地）	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-F4-GUARD-002	§6.7	线程体**调用链**里的 @managed 分配同样被拒绝（深度上限 4，visited 防环）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-F4-GC-001	§6.7	GC 数据面互斥量收拢到 SharedState：4 worker 并发分配 @managed（4×400）不再堆损坏	done	Tests/Unit/lang/scheduler_test.cpp	1
+FEAT-F4-GC-002	§6.7	线程体及其调用链里分配 @managed 合法（原编译期 E_SEMA_0201 解除），join 正常返回	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-YIELD-001	§6.4	fiber 里的 `atomic.wait` 让出执行体（参数压回栈 + call 回退重放），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-LOCK-001	§6.2	`cv.wait` 等待时释放 unique_lock、唤醒后重取；有其它可运行执行体时优先让出（同一套重放机制），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-QUANTUM-001	§6.6	协作量子安全点：每 1024 条指令检查是否让出，纯计算循环也能被打断（pc 不动、重放本条）	done	Tests/Unit/lang/driver_diff_test.cpp	1

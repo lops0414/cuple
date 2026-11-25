@@ -3938,49 +3938,6 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"v=7\nd=0\n"});
 }
-// FEAT-F4-GUARD-001：线程体里分配 @managed 对象在**编译期**被拒绝（多 worker 下会堆损坏）。
-CUPEL_TEST(container, thread_body_managed_alloc_rejected) {
-    auto r = run_source(R"(
-import std;
-Node: @managed type = {
-    value: i64 = 0;
-}
-worker: (n: i64) -> i64 = {
-    node := Node();
-    return node.value;
-}
-main: () -> int = {
-    t := thread::spawn(worker, 1);
-    t.join();
-    return 0;
-}
-)");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
-}
-// FEAT-F4-GUARD-002：线程体**调用链**里的 @managed 分配同样被编译期拒绝（深度受限）。
-CUPEL_TEST(container, thread_body_managed_indirect_rejected) {
-    auto r = run_source(R"(
-import std;
-Node: @managed type = {
-    value: i64 = 0;
-}
-make_node: () -> i64 = {
-    n := Node();
-    return n.value;
-}
-worker: (k: i64) -> i64 = {
-    return make_node();
-}
-main: () -> int = {
-    t := thread::spawn(worker, 1);
-    t.join();
-    return 0;
-}
-)");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
-}
 // FEAT-FNVAL-003：函数值存进变量（`f := dbl`）后间接调用。
 //
 // 注意：`() -> ((i64) -> i64)` 这种嵌套函数类型返回值目前**不支持**（parse_type 的 `(` 分支

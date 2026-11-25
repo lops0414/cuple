@@ -395,6 +395,9 @@ private:
         std::uint32_t worker_id{0};
     };
     std::vector<std::unique_ptr<FiberState>> fibers_{};
+    /// 已交出给别的 worker 的执行体：**本地槽位** → 它的完成信号。
+    /// 交出时槽位保留（置空），所以 `token`（槽位+1）仍然有效，`join` 能据此找到它。
+    std::unordered_map<std::uint32_t, std::shared_ptr<std::atomic<bool>>> outbound_{};
     /// 执行体 id 分配器（F4 迁移追踪；从 1 开始，0 留给「无」）。
     std::uint64_t next_fiber_id_{1};
     // 待取池在 SharedState 里（所有 worker 共享）——见 SharedState::steal_pool。
@@ -487,15 +490,15 @@ public:
             ctx_.pending_callbacks.push_back(std::move(cb));
         };
         host_ctx_.root_handle = [this](std::uint32_t h) {
-            std::lock_guard lk(gc_thread_->mu);
+            std::lock_guard lk(shared_->gc_mu);
             shared_->gc_roots.insert(h);
         };
         host_ctx_.unroot_handle = [this](std::uint32_t h) {
-            std::lock_guard lk(gc_thread_->mu);
+            std::lock_guard lk(shared_->gc_mu);
             shared_->gc_roots.erase(h);
         };
         host_ctx_.is_live = [this](std::uint32_t h) {
-            std::lock_guard lk(gc_thread_->mu);
+            std::lock_guard lk(shared_->gc_mu);
             const auto it = shared_->gc_index.find(h);
             return it != shared_->gc_index.end() && !shared_->gc_objects[it->second].freed;
         };
@@ -642,13 +645,20 @@ struct SharedState {
         /// shared 全局：位图 + 共享单元（所有执行体/worker 同一格）。
         std::vector<bool> shared_global{};
         std::vector<std::uint64_t> shared_values{};
+        /// GC 数据面的**唯一**锁：数据面下面这些容器是所有 worker 共享的，
+        /// 锁必须跟着数据走。曾经锁在 `Vm::gc_thread_->mu`（每 Vm 一把），
+        /// 两个 worker 并发分配 `@managed` 时用两把不同的锁保护同一个 vector ——
+        /// 实测直接堆损坏（0xC0000374，FEAT-F4-GC-001 的最小复现 4×400）。
+        /// AGENTS 0.1 例外：对象表/free 表/内存增长必须在同一临界区里保持一致，
+        /// 且临界区内会调用 host_alloc（递归）；已登记 docs/deviations.md。
+        std::recursive_mutex gc_mu{};
         // GC 数据面（§5）：对象表/索引/自由表/finalizer 队列/统计/root 集。
         std::vector<GcObject> gc_objects{};
         std::unordered_map<std::uint32_t, std::uint32_t> gc_index{};
         std::vector<std::uint32_t> gc_free{};
         std::vector<FinalizerJob> gc_jobs{};
         /// finalizer 队列长度（原子发布）：安全点在每条指令上先读它，
-        /// 队列为空时不再每指令去抢 `gc_thread_->mu`（22 worker 下的热点）。
+        /// 队列为空时不再每指令去抢 `shared_->gc_mu`（22 worker 下的热点）。
         alignas(64) std::atomic<std::uint32_t> gc_jobs_pending{0};
         std::uint64_t gc_total_bytes{};
         std::uint64_t gc_live_bytes{};
@@ -715,14 +725,12 @@ struct SharedState {
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
+    /// **锁不在这里**：数据面是 `SharedState` 的，锁也必须是（`SharedState::gc_mu`）——
+    /// 每 Vm 一把锁保护共享容器等于没有保护（见 FEAT-F4-GC-001）。
     struct GcThreadState {
-        /// AGENTS 0.1 例外：对象表/free 表/内存增长需要在同一临界区里保持一致，
-        /// 且临界区内会调用 host_alloc（递归）；尚无法用 atomic/semaphore 安全表达。
-        /// 已登记到 docs/deviations.md，并列为 TODO 迁移项（最小化/拆锁）。
-        std::recursive_mutex mu{};       ///< 保护对象表 / free 表 / 屏障队列 / finalizer 队列 / 内存增长
         std::thread worker{};            ///< 标记线程（每轮一个，join 后复位）
         std::atomic<int> phase{0};       ///< 0 idle / 1 marking / 2 sweeping
-        std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（mu 保护）
+        std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（shared_->gc_mu 保护）
         std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
         std::atomic<std::uint32_t> concurrent_cycles{0};
         std::uint64_t mark_start_steps{};
@@ -1312,6 +1320,7 @@ auto Vm::switch_to_runnable() -> bool {
     for (std::size_t k = 1; k < fibers_.size(); ++k) {
         const auto idx = (current_fiber_ + k) % fibers_.size();
         if (idx == current_fiber_) continue;
+        if (!fibers_[idx]) continue;  // 已交出给别的 worker
         const auto& f = *fibers_[idx];
         if (f.done || f.ctx.frames.empty()) continue;
         if (f.waiting_on != 0 && is_waiting_for_live(f.waiting_on)) continue;
@@ -1341,6 +1350,7 @@ auto Vm::switch_to_runnable() -> bool {
 auto Vm::has_other_runnable() const -> bool {
     for (std::size_t i = 0; i < fibers_.size(); ++i) {
         if (i == current_fiber_) continue;
+        if (!fibers_[i]) continue;  // 已交出给别的 worker
         const auto& f = *fibers_[i];
         if (f.done || f.ctx.frames.empty()) continue;
         if (f.waiting_on != 0 && is_waiting_for_live(f.waiting_on)) continue;
@@ -1382,7 +1392,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
                 (void)worker->invoke(fidx, argv);
                 // F4「空闲 worker 接手」：本任务跑完后，若共享池里有别的执行体，接着跑。
-                // 安全性依据：①`gc_alloc` 全程持 `gc_thread_->mu`；②sema 已禁止线程体里
+                // 安全性依据：①`gc_alloc` 全程持 `shared_->gc_mu`；②sema 已禁止线程体里
                 // 分配 `@managed`；③接手时 `ctx_ready=true` 不重置 GC 全局状态。
                 while (worker->steal_and_resume(interp::RunOptions{})) {
                     shared->gc_epoch.fetch_add(1, std::memory_order_release);
@@ -1553,7 +1563,7 @@ auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
 auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
     // 内存增长可能与后台标记线程的载荷扫描重叠：用 GC 锁串行化（递归锁，
     // gc_alloc 已持锁时不会自锁）。
-    std::lock_guard lk(gc_thread_->mu);
+    std::lock_guard lk(shared_->gc_mu);
     shared_->lock_mem();
     constexpr std::uint64_t kAlign = 8;
     const std::uint64_t begin =
@@ -1599,7 +1609,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     bool should_start = false;
     bool assisting = false;
     {
-        std::lock_guard lk(gc_thread_->mu);
+        std::lock_guard lk(shared_->gc_mu);
         const auto phase = gc_thread_->phase.load(std::memory_order_relaxed);
         const bool concurrent = phase != 0;
         assisting = phase == 1;
@@ -1664,7 +1674,7 @@ void Vm::gc_mark_word(std::uint64_t w) {
 
 void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
     if (gc_thread_->phase.load(std::memory_order_acquire) != 1) return;
-    std::lock_guard lk(gc_thread_->mu);
+    std::lock_guard lk(shared_->gc_mu);
     if (gc_thread_->phase.load(std::memory_order_relaxed) != 1) return;
     // SATB：覆盖前把旧字记下来（新值由调用方在写后再次调用本函数记录）。
     const auto base = static_cast<std::uint64_t>(addr);
@@ -1754,7 +1764,7 @@ void Vm::gc_start_async() {
         }
     }
     {
-        std::lock_guard lk(gc_thread_->mu);
+        std::lock_guard lk(shared_->gc_mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
         for (auto& o : shared_->gc_objects) {
             if (!o.freed && !o.pending_final) o.marked = false;
@@ -1782,7 +1792,7 @@ void Vm::gc_collect() {
 }
 
 auto Vm::gc_stats() -> GcStats {
-    std::lock_guard lk(gc_thread_->mu);
+    std::lock_guard lk(shared_->gc_mu);
     return GcStats{shared_->gc_total_bytes, shared_->gc_live_bytes, gc_thread_->goal_bytes, shared_->gc_runs,
                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
                    gc_thread_->assist_marks,
@@ -1814,7 +1824,7 @@ void Vm::gc_trace_vector(std::uint32_t hdr, std::uint32_t depth,
 
 void Vm::gc_mark_handle(std::uint32_t h) {
     auto& ts = *gc_thread_;
-    std::lock_guard lk(ts.mu);
+    std::lock_guard lk(shared_->gc_mu);
     const auto it = shared_->gc_index.find(h);
     if (it == shared_->gc_index.end()) return;
     auto& o = shared_->gc_objects[it->second];
@@ -1853,7 +1863,7 @@ void Vm::gc_assist(std::uint32_t size) {
         std::uint32_t h = 0;
         bool have = false;
         {
-            std::lock_guard lk(ts.mu);
+            std::lock_guard lk(shared_->gc_mu);
             if (ts.phase.load(std::memory_order_relaxed) != 1) break;
             if (ts.gray.empty()) {
                 if (ts.barrier.empty()) break;
@@ -1867,7 +1877,7 @@ void Vm::gc_assist(std::uint32_t size) {
         }
         if (have) gc_mark_handle(h);
         {
-            std::lock_guard lk(ts.mu);
+            std::lock_guard lk(shared_->gc_mu);
             if (ts.assist_active > 0) ts.assist_active -= 1;
         }
     }
@@ -1880,7 +1890,7 @@ void Vm::gc_mark_worker() {
         bool have = false;
         bool finished = false;
         {
-            std::lock_guard lk(ts.mu);
+            std::lock_guard lk(shared_->gc_mu);
             if (!ts.gray.empty()) {
                 h = ts.gray.back();
                 ts.gray.pop_back();
@@ -1966,7 +1976,7 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
 }
 
 void Vm::gc_release_block(std::uint32_t offset) {
-    std::lock_guard lk(gc_thread_->mu);
+    std::lock_guard lk(shared_->gc_mu);
     const auto it = shared_->gc_index.find(offset);
     if (it == shared_->gc_index.end()) return;
     auto& o = shared_->gc_objects[it->second];
@@ -2139,7 +2149,7 @@ void Vm::gc_safe_point() {
 
     FinalizerJob job{};
     {
-        std::lock_guard lk(gc_thread_->mu);
+        std::lock_guard lk(shared_->gc_mu);
         if (shared_->gc_jobs.empty()) return;  // 计数可能领先于可见队列：下一轮再取
         job = shared_->gc_jobs.front();
         shared_->gc_jobs.erase(shared_->gc_jobs.begin());
@@ -2310,17 +2320,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::gc_live_bytes: {
-                std::lock_guard lk(gc_thread_->mu);
+                std::lock_guard lk(shared_->gc_mu);
                 push(shared_->gc_live_bytes);
                 return std::nullopt;
             }
             case abi::Rt::gc_total_bytes: {
-                std::lock_guard lk(gc_thread_->mu);
+                std::lock_guard lk(shared_->gc_mu);
                 push(shared_->gc_total_bytes);
                 return std::nullopt;
             }
             case abi::Rt::gc_count: {
-                std::lock_guard lk(gc_thread_->mu);
+                std::lock_guard lk(shared_->gc_mu);
                 push(shared_->gc_runs);
                 return std::nullopt;
             }
@@ -2733,6 +2743,23 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return std::nullopt;
                 }
                 const auto idx = token == 0 ? 0xFFFF'FFFFu : token - 1u;
+                // 情形一：执行体已被**交出**给别的 worker（本地槽位置空）——
+                // 靠 `outbound_` 里的完成信号轮询等待，直到它跑完。
+                if (idx < fibers_.size() && !fibers_[idx]) {
+                    const auto it = outbound_.find(idx);
+                    if (it != outbound_.end() && it->second &&
+                        !it->second->load(std::memory_order_acquire)) {
+                        // 还没跑完：让出并重放（与其它等待原语同一手法）。
+                        outbound_.erase(it);           // 本对象不随执行体迁移，重放时再注册
+                        push(static_cast<std::uint64_t>(token));
+                        ctx_.yield_requested = true;
+                        return std::nullopt;
+                    }
+                    // 已跑完（或找不到信号）：按完成处理。
+                    if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->waiting_on = 0;
+                    push(0);
+                    return std::nullopt;
+                }
                 if (idx >= fibers_.size() || fibers_[idx]->done) {
                     if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->waiting_on = 0;
                     push(0);
@@ -4966,7 +4993,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     } vm_scope{shared_.get(), this};
     shared_->register_vm(this);
     if (!ctx_ready) {
-        std::lock_guard lk(gc_thread_->mu);
+        std::lock_guard lk(shared_->gc_mu);
         shared_->gc_jobs.clear();
         shared_->gc_jobs_pending.store(0, std::memory_order_release);
         gc_thread_->goal_bytes = opt.gc_goal_bytes;

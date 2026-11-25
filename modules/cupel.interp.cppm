@@ -3267,6 +3267,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         if (as_i64key == 1) {
                             const auto v = std::strtoll(key.c_str(), nullptr, 10);
                             store_mem(buf + k * 8, 0, 8, static_cast<std::uint64_t>(v));
+                        } else if (as_i64key == 3) {
+                            // bool 键：文本 "1"/"0" → 4 字节布尔槽（vector<bool> 的元素宽度）
+                            const auto bit = key == "1" ? 1u : 0u;
+                            store_mem(buf + k * 4, 0, 4, bit);
                         } else if (as_i64key == 2) {
                             // f64 键：文本解析回 double，按位型存 8 字节
                             // （否则 keys() 交回的是字符串句柄，被当 f64 读成 0.0）。

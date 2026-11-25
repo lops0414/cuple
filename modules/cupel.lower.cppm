@@ -9169,6 +9169,7 @@ private:
                     const auto kp = ast_.type(ma[0]).prim;
                     if (kp == Prim::int64) key_mode = 1;
                     else if (kp == Prim::float64) key_mode = 2;
+                    else if (kp == Prim::bool_) key_mode = 3;
                 }
                 cb_->i32_const(key_mode);
                 cb_->call(rt_index(abi::Rt::map_keys));

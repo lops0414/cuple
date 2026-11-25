@@ -5023,3 +5023,24 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"x=1.50"} + nl);
 }
+
+// FEAT-STD-155：`map<bool,V>.keys()` 返回真正的布尔快照（旧实现走字符串句柄档，
+// 被当 bool 读出来两个都是 true）。
+CUPEL_TEST(container, map_bool_keys_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    b: std::map<bool, i64> = {};
+    b[true] = 1;
+    b[false] = 2;
+    ks := b.keys();
+    std::println("(ks.size())$ (ks[0])$ (ks[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 false true"} + nl);
+}

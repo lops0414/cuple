@@ -1005,6 +1005,12 @@ inline thread_local bool t_on_worker = false;
 // ============================================================================
 namespace cupel::interp {
 
+/// 本线程是否正持有输出锁（`out_begin`/`out_end` 事务内）。
+/// 事务内 append 必须直写（调用方已持锁），否则会自旋死锁。
+namespace {
+thread_local bool t_out_held = false;
+}
+
 auto resolve_worker_count(std::string_view env_value, unsigned hardware) -> unsigned {
     constexpr unsigned kMaxWorkers = 64;
     unsigned value = 0;
@@ -1548,6 +1554,10 @@ void Vm::start_host_callback() {
 // ---------------------------------------------------------------------------
 
 void Vm::append_output(std::string_view s) {
+    if (t_out_held) {
+        shared_->output.append(s);  // 事务内：调用方已持锁
+        return;
+    }
     while (shared_->out_lock.test_and_set(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
@@ -1556,6 +1566,10 @@ void Vm::append_output(std::string_view s) {
 }
 
 void Vm::append_output(char c) {
+    if (t_out_held) {
+        shared_->output.push_back(c);  // 事务内：调用方已持锁
+        return;
+    }
     while (shared_->out_lock.test_and_set(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
@@ -2434,6 +2448,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
+                          abi::Rt::out_begin, abi::Rt::out_end,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -2530,6 +2545,24 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::print_nl: {
                 append_output('\n');
+                return std::nullopt;
+            }
+            case abi::Rt::out_begin: {
+                // 一次 print/println 的全部片段进入同一临界区：两个 worker 并发打印
+                // 时不再交错到单词内部（2026-11-26 压测：150 次出现 5 次）。
+                if (!t_out_held) {
+                    while (shared_->out_lock.test_and_set(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    t_out_held = true;
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::out_end: {
+                if (t_out_held) {
+                    t_out_held = false;
+                    shared_->out_lock.clear(std::memory_order_release);
+                }
                 return std::nullopt;
             }
             case abi::Rt::trap: {

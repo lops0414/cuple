@@ -3763,9 +3763,10 @@ main: () -> int = {
         h ^= static_cast<std::uint8_t>(b);
         h *= 1099511628211ull;
     }
-    // 262 → 284：恒建 vtable 表（空表占位，保证表 1 = funcref 的编号稳定）+ funcref 表 + elem 段。
-    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(284));
-    CUPEL_CHECK_EQ(h, 0xe3f9a917434ba9dcull);
+    // 262 → 284：恒建 vtable 表 + funcref 表 + elem 段；284 → 323：println 的输出事务
+    // 增加 out_begin/out_end 两个导入（2026-11-26）。
+    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(323));
+    CUPEL_CHECK_EQ(h, 0xbf4e0b888d268f2aull);
 }
 
 // FEAT-ERR-002：--checked-bounds 插桩模式把越界从 trap 变成可捕获的 std::error；

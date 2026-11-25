@@ -1338,6 +1338,9 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::print_nl)] = true;
                             [[fallthrough]];
                         case sema::Builtin::print:
+                            // 一次打印 = 一次原子输出（begin/end 事务）
+                            needed_[static_cast<std::size_t>(abi::Rt::out_begin)] = true;
+                            needed_[static_cast<std::size_t>(abi::Rt::out_end)] = true;
                             prescan_print_args(c);
                             break;
                         case sema::Builtin::format_call:
@@ -7646,6 +7649,9 @@ private:
             case sema::Builtin::println:
             case sema::Builtin::print: {
                 if (cs.size() < 2) return ValType::empty;
+                // 一次 print/println = 一次原子输出（out_begin/out_end 事务），
+                // 避免多 worker 并发打印交错到单词内部（2026-11-26）。
+                cb_->call(rt_index(abi::Rt::out_begin));
                 const auto fmt_node = cs[1];
                 if (ast_.node(fmt_node).kind == NodeKind::interp_string) {
                     // `"前(a)$后"`：字面块直接 print_str，表达式按类型分派 print_*
@@ -7657,6 +7663,7 @@ private:
                         }
                     }
                     if (bi == sema::Builtin::println) cb_->call(rt_index(abi::Rt::print_nl));
+                    cb_->call(rt_index(abi::Rt::out_end));
                     return ValType::empty;
                 }
                 const auto fmt = ast_.string_at(ast_.node(fmt_node).a);
@@ -7707,6 +7714,7 @@ private:
                     ++arg_index;
                 }
                 if (bi == sema::Builtin::println) cb_->call(rt_index(abi::Rt::print_nl));
+                cb_->call(rt_index(abi::Rt::out_end));
                 return ValType::empty;
             }
             case sema::Builtin::sqrt_f64: {

@@ -29,10 +29,13 @@ CUPEL_TEST(lower_print, println_with_one_int_arg) {
     if (!l.module) return;
 
     const auto names = l.import_names();
-    CUPEL_CHECK_EQ(names.size(), std::size_t{3});
+    // 一次 print/println = 一次原子输出事务：多两个导入（out_begin/out_end）。
+    CUPEL_CHECK_EQ(names.size(), std::size_t{5});
     CUPEL_CHECK(contains(names, "print_str"));
     CUPEL_CHECK(contains(names, "print_i32"));
     CUPEL_CHECK(contains(names, "print_nl"));
+    CUPEL_CHECK(contains(names, "out_begin"));
+    CUPEL_CHECK(contains(names, "out_end"));
 }
 
 CUPEL_TEST(lower_print, string_pool_has_length_prefixed_layout) {
@@ -58,14 +61,14 @@ CUPEL_TEST(lower_print, plain_string_argument_produces_single_print_str) {
     Lowered l{"main: () = {\n    std::println(\"hello\");\n}\n"};
     CUPEL_CHECK(l.ok());
     const auto names = l.import_names();
-    CUPEL_CHECK_EQ(names.size(), std::size_t{2});  // print_str + print_nl
+    CUPEL_CHECK_EQ(names.size(), std::size_t{4});  // print_str + print_nl + out_begin/out_end
 }
 
 CUPEL_TEST(lower_print, print_without_newline_skips_print_nl) {
     Lowered l{"main: () = {\n    std::print(\"hi\");\n}\n"};
     CUPEL_CHECK(l.ok());
     const auto names = l.import_names();
-    CUPEL_CHECK_EQ(names.size(), std::size_t{1});
+    CUPEL_CHECK_EQ(names.size(), std::size_t{3});  // print_str + out_begin/out_end
     CUPEL_CHECK(contains(names, "print_str"));
     CUPEL_CHECK(!contains(names, "print_nl"));
 }

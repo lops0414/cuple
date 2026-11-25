@@ -530,3 +530,53 @@ CUPEL_TEST(thread, worker_pool_destructor_drains) {
     }
     CUPEL_CHECK_EQ(count.load(std::memory_order_relaxed), 200);
 }
+
+// FEAT-THR-015：并发 `std::println` 是**逐行原子**的（out_begin/out_end 输出事务）。
+// 修复前插值被拆成多次 print 调用，两个 worker 会交错到单词内部
+// （压测 150 次出现 5 次，例如 "worker worker 21"）；修复后 200 次压测零交错。
+CUPEL_TEST(thread, concurrent_println_is_atomic) {
+    auto r = run_source(R"(
+import std;
+
+work: (n: i64) = {
+    for 0 ..< 100 do (i) { std::println("worker (n)$ line (i)$"); }
+}
+
+main: () -> int = {
+    t1 := thread(work, 1);
+    t2 := thread(work, 2);
+    t1.join();
+    t2.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 每行必须完整命中 "worker 1 line N" 或 "worker 2 line N"，且 200 行各出现一次。
+    const auto nl = static_cast<char>(10);
+    std::vector<bool> seen(200, false);
+    std::size_t lines = 0;
+    std::size_t pos = 0;
+    bool ok = true;
+    while (pos < r.output.size()) {
+        const auto end = r.output.find(nl, pos);
+        if (end == std::string::npos) { ok = false; break; }
+        const auto line = r.output.substr(pos, end - pos);
+        pos = end + 1;
+        ++lines;
+        const auto sp1 = line.find("worker ");
+        const auto sp2 = line.find(" line ");
+        if (sp1 != 0 || sp2 == std::string::npos) { ok = false; break; }
+        const auto who = line.substr(7, sp2 - 7);
+        const auto num = line.substr(sp2 + 6);
+        if (who != "1" && who != "2") { ok = false; break; }
+        const auto n = static_cast<std::size_t>(std::strtoul(num.c_str(), nullptr, 10));
+        if (n >= 100) { ok = false; break; }
+        const auto key = (who == "1" ? 0u : 100u) + n;
+        if (seen[key]) { ok = false; break; }
+        seen[key] = true;
+    }
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK_EQ(lines, static_cast<std::size_t>(200));
+}

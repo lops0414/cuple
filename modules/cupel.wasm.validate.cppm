@@ -84,6 +84,25 @@ struct TypeSig {
         // [addr, expected, timeout]，所以先 i64 timeout，再 expected，最后 addr。
         case Op::memory_atomic_notify: return binary(V::i32, V::i32);
         case Op::i32_atomic_load: return unary(V::i32, V::i32);
+        case Op::i32_atomic_rmw_add: {
+            TypeSig s{};
+            s.in_count = 2;
+            s.in0 = V::i32;
+            s.in1 = V::i32;
+            s.out_count = 1;
+            s.out0 = V::i32;
+            return s;
+        }
+        case Op::i64_atomic_rmw_add: {
+            // in0 = 栈顶（值 i64），in1 = 次顶（地址 i32）——与 wait32 的约定一致。
+            TypeSig s{};
+            s.in_count = 2;
+            s.in0 = V::i64;
+            s.in1 = V::i32;
+            s.out_count = 1;
+            s.out0 = V::i64;
+            return s;
+        }
         case Op::i64_atomic_load: return unary(V::i32, V::i64);
         case Op::memory_atomic_wait32: return ternary(V::i64, V::i32, V::i32, V::i32);
         case Op::memory_atomic_wait64: return ternary(V::i64, V::i64, V::i32, V::i32);

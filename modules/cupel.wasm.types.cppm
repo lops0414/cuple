@@ -224,6 +224,8 @@ enum class Op : std::uint16_t {
     i64_atomic_load = 0xFE11,
     i32_atomic_store = 0xFE17,
     i64_atomic_store = 0xFE18,
+    i32_atomic_rmw_add = 0xFE1E,
+    i64_atomic_rmw_add = 0xFE1F,
 };
 
 /// 指令名（wat 反汇编与诊断共用）。
@@ -660,6 +662,8 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::i64_atomic_load: return "i64.atomic.load";
         case Op::i32_atomic_store: return "i32.atomic.store";
         case Op::i64_atomic_store: return "i64.atomic.store";
+        case Op::i32_atomic_rmw_add: return "i32.atomic.rmw.add";
+        case Op::i64_atomic_rmw_add: return "i64.atomic.rmw.add";
     }
     return "?";
 }

@@ -391,3 +391,57 @@ CUPEL_TEST(interp_atomic, atomic_load_store_i32_and_i64) {
     CUPEL_CHECK(r.has_value());
     if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{49});
 }
+
+// INT-ATOMIC-002：i32/i64 atomic.rmw.add —— 返回旧值、写回新值。
+CUPEL_TEST(interp_atomic, atomic_rmw_add_returns_old_value) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            // 先放一个 40 到 addr=0
+            cb.i32_const(0);
+            cb.i32_const(40);
+            cb.op(Op::i32_atomic_store);
+            cb.u32(2);
+            cb.u32(0);
+            // i32.atomic.rmw.add(addr=0, 2) → 旧值 40
+            cb.i32_const(0);
+            cb.i32_const(2);
+            cb.op(Op::i32_atomic_rmw_add);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            // i64.atomic.store(addr=8, 100)
+            cb.i32_const(8);
+            cb.i64_const(100);
+            cb.op(Op::i64_atomic_store);
+            cb.u32(3);
+            cb.u32(0);
+            // i64.atomic.rmw.add(addr=8, 23) → 旧值 100
+            cb.i32_const(8);
+            cb.i64_const(23);
+            cb.op(Op::i64_atomic_rmw_add);
+            cb.u32(3);
+            cb.u32(0);
+            // (40 + 100) * 1000 + 新值(42+123=165) = 140165 作为校验和
+            cb.op(Op::i64_add);
+            cb.i64_const(1000);
+            cb.op(Op::i64_mul);
+            // 读回 addr=0 的新值 42 与 addr=8 的新值 123
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.i32_const(8);
+            cb.op(Op::i64_atomic_load);
+            cb.u32(3);
+            cb.u32(0);
+            cb.op(Op::i64_add);
+            cb.op(Op::i64_add);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{140165});
+}

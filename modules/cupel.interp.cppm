@@ -141,6 +141,13 @@ public:
         ctx_ = std::move(f.ctx);
         f.ctx = ExecCtx{};
         if (f.id == 0) f.id = next_fiber_id_++;
+        // 全局视图必须与执行体类型匹配：thread 执行体带自己的 globals 快照，
+        // fiber/main 则共享 `base_globals_`（与 switch_to_runnable 的处理一致）。
+        if (f.is_thread) {
+            globals_ = std::move(f.globals);
+        } else {
+            globals_ = base_globals_;
+        }
         fibers_.push_back(std::make_unique<FiberState>(std::move(f)));
         current_fiber_ = static_cast<std::uint32_t>(fibers_.size() - 1);
         return exec(0, {}, opt, /*ctx_ready=*/true);

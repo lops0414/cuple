@@ -451,3 +451,55 @@ gc_join();
 
 `resume_fiber` 用 `true` 调用它。这个改法只动入口一段，**不影响现有任何路径**（默认参数），
 可以用 397 个用例 + 27 项门禁兜住。
+
+## 12. F4 剩余工作：接入 worker 的前置是「GC 数据面线程安全」
+
+迁移链路已经全部就位：
+
+| 组件 | 状态 |
+|---|---|
+| `ExecCtx` 可搬迁（无指向栈的裸指针）| ✅ §10.1–10.3 |
+| 队列用 `unique_ptr`（可交出）| ✅ 83a748d |
+| `take_fiber` / `adopt_fiber` | ✅ dc256a9 |
+| 共享待取池（`deque + mutex`，低频）| ✅ e50ff1f |
+| `exec(..., ctx_ready=true)` 跳过清空/建首帧/队列重建 | ✅ b5eb4db |
+| `ctx_ready` 时跳过 GC **全局**初始化（保住主执行体的 finalizer 队列）| ✅ aa22ecf |
+| `resume_fiber`（含 `globals` 视图匹配）| ✅ 本轮 |
+| `steal_and_resume`（池空返回 false）| ✅ b5eb4db |
+
+**还差两步**：
+
+### 12.1 前置：GC 数据面线程安全（未做）
+
+`SharedState` 里的 GC 数据面是无锁 `vector`：
+
+```cpp
+std::vector<GcObject> gc_objects;   // 对象表
+std::vector<...> gc_index;         // 索引
+std::vector<...> gc_free;          // 自由表
+std::vector<...> gc_jobs;          // finalizer 队列
+```
+
+主执行体与 worker 的 `exec` **同时**跑会并发读写这些 vector —— 这是**数据竞争**，不是逻辑问题。
+所以 `worker->steal_and_resume(...)` 现在**不能**接进 worker lambda：一旦接上，两个执行体同时分配/标记就会崩。
+
+**可选方案**（按代价递增）：
+
+1. **worker 不分配**：接手执行体时设一个「禁止分配」标志，需要分配就退回主执行体（语义受限但安全）；
+2. **GC 数据面加锁**（一把大锁）：简单、正确，但每次分配都要加锁 —— 与 §0.1 冲突，需登记 deviation；
+3. **分区 GC**：每个 worker 一段独立堆区，对象不跨区引用（需要写屏障/分区表）—— 工作量最大，但是正解。
+
+### 12.2 之后：worker lambda 接入
+
+```cpp
+(void)worker->invoke(fidx, argv);
+while (worker->steal_and_resume(interp::RunOptions{})) {
+    shared->gc_epoch.fetch_add(1, std::memory_order_release);
+}
+```
+
+### 12.3 最后：抢占与 8 核扩展性
+
+- **抢占**：需要在主循环的安全点检查「是否被要求让出」，与现有的 `quantum_left_` 协作式机制结合；
+- **8 核 ≥6.5×**：本机是 Intel Core Ultra 7 155H（6P+8E+2LP 异构核），**测量不可靠**；
+  这一条只能靠 Linux CI 或同构多核机器验证 —— 属于**环境限制**，不是实现问题。

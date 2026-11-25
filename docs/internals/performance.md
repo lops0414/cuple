@@ -76,6 +76,19 @@ cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"
    并行标记（worker 活跃时仍 defer，恢复单线程时补做）。做完后用上面两个基准复测，
    验收标准：`thread_alloc_scaling` 在 4 worker 时 ≥2.5×，且 `gc_mu` 不再出现在分配热路径。
 
+## 扩展比测量的公平性规则（2026-11-26）
+
+`thread_scaling_independent.cc2` 固定 8 个任务。**任务数必须等于 worker 数**才是公平比较：
+
+- `CUPEL_WORKERS=8` + 8 任务：每 worker 恰好一个任务，理想加速比 8×（实测 2.91×，
+  受本机 6P+8E+2LP 异构核限制）；
+- `CUPEL_WORKERS=4` + 8 任务：每 worker 两个任务，makespan = 2 个任务，
+  **理想加速比只有 4×**（实测 1.87×）；
+- `CUPEL_WORKERS=6` + 8 任务：两个 worker 各跑 2 个任务，理想 8/2 = 4×（实测 3.59×）。
+
+因此：本机 6.5× 目标只能在**同构核 + 任务数=核数**的环境上验收；拿 4/6 worker
+的数据去对比 8× 会系统性低估。§6.10 的验收表必须按这条规则构造。
+
 ## 线程扩展观测（2026-11）
 
 > 测量机：Intel Core Ultra 7 155H（Meteor Lake，**16 核 22 线程：6 P-core + 8 E-core +

@@ -4814,3 +4814,26 @@ main: () -> int = { a: i32 = 1; std::println("(f(a))$"); return 0; }
 )");
     CUPEL_CHECK(!bad.compiled);
 }
+
+// FEAT-STD-147：`std::set<f64>` 的元素按位型存（i64.reinterpret_f64），1.5/1.6 不再被
+// 数值截断成同一个元素（旧实现插 1.5/1.6/2.5 后 size=2，是静默错误）。
+CUPEL_TEST(container, set_f64_elements_are_distinct) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s: std::set<f64> = {};
+    s.insert(1.5);
+    s.insert(1.6);
+    s.insert(2.5);
+    std::println("(s.size())$ (s.contains(1.5))$ (s.contains(1.6))$ (s.contains(1.7))$");
+    s.erase(1.6);
+    std::println("(s.size())$ (s.contains(1.6))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 true true false"} + nl + "2 false" + nl);
+}

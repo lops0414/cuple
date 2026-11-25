@@ -172,7 +172,7 @@
 - [x] `string.find_last_of(chars)`
 - [x] `string.find_first_of(chars)`
 - [x] `std::string` 其余查找形态（find_first_not_of / find_last_not_of）
-- [x] `std::set<i64>`：insert / contains / size / erase / clear
+- [x] `std::set<T>`：insert / contains / size / erase / clear（`set<f64>` 元素按位型存，不再被数值截断塌键，FEAT-STD-147，2026-11-26）
 - [x] `for s do (v)` 的 std::set 有序迭代
 - [x] `std::map::contains` / `erase`
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）

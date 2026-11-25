@@ -1947,6 +1947,21 @@ private:
         return args.empty() ? kInvalidType : args[0];
     }
 
+    /// set 的元素值：i64 直接；f64 用**位型**（i64.reinterpret_f64）。
+    /// 旧实现走数值 coerce，`1.5`/`1.6` 都被截成 `1`——两个元素静默塌成一个
+    /// （2026-11-26 实测 `set<f64>` 插 1.5/1.6/2.5 后 size=2，是静默错误）。
+    void lower_set_elem(NodeId e) {
+        const auto t = ast_.node(e).type;
+        if (t != kInvalidType && ast_.type(t).prim == Prim::float64) {
+            const auto got = lower_expr(e, ValType::f64);
+            coerce(*cb_, got, ValType::f64);
+            cb_->op(WOp::i64_reinterpret_f64);
+            return;
+        }
+        const auto got = lower_expr(e, ValType::i64);
+        coerce(*cb_, got, ValType::i64);
+    }
+
     void lower_map_key(TypeId map_type, NodeId key) {
         const auto ma = ast_.type_args_at(ast_.type(map_type).args);
         const auto kp = ma.empty() ? Prim::string_ : ast_.type(ma[0]).prim;
@@ -9161,8 +9176,7 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 1) {
-                    const auto got = lower_expr(cs[1], ValType::i64);
-                    coerce(*cb_, got, ValType::i64);
+                    lower_set_elem(cs[1]);
                 } else {
                     cb_->i64_const(0);
                 }
@@ -9178,8 +9192,7 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 1) {
-                    const auto got = lower_expr(cs[1], ValType::i64);
-                    coerce(*cb_, got, ValType::i64);
+                    lower_set_elem(cs[1]);
                 } else {
                     cb_->i64_const(0);
                 }
@@ -9195,8 +9208,7 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 1) {
-                    const auto got = lower_expr(cs[1], ValType::i64);
-                    coerce(*cb_, got, ValType::i64);
+                    lower_set_elem(cs[1]);
                 } else {
                     cb_->i64_const(0);
                 }

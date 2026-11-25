@@ -4902,3 +4902,43 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"1.5:7"} + nl + "2.5:9" + nl);
 }
+
+// FEAT-COPY-012：嵌套容器的边界——标量嵌套（`vector<vector<i64>>`）可整体深拷贝；
+// 最内层是**带析构责任的用户类型**时在**构造处**就报错（不是静默位拷贝）。
+// 这条把 §22.11 的"未实现"变成"明确拒绝"，同时锁住上面的标量路径。
+CUPEL_TEST(container, nested_container_scalar_copy_and_user_reject) {
+    auto ok = run_source(R"(
+import std;
+main: () -> int = {
+    a: std::vector<i64> = {};
+    a.push_back(1);
+    b: std::vector<std::vector<i64>> = {};
+    b.push_back(a);
+    cp := b;
+    std::println("(cp.size())$ (cp[0].size())$ (cp[0][0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1 1 1"} + nl);
+
+    auto bad = run_source(R"(
+import std;
+Box: type = {
+    id: i64 = 0;
+    operator=: (out this, that) = { id = that.id; }
+}
+main: () -> int = {
+    inner: std::vector<Box> = {};
+    b := Box();
+    inner.push_back(b);
+    outer: std::vector<std::vector<Box>> = {};
+    outer.push_back(inner);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::low_unsupported));
+}

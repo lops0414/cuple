@@ -597,3 +597,30 @@ vm.globals_ = globals_;
 
 `resume_fiber` 对 fiber 执行体设 `globals_ = base_globals_`，而 worker 的 `base_globals_` 是空的
 ——接手过来的 fiber 会**看不到任何全局变量**。已在 `fork_for_thread` 补上复制。
+
+### 13.7 策略 A 的第三个前置：`join` 要能跨 worker 等待
+
+前两个前置已修（`base_globals_` 复制、`waiting_on` 改全局 id）。推演「spawn 即交出」时发现第三处：
+
+**问题**：fiber 被交给 worker 后，主执行体 `join` 它时——
+
+1. `join` 先查本地 `fibers_[idx]`：**已经不在本地了**（`take_fiber` 摘走）；
+2. 于是 `idx >= fibers_.size()` 成立 → 走「目标已完成」分支：`push(0)` 直接返回，**不等待**；
+3. 结果：`join` 变成**空操作**，主执行体可能在 worker 还没跑完时就继续往下——**语义错误**。
+
+**方案**：给执行体加一个**跨 worker 的完成信号**，交出时与执行体一起进池：
+
+```cpp
+struct FiberState {
+    ...
+    /// 完成信号：与执行体一起被交出/接手，`join` 方持有同一份 `shared_ptr`。
+    std::shared_ptr<std::atomic<bool>> finished{};
+};
+```
+
+- 创建时 `finished = std::make_shared<std::atomic<bool>>(false)`；
+- 结束（`save_current_fiber` 置 `done = true` 处）时 `finished->store(true, release)`；
+- `join` 时若目标不在本地，就**轮询** `finished`（配合 `yield` 让出），而不是直接返回；
+- 交出方在 `steal_push` 之前把 `finished` 复制给一个「等待表」（主执行体持有的 `vector<shared_ptr<...>>`）。
+
+这个方案不动现有语义：**没有迁移时** `join` 走的还是原来的本地路径；只有「目标被迁移走」才走轮询。

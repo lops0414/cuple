@@ -52,7 +52,7 @@
 - [x] §2.8 覆盖缺口清单（已交付部分）：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入
 - [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、一般 `virtual`（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付
 - [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
-- [ ] concept 的组合条件（`T is i32 || T is f64`）与 `sizeof(T)` 谓词 —— 见 `docs/internals/generics-plan.md` §3.0
+- [x] concept 的组合条件（`T is i32 || T is f64`，FEAT-CONCEPT-004）与 `sizeof(T)` 谓词（`sizeof(T)` 取实参类型尺寸、`sizeof(i32)` 取标量宽度，FEAT-CONCEPT-005/006，2026-11-26）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）
 
 ## 2. 字节码与执行（§3 / §7）

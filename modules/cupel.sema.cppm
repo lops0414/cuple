@@ -1574,9 +1574,48 @@ private:
             if (n.op == Op::logical_and) return l && eval_concept(rhs, actual);
             return l || eval_concept(rhs, actual);
         }
+        // `sizeof(T) <比较> <整数字面量>`：T 用被检查的实参类型求尺寸。
+        if (n.kind == NodeKind::binary &&
+            (n.op == Op::eq || n.op == Op::ne || n.op == Op::lt || n.op == Op::le ||
+             n.op == Op::gt || n.op == Op::ge)) {
+            const auto lhs = n.first_child;
+            const auto rhs = ast_.node(lhs).next_sibling;
+            auto size_cmp = [&](NodeId sz_node, NodeId lit_node, bool flip) -> std::optional<bool> {
+                if (ast_.node(sz_node).kind != NodeKind::sizeof_type) return std::nullopt;
+                if (ast_.node(lit_node).kind != NodeKind::int_lit) return std::nullopt;
+                const auto szn = ast_.node(sz_node);
+                const auto lhs_v = szn.b != 0
+                                       ? static_cast<std::int64_t>(
+                                             prim_size(static_cast<Prim>(szn.b)))
+                                       : static_cast<std::int64_t>(concept_size_of(actual));
+                const auto rhs_v = ast_.int_at(ast_.node(lit_node).a);
+                return flip ? compare_ints(n.op, rhs_v, lhs_v) : compare_ints(n.op, lhs_v, rhs_v);
+            };
+            if (auto r = size_cmp(lhs, rhs, false)) return *r;
+            if (auto r = size_cmp(rhs, lhs, true)) return *r;
+        }
         bool ok = false;
         const bool v = eval_const_bool(e, ok);
         return ok && v;
+    }
+
+    /// concept 里 `sizeof(T)` 的尺寸：复用 size_align_of（标量按字节、托管引用按 4 字节句柄、
+    /// 用户类型按布局），保证和 lower 的帧布局看到的是同一个数字。
+    [[nodiscard]] auto concept_size_of(TypeId t) -> std::uint32_t {
+        return size_align_of(t).first;
+    }
+
+    /// 整数比较（sizeof 谓词用）：op 只可能是六种比较运算之一。
+    [[nodiscard]] static auto compare_ints(Op op, std::int64_t l, std::int64_t r) -> bool {
+        switch (op) {
+            case Op::eq: return l == r;
+            case Op::ne: return l != r;
+            case Op::lt: return l < r;
+            case Op::le: return l <= r;
+            case Op::gt: return l > r;
+            case Op::ge: return l >= r;
+            default: return false;
+        }
     }
 
     /// 收集 concept 声明（`C: concept = <条件>;`）：名字 → 声明节点。

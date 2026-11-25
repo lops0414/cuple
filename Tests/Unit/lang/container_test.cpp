@@ -4768,3 +4768,49 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"1 2 2"} + static_cast<char>(10));
 }
+
+// FEAT-CONCEPT-005：`sizeof(T)` 尺寸谓词驱动泛型约束选择（i32 走 Small、i64 走 Big）。
+CUPEL_TEST(container, concept_sizeof_param) {
+    auto r = run_source(R"(
+import std;
+
+Small: concept = sizeof(T) == 4;
+Big: concept = sizeof(T) == 8;
+
+f: <T: Small> (x: T) -> i64 = { return 1; }
+g: <T: Big> (x: T) -> i64 = { return 2; }
+
+main: () -> int = {
+    a: i32 = 5;
+    b: i64 = 7;
+    std::println("(f(a))$ (g(b))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2"} + static_cast<char>(10));
+}
+
+// FEAT-CONCEPT-006：`sizeof(<具体标量类型>)` 常量谓词——`sizeof(i32) == 4` 成立，
+// `sizeof(i32) == 8` 不成立（约束不满足时报错，而不是静默放过）。
+CUPEL_TEST(container, concept_sizeof_concrete) {
+    auto ok = run_source(R"(
+import std;
+Fixed: concept = sizeof(i32) == 4;
+f: <T: Fixed> (x: T) -> i64 = { return 1; }
+main: () -> int = { a: i32 = 1; std::println("(f(a))$"); return 0; }
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1"} + static_cast<char>(10));
+
+    auto bad = run_source(R"(
+import std;
+Wrong: concept = sizeof(i32) == 8;
+f: <T: Wrong> (x: T) -> i64 = { return 1; }
+main: () -> int = { a: i32 = 1; std::println("(f(a))$"); return 0; }
+)");
+    CUPEL_CHECK(!bad.compiled);
+}

@@ -751,9 +751,63 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
         take();                      // concept
         take();                      // =
         NodeId body = kNoNode;
-        if (check(Tok::identifier) && kind(1) == Tok::kw_is) {
+        const bool starts_with_sizeof = check(Tok::identifier) &&
+                                        ts_.text_of(peek()) == "sizeof" &&
+                                        kind(1) == Tok::l_paren;
+        if ((check(Tok::identifier) && kind(1) == Tok::kw_is) || starts_with_sizeof) {
             // `T is X`（可与 `&&`/`||` 组合）：类型谓词是 concept 的核心形态
             auto atom = [&]() -> NodeId {
+                // `sizeof(T) <比较> <整数字面量>`（§2.9，2026-11-26）：concept 的尺寸谓词。
+                if (check(Tok::identifier) && ts_.text_of(peek()) == "sizeof" &&
+                    kind(1) == Tok::l_paren) {
+                    const auto st = take();  // sizeof
+                    take();                  // (
+                    // 括号里既可以是类型参数名（`sizeof(T)`，用被检查类型求尺寸），
+                    // 也可以是具体标量类型（`sizeof(i32)`，直接取标量宽度）。
+                    std::uint32_t pname = 0;
+                    std::uint32_t pprim = 0;
+                    if (const auto pp = prim_of(kind()); pp != Prim::invalid) {
+                        pprim = static_cast<std::uint32_t>(pp);
+                        take();
+                    } else if (check(Tok::identifier)) {
+                        pname = ast_->intern(ts_.text_of(take()));
+                    } else {
+                        report(ErrCode::syn_unexpected_token, peek(),
+                               "sizeof 谓词需要类型参数名或标量类型，例如 sizeof(T) == 4");
+                        return kNoNode;
+                    }
+                    if (!expect(Tok::r_paren)) return kNoNode;
+                    const auto sz = ast_->make(NodeKind::sizeof_type, span_of(st));
+                    ast_->node(sz).a = pname;
+                    ast_->node(sz).b = pprim;
+                    Op cmp = Op::none;
+                    switch (kind()) {
+                        case Tok::eq_eq: cmp = Op::eq; break;
+                        case Tok::bang_eq: cmp = Op::ne; break;
+                        case Tok::lt: cmp = Op::lt; break;
+                        case Tok::lt_eq: cmp = Op::le; break;
+                        case Tok::gt: cmp = Op::gt; break;
+                        case Tok::gt_eq: cmp = Op::ge; break;
+                        default:
+                            report(ErrCode::syn_unexpected_token, peek(),
+                                   "sizeof 谓词后面需要比较运算符（== != < <= > >=）");
+                            return kNoNode;
+                    }
+                    const auto opk = take();
+                    if (!check(Tok::int_lit)) {
+                        report(ErrCode::syn_unexpected_token, peek(),
+                               "sizeof 谓词的右侧必须是整数字面量");
+                        return kNoNode;
+                    }
+                    const auto num = take();
+                    const auto lit = ast_->make(NodeKind::int_lit, span_of(num));
+                    ast_->node(lit).a = ast_->add_int(int_value(num));
+                    const auto bin = ast_->make(NodeKind::binary, span_of(opk));
+                    ast_->node(bin).op = cmp;
+                    ast_->add_child(bin, sz);
+                    ast_->add_child(bin, lit);
+                    return bin;
+                }
                 const auto tp = take();
                 take();  // is
                 const auto ty = parse_type();

@@ -482,6 +482,8 @@ FEAT-CONCEPT-000	§2.9	`<T: C>` concept 约束语法接受；求值需要类型�
 FEAT-CONCEPT-001	§2.9	`C: concept = <常量布尔>;` 定义语法接受（注册与求值下一步接）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-002	§2.9	concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报「类型不满足约束」	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-003	§2.9	类型谓词 `T is X`：`T is i32` 时 i32 通过、f64 报「类型不满足约束」	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CONCEPT-005	§2.9	`sizeof(T)` 尺寸谓词驱动泛型约束选择（i32 走 4 字节约束、i64 走 8 字节约束）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-CONCEPT-006	§2.9	`sizeof(<具体标量类型>)` 常量谓词：成立时通过、不成立时约束不满足报错	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-CONCEPT-004	§2.9	组合类型谓词：`T is i32 || T is f64` 接受 i32/f64、拒绝 string	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-000	§2.8	函数类型 `(T1, T2) -> R` 语法与声明接受（值表示：funcref 表槽号 i32）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-001	§2.8	函数名作为值传给函数类型形参（lower 生成 `i32.const 槽号`）	done	Tests/Unit/lang/container_test.cpp	1

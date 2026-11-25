@@ -22,6 +22,12 @@ inline constexpr std::uint32_t kMaxPages = 65536;
 /// 末尾警戒页：刻意多分配一页并毒化，用于抓"越过末尾一点点"的越界（§21.6）。
 inline constexpr std::size_t kGuardBytes = kPageSize;
 
+/// 扩容时一次性多预留的虚拟容量（64 MiB）：多 worker 并行访存时**不能搬移**已有内存
+/// （另一个线程手里的 `bytes()` span 会立刻悬垂），所以扩容必须在容量内完成；
+/// 只有超出容量才重新分配，一次留到 64 MiB，把"搬移"压到几乎不发生（§6.7 阶段 A）。
+/// 预留区**不预清零**（只清零新暴露的页），因此不增加实际提交/初始化成本。
+inline constexpr std::size_t kGrowSlack = 64 * 1024 * 1024;
+
 /// 线性内存。单线程访问；多线程需要 shared 标志 + 原子指令（§6.4）。
 class LinearMemory {
 public:
@@ -106,29 +112,39 @@ private:
     void swap(LinearMemory& other) noexcept {
         std::swap(raw_, other.raw_);
         std::swap(capacity_, other.capacity_);
+        std::swap(used_, other.used_);
         std::swap(pages_, other.pages_);
         std::swap(max_pages_, other.max_pages_);
     }
 
-    /// 保证容量 ≥ pages*64KiB + 警戒页；新内存整体毒化后只解锁有效页。
+    /// 保证容量 ≥ pages*64KiB + 警戒页。**容量内只解锁新页、绝不搬移**：
+    /// 多 worker 并行访存时搬移会让另一个线程手里的 `bytes()` span 悬垂（§6.7）。
+    /// 只有超出容量才重新分配；预留的容量不预清零（未暴露的页脚本不可见）。
     void reserve(std::uint32_t pages) {
-        const std::size_t want = static_cast<std::size_t>(pages) * kPageSize + kGuardBytes;
-        if (want > capacity_) {
-            auto* fresh = static_cast<std::uint8_t*>(std::malloc(want));
+        // `pages_` 在构造函数的初始化列表里就已是新值，所以"旧数据量"用 `used_`。
+        const std::size_t old_size = used_;
+        const std::size_t want = static_cast<std::size_t>(pages) * kPageSize;
+        if (want + kGuardBytes > capacity_) {
+            const std::size_t cap = want + kGuardBytes + kGrowSlack;
+            auto* fresh = static_cast<std::uint8_t*>(std::malloc(cap));
             if (fresh == nullptr) throw std::bad_alloc();
-            std::memset(fresh, 0, want);
             if (raw_ != nullptr) {
-                std::memcpy(fresh, raw_, size_bytes());
+                std::memcpy(fresh, raw_, old_size);
                 san::poison(raw_, capacity_);
                 std::free(raw_);
             }
+            // 只清零"新暴露的页"，预留区保持未初始化（读取前必先 grow 再清零）。
+            std::memset(fresh + old_size, 0, want - old_size);
             raw_ = fresh;
-            capacity_ = want;
+            capacity_ = cap;
+        } else if (want > old_size) {
+            san::unpoison(raw_ + old_size, want - old_size);
+            std::memset(raw_ + old_size, 0, want - old_size);
         }
         pages_ = pages;
-        // 有效页解锁、警戒页毒化：越界偏移（末尾 64 KiB 内）立刻可见
+        used_ = want;
+        san::poison(raw_, capacity_);
         san::unpoison(raw_, size_bytes());
-        san::poison(raw_ + size_bytes(), kGuardBytes);
     }
 
     void release() noexcept {
@@ -141,7 +157,8 @@ private:
     }
 
     std::uint8_t* raw_{nullptr};
-    std::size_t capacity_{0};   ///< raw_ 的实际字节数（含警戒页）
+    std::size_t capacity_{0};   ///< raw_ 的实际字节数（含预留与警戒）
+    std::size_t used_{0};       ///< 已提交（脚本可见）的字节数
     std::uint32_t pages_{0};
     std::uint32_t max_pages_{kMaxPages};
 };

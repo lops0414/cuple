@@ -428,3 +428,26 @@ do {
 
 **建议**：先只做「**空闲 worker 接手**」（不抢占、不迁移运行中的），这是迁移的安全子集；
 `resume_fiber` 跑通后，再考虑「运行中让出 → 交出」的完整迁移。
+
+### 11.4 实测障碍：`exec()` 开头无条件清空 ctx
+
+`Vm::exec`（`cupel.interp.cppm:4881`）一进来就是：
+
+```cpp
+ctx_.stack.clear(); ctx_.stack_tags.clear(); ctx_.locals.clear();
+ctx_.local_tags.clear(); ctx_.ctrls.clear(); ctx_.frames.clear();
+ctx_.handlers.clear(); ctx_.exns.clear(); ctx_.trap.reset();
+stats_ = {}; gc_tick_ = 0;
+gc_join();
+```
+
+也就是说：**任何**执行入口都会先把上一个执行体的状态清干净。`resume_fiber` 若直接调 `exec`，
+刚装进去的 ctx 会立刻被清空。
+
+**精确改法（下一步）**：给 `exec` 加一个 `bool ctx_ready = false` 参数：
+
+- `false`（默认，现有全部调用点）：保持上面的清空逻辑不变；
+- `true`：跳过清空，也不建首帧，直接从 `ctx_.frames.back().pc` 继续主循环；
+
+`resume_fiber` 用 `true` 调用它。这个改法只动入口一段，**不影响现有任何路径**（默认参数），
+可以用 397 个用例 + 27 项门禁兜住。

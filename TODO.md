@@ -343,8 +343,8 @@
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
-| F4 | §6 真 M:N 线程/调度器 | fiber 为协作式；`thread::spawn` 跑在 `hardware_concurrency` 个 worker 上（`CUPEL_WORKERS` 可覆盖），本地队列 + work stealing，支持共享全局/chan/cv/futex/join/atomic 与 STW GC；仍缺运行中执行体迁移/抢占，TSan 未全绿；§6.10 扩展目标未达成（2 worker 1.52×，4+ 更低）| `docs/deviations.md`、`docs/internals/scheduler.md` §7 | 实现运行中迁移/抢占式安全点，F4-b2e 验收；多 worker 分配堆损坏已修（F4-GC，2026-11-25），迁移通路仍需策略 A 接线 |
-| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；**fast/full 差分门禁已建立**（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；**收益上限测算**：单遍直发预计把 39ms 降到 ~26ms，1MB 可到 100–110ms < 120ms 预算（见 `docs/internals/performance.md`）| `docs/deviations.md` | **BLOCKED**：需要把语义检查从「二次遍历 AST」改为「解析时就地检查」，是本项目最大的一次架构改动，超出本 run 剩余轮次 |
+| F4 | §6 真 M:N 线程/调度器 | fiber 协作式；`thread::spawn` 跑在 `CUPEL_WORKERS` 个 worker 上（默认 `hardware_concurrency`），每 worker 本地队列 + work stealing；共享全局/chan/cv/futex/join/atomic 与 STW GC 可用；分配堆已分区（每分区 bump arena + 独立锁，分配热路径无全局锁），join 期间由阻塞方 solo 回收，并发 `println` 已逐行原子。**仍缺**：① 阶段 B 并发标记（灰色队列分片 + 原子屏障 + 并行标记，见 scheduler.md §14）；② 运行中执行体迁移/抢占式安全点（F4-b2e）；③ TSan 全绿（仅 Linux CI 可验）；④ §6.10 8 核 ≥6.5× 需同构核环境验收 | 2026-11-26 `run_ns` 口径：并发分配 4 worker **3.21×**（阶段 A ≥2.5× 达标）、8 worker **5.66×**；独立计算 8 worker **2.91×**（本机 6P+8E+2LP 异构核，超过 6 worker 回落 E 核；任务数=worker 数才公平，见 performance.md）。CI 已加 `perf-scaling` job 沉淀同构核数据 | 继续实现 ①②；③④ 需用户确认验收环境或书面豁免 |
+| F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；fast/full 差分门禁已建立（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；收益上限测算：单遍直发预计 39ms → ~26ms，1MB 可到 100–110ms < 120ms 预算（见 performance.md）| `docs/deviations.md` | **BLOCKED（架构级）**：要把语义检查从「二次遍历 AST」改为「解析时就地检查」，并让 lower 直接消费 token 流；这是 P4 的主体重写，需要独立的一轮完整预算，不适合在零散回合里动 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）
 

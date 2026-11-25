@@ -7507,6 +7507,17 @@ private:
                             char_comb = ok && chw > 0;
                         }
                     }
+                    // 组合说明符里的零填充（`{:08x}` / `{:>06d}`）：与 pad_spec 同规则。
+                    const auto combo_zero = [&] {
+                        std::size_t k = 0;
+                        if (sp.size() >= 2 && (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+                            k = 2;
+                        } else if (!sp.empty() &&
+                                   (sp.front() == '<' || sp.front() == '>' || sp.front() == '^')) {
+                            k = 1;
+                        }
+                        return k < sp.size() && sp[k] == '0';
+                    }();
                     if (char_comb) {
                         const auto got = lower_expr(arg, ValType::i64);
                         coerce(*cb_, got, ValType::i64);
@@ -7530,7 +7541,12 @@ private:
                         cb_->call(rt_index(rt_conv));
                         cb_->i32_const(iw);
                         cb_->i32_const(ia);
-                        cb_->call(rt_index(abi::Rt::str_pad));
+                        if (combo_zero) {
+                            cb_->i32_const(static_cast<std::int32_t>('0'));
+                            cb_->call(rt_index(abi::Rt::str_pad_fill));
+                        } else {
+                            cb_->call(rt_index(abi::Rt::str_pad));
+                        }
                     } else if (combined) {
                         const auto got = lower_expr(arg, ValType::f64);
                         coerce(*cb_, got, ValType::f64);
@@ -7643,6 +7659,11 @@ private:
                         if (k > 0) {
                             const char a = sp[k - 1];
                             pad_align = a == '<' ? 0 : (a == '^' ? 2 : 1);
+                        }
+                        // 宽度前导 0 = 零填充（`{:08}` / `{:>06}`），与 println 路径一致。
+                        if (k < sp.size() && sp[k] == '0' && pad_fill == ' ') {
+                            pad_fill = '0';
+                            ++k;
                         }
                         for (; k < sp.size(); ++k) {
                             if (sp[k] >= '0' && sp[k] <= '9') {

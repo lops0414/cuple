@@ -5093,6 +5093,8 @@ CUPEL_TEST(container, format_zero_padding) {
 import std;
 main: () -> int = {
     std::println("[{:08x}] [{:>06}] [{:<06}] [{:08}]", 255, 7, 7, 7);
+    t := std::format("[{:08}] [{:08x}]", 7, 255);
+    std::println("(t)$");
     return 0;
 }
 )");
@@ -5100,5 +5102,6 @@ main: () -> int = {
     if (!r.compiled) return;
     CUPEL_CHECK(r.ran);
     const auto nl = static_cast<char>(10);
-    CUPEL_CHECK_EQ(r.output, std::string{"[000000ff] [000007] [700000] [00000007]"} + nl);
+    CUPEL_CHECK_EQ(r.output, std::string{"[000000ff] [000007] [700000] [00000007]"} + nl +
+                                 "[00000007] [000000ff]" + nl);
 }

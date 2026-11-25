@@ -4882,3 +4882,23 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"false 9.25"} + nl + "1.75 true" + nl + "2.5" + nl +
                                  "3.75" + nl);
 }
+
+// FEAT-STD-150：`for m do (kv)` 支持 `map<f64, V>`：键按文本存表，迭代时解析回 f64
+// 并写进 pair 快照的 8 字节字段（按文本顺序迭代）。
+CUPEL_TEST(container, map_f64_iteration) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m: std::map<f64, i64> = {};
+    m[2.5] = 9;
+    m[1.5] = 7;
+    for m do (kv) { std::println("(kv.first:.1f)$:(kv.second)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.5:7"} + nl + "2.5:9" + nl);
+}

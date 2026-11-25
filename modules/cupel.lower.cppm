@@ -617,8 +617,9 @@ private:
             need(abi::Rt::map_values);
             need(abi::Rt::str_from_i64);
             need(abi::Rt::str_to_i64);
-            // f64 键用格式化文本做键（见 lower_map_key）。
+            // f64 键用格式化文本做键（见 lower_map_key / map 迭代）。
             need(abi::Rt::str_from_f64);
+            need(abi::Rt::str_to_f64);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -5129,6 +5130,10 @@ private:
             if (kprim == Prim::int64) {
                 cb_->call(rt_index(abi::Rt::str_to_i64));
                 cb_->load(WOp::i64_store, 3, 0);
+            } else if (kprim == Prim::float64) {
+                // f64 键以格式化文本存表：迭代时解析回 f64 再按 8 字节写入 pair 字段。
+                cb_->call(rt_index(abi::Rt::str_to_f64));
+                cb_->load(WOp::f64_store, 3, 0);
             } else {
                 cb_->load(WOp::i32_store, 2, 0);
             }

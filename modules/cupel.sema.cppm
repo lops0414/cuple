@@ -1959,7 +1959,8 @@ private:
                         const auto args = ast_.type_args_at(r.args);
                         if (args.size() == 2 &&
                             (ast_.type(args[0]).prim == Prim::string_ ||
-                             ast_.type(args[0]).prim == Prim::int64) &&
+                             ast_.type(args[0]).prim == Prim::int64 ||
+                             ast_.type(args[0]).prim == Prim::float64) &&
                             (is_scalar_elem(ast_.type(args[1]).prim) ||
                              ast_.type(args[1]).prim == Prim::string_)) {
                             TypeRef pr{};
@@ -1969,7 +1970,7 @@ private:
                             n.b = 1;
                         } else {
                             error_at(ErrCode::low_unsupported, cs[0],
-                                     "map 迭代目前只支持 map<std::string, 标量>");
+                                     "map 迭代目前只支持 map<std::string|i64|f64, 标量>");
                         }
                     } else if (r.prim == Prim::set_) {
                         // `for s do (v)`：按有序索引产出 i64（node.b = 2 标记 set 迭代）。

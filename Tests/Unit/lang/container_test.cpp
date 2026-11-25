@@ -1,4 +1,4 @@
-﻿// 容器 + 契约 + lambda（§2.1 / §8 / FEAT-STD-001..002 / FEAT-CONTRACT-001 /
+// 容器 + 契约 + lambda（§2.1 / §8 / FEAT-STD-001..002 / FEAT-CONTRACT-001 /
 // FEAT-LAMBDA-001）。同样是"源码 → 编译 → VM 执行"全通路：标量元素的存储宽度、
 // 排序比较器的调用序、契约检查点的落点，都只有真跑一遍才看得见。
 import std;
@@ -4147,6 +4147,21 @@ main: () -> int = {
 )");
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+// FEAT-F4-MIGRATE-003：steal_and_resume 在池空时安全返回 false（不误跑、不崩）。
+CUPEL_TEST(container, steal_and_resume_empty_pool) {
+    auto c = driver::compile_text(R"(
+import std;
+main: () -> int = { return 0; }
+)", "<resume>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    // 池空：返回 false，且不改变任何状态
+    CUPEL_CHECK(!vm->steal_and_resume(interp::RunOptions{}));
+    CUPEL_CHECK_EQ(vm->steal_pool_size(), static_cast<std::size_t>(0));
 }
 // FEAT-F4-MIGRATE-002：跨 worker 待取池的 push/take（裸指针 + 所有权转移，低频路径）。
 CUPEL_TEST(container, steal_pool_push_and_take) {

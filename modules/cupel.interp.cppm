@@ -135,6 +135,26 @@ public:
     [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
         return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
     }
+    /// F4 迁移：接管一个**已有状态**的执行体并继续跑，直到它让出或结束。
+    /// 与 `invoke` 的区别：`invoke` 按函数索引新建执行体，这里沿用它的 `ctx`（pc/帧/栈）。
+    auto resume_fiber(FiberState& f, RunOptions opt) -> Result<std::uint64_t> {
+        ctx_ = std::move(f.ctx);
+        f.ctx = ExecCtx{};
+        if (f.id == 0) f.id = next_fiber_id_++;
+        fibers_.push_back(std::make_unique<FiberState>(std::move(f)));
+        current_fiber_ = static_cast<std::uint32_t>(fibers_.size() - 1);
+        return exec(0, {}, opt, /*ctx_ready=*/true);
+    }
+    /// F4：从共享池取一个执行体并接着跑；池空返回 false。
+    /// **注意**：目前只在主执行体空闲时调用才安全——worker 上跑 `exec` 会与主执行体
+    /// 竞争 `SharedState` 的 GC 状态（`gc_jobs`/`gc_tick_`/`stats_`），要等 GC 协同落地。
+    auto steal_and_resume(RunOptions opt) -> bool {
+        auto* raw = steal_take();
+        if (raw == nullptr) return false;
+        std::unique_ptr<FiberState> owned(raw);
+        (void)resume_fiber(*owned, opt);
+        return true;
+    }
     /// F4 迁移接口：把执行体从本 worker 的队列**摘出**（交出所有权）。
     /// 摘出后槽位为空，调度器会跳过它；调用方可以把它交给另一个 worker。
     [[nodiscard]] auto take_fiber(std::uint32_t idx) -> std::unique_ptr<FiberState> {
@@ -237,7 +257,10 @@ private:
     };
 
     auto instantiate() -> Status;
-    auto exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt)
+    /// `ctx_ready = true` 表示「ctx_ 里已经装好了一个执行体的状态」（F4 迁移接手用）：
+    /// 跳过清空与建首帧，直接从 `ctx_.frames.back().pc` 继续跑。默认路径行为不变。
+    auto exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt,
+              bool ctx_ready = false)
         -> Result<std::uint64_t>;
     /// 弹出一个帧并把返回值交还给调用者；返回 true 表示整个执行结束。
     auto finish_frame(std::uint64_t& result) -> bool;
@@ -4878,10 +4901,11 @@ auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_
 // 解释循环
 // ---------------------------------------------------------------------------
 
-auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt)
-    -> Result<std::uint64_t> {
+auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt,
+              bool ctx_ready) -> Result<std::uint64_t> {
     const auto imported = module_.imported_func_count();
 
+    if (!ctx_ready) {
     ctx_.stack.clear();
     ctx_.stack_tags.clear();
     ctx_.locals.clear();
@@ -4893,6 +4917,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.trap.reset();
     stats_ = {};
     gc_tick_ = 0;
+    }  // !ctx_ready
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
     gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
     struct VmScope {
@@ -4914,14 +4939,17 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     // 通道句柄只在一次运行内有效：跨运行残留的句柄表会让旧句柄意外命中新通道。
     // 通道表属于 SharedState，不随某个执行体的 run 清空（worker 共享）。
 
+    if (!ctx_ready) {
     const auto& entry_fn = module_.funcs[entry - imported];
     ctx_.locals.assign(entry_fn.total_locals(), 0);
     ctx_.local_tags.assign(entry_fn.total_locals(), 0);
     for (std::size_t i = 0; i < args.size() && i < ctx_.locals.size(); ++i) ctx_.locals[i] = args[i];
     ctx_.frames.push_back(Frame{&entry_fn, 0, 0, 0, 0});
     stats_.max_frames = 1;
+    }  // !ctx_ready：已有的 frames/locals 保持原样
 
     auto result = std::uint64_t{0};
+    if (!ctx_ready) {
     fibers_.clear();
     {
         FiberState main_fiber{};
@@ -4930,6 +4958,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         fibers_.push_back(std::make_unique<FiberState>(std::move(main_fiber)));
     }
     current_fiber_ = 0;
+    }  // !ctx_ready：接手别人的执行体时不能清空队列
     main_finished_ = false;
     main_result_ = 0;
     quantum_left_ = quantum_;

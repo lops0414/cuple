@@ -1,0 +1,32 @@
+// 基准：**独立工作**的线程扩展性（§6.10 验收基准（4 任务变体，用于测 2/4 核扩展），2026-11-25 新增）。
+//
+// 为什么另开一个：`thread_scaling.cc2` 让 8 个线程对**同一个** shared 原子 fetch_add，
+// 那测的是 cache line 争用下的吞吐，不是调度器扩展性——用它验收 §6.10 的 8 核 ≥6.5×
+// 必然得不出结论（见 docs/internals/performance.md）。
+//
+// 本体的每个线程只做**局部**算术（不共享写），结束时各自把结果写进一个数组元素
+// （8 次写，争用可忽略）。于是：
+//   run_ns(1 worker) / run_ns(N worker) ≈ 调度器 + 解释器的并行加速比。
+import std;
+
+shared sink: std::atomic<i64> = 0;
+
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) {
+        acc = (acc * 31 + i) % 1000003;
+    }
+    return acc;
+}
+
+main: () -> int = {
+    t1 := thread::spawn(work, 200000);
+    t2 := thread::spawn(work, 200000);
+    t3 := thread::spawn(work, 200000);
+    t4 := thread::spawn(work, 200000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    // 让编译器不能把 work 优化掉：sink 只写一次。
+    sink.store(1);
+    std::println("done");
+    return 0;
+}

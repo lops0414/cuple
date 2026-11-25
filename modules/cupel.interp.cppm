@@ -895,15 +895,41 @@ private:
         if (env == nullptr || env[0] == '0' || env[0] == 0) return;
         const auto ncpu = std::thread::hardware_concurrency();
         if (ncpu == 0) return;
+        // 取值语义：
+        //   1          → 历史行为：worker i 钉到逻辑 CPU i（异构机上会挤在 P/E 混合位置）；
+        //   2,3,...,9  → 逗号分隔的显式 CPU 列表，第 i 个 worker 取 list[i % n]。
+        // 后者是为了把 8 个 worker 钉到**同一类核**上（本机 E 核 = CPU 2..9），
+        // 这样扩展比才是在同构 8 核上测的（见 docs/internals/performance.md）。
+        std::vector<unsigned> pin_list{};
+        if (!(env[0] == '1' && env[1] == 0)) {
+            const std::string_view spec{env};
+            std::size_t i = 0;
+            while (i < spec.size()) {
+                std::size_t j = spec.find(',', i);
+                if (j == std::string_view::npos) j = spec.size();
+                unsigned v = 0;
+                bool digits = false;
+                for (std::size_t k = i; k < j; ++k) {
+                    if (spec[k] < '0' || spec[k] > '9') return;  // 非法列表：不钉核
+                    v = v * 10 + static_cast<unsigned>(spec[k] - '0');
+                    digits = true;
+                }
+                if (digits) pin_list.push_back(v);
+                i = j + 1;
+            }
+            if (pin_list.empty()) return;
+        }
+        const auto pinned_cpu = [&] {
+            if (pin_list.empty()) return me % ncpu;
+            return pin_list[me % pin_list.size()];
+        }();
 #if defined(_WIN32)
         // 逻辑 CPU 0..11 = 6 个 P 核（含 SMT），隔一个取一个避开 SMT 兄弟。
-        const auto cpu = me % ncpu;
-        SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1) << cpu);
+        SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1) << pinned_cpu);
 #elif defined(__linux__)
         cpu_set_t set;
         CPU_ZERO(&set);
-        const auto cpu = me % ncpu;
-        CPU_SET(cpu, &set);
+        CPU_SET(pinned_cpu, &set);
         (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #else
         (void)me;

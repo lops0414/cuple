@@ -1,0 +1,14 @@
+import std;
+shared sink: std::atomic<i64> = 0;
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    return acc;
+}
+main: () -> int = {
+    t1 := thread::spawn(work, 200000);
+    t1.join();
+    sink.store(1);
+    std::println("done");
+    return 0;
+}

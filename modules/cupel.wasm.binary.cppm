@@ -830,7 +830,11 @@ enum class Imm : std::uint8_t {
         case Op::i32_atomic_store:
         case Op::i64_atomic_store:
         case Op::i32_atomic_rmw_add:
-        case Op::i64_atomic_rmw_add: return Imm::memarg;
+        case Op::i64_atomic_rmw_add:
+        case Op::i32_atomic_rmw_xchg:
+        case Op::i64_atomic_rmw_xchg:
+        case Op::i32_atomic_rmw_cmpxchg:
+        case Op::i64_atomic_rmw_cmpxchg: return Imm::memarg;
         case Op::memory_size:
         case Op::memory_grow: return Imm::memidx;
         case Op::i32_const: return Imm::const_i32;
@@ -941,6 +945,15 @@ struct OpenStruct {
                 case 0x18: op = Op::i64_atomic_store; break;
                 case 0x1E: op = Op::i32_atomic_rmw_add; break;
                 case 0x1F: op = Op::i64_atomic_rmw_add; break;
+                case 0x41: op = Op::i32_atomic_rmw_xchg; break;
+                case 0x42: op = Op::i64_atomic_rmw_xchg; break;
+                case 0x48: op = Op::i32_atomic_rmw_cmpxchg; break;
+                case 0x49: op = Op::i64_atomic_rmw_cmpxchg; break;
+                case 0x03:
+                    // atomic.fence：紧跟一个保留字节（0x00），没有 memarg。
+                    op = Op::memory_atomic_fence;
+                    (void)r.u8();
+                    break;
                 default:
                     why = std::format("未知的 0xFE 子操作码 0x{:02X}（位于 pc {}）", sub,
                                       f.code.size());

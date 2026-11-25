@@ -445,3 +445,55 @@ CUPEL_TEST(interp_atomic, atomic_rmw_add_returns_old_value) {
     CUPEL_CHECK(r.has_value());
     if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{140165});
 }
+
+// INT-ATOMIC-003：atomic.fence（0 入 0 出）+ rmw.xchg（返回旧值、写入新值）+
+// rmw.cmpxchg（相等才写、始终返回旧值）。
+CUPEL_TEST(interp_atomic, atomic_fence_xchg_cmpxchg) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            cb.op(Op::memory_atomic_fence);
+            cb.u32(0);  // 保留字节
+            // store(0, 10)
+            cb.i32_const(0);
+            cb.i32_const(10);
+            cb.op(Op::i32_atomic_store);
+            cb.u32(2);
+            cb.u32(0);
+            // xchg(0, 99) → 返回 10，内存变 99
+            cb.i32_const(0);
+            cb.i32_const(99);
+            cb.op(Op::i32_atomic_rmw_xchg);
+            cb.u32(2);
+            cb.u32(0);
+            // cmpxchg(0, expected=99, replacement=7) → 相等：返回 99，内存变 7
+            cb.i32_const(0);
+            cb.i32_const(99);
+            cb.i32_const(7);
+            cb.op(Op::i32_atomic_rmw_cmpxchg);
+            cb.u32(2);
+            cb.u32(0);
+            // cmpxchg(0, expected=99, replacement=5) → 不相等：返回 7，内存保持 7
+            cb.i32_const(0);
+            cb.i32_const(99);
+            cb.i32_const(5);
+            cb.op(Op::i32_atomic_rmw_cmpxchg);
+            cb.u32(2);
+            cb.u32(0);
+            // 三个返回值 10 + 99 + 7 = 116
+            cb.op(Op::i32_add);
+            cb.op(Op::i32_add);
+            // 加上最终内存值 7 → 123
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i32_add);
+            cb.op(Op::i64_extend_i32_u);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{123});
+}

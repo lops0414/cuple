@@ -84,6 +84,11 @@ struct TypeSig {
         // [addr, expected, timeout]，所以先 i64 timeout，再 expected，最后 addr。
         case Op::memory_atomic_notify: return binary(V::i32, V::i32);
         case Op::i32_atomic_load: return unary(V::i32, V::i32);
+        case Op::memory_atomic_fence: {
+            TypeSig s{};  // 0 入 0 出
+            return s;
+        }
+        case Op::i32_atomic_rmw_xchg:
         case Op::i32_atomic_rmw_add: {
             TypeSig s{};
             s.in_count = 2;
@@ -93,6 +98,28 @@ struct TypeSig {
             s.out0 = V::i32;
             return s;
         }
+        case Op::i32_atomic_rmw_cmpxchg: {
+            // 栈序 [addr i32, expected i32, replacement i32]：in0 = 栈顶。
+            TypeSig s{};
+            s.in_count = 3;
+            s.in0 = V::i32;
+            s.in1 = V::i32;
+            s.in2 = V::i32;
+            s.out_count = 1;
+            s.out0 = V::i32;
+            return s;
+        }
+        case Op::i64_atomic_rmw_cmpxchg: {
+            TypeSig s{};
+            s.in_count = 3;
+            s.in0 = V::i64;
+            s.in1 = V::i64;
+            s.in2 = V::i32;
+            s.out_count = 1;
+            s.out0 = V::i64;
+            return s;
+        }
+        case Op::i64_atomic_rmw_xchg:
         case Op::i64_atomic_rmw_add: {
             // in0 = 栈顶（值 i64），in1 = 次顶（地址 i32）——与 wait32 的约定一致。
             TypeSig s{};
@@ -557,6 +584,10 @@ auto validate(const WasmModule& module) -> Status {
                          op == Op::memory_atomic_wait64) &&
                         !module.has_memory) {
                         return fail_at(pc, "原子内存指令但没有 memory 段");
+                    }
+                    if (op == Op::memory_atomic_fence) {
+                        // 0 入 0 出，且不能被"in_count==0 && out_count==0 ⇒ 不支持"误判。
+                        break;
                     }
                     const auto sig = signature(op);
                     if (sig.in_count == 0 && sig.out_count == 0) {

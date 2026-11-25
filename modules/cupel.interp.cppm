@@ -5879,6 +5879,57 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;
                 break;
             }
+            case wasm::Op::memory_atomic_fence: {
+                // 单 Vm 内存下无可观察的顺序约束；保留指令位形，语义与顺序访存一致。
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_atomic_rmw_xchg: {
+                const auto value = pop_u32();
+                const auto addr = pop_u32();
+                const auto old = static_cast<std::uint32_t>(load_mem(addr, ins.a, 4));
+                if (!ctx_.trap) {
+                    store_mem(addr, ins.a, 4, value);
+                    push(zero_extend(old));
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_atomic_rmw_xchg: {
+                const auto value = pop();
+                const auto addr = pop_u32();
+                const auto old = load_mem(addr, ins.a, 8);
+                if (!ctx_.trap) {
+                    store_mem(addr, ins.a, 8, value);
+                    push(old);
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_atomic_rmw_cmpxchg: {
+                const auto replacement = pop_u32();
+                const auto expected = pop_u32();
+                const auto addr = pop_u32();
+                const auto old = static_cast<std::uint32_t>(load_mem(addr, ins.a, 4));
+                if (!ctx_.trap) {
+                    if (old == expected) store_mem(addr, ins.a, 4, replacement);
+                    push(zero_extend(old));
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_atomic_rmw_cmpxchg: {
+                const auto replacement = pop();
+                const auto expected = pop();
+                const auto addr = pop_u32();
+                const auto old = load_mem(addr, ins.a, 8);
+                if (!ctx_.trap) {
+                    if (old == expected) store_mem(addr, ins.a, 8, replacement);
+                    push(old);
+                }
+                ++fr.pc;
+                break;
+            }
             case wasm::Op::memory_atomic_notify: {
                 const auto count = as_u32(pop());
                 const auto base = pop_u32();

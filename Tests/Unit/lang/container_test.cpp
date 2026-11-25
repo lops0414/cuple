@@ -4964,3 +4964,23 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 7 9"} + nl);
 }
+
+// FEAT-STD-152：`vector<f64>.index_of/contains` 按位型比较（旧实现把查找值数值截断成 i64，
+// 2.5 变 2，与元素位型永不相等：index_of 恒 -1、contains 恒 false）。
+CUPEL_TEST(container, vector_f64_index_of_and_contains) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v: std::vector<f64> = {};
+    v.push_back(1.5);
+    v.push_back(2.5);
+    std::println("(v.index_of(2.5))$ (v.contains(1.5))$ (v.index_of(3.5))$ (v.contains(3.5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 true -1 false"} + nl);
+}

@@ -472,6 +472,7 @@ FEAT-STD-148	§8	`for s do (v)` 支持 `std::set<f64>`：按位型还原为 f64 
 FEAT-STD-149	§8	`std::optional<f64>`：声明/赋值/emplace/value/value_or 全链路按位型存取	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-150	§8	`for m do (kv)` 支持 `map<f64, V>`：键解析回 f64 写进 pair 快照	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-151	§8	`map<f64,V>.keys()` 返回真正的 f64（文本解析回 double 位型，不再读出 0.0）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-152	§8	`vector<f64>.index_of/contains` 按位型比较（不再恒 -1/false）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-COPY-012	§22.11	嵌套容器：`vector<vector<i64>>` 整体深拷贝可用；最内层为带析构责任的用户类型时在构造处显式报错（不静默位拷贝）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-145	§8	`std::map<f64, V>` 键按格式化文本区分（1.5/2.5 不塌成一个键）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-146	§8	`std::map<bool, V>` 的 true/false 是两个不同键	done	Tests/Unit/lang/container_test.cpp	1

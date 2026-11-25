@@ -8972,8 +8972,16 @@ private:
                 const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
                 (void)lower_expr(cal.first_child, ValType::i32);
                 if (cs.size() > 1) {
-                    const auto got = lower_expr(cs[1], ValType::i64);
-                    coerce(*cb_, got, ValType::i64);
+                    if (ast_.type(elem).prim == Prim::float64) {
+                        // f64 元素按位型比较：数值 coerce 到 i64 会把 2.5 变成 2，
+                        // 与元素位型永不相等（实测 index_of 恒 -1、contains 恒 false）。
+                        const auto got = lower_expr(cs[1], ValType::f64);
+                        coerce(*cb_, got, ValType::f64);
+                        cb_->op(WOp::i64_reinterpret_f64);
+                    } else {
+                        const auto got = lower_expr(cs[1], ValType::i64);
+                        coerce(*cb_, got, ValType::i64);
+                    }
                 } else {
                     cb_->i64_const(0);
                 }

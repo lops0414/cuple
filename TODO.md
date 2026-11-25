@@ -100,6 +100,7 @@
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
 - [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
 - [x] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms）：专用基准 `bench/stw_park.cc2`（worker 长跑分配 + 主线程高频触发回收）实测 48 轮 STW，`gc_stw_wait_us` 与新增的历史最大值 `gc_stw_max_us` 均 **0 µs**（2026-11-26，纳入 `cupel_bench_smoke`）
+- [ ] 并发 `std::println` 逐行原子（当前插值拆成多次 print 调用，两个 worker 会交错到单词内部；`thread.thread_ctor_is_sugar_for_spawn` 偶发失败即此因，见 deviations 2026-11-26）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）
@@ -183,7 +184,7 @@
 - [x] `optional<@managed>` 的 has_value / value_or
 - [x] 值类型 `std::optional<i64>` / `optional<std::string>` / `optional<f64>`（装箱 flag/value；f64 按位型存取，FEAT-STD-149，2026-11-26）
 - [x] `optional.value()`（空则 trap）
-- [x] `vector.index_of` / `vector.contains`（线性扫描）
+- [x] `vector.index_of` / `vector.contains`（线性扫描；`vector<f64>` 按位型比较，FEAT-STD-152，2026-11-26）
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）
 - [x] `vector.fill(value)` 全区间填充
 - [ ] 迭代器/views/ranges 管道等其余算法

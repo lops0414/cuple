@@ -4919,14 +4919,19 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     gc_tick_ = 0;
     }  // !ctx_ready
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
-    gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
+    // **F4 迁移**：`ctx_ready == true`（接手别的执行体）时不能做这一步——
+    // `gc_jobs` 是 `SharedState` 级的，清空会丢掉主执行体正在排队的 finalizer。
+    if (!ctx_ready) {
+        gc_join();  // 先把上一轮异步标记收干净，再重置队列/状态
+    }
+    // 每个 `Vm` 自己注册/注销：worker 的 Vm 与主执行体的 Vm 是不同实例，注册表按实例记录。
     struct VmScope {
         SharedState* shared;
         Vm* vm;
         ~VmScope() { shared->unregister_vm(vm); }
     } vm_scope{shared_.get(), this};
     shared_->register_vm(this);
-    {
+    if (!ctx_ready) {
         std::lock_guard lk(gc_thread_->mu);
         shared_->gc_jobs.clear();
         shared_->gc_jobs_pending.store(0, std::memory_order_release);

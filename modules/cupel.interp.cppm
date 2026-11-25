@@ -135,6 +135,15 @@ public:
     [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
         return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
     }
+    /// 它等的那个执行体是否还在本 worker 上、且尚未结束。
+    /// 找不到（说明被迁移到别的 worker）时返回 false —— 保守地把当前执行体当作「可运行」，
+    /// 避免「等待对象不在本地队列」导致永远不被调度（活锁）。
+    [[nodiscard]] auto is_waiting_for_live(std::uint64_t id) const -> bool {
+        for (const auto& fp : fibers_) {
+            if (fp && fp->id == id) return !fp->done;
+        }
+        return false;
+    }
     /// F4 迁移：接管一个**已有状态**的执行体并继续跑，直到它让出或结束。
     /// 与 `invoke` 的区别：`invoke` 按函数索引新建执行体，这里沿用它的 `ctx`（pc/帧/栈）。
     auto resume_fiber(FiberState& f, RunOptions opt) -> Result<std::uint64_t> {
@@ -374,7 +383,9 @@ private:
         bool done{false};
         bool is_thread{false};
         std::vector<std::uint64_t> globals{};
-        std::uint32_t waiting_on{0};
+        /// 正在等待的目标执行体的**全局 id**（0 = 没在等）。
+        /// 用 id 而不是本地下标：执行体可能被迁移到别的 worker，下标在那里毫无意义。
+        std::uint64_t waiting_on{0};
         /// F4 迁移的身份追踪：全局唯一的执行体 id 与「当前在哪个 worker 上跑」。
         /// 迁移落地后，`worker_id` 会在换出/换入时更新，可用它验证「执行体真的换了 worker」。
         std::uint64_t id{0};
@@ -1294,10 +1305,7 @@ auto Vm::switch_to_runnable() -> bool {
         if (idx == current_fiber_) continue;
         const auto& f = *fibers_[idx];
         if (f.done || f.ctx.frames.empty()) continue;
-        if (f.waiting_on != 0) {
-            const auto t = f.waiting_on - 1;
-            if (t < fibers_.size() && !fibers_[t]->done) continue;
-        }
+        if (f.waiting_on != 0 && is_waiting_for_live(f.waiting_on)) continue;
         target = idx;
         break;
     }
@@ -1326,10 +1334,7 @@ auto Vm::has_other_runnable() const -> bool {
         if (i == current_fiber_) continue;
         const auto& f = *fibers_[i];
         if (f.done || f.ctx.frames.empty()) continue;
-        if (f.waiting_on != 0) {
-            const auto t = f.waiting_on - 1;
-            if (t < fibers_.size() && !fibers_[t]->done) continue;
-        }
+        if (f.waiting_on != 0 && is_waiting_for_live(f.waiting_on)) continue;
         return true;
     }
     return false;
@@ -2726,7 +2731,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return failure(ErrCode::rt_trap, SourcePos{},
                                    "join 等待的执行体永远不会结束（没有其它可运行执行体）");
                 }
-                if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->waiting_on = token;
+                if (current_fiber_ < fibers_.size()) {
+                    fibers_[current_fiber_]->waiting_on = fibers_[idx]->id;  // 全局 id，跨 Vm 稳定
+                }
                 push(static_cast<std::uint64_t>(token));
                 ctx_.yield_requested = true;
                 return std::nullopt;

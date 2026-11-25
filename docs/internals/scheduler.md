@@ -555,9 +555,24 @@ if (shared_->workers_active.load() < worker_capacity() && steal_pool_size() == 0
 
 **这一步做完，F4 的「迁移」才算真的发生**——前面所有工作都是打通「能不能搬」，这一步是「搬不搬」。
 
-### 13.5 策略 A 的前置：`waiting_on` 现在是「本地下标」，跨 Vm 会失效
+### 13.5 策略 A 的前置：`waiting_on` 曾存「本地下标」，已改为全局 id（✅ 已修）
 
-`FiberState::waiting_on` 存的是**本 Vm `fibers_` 里的下标**（0 表示不在等）：
+**2026-11-25 修正**：上一版把 `waiting_on` 描述成「本地下标」是不准确的——它存的是 `join` 的 token，
+且**只有 fiber 分支**会设置它（thread 分支在 2721 行直接 `done.acquire()` 阻塞，不设 `waiting_on`）。
+但「跨 Vm 下标无意义」这个担忧是对的：fiber 被交给别的 worker 后，本地 `fibers_` 下标在那里指向完全不同的对象。
+
+**已改**：
+
+```cpp
+std::uint64_t waiting_on{0};   // 目标执行体的全局 id（FiberState::id），跨 Vm 稳定
+```
+
+检查处统一走 `is_waiting_for_live(id)`：在本 worker 的 `fibers_` 里按 id 找；
+**找不到就返回 false**（保守地把等待者当作「可运行」），避免「等待对象不在本地」导致活锁。
+
+主 27/27、399 用例全绿。
+
+（历史记录，已被上面的修正取代）`FiberState::waiting_on` 曾存**本 Vm `fibers_` 里的下标**（0 表示不在等）：
 
 ```cpp
 std::uint32_t waiting_on{0};

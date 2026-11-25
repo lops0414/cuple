@@ -76,6 +76,21 @@ cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"
    并行标记（worker 活跃时仍 defer，恢复单线程时补做）。做完后用上面两个基准复测，
    验收标准：`thread_alloc_scaling` 在 4 worker 时 ≥2.5×，且 `gc_mu` 不再出现在分配热路径。
 
+
+### 该 job 的本地预演（2026-11-26）
+
+CI 里那条 job 的每一步都在本机按同样命令跑过一遍（Windows 上是 `.exe`）：
+
+```bash
+cmake --preset bench && cmake --build --preset bench --target cupel-bench cupel
+CUPEL_WORKERS=2 ./build/bench/tools/cupel-bench bench/thread_alloc_scaling.cc2 --iterations=2 --json
+```
+
+结论：`bench` preset 可配置、可构建；`--json` 输出能被 job 里的 `python3 -c` 取到 `run_ns`，
+路径 `build/bench/tools/cupel-bench` 与 CI 脚本一致。**注意**：`bench` 预设的数值与
+`build/`（Debug）不可比（本机预演里 1 worker 557ms vs 2 workers 132ms，量级与 Debug 完全不同），
+所以扩展比只能**同预设内**横向比，不能跨构建类型对比。
+
 ## CI 里的可信扩展比（`perf-scaling` job，2026-11-26）
 
 本机是 6P+8E+2LP 的异构核，6.5× 在这里不可能达成。为此在 `.github/workflows/ci.yml`

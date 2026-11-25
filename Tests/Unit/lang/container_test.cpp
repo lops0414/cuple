@@ -4942,3 +4942,25 @@ main: () -> int = {
     CUPEL_CHECK(!bad.compiled);
     CUPEL_CHECK(bad.has_code(ErrCode::low_unsupported));
 }
+
+// FEAT-STD-151：`map<f64,V>.keys()` 返回真正的 f64 值（文本解析回 double 位型），
+// 旧实现交回字符串句柄，被当 f64 读成 0.0（静默错误）。
+CUPEL_TEST(container, map_f64_keys_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m: std::map<f64, i64> = {};
+    m[1.5] = 7;
+    m[2.5] = 9;
+    ks := m.keys();
+    vs := m.values();
+    std::println("(ks[0]:.1f)$ (ks[1]:.1f)$ (vs[0])$ (vs[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"1.5 2.5 7 9"} + nl);
+}

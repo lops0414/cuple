@@ -3231,9 +3231,16 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     std::uint32_t k = 0;
                     for (const auto& [key, val] : maps_[h - 1]) {
                         (void)val;
-                        if (as_i64key != 0) {
+                        if (as_i64key == 1) {
                             const auto v = std::strtoll(key.c_str(), nullptr, 10);
                             store_mem(buf + k * 8, 0, 8, static_cast<std::uint64_t>(v));
+                        } else if (as_i64key == 2) {
+                            // f64 键：文本解析回 double，按位型存 8 字节
+                            // （否则 keys() 交回的是字符串句柄，被当 f64 读成 0.0）。
+                            const auto d = std::strtod(key.c_str(), nullptr);
+                            std::uint64_t bits = 0;
+                            std::memcpy(&bits, &d, sizeof(bits));
+                            store_mem(buf + k * 8, 0, 8, bits);
                         } else {
                             const auto sh = alloc_string(key);
                             if (ctx_.trap) return ctx_.trap;

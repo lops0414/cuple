@@ -9124,7 +9124,13 @@ private:
                                     : 0;
                 const auto ma = mt != 0 ? ast_.type_args_at(ast_.type(mt).args)
                                         : std::vector<TypeId>{};
-                cb_->i32_const(ma.size() == 2 && ast_.type(ma[0]).prim == Prim::int64 ? 1 : 0);
+                std::int32_t key_mode = 0;
+                if (ma.size() == 2) {
+                    const auto kp = ast_.type(ma[0]).prim;
+                    if (kp == Prim::int64) key_mode = 1;
+                    else if (kp == Prim::float64) key_mode = 2;
+                }
+                cb_->i32_const(key_mode);
                 cb_->call(rt_index(abi::Rt::map_keys));
                 return ValType::i32;
             }

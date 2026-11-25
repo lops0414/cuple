@@ -176,6 +176,7 @@
 - [x] `for s do (v)` 的 std::set 有序迭代（`set<i64>` / `set<f64>`，后者按位型还原，FEAT-STD-148）
 - [x] `std::map::contains` / `erase`
 - [x] `for m do (kv)` 支持 `map<f64, V>`（键按文本存、迭代解析回 f64，FEAT-STD-150，2026-11-26）
+- [x] `map<f64,V>.keys()` 返回真正的 f64 快照（FEAT-STD-151，2026-11-26）
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
 - [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取），迭代同步
 - [x] map<i64,V> / map<f64,V> / map<bool,V> 键（f64 按格式化文本、bool 按 0/1 文本，均不再静默塌键，FEAT-STD-145/146）、`map.keys()` / `map.values()` 快照（用户类型键仍待办）

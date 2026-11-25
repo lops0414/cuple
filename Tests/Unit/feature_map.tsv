@@ -467,6 +467,8 @@ FEAT-STD-140	§8	`std::format` 整数进制 `{:x}`/`{:b}`/`{:o}` 与宽度/对�
 FEAT-STD-141	§8	`std::println`/`std::print` 的 `{:spec}` 占位：`:x`/`:b`/`:o` 与 `:.Nf`	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-142	§8	`std::println` 的宽度/对齐：`{:5d}`/`{:<5d}`/`{:>5d}`/`{:^5d}` 与 `{:5x}`/`{:8.2f}`（走 str_pad）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-143	§8	`std::to_i64(s)`：字符串解析为 i64（正负号；失败为运行时陷阱）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-145	§8	`std::map<f64, V>` 键按格式化文本区分（1.5/2.5 不塌成一个键）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-146	§8	`std::map<bool, V>` 的 true/false 是两个不同键	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-144	§8	`std::to_f64(s)`：字符串解析为 f64（小数/负号/科学计数法；失败为运行时陷阱）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-GEN-005	§2.9	`-> _` 从**全部 return 表达式**推导返回类型（数值取最宽者，无法统一则报错）；不再按第一个参数猜	done	Tests/Unit/lang/container_test.cpp	2
 FEAT-PACK-001	§2.9	类型参数包 `Ts...: type` 语法接受；把包当单个类型用时给明确诊断（展开位置尚未实现）	done	Tests/Unit/lang/container_test.cpp	1

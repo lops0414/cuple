@@ -4731,3 +4731,40 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=4 b=4\n"});
 }
+
+// FEAT-STD-145：`std::map<f64, V>` 的键按格式化文本区分（1.5 与 2.5 不再塌成一个键）。
+// 旧实现把 f64 当 i32 句柄走，两个键的低 32 位都是 0 → 静默互相覆盖。
+CUPEL_TEST(container, map_f64_keys_are_distinct) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m: std::map<f64, i64> = {};
+    m[1.5] = 7;
+    m[2.5] = 9;
+    std::println("(m[1.5])$ (m[2.5])$ (m.contains(1.5))$ (m.contains(3.5))$ (m.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7 9 true false 2"} + static_cast<char>(10));
+}
+
+// FEAT-STD-146：`std::map<bool, V>` 的 true/false 是两个不同的键（旧实现同样塌成一个）。
+CUPEL_TEST(container, map_bool_keys_are_distinct) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    b: std::map<bool, i64> = {};
+    b[true] = 1;
+    b[false] = 2;
+    std::println("(b[true])$ (b[false])$ (b.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2 2"} + static_cast<char>(10));
+}

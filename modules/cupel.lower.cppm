@@ -617,6 +617,8 @@ private:
             need(abi::Rt::map_values);
             need(abi::Rt::str_from_i64);
             need(abi::Rt::str_to_i64);
+            // f64 键用格式化文本做键（见 lower_map_key）。
+            need(abi::Rt::str_from_f64);
         }
         if (u.set) {
             need(abi::Rt::set_new);
@@ -1954,6 +1956,20 @@ private:
             const auto got = lower_expr(key, ValType::i64);
             coerce(*cb_, got, ValType::i64);
             cb_->call(rt_index(abi::Rt::str_from_i64));
+        } else if (kp == Prim::bool_) {
+            // bool 键：先转 i64（0/1）再用整数键的文本形式。旧实现按 i32 句柄走，
+            // true/false 会被当成同一个"句柄 1/0"，两个键静默塌成一个。
+            const auto got = lower_expr(key, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->op(WOp::i64_extend_i32_u);
+            cb_->call(rt_index(abi::Rt::str_from_i64));
+        } else if (kp == Prim::float64) {
+            // f64 键：按**格式化文本**做键（2026-11-26）。旧实现把 f64 当 i32 句柄走，
+            // 实际是"把 f64 位型强转成 i32 句柄"，1.5 与 2.5 的低 32 位都是 0 →
+            // 两个键静默塌成一个（实测 m[1.5] 读到 2.5 的值）。
+            const auto got = lower_expr(key, ValType::f64);
+            coerce(*cb_, got, ValType::f64);
+            cb_->call(rt_index(abi::Rt::str_from_f64));
         } else {
             const auto got = lower_expr(key, ValType::i32);
             coerce(*cb_, got, ValType::i32);

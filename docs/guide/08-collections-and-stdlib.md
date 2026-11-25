@@ -171,7 +171,7 @@ t = hello, cupel
 |---|---|---|
 | 数组 | `std::vector<T>`：`{...}` 初始化、`push_back`、`size`/`length`、`v[i]`、`sort(cmp)`、`resize(n)`（只截断）| `pop_back` / `insert` / `erase` / 迭代器 |
 | 字符串 | `std::string`：`size`、`+`、`==`/`!=`/`< <= > >=`、`as i64`、`split_whitespace()` | 下标、子串、`find` |
-| 键值 | `std::map<std::string, 标量>`：`m[k] += v`、`size`、`for m do (kv)`；`std::pair<A, B>`（first/second）| `std::map` 其它键/值类型、`std::set` |
+| 键值 | `std::map<K, 标量>`：键支持 `std::string` / 各整数 / `f64` / `bool`（f64 按格式化文本、bool 按 0/1 文本作键，2026-11-26 起不再静默塌键，FEAT-STD-145/146）；`m[k] += v`、`size`、`for m do (kv)`；`std::pair<A, B>`（first/second）| `std::map` 用户类型键、`std::set` |
 | 可选值 | `std::optional<T>`（**T 限 `@managed`**：4 字节句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
 | 文件 | `std::fs::File`：`open` / `write` / `close` / `is_open` / `read_all` | 逐行读、seek |
 | 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |

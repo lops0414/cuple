@@ -60,7 +60,7 @@
 - [x] wasm Core 解码 + 校验 + 解释执行（数值/控制流/内存/表/调用/多值返回）
 - [x] 异常处理（`try_table`/tag）与 `catch_ref`/`rethrow`
 - [x] 宿主导入分发（运行时 + `cpp.<mod>`）
-- [ ] `ref/wasm-spec/test/core` 全量一致性通过（已知实质缺口：`br_table` 解码器直接拒绝，`wasm.binary.cppm:958`；解释器的对应 case 不可达）
+- [ ] `ref/wasm-spec/test/core` 全量一致性通过（已知实质缺口：`br_table` **解码已实现**，但运行期跳转会 trap「pc 超出函数体范围（缺少 end）」，见 deviations 2026-11-26；解释器 `br_table` 的落点/ctrl 栈收缩需与 `do_br` 统一）
 - [ ] threads / atomics / futex 指令落地（§6.4；当前原子 API 是顺序语义模拟）
 - [ ] 尾调用、SIMD、多内存等其余提案（按初稿范围核对）
 - [ ] 解释器优化：超指令融合、TOS 缓存、类型特化快速路径（§7.2/§19.5）

@@ -553,6 +553,49 @@ auto Scanner::scan_string(bool raw) -> Token {
             if (!at_end()) advance();
             continue;
         }
+        // 插值 `(expr)$` 的表达式里可以出现字符串字面量（`"[(m["a"]$)]"`）：
+        // 遇到 `(` 先预判匹配的 `)` 后面是不是 `$`，是则把整段按插值扫描，
+        // 期间允许嵌套字符串（带自己的转义）。否则仍按普通字符处理。
+        if (!raw && c == '(') {
+            const auto& src_text = src->text();
+            std::size_t k = pos + 1;
+            int probe_depth = 1;
+            while (k < src_text.size() && probe_depth > 0) {
+                const char d = src_text[k];
+                if (d == '"') {
+                    ++k;
+                    while (k < src_text.size() && src_text[k] != '"') {
+                        if (src_text[k] == static_cast<char>(92)) ++k;
+                        ++k;
+                    }
+                    if (k < src_text.size()) ++k;
+                    continue;
+                }
+                if (d == '(') ++probe_depth;
+                else if (d == ')') --probe_depth;
+                ++k;
+            }
+            if (probe_depth == 0 && k < src_text.size() && src_text[k] == '$') {
+                advance();  // '('
+                int depth = 1;
+                while (!at_end() && depth > 0) {
+                    const char e = peek();
+                    if (e == '"') {
+                        advance();
+                        while (!at_end() && peek() != '"') {
+                            if (peek() == static_cast<char>(92)) advance();
+                            if (!at_end()) advance();
+                        }
+                        if (!at_end()) advance();
+                        continue;
+                    }
+                    if (e == '(') ++depth;
+                    else if (e == ')') --depth;
+                    advance();
+                }
+                continue;
+            }
+        }
         if (c == quote) {
             advance();
             closed = true;

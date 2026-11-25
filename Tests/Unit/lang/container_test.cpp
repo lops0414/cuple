@@ -5126,3 +5126,23 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"2 true"} + nl + "false" + nl + "true" + nl);
 }
+
+// FEAT-STD-160：插值表达式里可以出现字符串字面量（`"[(m["a"])$]"`）。
+// 旧词法器扫到内层引号就结束外层字符串，表达式被截成 `m[`，直接语法错误。
+CUPEL_TEST(container, interp_allows_nested_string_literal) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    m: std::map<std::string, std::string> = {};
+    m["a"] = "x";
+    s := "v=[(m["a"])$]";
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"v=[x]"} + nl);
+}

@@ -182,6 +182,7 @@
 - [x] `for m do (kv)` 支持 `map<bool,V>`（FEAT-STD-156，2026-11-26）
 - [x] `set<f64>.values()` 返回 `vector<f64>`（FEAT-STD-157，2026-11-26）
 - [x] 格式说明符零填充 `{:08}` / `{:08x}` / `{:>06}` / `{:<06}`（FEAT-STD-158，2026-11-26）
+- [ ] `std::format` 的零填充与 `println` 对齐（当前 `std::format("{:08}", 7)` 仍按空格填充；println 路径已零填充）
 - [x] map 下标直接赋值 `m[k] = v`（保留 `+=`）
 - [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取），迭代同步
 - [x] map<i64,V> / map<f64,V> / map<bool,V> 键（f64 按格式化文本、bool 按 0/1 文本，均不再静默塌键，FEAT-STD-145/146）、`map.keys()` / `map.values()` 快照（用户类型键仍待办）

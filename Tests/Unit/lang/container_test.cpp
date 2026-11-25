@@ -5064,3 +5064,24 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"false:2"} + nl + "true:1" + nl);
 }
+
+// FEAT-STD-157：`set<f64>.values()` 的元素类型跟随集合元素（vector<f64>）。
+// 旧实现恒返回 vector<i64>，用户拿到的是 1.5 的 IEEE 位型（4609434218613702656）。
+CUPEL_TEST(container, set_f64_values_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s: std::set<f64> = {};
+    s.insert(1.5);
+    s.insert(2.5);
+    vs := s.values();
+    std::println("(vs.size())$ (vs[0]:.1f)$ (vs[1]:.1f)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 1.5 2.5"} + nl);
+}

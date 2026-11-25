@@ -4477,9 +4477,16 @@ private:
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[1];
             } else if (*bi == Builtin::set_values) {
+                // 元素类型跟随集合元素：set<i64> → vector<i64>、set<f64> → vector<f64>
+                // （运行时按 8 字节存放；f64 元素存的就是位型，2026-11-26 修）。
+                const auto sargs = ast_.type_args_at(ast_.type(lt).args);
+                auto elem_t = t_prim(Prim::int64);
+                if (sargs.size() == 1 && ast_.type(sargs[0]).prim == Prim::float64) {
+                    elem_t = sargs[0];
+                }
                 TypeRef vr{};
                 vr.prim = Prim::vector_;
-                vr.args = ast_.add_type_args(std::vector<TypeId>{t_prim(Prim::int64)});
+                vr.args = ast_.add_type_args(std::vector<TypeId>{elem_t});
                 t = ast_.add_type(vr);
             } else if (*bi == Builtin::map_keys) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);

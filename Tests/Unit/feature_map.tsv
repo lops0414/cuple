@@ -484,7 +484,8 @@ FEAT-CONCEPT-004	§2.9	组合类型谓词：`T is i32 || T is f64` 接受 i32/f6
 FEAT-FNVAL-000	§2.8	函数类型 `(T1, T2) -> R` 语法与声明接受（值表示：funcref 表槽号 i32）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-001	§2.8	函数名作为值传给函数类型形参（lower 生成 `i32.const 槽号`）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-002	§2.8	通过函数值间接调用：`f(x)` → call_indirect(sig, 表 1)，两个不同函数各走一次	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-FNVAL-003	§2.8	函数值存变量（`f := dbl`）后间接调用（嵌套函数类型返回值尚不支持）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-FNVAL-003	§2.8	函数值存变量（`f := dbl`）后间接调用	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-FNVAL-004	§2.8	嵌套函数类型返回值 `() -> ((i64) -> i64)`：返回函数值并间接调用（分组函数类型解析）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F4-GC-001	§6.7	GC 数据面互斥量收拢到 SharedState：4 worker 并发分配 @managed（4×400）不再堆损坏	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-GC-002	§6.7	线程体及其调用链里分配 @managed 合法（原编译期 E_SEMA_0201 解除），join 正常返回	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-YIELD-001	§6.4	fiber 里的 `atomic.wait` 让出执行体（参数压回栈 + call 回退重放），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1

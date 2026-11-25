@@ -42,7 +42,8 @@
 - [x] 从全部 return 统一推导返回类型（FEAT-GEN-005：`-> _` 不再按第一个参数猜，数值取最宽、无法统一报错）
 - [x] 泛型约束（concept：定义/注册/求值/类型谓词/组合谓词，FEAT-CONCEPT-000~004）与特化/偏特化（FEAT-SPEC-001/002）
 - [x] 一等函数值：函数类型 `(T) -> R`、函数名作值、间接调用 `call_indirect`（表 1）、存变量后调用（FEAT-FNVAL-000/001/002/003）
-- [ ] 捕获闭包（`(x) -> y + x` 捕获 `y`，需要环境指针）与嵌套函数类型返回值 `() -> ((i64) -> i64)` —— 见 `docs/internals/generics-plan.md` §6
+- [ ] 捕获闭包（`(x) -> y + x` 捕获 `y`，需要环境指针）—— 见 `docs/internals/generics-plan.md` §6
+- [x] 嵌套函数类型返回值 `() -> ((i64) -> i64)`：`parse_type` 把“`(` 后紧跟 `(`”识别为分组函数类型、`type_starts_at` 同步（FEAT-FNVAL-004，2026-11-26）
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
 - [x] `is` 的运行时向下判断（对象 vptr vs 目标类型方法表）
 - [x] `new T` / `delete p`：`new` 映射 `std::make_unique<T>`（FEAT-NEW-001），`delete` 提前析构并置空（FEAT-DEL-001）；偏差（unique_ptr 而非裸指针）见 `docs/deviations.md`

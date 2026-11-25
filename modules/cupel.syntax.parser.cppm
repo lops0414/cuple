@@ -463,6 +463,12 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
     const auto k = ts_.tokens[index].kind;
     if (prim_of(k) != Prim::invalid) return true;
     if (k == Tok::star || k == Tok::kw_const) return true;
+    // 分组函数类型 `((T) -> R)`：只有 `(` 后紧跟 `(` 才当类型，
+    // 避免和“表达式体以括号开头”（`-> (x + 1)`）混淆。
+    if (k == Tok::l_paren && index + 1 < ts_.tokens.size() &&
+        ts_.tokens[index + 1].kind == Tok::l_paren) {
+        return true;
+    }
     if (k != Tok::identifier) return false;
     // 用户类型名（含 `std::` 限定名）：只有整串名字后面紧跟 '=' 或 ';' 才是类型，
     // 否则是表达式（`f: (x:int) -> x * x` 的简写体，§2.1）。
@@ -512,8 +518,19 @@ auto Parser::parse_type() -> TypeId {
             return ast_->add_type(t);
         }
         case Tok::l_paren: {
+            // `((T) -> R)`：外层括号是**分组**，里面是完整的函数类型。
+            // 典型写法：函数返回一个函数值 `mk: () -> ((i64) -> i64)`。
+            // 不加这条规则时，外层 `(` 会被当成参数表，内层 `(i64)` 又被当成
+            // “参数为函数类型”的完整函数类型，最后在 `->` 处报错（2026-11-26）。
+            if (kind(1) == Tok::l_paren) {
+                take();  // 外层左括号
+                auto inner = parse_type();
+                if (inner == kInvalidType) return kInvalidType;
+                if (!expect(Tok::r_paren)) return kInvalidType;
+                return inner;
+            }
             // 函数类型 `(T1, T2) -> R`（§2.8）：参数类型列表 + 返回类型。
-            take();  // '('
+            take();  // 左括号
             std::vector<TypeId> params;
             if (!check(Tok::r_paren)) {
                 for (;;) {

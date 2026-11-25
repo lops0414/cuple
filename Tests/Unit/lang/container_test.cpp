@@ -3938,10 +3938,32 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"v=7\nd=0\n"});
 }
+// FEAT-FNVAL-004：嵌套函数类型返回值 `() -> ((i64) -> i64)`——返回一个函数值并调用它。
+// 修复前：`parse_type` 把外层 `(` 当参数表、`type_starts_at` 也把 `((` 当表达式，直接报语法错误。
+CUPEL_TEST(container, function_value_returned) {
+    auto r = run_source(R"(
+import std;
+
+dbl: (x: i64) -> i64 = { return x * 2; }
+
+mk: () -> ((i64) -> i64) = { return dbl; }
+
+main: () -> int = {
+    f := mk();
+    std::println("(f(21))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42"} + static_cast<char>(10));
+}
+
 // FEAT-FNVAL-003：函数值存进变量（`f := dbl`）后间接调用。
 //
-// 注意：`() -> ((i64) -> i64)` 这种嵌套函数类型返回值目前**不支持**（parse_type 的 `(` 分支
-// 会把内层 `(i64)` 当作参数表，遇到 `->` 就失败）——登记在 generics-plan.md 的剩余项里。
+// 注意：`() -> ((i64) -> i64)` 这种嵌套函数类型返回值自 2026-11-26 起支持（FEAT-FNVAL-004）：
+// `parse_type` 把“`(` 后紧跟 `(`”识别为**分组**函数类型，`type_starts_at` 同步。
 CUPEL_TEST(container, function_value_in_variable) {
     auto r = run_source(R"(
 import std;

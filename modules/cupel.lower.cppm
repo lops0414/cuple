@@ -1074,6 +1074,7 @@ private:
         if (uses_kind(ast_.root(), NodeKind::interp_string)) {
             needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::str_from_i64)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
@@ -5375,6 +5376,22 @@ private:
                     const auto& cn = ast_.node(c);
                     if (cn.kind == NodeKind::string_lit) {
                         (void)lower_expr(c, ValType::i32);
+                    } else if (cn.kind == NodeKind::format_spec) {
+                        // 值上下文的 `(x:.2f)$`：按精度生成文本句柄（str_from_f64_prec）。
+                        const auto child = cn.first_child;
+                        const auto sref = ast_.type(ast_.node(child).type);
+                        if (sref.prim == Prim::float32 || sref.prim == Prim::float64) {
+                            const auto want = sref.prim == Prim::float32 ? ValType::f32
+                                                                        : ValType::f64;
+                            const auto got = lower_expr(child, want);
+                            coerce(*cb_, got, ValType::f64);
+                            cb_->i32_const(fixed_digits(ast_.string_at(cn.a)));
+                            cb_->call(rt_index(abi::Rt::str_from_f64_prec));
+                        } else {
+                            error(ErrCode::low_unsupported, c,
+                                  "值上下文的插值说明符目前只支持浮点 .Nf");
+                            emit_default(ValType::i32);
+                        }
                     } else {
                         const auto t = ast_.type(cn.type);
                         if (t.prim == Prim::string_) {

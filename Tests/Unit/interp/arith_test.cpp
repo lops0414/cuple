@@ -352,3 +352,42 @@ CUPEL_TEST(interp_arith, global_get_set_persists_in_vm) {
     if (r1) CUPEL_CHECK_EQ(*r1, std::uint64_t{1});
     if (r2) CUPEL_CHECK_EQ(*r2, std::uint64_t{2});  // 全局状态跨调用保留
 }
+
+// INT-ATOMIC-001：threads 提案的原子访存指令能否解码/校验/执行
+// （i32/i64 atomic.load / atomic.store；每个 Vm 独立线性内存，故语义等同顺序访存）。
+CUPEL_TEST(interp_atomic, atomic_load_store_i32_and_i64) {
+    auto bytes = cupel_test::single_func_module_with_memory({}, {ValType::i64}, {}, 1,
+                                                            [](CodeBuilder& cb) {
+                                                                // i32.atomic.store(addr=0, 42)
+                                                                cb.i32_const(0);
+                                                                cb.i32_const(42);
+                                                                cb.op(Op::i32_atomic_store);
+                                                                cb.u32(2);  // align
+                                                                cb.u32(0);  // offset
+                                                                // i32.atomic.load(addr=0) → 42，转 i64
+                                                                cb.i32_const(0);
+                                                                cb.op(Op::i32_atomic_load);
+                                                                cb.u32(2);
+                                                                cb.u32(0);
+                                                                cb.op(Op::i64_extend_i32_u);
+                                                                // i64.atomic.store(addr=8, 7)
+                                                                cb.i32_const(8);
+                                                                cb.i64_const(7);
+                                                                cb.op(Op::i64_atomic_store);
+                                                                cb.u32(3);
+                                                                cb.u32(0);
+                                                                // i64.atomic.load(addr=8) → 7
+                                                                cb.i32_const(8);
+                                                                cb.op(Op::i64_atomic_load);
+                                                                cb.u32(3);
+                                                                cb.u32(0);
+                                                                // 结果 = 42 + 7 = 49
+                                                                cb.op(Op::i64_add);
+                                                            });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{49});
+}

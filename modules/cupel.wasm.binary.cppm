@@ -824,7 +824,11 @@ enum class Imm : std::uint8_t {
         case Op::i64_store32:
         case Op::memory_atomic_notify:
         case Op::memory_atomic_wait32:
-        case Op::memory_atomic_wait64: return Imm::memarg;
+        case Op::memory_atomic_wait64:
+        case Op::i32_atomic_load:
+        case Op::i64_atomic_load:
+        case Op::i32_atomic_store:
+        case Op::i64_atomic_store: return Imm::memarg;
         case Op::memory_size:
         case Op::memory_grow: return Imm::memidx;
         case Op::i32_const: return Imm::const_i32;
@@ -929,6 +933,10 @@ struct OpenStruct {
                 case 0x00: op = Op::memory_atomic_notify; break;
                 case 0x01: op = Op::memory_atomic_wait32; break;
                 case 0x02: op = Op::memory_atomic_wait64; break;
+                case 0x10: op = Op::i32_atomic_load; break;
+                case 0x11: op = Op::i64_atomic_load; break;
+                case 0x17: op = Op::i32_atomic_store; break;
+                case 0x18: op = Op::i64_atomic_store; break;
                 default:
                     why = std::format("未知的 0xFE 子操作码 0x{:02X}（位于 pc {}）", sub,
                                       f.code.size());

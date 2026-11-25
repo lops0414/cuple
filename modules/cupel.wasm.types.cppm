@@ -220,6 +220,10 @@ enum class Op : std::uint16_t {
     memory_atomic_notify = 0xFE00,
     memory_atomic_wait32 = 0xFE01,
     memory_atomic_wait64 = 0xFE02,
+    i32_atomic_load = 0xFE10,
+    i64_atomic_load = 0xFE11,
+    i32_atomic_store = 0xFE17,
+    i64_atomic_store = 0xFE18,
 };
 
 /// 指令名（wat 反汇编与诊断共用）。
@@ -652,6 +656,10 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::memory_atomic_notify: return "memory.atomic.notify";
         case Op::memory_atomic_wait32: return "memory.atomic.wait32";
         case Op::memory_atomic_wait64: return "memory.atomic.wait64";
+        case Op::i32_atomic_load: return "i32.atomic.load";
+        case Op::i64_atomic_load: return "i64.atomic.load";
+        case Op::i32_atomic_store: return "i32.atomic.store";
+        case Op::i64_atomic_store: return "i64.atomic.store";
     }
     return "?";
 }

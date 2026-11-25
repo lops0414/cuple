@@ -83,6 +83,8 @@ struct TypeSig {
         // 注意 in0/in1/in2 是**按弹出顺序**（栈顶优先）：wait 的栈形是
         // [addr, expected, timeout]，所以先 i64 timeout，再 expected，最后 addr。
         case Op::memory_atomic_notify: return binary(V::i32, V::i32);
+        case Op::i32_atomic_load: return unary(V::i32, V::i32);
+        case Op::i64_atomic_load: return unary(V::i32, V::i64);
         case Op::memory_atomic_wait32: return ternary(V::i64, V::i32, V::i32, V::i32);
         case Op::memory_atomic_wait64: return ternary(V::i64, V::i64, V::i32, V::i32);
         case Op::i32_wrap_i64: return unary(V::i64, V::i32);
@@ -144,11 +146,13 @@ struct TypeSig {
     switch (op) {
         case Op::i32_store:
         case Op::i32_store8:
-        case Op::i32_store16: return ValType::i32;
+        case Op::i32_store16:
+        case Op::i32_atomic_store: return ValType::i32;
         case Op::i64_store:
         case Op::i64_store8:
         case Op::i64_store16:
-        case Op::i64_store32: return ValType::i64;
+        case Op::i64_store32:
+        case Op::i64_atomic_store: return ValType::i64;
         case Op::f32_store: return ValType::f32;
         case Op::f64_store: return ValType::f64;
         default: return std::nullopt;

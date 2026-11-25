@@ -5827,6 +5827,36 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             }
 
             // —— threads 提案：线性内存 futex（§6.4）——
+            case wasm::Op::i32_atomic_load: {
+                // threads 提案的原子访存：每个 Vm 有独立线性内存（跨线程共享内存尚未实现），
+                // 因此这里等价于顺序访存；语义留待共享内存落地时改成真正的 atomic_ref。
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 4);
+                if (!ctx_.trap) push(zero_extend(static_cast<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_atomic_load: {
+                const auto addr = pop_u32();
+                const auto v = load_mem(addr, ins.a, 8);
+                if (!ctx_.trap) push(v);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_atomic_store: {
+                const auto value = pop_u32();
+                const auto addr = pop_u32();
+                store_mem(addr, ins.a, 4, value);
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_atomic_store: {
+                const auto value = pop();
+                const auto addr = pop_u32();
+                store_mem(addr, ins.a, 8, value);
+                ++fr.pc;
+                break;
+            }
             case wasm::Op::memory_atomic_notify: {
                 const auto count = as_u32(pop());
                 const auto base = pop_u32();

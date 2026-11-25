@@ -605,6 +605,10 @@ struct SharedState {
         /// 执行体每指令只读它（relaxed，一条缓存行只读），变化时才进完整安全点，
         /// 把"每指令 4 次共享原子读 + 两次函数调用"降到一次读 + 本地比较。
         alignas(64) std::atomic<std::uint32_t> gc_epoch{0};
+        /// 主执行体是否阻塞在 `join` 上（此时它的 ctx 稳定、不再 mutate）。
+        /// worker 在「只有自己在跑 + 主执行体在 join」时可以**不停车**直接做完整回收
+        /// （2026-11-26：否则长并行阶段的垃圾只能等主执行体下次分配才回收）。
+        alignas(64) std::atomic<bool> main_blocked_in_join{false};
         /// 停车完成通知（§5.4）：每个执行体 park 后 release，STW 方按计数唤醒，
         /// 不再用 1ms 轮询（Mark/Sweep termination 收尾目标 < 0.5ms，TODO §4）。
         alignas(64) std::counting_semaphore<1000000> park_ready{0};
@@ -1771,7 +1775,21 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
         should_start = !concurrent && p.alloc_since >= gc_thread_->goal_bytes;
     }
     // GOGC 触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
-    if (should_start) gc_start_async();
+    if (should_start) {
+        // 只有一个执行体在跑、且主执行体阻塞在 join 上（ctx 稳定）时，
+        // 直接做完一轮回收，不必停车（没有别的 mutator 需要停）。
+        // 主执行体在 join 里不会碰 wasm 状态，扫描它的 ctx 是安全的。
+        const bool solo = shared_->workers_active.load(std::memory_order_acquire) == 1 &&
+                          shared_->main_blocked_in_join.load(std::memory_order_relaxed);
+        if (solo && !stw_owner_) {
+            stw_owner_ = true;
+            gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记
+            gc_join();
+            stw_owner_ = false;
+        } else {
+            gc_start_async();
+        }
+    }
     // 分配者 assist：标记期按分配量分摊标记工作（§5.2）。
     if (assisting) gc_assist(size);
     return payload;
@@ -2909,7 +2927,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if ((token & kThreadTokenBit) != 0) {
                     const auto idx = (token & ~kThreadTokenBit) - 1u;
                     if (idx < shared_->thread_tasks.size()) {
+                        shared_->main_blocked_in_join.store(true, std::memory_order_release);
                         shared_->thread_tasks[idx]->done.acquire();
+                        shared_->main_blocked_in_join.store(false, std::memory_order_release);
                     }
                     push(0);
                     return std::nullopt;

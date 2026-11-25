@@ -490,6 +490,7 @@ FEAT-FNVAL-003	§2.8	函数值存变量（`f := dbl`）后间接调用	done	Test
 FEAT-FNVAL-004	§2.8	嵌套函数类型返回值 `() -> ((i64) -> i64)`：返回函数值并间接调用（分组函数类型解析）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F4-GC-001	§6.7	GC 数据面互斥量收拢到 SharedState：4 worker 并发分配 @managed（4×400）不再堆损坏	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-GC-002	§6.7	线程体及其调用链里分配 @managed 合法（原编译期 E_SEMA_0201 解除），join 正常返回	done	Tests/Unit/lang/scheduler_test.cpp	1
+FEAT-F4-GC-004	§6.7	主执行体 join 等待期间服务延迟回收：worker 活跃期的垃圾不再无限堆积（300k 次分配 22 轮回收）	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-YIELD-001	§6.4	fiber 里的 `atomic.wait` 让出执行体（参数压回栈 + call 回退重放），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-LOCK-001	§6.2	`cv.wait` 等待时释放 unique_lock、唤醒后重取；有其它可运行执行体时优先让出（同一套重放机制），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-QUANTUM-001	§6.6	协作量子安全点：每 1024 条指令检查是否让出，纯计算循环也能被打断（pc 不动、重放本条）	done	Tests/Unit/lang/driver_diff_test.cpp	1

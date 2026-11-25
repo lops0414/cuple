@@ -120,3 +120,39 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.rc, std::int64_t{0});
 }
+
+// FEAT-F4-GC-004：主执行体在 `join` 等待期间服务延迟回收。
+// 修复前：worker 自己的分配只把 GC 记成 deferred，主执行体不分配就没人补做——
+// 30 万次 Node() 分配换来 0 轮回收、存活 = 总量。修复后：join 每 1ms 轮询一次，
+// 发现 deferred 且仍有 worker 活跃就发起一次停止世界回收。
+CUPEL_TEST(scheduler, gc_serviced_while_joining) {
+    auto c = driver::compile_text(R"(
+import std;
+
+Node: @managed type = { v: i64 = 0; }
+
+busy: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) { node := Node(); node.v = i; s = s + node.v % 3; }
+    return s;
+}
+
+main: () -> int = {
+    t := thread::spawn(busy, 300000);
+    t.join();
+    return 0;
+}
+)",
+                                   "<gcjoin>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    if (!rc) return;
+    const auto st = vm->gc_stats();
+    CUPEL_CHECK(st.runs > 0);          // 等待期间确实回收过
+    CUPEL_CHECK(st.live_bytes < st.total_bytes / 2);  // 垃圾被回收，不是全部堆积
+}

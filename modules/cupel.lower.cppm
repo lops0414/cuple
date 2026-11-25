@@ -960,8 +960,9 @@ private:
         const auto has_opt_scalar = [&](TypeId t) {
             if (t == 0 || ast_.type(t).prim != Prim::optional_) return false;
             const auto oa = ast_.type_args_at(ast_.type(t).args);
-            return oa.size() == 1 && (ast_.type(oa[0]).prim == Prim::int64 ||
-                                      ast_.type(oa[0]).prim == Prim::string_);
+            if (oa.size() != 1) return false;
+            const auto ep = ast_.type(oa[0]).prim;
+            return ep == Prim::int64 || ep == Prim::string_ || ep == Prim::float64;
         };
         std::function<void(NodeId)> scan_opt = [&](NodeId id) {
             if (id == kNoNode) return;
@@ -1950,6 +1951,26 @@ private:
     /// set 的元素值：i64 直接；f64 用**位型**（i64.reinterpret_f64）。
     /// 旧实现走数值 coerce，`1.5`/`1.6` 都被截成 `1`——两个元素静默塌成一个
     /// （2026-11-26 实测 `set<f64>` 插 1.5/1.6/2.5 后 size=2，是静默错误）。
+    /// 把值装箱进 optional（`optional_new` 收一个 i64 槽）：
+    /// string 传句柄、i64 传自身、f64 传**位型**。旧实现一律 coerce 到 i64，
+    /// f64 会被数值截断（`optional<f64> = 1.5` 读回来是 1，2026-11-26 实测）。
+    void emit_optional_box(NodeId v, Prim vt) {
+        if (vt == Prim::string_) {
+            const auto got = lower_expr(v, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->op(WOp::i64_extend_i32_u);
+            return;
+        }
+        if (vt == Prim::float64) {
+            const auto got = lower_expr(v, ValType::f64);
+            coerce(*cb_, got, ValType::f64);
+            cb_->op(WOp::i64_reinterpret_f64);
+            return;
+        }
+        const auto got = lower_expr(v, ValType::i64);
+        coerce(*cb_, got, ValType::i64);
+    }
+
     void lower_set_elem(NodeId e) {
         const auto t = ast_.node(e).type;
         if (t != kInvalidType && ast_.type(t).prim == Prim::float64) {
@@ -4164,13 +4185,10 @@ private:
                                          (ast_.type(oa[0]).prim == Prim::int64 ||
                                           ast_.type(oa[0]).prim == Prim::float64);
                     if ((src_str && dst_str) || (src_num && dst_num)) {
-                        const auto got = lower_expr(init, src_str ? ValType::i32 : ValType::i64);
-                        if (src_str) {
-                            coerce(*cb_, got, ValType::i32);
-                            cb_->op(WOp::i64_extend_i32_u);
-                        } else {
-                            coerce(*cb_, got, ValType::i64);
-                        }
+                        const auto dst_prim = dst_str ? Prim::string_
+                                             : (oa.size() == 1 ? ast_.type(oa[0]).prim
+                                                               : Prim::int64);
+                        emit_optional_box(init, dst_prim);
                         cb_->call(rt_index(abi::Rt::optional_new));
                         cb_->local_set(sym.index);
                         return false;
@@ -5994,14 +6012,8 @@ private:
                 (is_num(oargs[0]) || ast_.type(oargs[0]).prim == Prim::string_) &&
                 (is_num(ast_.node(rhs).type) ||
                  ast_.type(ast_.node(rhs).type).prim == Prim::string_)) {
-                const bool str_rhs = ast_.type(ast_.node(rhs).type).prim == Prim::string_;
-                const auto got = lower_expr(rhs, str_rhs ? ValType::i32 : ValType::i64);
-                if (str_rhs) {
-                    coerce(*cb_, got, ValType::i32);
-                    cb_->op(WOp::i64_extend_i32_u);
-                } else {
-                    coerce(*cb_, got, ValType::i64);
-                }
+                emit_optional_box(rhs, oargs.size() == 1 ? ast_.type(oargs[0]).prim
+                                                         : Prim::int64);
                 cb_->call(rt_index(abi::Rt::optional_new));
                 cb_->local_set(sema_.symbols[lhs].index);
                 cb_->local_get(sema_.symbols[lhs].index);
@@ -8406,6 +8418,12 @@ private:
                     cb_->load(WOp::i64_load, 3, 8);
                     return ValType::i64;
                 }
+                if (vt == ValType::f64) {
+                    // f64 载荷按位存放：必须按 f64 读，不能 i32_load 再数值转换
+                    // （否则 1.5 读成 1，2026-11-26 实测）。
+                    cb_->load(WOp::f64_load, 3, 8);
+                    return ValType::f64;
+                }
                 cb_->load(WOp::i32_load, 2, 8);
                 return ValType::i32;
             }
@@ -8442,6 +8460,34 @@ private:
                         cb_->end();
                         pop_ctrl();
                         return ValType::i64;
+                    }
+                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::float64) {
+                        // f64 载荷按位存放：空取默认、非空按 f64 读（不能 i64 读再数值转换）。
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->i32_const(0);
+                        cb_->op(WOp::i32_eq);  // 空 → 默认
+                        cb_->if_(ValType::f64);
+                        push_ctrl();
+                        if (cs.size() > 1) {
+                            const auto got = lower_expr(cs[1], ValType::f64);
+                            coerce(*cb_, got, ValType::f64);
+                        } else {
+                            cb_->f64_const(0.0);
+                        }
+                        cb_->else_();
+                        if (recv != kNoNode) {
+                            (void)lower_expr(recv, ValType::i32);
+                        } else {
+                            cb_->i32_const(0);
+                        }
+                        cb_->load(WOp::f64_load, 3, 8);
+                        cb_->end();
+                        pop_ctrl();
+                        return ValType::f64;
                     }
                     if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::string_) {
                         if (recv != kNoNode) {
@@ -8511,15 +8557,14 @@ private:
                     return ValType::empty;
                 }
                 if (cs.size() > 1) {
-                    const auto at = ast_.type(ast_.node(cs[1]).type);
-                    if (at.prim == Prim::string_) {
-                        const auto got = lower_expr(cs[1], ValType::i32);
-                        coerce(*cb_, got, ValType::i32);
-                        cb_->op(WOp::i64_extend_i32_u);
-                    } else {
-                        const auto got = lower_expr(cs[1], ValType::i64);
-                        coerce(*cb_, got, ValType::i64);
+                    auto vt = ast_.type(ast_.node(cs[1]).type).prim;
+                    // 以 optional 的元素类型为准（数值提升时 rhs 可能更窄）。
+                    const auto ot = ast_.node(recv).type;
+                    if (ot != kInvalidType && ast_.type(ot).prim == Prim::optional_) {
+                        const auto oa = ast_.type_args_at(ast_.type(ot).args);
+                        if (oa.size() == 1) vt = ast_.type(oa[0]).prim;
                     }
+                    emit_optional_box(cs[1], vt);
                 } else {
                     cb_->i64_const(0);
                 }

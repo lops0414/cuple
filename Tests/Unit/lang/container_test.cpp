@@ -4857,3 +4857,28 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"1.5"} + nl + "1.6" + nl + "2.5" + nl);
 }
+
+// FEAT-STD-149：`std::optional<f64>`——声明/赋值/emplace/value/value_or 全链路按位型存取。
+// 旧实现把 f64 装箱时数值 coerce 到 i64（1.75→1），value_or 也在 i64 通道上截断。
+CUPEL_TEST(container, optional_f64_end_to_end) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    o: std::optional<f64> = {};
+    std::println("(o.has_value())$ (o.value_or(9.25))$");
+    o = 1.75;
+    std::println("(o.value())$ (o.has_value())$");
+    q: std::optional<f64> = 2.5;
+    std::println("(q.value())$");
+    q.emplace(3.75);
+    std::println("(q.value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"false 9.25"} + nl + "1.75 true" + nl + "2.5" + nl +
+                                 "3.75" + nl);
+}

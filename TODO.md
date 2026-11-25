@@ -179,7 +179,7 @@
 - [x] map 标量值支持 f64（reinterpret）与 string 句柄（i32 存取），迭代同步
 - [x] map<i64,V> / map<f64,V> / map<bool,V> 键（f64 按格式化文本、bool 按 0/1 文本，均不再静默塌键，FEAT-STD-145/146）、`map.keys()` / `map.values()` 快照（用户类型键仍待办）
 - [x] `optional<@managed>` 的 has_value / value_or
-- [x] 值类型 `std::optional<i64>` / `optional<std::string>`（装箱 flag/value）
+- [x] 值类型 `std::optional<i64>` / `optional<std::string>` / `optional<f64>`（装箱 flag/value；f64 按位型存取，FEAT-STD-149，2026-11-26）
 - [x] `optional.value()`（空则 trap）
 - [x] `vector.index_of` / `vector.contains`（线性扫描）
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）

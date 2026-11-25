@@ -5085,3 +5085,20 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"2 1.5 2.5"} + nl);
 }
+
+// FEAT-STD-158：格式说明符的零填充 `{:08}` / `{:08x}` / `{:>06}` / `{:<06}`。
+// 旧实现只按空格填充（`{:08}` 打出 "       7"），与 C++/cpp2 语义不符。
+CUPEL_TEST(container, format_zero_padding) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    std::println("[{:08x}] [{:>06}] [{:<06}] [{:08}]", 255, 7, 7, 7);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"[000000ff] [000007] [700000] [00000007]"} + nl);
+}

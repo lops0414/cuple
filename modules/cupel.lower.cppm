@@ -1231,6 +1231,8 @@ private:
                     }
                     if (width > 0) {
                         needed_[static_cast<std::size_t>(abi::Rt::str_pad)] = true;
+                        // 前导 0 的零填充走 str_pad_fill（`{:08}`）
+                        needed_[static_cast<std::size_t>(abi::Rt::str_pad_fill)] = true;
                         needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
                     }
                     ++arg;
@@ -9963,6 +9965,12 @@ private:
             align = spec[k] == '<' ? 0 : (spec[k] == '^' ? 2 : 1);
             ++k;
         }
+        // 零填充：`{:08}` / `{:>06}` —— 宽度前导 0 表示用 '0' 填充（C++/cpp2 语义）。
+        bool zero_fill = false;
+        if (k < spec.size() && spec[k] == '0') {
+            zero_fill = true;
+            ++k;
+        }
         int width = 0;
         while (k < spec.size() && spec[k] >= '0' && spec[k] <= '9') {
             width = width * 10 + (spec[k] - '0');
@@ -9973,7 +9981,12 @@ private:
             if (width > 0) {
                 cb_->i32_const(width);
                 cb_->i32_const(align);
-                cb_->call(rt_index(abi::Rt::str_pad));
+                if (zero_fill) {
+                    cb_->i32_const(static_cast<std::int32_t>('0'));
+                    cb_->call(rt_index(abi::Rt::str_pad_fill));
+                } else {
+                    cb_->call(rt_index(abi::Rt::str_pad));
+                }
             }
             cb_->call(rt_index(abi::Rt::print_str));
         };

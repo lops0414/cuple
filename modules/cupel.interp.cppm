@@ -386,6 +386,9 @@ private:
         /// 正在等待的目标执行体的**全局 id**（0 = 没在等）。
         /// 用 id 而不是本地下标：执行体可能被迁移到别的 worker，下标在那里毫无意义。
         std::uint64_t waiting_on{0};
+        /// 跨 worker 的完成信号（F4 迁移）：执行体被交出时，`join` 方仍持有同一份，
+        /// 靠它判断「在别的 worker 上跑完了没有」。本地路径不使用它。
+        std::shared_ptr<std::atomic<bool>> finished{};
         /// F4 迁移的身份追踪：全局唯一的执行体 id 与「当前在哪个 worker 上跑」。
         /// 迁移落地后，`worker_id` 会在换出/换入时更新，可用它验证「执行体真的换了 worker」。
         std::uint64_t id{0};
@@ -1296,7 +1299,13 @@ auto Vm::switch_to_runnable() -> bool {
     if (was_done) {
         // 当前执行体已结束：先落盘并标记 done，等待它的 join 才能被唤醒。
         save_current_fiber();
-        if (current_fiber_ < fibers_.size()) fibers_[current_fiber_]->done = true;
+        if (current_fiber_ < fibers_.size()) {
+            fibers_[current_fiber_]->done = true;
+            // 完成信号（迁移后由别的 worker 观察到）。
+            if (fibers_[current_fiber_]->finished) {
+                fibers_[current_fiber_]->finished->store(true, std::memory_order_release);
+            }
+        }
     }
     // 先找目标；找不到且当前未结束时绝不能动 ctx_（否则调用方持有的 fr 引用会悬垂）。
     std::size_t target = fibers_.size();
@@ -1390,6 +1399,8 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     }
     FiberState f{};
     f.is_thread = is_thread;
+    // 跨 worker 完成信号：创建时分配，结束时置位（本地路径只看 `done`，不受影响）。
+    f.finished = std::make_shared<std::atomic<bool>>(false);
     if (is_thread) {
         f.globals = globals_;
         for (std::size_t i = 0; i < f.globals.size(); ++i) {

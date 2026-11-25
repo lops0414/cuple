@@ -1364,6 +1364,12 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 t_on_worker = true;
                 shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
                 (void)worker->invoke(fidx, argv);
+                // F4「空闲 worker 接手」：本任务跑完后，若共享池里有别的执行体，接着跑。
+                // 安全性依据：①`gc_alloc` 全程持 `gc_thread_->mu`；②sema 已禁止线程体里
+                // 分配 `@managed`；③接手时 `ctx_ready=true` 不重置 GC 全局状态。
+                while (worker->steal_and_resume(interp::RunOptions{})) {
+                    shared->gc_epoch.fetch_add(1, std::memory_order_release);
+                }
                 if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     // 最后一个 worker 退出：推进纪元，让主执行体在下一个安全点补做 deferred GC。
                     shared->gc_epoch.fetch_add(1, std::memory_order_release);

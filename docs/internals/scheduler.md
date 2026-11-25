@@ -503,3 +503,54 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 - **抢占**：需要在主循环的安全点检查「是否被要求让出」，与现有的 `quantum_left_` 协作式机制结合；
 - **8 核 ≥6.5×**：本机是 Intel Core Ultra 7 155H（6P+8E+2LP 异构核），**测量不可靠**；
   这一条只能靠 Linux CI 或同构多核机器验证 —— 属于**环境限制**，不是实现问题。
+
+## 13. 交接策略：谁在什么时候把执行体放进池（F4 的最后一环）
+
+**现状**：worker lambda 已经会 `steal_and_resume`（空闲时从池里取执行体接着跑），多线程并发也已实测
+（两个 `thread::spawn` 的输出确实交错）。但 `--stats` 显示**切换 0 次**，原因很直接：
+
+```
+steal_push 的调用者：0 个
+```
+
+**池一直是空的**。所以「能接手」不等于「真的接手」——还需要一个**把执行体放进池**的策略。
+
+### 13.1 为什么不能简单地在 spawn 时放进池
+
+`thread::spawn` 走的是另一条路：它 `default_worker_pool().submit(...)` 一个 lambda，
+worker 在自己的**独立 `Vm`** 上 `invoke(fidx, argv)` 跑一个新执行体——**没有本地队列**，
+也就没有「多余的执行体」可以交出。
+
+### 13.2 真正有「多余执行体」的是主执行体的 fiber 队列
+
+```
+fibers_[0] = main（正在跑）
+fibers_[1..n] = 已经 spawn 但还没跑的 fiber
+```
+
+所以交接的自然形态是：**主执行体把 `fibers_` 里排队等待的 fiber 摘出、放进池**，
+空闲 worker 取走并在自己的 `Vm` 上 `resume_fiber` 跑。
+
+### 13.3 三种可选策略
+
+| 策略 | 做法 | 风险 |
+|---|---|---|
+| A. **spawn 即交出** | `fiber f()` 创建后立刻 `take_fiber` + `steal_push` | 若没有空闲 worker，执行体在池里等待，`join` 可能永久阻塞 |
+| B. **让出时交出** | 执行体让出（`yield`）且「有其它可运行执行体」时，把它放进池 | 需要区分「本 worker 还能跑」与「交给别人跑」 |
+| C. **负载均衡** | 每个 worker 跑完后，若本地队列 > 1，把多余的放进池 | 需要 per-worker 本地队列（当前 worker 的 Vm 没有队列）|
+
+### 13.4 建议先做 A 的受限版本
+
+**只在「池里空、且有空闲 worker」时**把新 fiber 交出：
+
+```cpp
+// spawn 时：
+if (shared_->workers_active.load() < worker_capacity() && steal_pool_size() == 0) {
+    auto owned = take_fiber(idx);
+    steal_push(owned.release());   // 所有权交给池
+}
+```
+
+**验收**：`--stats` 的「执行体切换」或新增的「接手次数」> 0，且 `worker_id` 出现非零值。
+
+**这一步做完，F4 的「迁移」才算真的发生**——前面所有工作都是打通「能不能搬」，这一步是「搬不搬」。

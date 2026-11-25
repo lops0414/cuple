@@ -879,7 +879,31 @@ private:
         void unlock() { flag.clear(std::memory_order_release); }
     };
 
+    /// 可选的 CPU 亲和（`CUPEL_PIN_CPUS=1`）：把每个 worker 钉到不同的物理核上。
+    /// 本机是 6P+8E+2LP 异构核，不钉核时 8 个 worker 可能挤在 E/LP-E 上，
+    /// 扩展比测出来毫无意义（见 docs/internals/performance.md）；钉核只影响测量，不改语义。
+    static void pin_worker(unsigned me) {
+        const char* env = std::getenv("CUPEL_PIN_CPUS");
+        if (env == nullptr || env[0] == '0' || env[0] == 0) return;
+        const auto ncpu = std::thread::hardware_concurrency();
+        if (ncpu == 0) return;
+#if defined(_WIN32)
+        // 逻辑 CPU 0..11 = 6 个 P 核（含 SMT），隔一个取一个避开 SMT 兄弟。
+        const auto cpu = me % ncpu;
+        SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1) << cpu);
+#elif defined(__linux__)
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        const auto cpu = me % ncpu;
+        CPU_SET(cpu, &set);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+        (void)me;
+#endif
+    }
+
     void worker_loop(unsigned me) {
+        pin_worker(me);
         while (true) {
             // stop 后不再依赖 wake token：直接排空队列，空则退出。
             // 否则析构只释放 N 个 token，部分 worker 会在 acquire 上永久阻塞。

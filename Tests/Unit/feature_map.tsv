@@ -117,6 +117,7 @@ INT-CTRL-002	§7	if / else 两条路径（含有 else 与无 else）	done	Tests/
 INT-CTRL-003	§7	br 跨层跳出与带值 br	done	Tests/Unit/interp/control_test.cpp	2
 INT-CTRL-004	§7	unreachable trap 与指令预算	done	Tests/Unit/interp/control_test.cpp	2
 INT-CTRL-005	§7	嵌套循环用 br 1 实现 continue	done	Tests/Unit/interp/control_test.cpp	1
+INT-CTRL-006	§2	`br_table` 解码 + 分支：单层标签与跨两层标签（修复前运行期 trap「pc 超出函数体范围」）	done	Tests/Unit/interp/control_test.cpp	1
 INT-CALL-001	§7	实参传递与递归阶乘	done	Tests/Unit/interp/call_test.cpp	2
 INT-CALL-002	§7	无限递归命中帧预算（rt_stack_overflow）	done	Tests/Unit/interp/call_test.cpp	1
 INT-HOST-001	§9	内建导入 print_i32/print_str/print_nl/print_bool/print_f64	done	Tests/Unit/interp/call_test.cpp	4

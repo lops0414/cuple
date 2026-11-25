@@ -6452,16 +6452,31 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                              std::format("br_table 标签深度 {} 越界", label));
                     break;
                 }
+                // 落点与 ctrl 栈收缩必须与 do_br 完全一致：非 loop 目标要把目标帧也弹掉
+                // （否则后续 `end` 会错弹块帧，最终跑到函数体外——2026-11-26 修）。
                 const auto cidx = ctx_.ctrls.size() - 1 - label;
                 const auto height = ctx_.ctrls[cidx].height;
                 const auto arity = ctx_.ctrls[cidx].info->arity;
                 const auto is_loop = ctx_.ctrls[cidx].info->kind == wasm::CtrlInfo::Kind::loop;
-                std::uint64_t saved_value = 0;
-                if (arity == 1 && ctx_.stack.size() > height) saved_value = pop();
-                while (ctx_.stack.size() > height) pop();
-                while (ctx_.ctrls.size() > cidx + 1) ctx_.ctrls.pop_back();
-                if (arity == 1) push(saved_value);
-                fr.pc = is_loop ? ctx_.ctrls[cidx].info->jump_pc : ctx_.ctrls[cidx].info->end_pc + 1;
+                auto saved_value = std::uint64_t{0};
+                auto saved_tag = std::uint8_t{0};
+                if (arity != 0) {
+                    if (ctx_.stack.size() <= height) {
+                        trap_now(ErrCode::rt_trap,
+                                 "br_table 目标是带返回值结构，但操作数栈为空");
+                        break;
+                    }
+                    saved_value = ctx_.stack.back();
+                    saved_tag = ctx_.stack_tags.back();
+                }
+                ctx_.stack.resize(height);
+                ctx_.stack_tags.resize(height);
+                if (arity != 0) push(saved_value, saved_tag != 0);
+                const auto jump =
+                    is_loop ? ctx_.ctrls[cidx].info->jump_pc : ctx_.ctrls[cidx].info->end_pc + 1;
+                ctx_.ctrls.resize(is_loop ? static_cast<std::size_t>(cidx) + 1
+                                          : static_cast<std::size_t>(cidx));
+                fr.pc = jump;
                 break;
             }
         }

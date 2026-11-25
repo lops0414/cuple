@@ -214,3 +214,67 @@ CUPEL_TEST(interp_control, nested_loop_with_continue) {
     // 1..10 的奇数：1+3+5+7+9 = 25
     if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{25});
 }
+
+// INT-CTRL-006：br_table 解码 + 分支（标签表 + default，覆盖单层与跨两层）。
+// 修复前：解码正常但一调用就 trap「pc 超出函数体范围（缺少 end）」——解释器
+// br_table 的落点/ctrl 栈收缩与 do_br 不一致（非 loop 目标没弹掉目标帧）。
+CUPEL_TEST(interp_control, br_table_decodes_and_branches) {
+    // 单层标签：x==0 → br 0；其它 → default 0；都落到块末的 10。
+    auto single = cupel_test::single_func_module({ValType::i32}, {ValType::i32}, {},
+                                                 [](CodeBuilder& cb) {
+                                                     cb.block(ValType::empty);
+                                                     cb.local_get(0);
+                                                     cb.op(Op::br_table);
+                                                     cb.u32(1);
+                                                     cb.u32(0);
+                                                     cb.u32(0);
+                                                     cb.end();
+                                                     cb.i32_const(10);
+                                                 });
+    auto v1 = Vm::load(std::move(single));
+    CUPEL_CHECK(v1.has_value());
+    if (v1) {
+        std::array<std::uint64_t, 1> a{0};
+        std::array<std::uint64_t, 1> b{9};
+        auto ra = v1->invoke(0, a);
+        auto rb = v1->invoke(0, b);
+        CUPEL_CHECK(ra.has_value());
+        CUPEL_CHECK(rb.has_value());
+        if (ra) CUPEL_CHECK_EQ(*ra, std::uint64_t{10});
+        if (rb) CUPEL_CHECK_EQ(*rb, std::uint64_t{10});
+    }
+
+    // 跨两层：[0,1] 表、default 1。x==0 → br 0（出内层）→ 10；x>=1 → br 1（出外层）→ 20。
+    auto nested = cupel_test::single_func_module({ValType::i32}, {ValType::i32}, {},
+                                                 [](CodeBuilder& cb) {
+                                                     cb.block(ValType::empty);  // 外层
+                                                     cb.block(ValType::empty);  // 内层
+                                                     cb.local_get(0);
+                                                     cb.op(Op::br_table);
+                                                     cb.u32(2);
+                                                     cb.u32(0);
+                                                     cb.u32(1);
+                                                     cb.u32(1);  // default
+                                                     cb.end();   // 内层出口
+                                                     cb.i32_const(10);
+                                                     cb.op(Op::return_);
+                                                     cb.end();  // 外层出口
+                                                     cb.i32_const(20);
+                                                 });
+    auto v2 = Vm::load(std::move(nested));
+    CUPEL_CHECK(v2.has_value());
+    if (v2) {
+        std::array<std::uint64_t, 1> a{0};
+        std::array<std::uint64_t, 1> b{1};
+        std::array<std::uint64_t, 1> c{9};
+        auto ra = v2->invoke(0, a);
+        auto rb = v2->invoke(0, b);
+        auto rc = v2->invoke(0, c);
+        CUPEL_CHECK(ra.has_value());
+        CUPEL_CHECK(rb.has_value());
+        CUPEL_CHECK(rc.has_value());
+        if (ra) CUPEL_CHECK_EQ(*ra, std::uint64_t{10});
+        if (rb) CUPEL_CHECK_EQ(*rb, std::uint64_t{20});
+        if (rc) CUPEL_CHECK_EQ(*rc, std::uint64_t{20});
+    }
+}

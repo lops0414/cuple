@@ -517,6 +517,47 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 - **8 核 ≥6.5×**：本机是 Intel Core Ultra 7 155H（6P+8E+2LP 异构核），**测量不可靠**；
   这一条只能靠 Linux CI 或同构多核机器验证 —— 属于**环境限制**，不是实现问题。
 
+
+## 14. 真 M:N 的分区堆设计（对齐 Go，2026-11-25；禁止 GIL 式全局分配锁）
+
+**硬约束（用户要求）**：不允许出现"一把全局锁保护分配/回收"的设计；真·多线程性能对标 Go。
+验收（可复现、已入 `bench/`）：
+- `bench/thread_alloc_scaling.cc2`（8×100k 次 `@managed` 分配）4 worker **≥2.5×**（当前 1.15×，因为一把全局锁）；
+- `bench/thread_scaling_independent.cc2`（8×200k 局部计算）在同构核 8 核 **≥6.5×**（§6.10）；
+- 分配热路径（`host_alloc`/`gc_alloc` 快路径）上**不出现**任何全局同步原语；worker 数增加时分配吞吐应近线性。
+
+**现状差距**：GC 数据面（对象表/索引/自由表/arena）都在 `SharedState` 上，由 `gc_mu` 一把递归锁保护；
+`host_alloc` 每次分配都取它，`memory.grow` 还会搬移整个线性内存缓冲（另一个 worker 的 span 立刻悬垂）。
+
+**设计（分四阶段，每阶段单独验收）**
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| A（下一步）| **分区堆**：每个 worker 一个 `GcPartition`（bump arena + 分块对象表 + 自由表 + 统计）；线性内存先在容量内增长、**不搬移**（阶段 A 的第一个前置；本轮试做后发现会破坏接口对象构造，已回退，见 deviations 2026-11-25）| 分配路径无全局锁；4 worker alloc 扩展 ≥2.5× |
+| B | **并行标记**：每 worker 一个 mark stack + work stealing，SATB 屏障写**本地**缓冲、批量发布；标记只读已被安全点固定的分区 | 标记吞吐随 worker 数增长；GC 高压测试全绿 |
+| C | **并发清扫**：各分区自行清扫，释放的块先回本地自由表（有界跨线程回收，参考 Go mcentral 的批量化）| 清扫不停顿 mutator；RSS 不随 worker 数膨胀 |
+| D | **TLAB**：per-P 分配缓冲，把 bump 游标放进线程局部，跨分区回收走批次 | 分配 ns/op 与单线程持平 |
+
+**关键数据结构（阶段 A）**
+
+```cpp
+struct GcPartition {              // 每个 worker 一份，放在 SharedState 的预创建数组里
+    std::recursive_mutex mu;     // 只保护**本分区**；分配恒无争用
+    std::uint32_t arena_cur, arena_end;   // 本地 bump
+    std::vector<GcObject> objects;        // 分块后改为 chunk 数组（阶段 B 免锁发布）
+    std::vector<std::uint32_t> free;      // 本地自由表
+    std::uint64_t live_bytes, alloc_since;
+};
+```
+
+- **handle → 分区**：handle 是线性内存偏移，16 KiB 页属主表 `page_owner[handle >> 14]`（`std::atomic<uint8_t>`，
+  分配时 release 发布、标记时 acquire 读取）；一张 256 KiB 的表覆盖 4 GiB。
+- **锁序**：分区锁 → `gc_mu`（`gc_mu` 只保护 finalizer 队列/灰色队列/根集，**绝不**在持 `gc_mu` 时取分区锁）。
+- **绝不**：在分配热路径上取 `gc_mu`；用一把锁保护所有分区；搬移线性内存。
+
+**与 Go 的对应关系**：`GcPartition` ≈ P 的 mcache；分块对象表 ≈ spans；本地自由表 + 有界跨分区回收 ≈ mcentral；
+并行标记 + 安全点 ≈ Go 的 concurrent mark。**不做** Go 的写屏障整页翻转（我们是标记-清除，不是三色混合屏障）。
+
 ## 13. 交接策略：谁在什么时候把执行体放进池（F4 的最后一环）
 
 **现状**：worker lambda 已经会 `steal_and_resume`（空闲时从池里取执行体接着跑），多线程并发也已实测

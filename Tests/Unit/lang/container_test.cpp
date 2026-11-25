@@ -5105,3 +5105,24 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"[000000ff] [000007] [700000] [00000007]"} + nl +
                                  "[00000007] [000000ff]" + nl);
 }
+
+// FEAT-STD-159：`for s do (v)` 支持 `std::set<bool>`（集合按 8 字节存 0/1，
+// 迭代时收窄回 i32 布尔槽；按文本序 false → true）。
+CUPEL_TEST(container, set_bool_iteration) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    s: std::set<bool> = {};
+    s.insert(true);
+    s.insert(false);
+    std::println("(s.size())$ (s.contains(true))$");
+    for s do (v) { std::println("(v)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 true"} + nl + "false" + nl + "true" + nl);
+}

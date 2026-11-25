@@ -3,7 +3,7 @@
 > 由 `tools/ci/gen_stdlib_index.py` 从 `Tests/Unit/feature_map.tsv` 生成，**勿手改**。
 > 每一行对应一条已登记的标准库能力；状态列与 feature_map 同步。
 
-共 169 条。
+共 170 条。
 
 | 特性 | 成员/能力 | 状态 | 测试 |
 |---|---|---|---|
@@ -173,6 +173,7 @@
 | `FEAT-STD-155` | `map<bool,V>.keys()` 返回真正的布尔快照（不再两个都是 true） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-156` | `for m do (kv)` 支持 `map<bool, V>`（键解析回收窄成 1 字节布尔字段） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-157` | `set<f64>.values()` 元素类型跟随集合元素（vector<f64>，不再返回位型 i64） | done | `Tests/Unit/lang/container_test.cpp` |
+| `FEAT-STD-159` | `for s do (v)` 支持 `std::set<bool>`（8 字节 0/1 收窄回布尔槽） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-145` | `std::map<f64, V>` 键按格式化文本区分（1.5/2.5 不塌成一个键） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-146` | `std::map<bool, V>` 的 true/false 是两个不同键 | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-144` | `std::to_f64(s)`：字符串解析为 f64（小数/负号/科学计数法；失败为运行时陷阱） | done | `Tests/Unit/lang/container_test.cpp` |

@@ -1979,12 +1979,13 @@ private:
                         // 元素类型支持 i64 与 f64（f64 以位型存放，迭代时再回到 f64）。
                         if (args.size() == 1 &&
                             (ast_.type(args[0]).prim == Prim::int64 ||
-                             ast_.type(args[0]).prim == Prim::float64)) {
+                             ast_.type(args[0]).prim == Prim::float64 ||
+                             ast_.type(args[0]).prim == Prim::bool_)) {
                             elem = args[0];
                             n.b = 2;
                         } else {
                             error_at(ErrCode::low_unsupported, cs[0],
-                                     "set 迭代目前只支持 std::set<i64> / std::set<f64>");
+                                     "set 迭代目前只支持 std::set<i64> / std::set<f64> / std::set<bool>");
                         }
                     } else {
                         error_at(ErrCode::low_unsupported, cs[0],

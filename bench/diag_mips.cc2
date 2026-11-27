@@ -1,0 +1,17 @@
+// 诊断：纯算术循环，用 -`--stats` 的 steps 除以 run_ns 估「周期/指令」。
+// 目的：判断"每条指令多少周期"，从而决定优化方向是派发还是访存。
+import std;
+
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    return acc;
+}
+
+main: () -> int = {
+    n := std::to_i64(std::env_get("CUPEL_N"));
+    if n < 1 { n = 1; }
+    s := work(n);
+    std::println("(s)$");
+    return 0;
+}

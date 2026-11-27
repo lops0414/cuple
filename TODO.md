@@ -336,7 +336,7 @@
 - [x] 压力/互操作/并发示例语料扩展（`14_concurrency_stress` / `15_interop_advanced`，纳入 examples 门禁）
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
 - [x] cupel-bench 输出 GC total/live/runs
-- [ ] deltablue 基准与 RSS/扩展比完整报告
+- [x] **deltablue-lite 基准与 RSS 报告**（2026-11-27）：`bench/deltablue.cc2` = 1000 节点自引用链（GC 堆）+ 1000 条接口约束 × 8 轮虚派发传播 + 12000 短命对象压 GC；实测执行 **435.5ms**、**4.6 M 指令/秒**、GC 3 轮（208 KB 分配 / 23 KB 存活）、**RSS 11.2 MB**，checksum 稳定。**边界**：没有 v3 的 mark/unmark 规划器与 chain 优化；也**没有**与 Wren/Node 的横向对比（要同机同负载，属于下一条「Wren 对齐硬指标」）
 
 ## 12. 性能与内存正确性（§19 / §21）
 

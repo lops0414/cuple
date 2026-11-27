@@ -1,0 +1,113 @@
+// deltablue-lite（§19.3 对照基准）：约束传播的典型形态——大量小对象 + 接口虚派发 +
+// 反复"改一个输入、把整条链推到不动点"。
+//
+// 与经典 DeltaBlue 的差异（诚实边界，performance.md 里同样登记）：
+//   * 只保留 Equality / Scale / Offset 三类约束与"固定轮数迭代到不动点"的朴素求解；
+//     没有 v3 的 mark/unmark 规划器与 chain 优化（那需要更强的集合/反射能力）；
+//   * 变量与约束都用脚本类型 + std::vector + std::unique_ptr<接口> 承载，
+//     所以它测的是「对象图 + 虚派发 + GC 分配」的真实负载，不是纯算术。
+import std;
+
+// 图类型（自引用 → 自动判定为 graph → 走 GC 堆）：让基准同时压 GC 分配与遍历。
+Var: type = {
+    value: i64 = 0;
+    next: std::optional<Var> = {};
+    operator=: (out this, v: i64) = { value = v; }
+}
+
+Constraint: @interface type = {
+    kind: (this) -> i64;   // 0 = 等式，1 = 缩放，2 = 偏移
+    param: (this) -> i64;  // 缩放倍数或偏移量
+    left: (this) -> i64;
+    right: (this) -> i64;
+}
+
+Eq: type = {
+    this: Constraint = ();
+    a: i64 = 0;
+    b: i64 = 0;
+    operator=: (out this, x: i64, y: i64) = { a = x; b = y; }
+    kind: (override this) -> i64 = { return 0; }
+    param: (override this) -> i64 = { return 0; }
+    left: (override this) -> i64 = { return a; }
+    right: (override this) -> i64 = { return b; }
+}
+
+Scale: type = {
+    this: Constraint = ();
+    a: i64 = 0;
+    b: i64 = 0;
+    s: i64 = 1;
+    operator=: (out this, x: i64, y: i64, factor: i64) = { a = x; b = y; s = factor; }
+    kind: (override this) -> i64 = { return 1; }
+    param: (override this) -> i64 = { return s; }
+    left: (override this) -> i64 = { return a; }
+    right: (override this) -> i64 = { return b; }
+}
+
+Offset: type = {
+    this: Constraint = ();
+    a: i64 = 0;
+    b: i64 = 0;
+    k: i64 = 0;
+    operator=: (out this, x: i64, y: i64, delta: i64) = { a = x; b = y; k = delta; }
+    kind: (override this) -> i64 = { return 2; }
+    param: (override this) -> i64 = { return k; }
+    left: (override this) -> i64 = { return a; }
+    right: (override this) -> i64 = { return b; }
+}
+
+/// 把整条链推到（近似）不动点：每轮按书写顺序就地更新，轮数固定。
+propagate: (values: std::span<i64>, chain: std::vector<std::unique_ptr<Constraint>>, rounds: i64) = {
+    r: i64 = 0;
+    while r < rounds {
+        k: i64 = 0;
+        while k < chain.size() {
+            c := chain[k];
+            kind := c->kind();
+            l := c->left();
+            rr := c->right();
+            if kind == 0 {
+                values[l] = values[rr];
+            } else if kind == 1 {
+                values[l] = values[rr] * c->param();
+            } else {
+                values[l] = values[rr] + c->param();
+            }
+            k += 1;
+        }
+        r += 1;
+    }
+}
+
+main: () -> int = {
+    n: i64 = 1000;
+    // ① 图负载：一条 n 节点的链（图类型 → GC 堆分配 + 指针追逐）
+    head := Var(0);
+    cur := head;
+    for 0 ..< n do (i) { nxt := Var(i % 7); cur.next = nxt; cur = nxt; }
+
+    // ② 从图里读初值（指针追逐 + 句柄解引用）
+    values := std::vector<i64>();
+    p := head;
+    k: i64 = 0;
+    while k < n { p = p.next.value(); values.push_back(p.value); k += 1; }
+
+    chain := std::vector<std::unique_ptr<Constraint>>();
+    for 0 ..< n do (i) {
+        if i % 3 == 0 { chain.push_back(std::make_unique<Eq>(i, (i + 1) % n)); }
+        else if i % 3 == 1 { chain.push_back(std::make_unique<Scale>(i, (i + 1) % n, 2)); }
+        else { chain.push_back(std::make_unique<Offset>(i, (i + 1) % n, 3)); }
+    }
+
+    t0 := std::time_now_ms();
+    propagate(values.span(), chain, 8);
+    // ③ GC 压力：短命图对象，逼出多轮标记-清扫（§19.3 的"GC 占比"在这里体现）
+    for 0 ..< 12000 do (i) { junk := Var(i); }
+    t1 := std::time_now_ms();
+
+    sum: i64 = 0;
+    for 0 ..< n do (i) { sum = (sum + values[i]) % 1000003; }
+    std::println("n=(n)$ rounds=8 ms=(t1 - t0)$ checksum=(sum)$");
+    return 0;
+}

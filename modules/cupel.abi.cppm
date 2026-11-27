@@ -305,12 +305,21 @@ enum class Rt : std::uint8_t {
     once_begin = 214,
     /// (i32 guard_gi) -> ()：写 2（release）+ 唤醒等待方。由初始化者求值完初值后调用。
     once_end = 215,
+    // —— §22.1 第三本账：运行时内部对象专用分配 ——
+    /// (i32 size) -> i32：在宿主堆上分配一块**运行时内部对象**的载荷（无对象头、
+    /// 不被 GC 扫描），并把 size 累加进 `stats_runtime_bytes`（累计语义，与
+    /// `runtime_bytes` 一致）。与 `alloc` 的区别**只在记账口径**：`alloc` 记第二本账
+    /// `storage_bytes`（容器/字符串存储），本入口记第三本账 `runtime_bytes`。
+    /// 当前使用方：`expected<T,E>` 的 24 字节箱子（§23.5，lower 的 `emit_expected_box`）。
+    /// 记账走 `note_runtime_alloc`：累计与 `runtime_live_bytes`（当前占用）**同时**加——
+    /// 箱子 v0.1 不回收，与闭包环境 / optional 箱子同策略。
+    alloc_runtime = 216,  // (i32 size) -> i32
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::once_end) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::alloc_runtime) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -342,6 +351,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::mutex_lock: return "mutex_lock";
         case Rt::mutex_unlock: return "mutex_unlock";
         case Rt::alloc: return "alloc";
+        case Rt::alloc_runtime: return "alloc_runtime";
         case Rt::str_concat: return "str_concat";
         case Rt::str_eq: return "str_eq";
         case Rt::str_to_i64: return "str_to_i64";
@@ -772,7 +782,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::mutex_unlock: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::file_write: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         // 堆与字符串操作：实参都是线性内存偏移，返回偏移或标量结果
-        case Rt::alloc: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::alloc:
+        case Rt::alloc_runtime: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::str_concat:
         case Rt::str_eq: return cupel::wasm::FuncType{{V::i32, V::i32}, {V::i32}};
         case Rt::str_to_i64: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
@@ -998,6 +1009,8 @@ using HostInvoker =
 
 /// `std::expected<T, E>` 的装箱布局（§23.5：一个 bool + 一个联合体）。
 /// 脚本侧只持有这 24 字节箱子的地址（i32 句柄），因此 expected 是值语义的标量。
+/// §22.1 口径：箱子是**运行时内部对象**，由 `alloc_runtime` 分配、计入第三本账
+/// `runtime_bytes`（不是容器存储 `storage_bytes`）。
 ///   +0   u32  flag：1 = 有值，0 = 有错
 ///   +8   载荷（T 或 E，8 字节对齐，容纳 i64/f64）
 ///   +16  次要载荷（E 为字符串/标量时用这一格；T 与 E 同时存在时二者各占一格）

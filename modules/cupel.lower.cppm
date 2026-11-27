@@ -1230,12 +1230,39 @@ private:
         };
         scan_vec(ast_.root());
         walk_calls(ast_.root());
-        // 返回 expected 的函数要在出口装箱（§23.5），箱子来自宿主堆
+        // expected 箱子（§23.5）是**运行时内部对象**，分配走 `alloc_runtime`（§22.1 第三本账）。
+        // 箱子出现的位置不止"函数返回 expected"：局部声明的初值、赋值、emplace 都会在
+        // 各自的作用域里装箱（emit_expected_box）。与 optional_new 同理，类型可能只出现在
+        // 局部声明/参数上，所以按 AST 全扫一遍；漏登记会在 `rt_index` 处炸成
+        // "导入 'alloc_runtime' 在函数声明之后才登记"。
+        const auto is_expected_type = [&](TypeId t) {
+            return t != kInvalidType && ast_.type(t).prim == Prim::expected_;
+        };
+        bool need_expected_box = false;
         for (const auto& info : sema_.funcs) {
-            if (ast_.type(info.return_type).prim == Prim::expected_) {
-                needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+            if (is_expected_type(info.return_type)) {
+                need_expected_box = true;
                 break;
             }
+        }
+        if (!need_expected_box) {
+            std::function<void(NodeId)> scan_expected = [&](NodeId id) {
+                if (id == kNoNode || need_expected_box) return;
+                const auto& nd = ast_.node(id);
+                if (is_expected_type(nd.type) ||
+                    ((nd.kind == NodeKind::decl || nd.kind == NodeKind::param) &&
+                     is_expected_type(nd.b))) {
+                    need_expected_box = true;
+                    return;
+                }
+                for (auto c = nd.first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+                    scan_expected(c);
+                }
+            };
+            scan_expected(ast_.root());
+        }
+        if (need_expected_box) {
+            needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
         }
         // std::vector<T>：扩容走 alloc + mem_copy，元素构造/析构是生成的代码。
         // 同样必须在声明内部函数之前定下来（funcidx 空间不可变）。
@@ -2009,12 +2036,20 @@ private:
                 // 整体赋值要 dst/src 两个地址暂存：用户类型（逐成员/用户赋值运算符）、
                 // 容器（深拷贝）、pair。少算会让 lowering 报"预扫描没算够"。
                 const auto lt = ast_.type(ast_.node(cn.first_child).type);
-                if (lt.prim == Prim::user || lt.prim == Prim::vector_ || lt.prim == Prim::pair_) {
+                if (lt.prim == Prim::user || lt.prim == Prim::vector_ || lt.prim == Prim::pair_ ||
+                    lt.prim == Prim::expected_) {
                     out.push_back(ValType::i32);
                     out.push_back(ValType::i32);
                 }
             } else if (cn.kind == NodeKind::return_stmt) {
                 if (ast_.type(current_return_).prim == Prim::expected_) out.push_back(ValType::i32);
+            } else if (cn.kind == NodeKind::decl) {
+                // §23.5：`e: expected<T,E> = ...` 的声明初值也走 `emit_expected_box`，同样要暂存箱句柄。
+                // 旧实现只在 `return_stmt` 预留，于是"函数不返回 expected、但局部声明了它"会在
+                // lowering 报 `E_WASM_0304 局部索引越界`——循环体里声明一次就撞上。
+                if (cn.b != kInvalidType && ast_.type(cn.b).prim == Prim::expected_) {
+                    out.push_back(ValType::i32);
+                }
             } else if (cn.kind == NodeKind::throw_stmt) {
                 const auto e = cn.first_child;
                 if (e != kNoNode && ast_.type(ast_.node(e).type).prim == Prim::user) {
@@ -2030,6 +2065,12 @@ private:
                 }
             } else if (cn.kind == NodeKind::call) {
                 auto ccs = ast_.children(c);
+                // `e.emplace(...)` 也会 `emit_expected_box`，需要一个 i32 暂存箱句柄
+                if (sema_.symbols[c].kind == sema::SymKind::builtin &&
+                    static_cast<sema::Builtin>(sema_.symbols[c].index) ==
+                        sema::Builtin::expected_emplace) {
+                    out.push_back(ValType::i32);
+                }
                 // §2.9 间接调用：搬运闭包环境需要一个 i32 暂存（函数值要读两次）。
                 if (has_closures_ && !ccs.empty() &&
                     (sema_.symbols[ccs[0]].kind == sema::SymKind::local ||
@@ -2273,6 +2314,8 @@ private:
     // —— std::expected<T, E>（§23.5）：语义是「一个 bool + 一个联合体」，
     // 落地成宿主堆上的 24 字节箱子，脚本侧只传 i32 句柄。箱子不回收（GC 域交付前一直存活），
     // 已记入 docs/deviations.md。
+    // §22.1 口径：箱子是**运行时内部表示对象**（不是用户图类型、也不是容器/字符串存储），
+    // 所以分配走 `alloc_runtime` 进第三本账 `runtime_bytes`，不再落进 `storage_bytes`。
 
     /// 把 expr 按类型 t 写进「栈顶地址 + offset」处。
     void emit_store_as(TypeId t, std::uint32_t offset, NodeId expr) {
@@ -2285,10 +2328,11 @@ private:
     }
 
     /// 造一个 expected 箱子：flag = ok，载荷写到 value/error 格；结果句柄留在栈上。
+    /// 分配走 `alloc_runtime`（§22.1 第三本账：运行时内部对象）。
     void emit_expected_box(bool ok, TypeId payload_type, NodeId payload) {
         const auto slot = scratch_local(ValType::i32);
         cb_->i32_const(static_cast<std::int32_t>(abi::kExpectedSize));
-        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->call(rt_index(abi::Rt::alloc_runtime));
         cb_->local_set(slot);
         cb_->local_get(slot);
         cb_->i32_const(ok ? 1 : 0);
@@ -2312,7 +2356,10 @@ private:
     // 活着穿过栈帧（catch 到作用域外、塞进 expected 的 error 格）。16 字节按值传需要
     // 多重返回值或隐式 sret，代价与风险都远大于一次 16 字节 alloc；
     // 分配来自 `abi::Rt::alloc`（宿主堆 bump arena），计入 `stats_storage_bytes`
-    // （容器/字符串原始存储账），**不**计入 GC 的 live bytes —— 与 expected 箱同策略。
+    // （容器/字符串原始存储账），**不**计入 GC 的 live bytes，也不回收。
+    // 注意：这与 expected 箱的**记账口径不同**——expected 箱子已改走 `alloc_runtime`
+    // 进第三本账 `runtime_bytes`；std::error 的 16 字节块仍是第二本账（见
+    // docs/deviations.md 的登记）。
     static constexpr std::uint32_t kErrorBytes = 16;
     static constexpr std::uint32_t kErrorCodeOff = 0;
     static constexpr std::uint32_t kErrorCategoryOff = 8;

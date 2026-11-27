@@ -952,15 +952,25 @@ main: () -> int = {
 
 // FEAT-GC-022（§22.1 三本账）：用户图类型 / 容器存储 / 运行时内部对象必须**分开计数**，
 // 否则"零开销"无法按账核对（旧实现只有 total_bytes 与 live_bytes 两档）。
+//
+// 2026-11-28 修账（FEAT-GC-031）后的口径（三本账都有**明确下界**，不再只是 "> 0"）：
+//   ① 纯容器/字符串：`graph_bytes == 0`，`storage_bytes` ≥ vector 元素 + 拼接串的下界；
+//   ② 图类型：`graph_bytes > 0`（用户显式选了 GC 语义）；
+//   ③ 通道：`runtime_bytes` ≥ cap×8（缓冲是运行时内部对象），`graph_bytes == 0`；
+//   ④ expected：箱子的 24 字节计入 `runtime_bytes`，且**不再**落进 `storage_bytes`
+//      （旧实现走 `alloc`，会在这本账里留下假数目）。
+// 断言用"下界"而不是精确值：分配器的对齐/slab 粒度不属于 §22.1 口径。
 CUPEL_TEST(gc, three_accounts_are_separate) {
-    // ① 只有值类型 + 容器：graph_bytes 必须为 0（用户没选图类型），storage_bytes > 0。
+    // ① 只有值类型 + 容器：graph_bytes 必须为 0（用户没选图类型），storage_bytes 有下界。
+    //    vector 两个 i64 元素 ≥ 2×8 = 16 字节；`s + " world"` 的结果串 ≥ 11+4+1 = 16 字节。
     auto storage_only = run_source(R"(
 import std;
 main: () -> int = {
     v: std::vector<i64> = {};
     v.push_back(1);
     v.push_back(2);
-    s: std::string = "hello world, this is storage";
+    s: std::string = "hello";
+    s = s + " world";
     std::println("(v.size())$ (s.size())$");
     return 0;
 }
@@ -968,7 +978,7 @@ main: () -> int = {
     CUPEL_CHECK(storage_only.compiled);
     CUPEL_CHECK(storage_only.ran);
     CUPEL_CHECK_EQ(storage_only.stats.graph_bytes, 0u);
-    CUPEL_CHECK(storage_only.stats.storage_bytes > 0u);
+    CUPEL_CHECK(storage_only.stats.storage_bytes >= 32u);
 
     // ② 图类型：graph_bytes > 0，且不是从容器来的。
     auto graph = run_source(R"(
@@ -1007,6 +1017,101 @@ main: () -> int = {
     // F22：主执行体的栈容量也会计入第三本账，所以"runtime_bytes > 0"已不能证明
     // 通道缓冲被记账；用 cap（64 格 × 8 字节）做下界，确保缓冲确实算进去了。
     CUPEL_CHECK(runtime_only.stats.runtime_bytes >= 64u * 8u);
+
+    // ④ expected 失败构造：10 个箱子 × 24 字节必须进第三本账，第二本账保持 0。
+    //    脚本只在循环里经 `fail()` 的 return 路径构造 expected（字符串字面量在只读
+    //    数据段，不占存储账），所以 storage_bytes == 0 是"箱子没有落存储账"的直接证据。
+    auto expected_only = run_source(R"(
+import std;
+fail: () -> std::expected<i64, std::string> = {
+    return std::unexpected("bad");
+}
+main: () -> int = {
+    n: i64 = 0;
+    for 0 ..< 10 do (i) {
+        e := fail();
+        if e.has_value() { n += 1; }
+    }
+    std::println("expected loop done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(expected_only.compiled);
+    CUPEL_CHECK(expected_only.ran);
+    CUPEL_CHECK_EQ(expected_only.stats.graph_bytes, 0u);
+    CUPEL_CHECK_EQ(expected_only.stats.storage_bytes, 0u);
+    // §23.5 箱子 = 24 字节（abi::kExpectedSize）；10 次构造 ⇒ 下界 240。
+    CUPEL_CHECK(expected_only.stats.runtime_bytes >= 10u * 24u);
+    std::println("§22.1 accounts: expected-only storage={} runtime={} graph={}",
+                 expected_only.stats.storage_bytes, expected_only.stats.runtime_bytes,
+                 expected_only.stats.graph_bytes);
+}
+
+// FEAT-GC-031（§22.1 归位验收）：三个"只做一件事"的小程序，分别打印三本账。
+// ① expected 失败构造：箱子（24B/次）→ `runtime_bytes`，`storage_bytes` 必须为 0；
+// ② 大量字符串拼接：每次 `str_concat` 的缓冲 → `storage_bytes`，`graph_bytes` 必须为 0；
+// ③ 大量 vector 增长：每次扩容的缓冲 → `storage_bytes`，`graph_bytes` 必须为 0。
+// 这些下界只依赖"分配了一定要出现"这一事实，不依赖具体容量增长策略。
+CUPEL_TEST(gc, three_accounts_repartition) {
+    const auto expected_fail = run_source(R"(
+import std;
+fail: () -> std::expected<i64, std::string> = {
+    return std::unexpected("boom");
+}
+main: () -> int = {
+    n: i64 = 0;
+    for 0 ..< 10 do (i) {
+        e := fail();
+        if e.has_value() { n += 1; }
+    }
+    std::println("expected loop done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(expected_fail.compiled);
+    CUPEL_CHECK(expected_fail.ran);
+    CUPEL_CHECK_EQ(expected_fail.stats.graph_bytes, 0u);
+    CUPEL_CHECK_EQ(expected_fail.stats.storage_bytes, 0u);
+    CUPEL_CHECK(expected_fail.stats.runtime_bytes >= 10u * 24u);
+    std::println("§22.1 expected-only: graph={} storage={} runtime={}",
+                 expected_fail.stats.graph_bytes, expected_fail.stats.storage_bytes,
+                 expected_fail.stats.runtime_bytes);
+
+    const auto string_heavy = run_source(R"(
+import std;
+main: () -> int = {
+    s: std::string = "x";
+    for 0 ..< 64 do (i) { s = s + "ab"; }
+    std::println("str done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(string_heavy.compiled);
+    CUPEL_CHECK(string_heavy.ran);
+    CUPEL_CHECK_EQ(string_heavy.stats.graph_bytes, 0u);
+    // 每次拼接至少产生 2 字节载荷 + 4 字节长度头 + 1 字节 NUL 的新串。
+    CUPEL_CHECK(string_heavy.stats.storage_bytes >= 64u * 7u);
+    std::println("§22.1 string-only: graph={} storage={} runtime={}",
+                 string_heavy.stats.graph_bytes, string_heavy.stats.storage_bytes,
+                 string_heavy.stats.runtime_bytes);
+
+    const auto vector_heavy = run_source(R"(
+import std;
+main: () -> int = {
+    v: std::vector<i64> = {};
+    for 0 ..< 128 do (i) { v.push_back(i); }
+    std::println("vec done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(vector_heavy.compiled);
+    CUPEL_CHECK(vector_heavy.ran);
+    CUPEL_CHECK_EQ(vector_heavy.stats.graph_bytes, 0u);
+    // 末次缓冲至少容纳 128 个 i64；扩容只增不减，账目必然 ≥ 这个下界。
+    CUPEL_CHECK(vector_heavy.stats.storage_bytes >= 128u * 8u);
+    std::println("§22.1 vector-only: graph={} storage={} runtime={}",
+                 vector_heavy.stats.graph_bytes, vector_heavy.stats.storage_bytes,
+                 vector_heavy.stats.runtime_bytes);
 }
 
 // F22 / §22.1 第三本账：**fiber 栈**必须计入 `runtime_bytes`。旧实现只统计闭包环境

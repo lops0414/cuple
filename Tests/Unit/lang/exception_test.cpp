@@ -813,3 +813,28 @@ main: () -> int = {
     CUPEL_CHECK_EQ(std::string{r.output},
                    std::string{"has=false code=0 category=[user] msg=[bad]\n"});
 }
+
+// 回归：`expected<T,E>` 作为**局部声明**（函数本身不返回 expected）时，lowering 也需要
+// 一个 scratch 暂存箱句柄。旧实现只在 `return_stmt` 预留，于是"循环体内声明一次 expected"
+// 会直接报内部错误 `E_WASM_0304 局部索引越界`——那种错误用户根本无从下手。
+CUPEL_TEST(err, expected_local_decl_needs_scratch) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n: i64 = 0;
+    for 0 ..< 10 do (i) {
+        e: std::expected<i64, std::string> = std::unexpected("bad");
+        if !e.has_value() { n += 1; }
+        g: std::expected<i64, std::string> = std::unexpected("no");
+        if g.has_value() { n += 100; }
+    }
+    std::println("n=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=10"} + char(10));
+    // 记账归位（期望箱进第三本账）由 gc.three_accounts_repartition 覆盖，这里只验语义。
+}

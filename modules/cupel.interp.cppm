@@ -238,8 +238,10 @@ public:
     /// §22.1 **三本账**（分开计数、各自机器可查、互不重叠）：
     ///   - `graph_bytes`：用户图类型对象的载荷（走 `gc_alloc`，带对象头、被 GC 扫描）——
     ///     这是"用户选择了 GC 语义"的唯一来源。**累计分配（只增）**；
-    ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc`，无对象头）——
-    ///     有容器就有它，与"用户选了 GC"正交。**累计分配（只增）**；
+    ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc` 与解释器内部
+    ///     `str_*`/`vector_*` 的缓冲分配，无对象头）——有容器就有它，与"用户选了 GC"正交。
+    ///     **累计分配（只增）**。所有落点都走 `host_alloc_storage()`，不再有绕过记账的
+    ///     `host_alloc` 容器分配；
     ///   - `runtime_bytes`：运行时内部对象。**累计分配（只增）**，覆盖清单：
     ///     ① 闭包环境记录（`closure_env_new`，线性内存）；
     ///     ② channel 缓冲（`cap × 8`）与通道宿主对象（`ChanObj` + 两个信号量，估算）；
@@ -247,7 +249,8 @@ public:
     ///        见 `exec_ctx_bytes()`），在创建时与每次调度落盘时按增长累加；
     ///     ④ 线程任务的 `ThreadTask` 宿主对象（估算）；
     ///     ⑤ 宿主 mutex 对象与 cv / atomic.wait 的等待信号量（懒创建时计）；
-    ///     ⑥ `optional<T>` 的 16 字节箱子（`optional_new` / find / min_element）。
+    ///     ⑥ `optional<T>` 的 16 字节箱子（`optional_new` / find / min_element）；
+    ///     ⑦ `expected<T,E>` 的 24 字节箱子（`alloc_runtime`，lower 的 `emit_expected_box`）。
     ///   三者互斥：运行时对象的分配不写入前两本账，容器存储也不写入第三本账。
     ///   `runtime_live_bytes` 是同一本账的**当前占用**：累计分配里尚未随执行体
     ///   销毁而释放的部分。v0.1 的闭包环境 / 通道 / 宿主表本来就不回收，所以它们
@@ -356,9 +359,15 @@ private:
     void host_file_close(std::uint32_t handle);
     [[nodiscard]] auto host_file_is_open(std::uint32_t handle) const -> bool;
     /// 线性内存堆：起点固定在线性内存"初始大小"处（数据段与帧区都在它下面），
-    /// 只增不减、8 字节对齐；不够就 memory.grow。这是 §23.5「expected 装箱」与字符串
-    /// 拼接的唯一分配来源，脚本侧看不到分配器。
+    /// 只增不减、8 字节对齐；不够就 memory.grow。这是字符串拼接、容器缓冲与
+    /// expected 装箱的唯一分配来源，脚本侧看不到分配器。
     auto host_alloc(std::uint32_t size) -> std::uint32_t;
+    /// 容器/字符串**原始存储**的带账目分配（§22.1 第二本账）：等价于
+    /// `host_alloc(size)` + 把 size 累加进 `stats_storage_bytes`（累计）。
+    /// `cupel.alloc` 导入与解释器内部所有 `str_*` / `vector_*` 的缓冲分配都走这里，
+    /// 保证"只要分配了容器/字符串存储，第二本账就有数"。陷阱时（`ctx_.trap`）
+    /// 不记帐——否则失败的分配会污染账目。
+    auto host_alloc_storage(std::uint32_t size) -> std::uint32_t;
     /// 分区 arena 的慢路径：向全局堆要一个 16 KiB 对齐的新 slab（§14 阶段 A）。
     auto alloc_new_slab(std::uint32_t need) -> std::uint32_t;
     // —— 托管堆（§5：标记-清除，保守扫描根）——
@@ -2399,7 +2408,7 @@ auto Vm::host_file_read_all(std::uint32_t handle) -> std::uint32_t {
     ss << f->rdbuf();
     const auto text = ss.str();
     const auto n = static_cast<std::uint32_t>(text.size());
-    const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+    const auto dst = host_alloc_storage(n + abi::kStringLenBytes + 1);
     if (ctx_.trap) return 0;
     store_mem(dst, 0, abi::kStringLenBytes, n);
     if (ctx_.trap) return 0;
@@ -2411,7 +2420,7 @@ auto Vm::host_file_read_all(std::uint32_t handle) -> std::uint32_t {
 
 auto Vm::alloc_string(std::string_view s) -> std::uint32_t {
     const auto n = static_cast<std::uint32_t>(s.size());
-    const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+    const auto dst = host_alloc_storage(n + abi::kStringLenBytes + 1);
     if (ctx_.trap) return 0;
     store_mem(dst, 0, abi::kStringLenBytes, n);
     if (ctx_.trap) return 0;
@@ -2447,6 +2456,20 @@ auto Vm::host_alloc(std::uint32_t size) -> std::uint32_t {
         return out;
     }
     return alloc_new_slab(need);
+}
+
+/// §22.1 第二本账（容器/字符串存储）：所有 `str_*` / `vector_*` 的缓冲分配都从这里走，
+/// 不再直接调 `host_alloc`。语义与 `cupel.alloc` 完全一致（同一 bump arena、同一对齐），
+/// 唯一区别是**记账**：请求的字节数累加进 `stats_storage_bytes`（累计、只增）。
+/// 记的是请求值而不是对齐后的 slab 字节：与 `cupel.alloc` 的口径保持一致，
+/// 这样"脚本申请了多少存储"在三本账里可直接核对。
+auto Vm::host_alloc_storage(std::uint32_t size) -> std::uint32_t {
+    const auto out = host_alloc(size);
+    if (ctx_.trap) return out;  // 分配失败（堆耗尽）不记账
+    if (size != 0) {
+        shared_->stats_storage_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    return out;
 }
 
 /// 慢路径（每 16 KiB 一次）：向全局堆要一个新 slab，并把它登记到本分区的页属主。
@@ -3080,7 +3103,7 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
     }
     const auto bytes = static_cast<std::uint64_t>(len) * esize;
     if (!check_range(ptr, static_cast<std::uint32_t>(bytes))) return false;
-    const auto buf = host_alloc(static_cast<std::uint32_t>(bytes));
+    const auto buf = host_alloc_storage(static_cast<std::uint32_t>(bytes));
     if (ctx_.trap) return false;
     auto mem = shared_->memory.bytes();
     std::memcpy(mem.data() + buf, mem.data() + ptr, static_cast<std::size_t>(bytes));
@@ -3439,7 +3462,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
-                          abi::Rt::alloc, abi::Rt::closure_env_new, abi::Rt::str_concat, abi::Rt::str_eq,
+                          abi::Rt::alloc, abi::Rt::alloc_runtime, abi::Rt::closure_env_new, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
                           abi::Rt::str_from_i64, abi::Rt::str_to_f64,
                           abi::Rt::map_new, abi::Rt::map_size, abi::Rt::map_add,
@@ -3903,8 +3926,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::alloc: {
                 // §22.1 第二本账：容器/字符串的原始存储（无对象头，与用户是否用图类型无关）。
+                // 走带账目的助手，与解释器内部 str_*/vector_* 的分配同一口径。
                 const auto n = as_u32(pop());
-                shared_->stats_storage_bytes.fetch_add(n, std::memory_order_relaxed);
+                push(host_alloc_storage(n));
+                return std::nullopt;
+            }
+            case abi::Rt::alloc_runtime: {
+                // §22.1 第三本账：**运行时内部对象**（当前唯一使用方 = expected 箱子）。
+                // 与闭包环境/optional 箱子同策略：v0.1 不回收，所以 `note_runtime_alloc`
+                // 同时加累计与当前占用（`runtime_live_bytes`），不动它的既有语义。
+                const auto n = as_u32(pop());
+                note_runtime_alloc(n);
                 push(host_alloc(n));
                 return std::nullopt;
             }
@@ -4332,7 +4364,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto n = (h != 0 && h <= sets_.size())
                                    ? static_cast<std::uint32_t>(sets_[h - 1].size())
                                    : 0u;
-                const auto buf = n == 0 ? 0u : host_alloc(n * 8);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 8);
                 if (ctx_.trap) return ctx_.trap;
                 if (n != 0) {
                     std::uint32_t k = 0;
@@ -4341,7 +4373,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         ++k;
                     }
                 }
-                const auto hdr = host_alloc(12);
+                const auto hdr = host_alloc_storage(12);
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(hdr, 0, 4, buf);
                 store_mem(hdr, 4, 4, n);
@@ -4411,12 +4443,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     if (ctx_.trap) return ctx_.trap;
                 }
                 const auto n = static_cast<std::uint32_t>(handles.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     store_mem(buf + k * 4, 0, 4, handles[k]);
                 }
-                const auto hdr = host_alloc(12);
+                const auto hdr = host_alloc_storage(12);
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(hdr, 0, 4, buf);
                 store_mem(hdr, 4, 4, n);
@@ -4470,7 +4502,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    ? static_cast<std::uint32_t>(maps_[h - 1].size())
                                    : 0u;
                 const auto esize = kind == 2 ? 4u : 8u;
-                const auto buf = n == 0 ? 0u : host_alloc(n * esize);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * esize);
                 if (ctx_.trap) return ctx_.trap;
                 if (n != 0) {
                     std::uint32_t k = 0;
@@ -4484,7 +4516,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         ++k;
                     }
                 }
-                const auto hdr = host_alloc(12);
+                const auto hdr = host_alloc_storage(12);
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(hdr, 0, 4, buf);
                 store_mem(hdr, 4, 4, n);
@@ -4499,7 +4531,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    ? static_cast<std::uint32_t>(maps_[h - 1].size())
                                    : 0u;
                 const auto esize = as_i64key != 0 ? 8u : 4u;
-                const auto buf = n == 0 ? 0u : host_alloc(n * esize);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * esize);
                 if (ctx_.trap) return ctx_.trap;
                 if (n != 0) {
                     std::uint32_t k = 0;
@@ -4527,7 +4559,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         ++k;
                     }
                 }
-                const auto hdr = host_alloc(12);
+                const auto hdr = host_alloc_storage(12);
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(hdr, 0, 4, buf);
                 store_mem(hdr, 4, 4, n);
@@ -4632,7 +4664,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (newcap <= cap) return std::nullopt;
                 const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
                 const auto old = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
-                const auto buf = host_alloc(newcap * esize);
+                const auto buf = host_alloc_storage(newcap * esize);
                 if (ctx_.trap) return ctx_.trap;
                 if (len > 0 && old != 0) {
                     for (std::uint32_t i = 0; i < len * esize; ++i) {
@@ -4653,7 +4685,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 auto cap = static_cast<std::uint32_t>(load_mem(hdr, 8, 4));
                 if (n > cap) {
                     const auto ncap = std::max<std::uint32_t>(n, cap == 0 ? 4 : cap * 2);
-                    const auto ndata = host_alloc(ncap * esize);
+                    const auto ndata = host_alloc_storage(ncap * esize);
                     if (ctx_.trap) return ctx_.trap;
                     if (len != 0) {
                         for (std::uint32_t b = 0; b < len * esize; ++b) {
@@ -4885,7 +4917,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto count = to > from ? to - from : 0u;
                 std::uint32_t buf = 0;
                 if (count != 0) {
-                    buf = host_alloc(count * esize);
+                    buf = host_alloc_storage(count * esize);
                     if (ctx_.trap) return ctx_.trap;
                     // §4.1：整段搬运（一次界内检查 + memcpy），不再逐字节。
                     if (!mem_copy_bytes(buf, data + from * esize, count * esize)) {
@@ -4907,7 +4939,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
                 if (n > cap) {
                     const auto ncap = std::max<std::uint32_t>(n, cap == 0 ? 4 : cap * 2);
-                    data = host_alloc(ncap * esize);
+                    data = host_alloc_storage(ncap * esize);
                     if (ctx_.trap) return ctx_.trap;
                     cap = ncap;
                     store_mem(hdr, 0, 4, data);
@@ -5004,7 +5036,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (index > len) return std::nullopt;
                 if (len == cap) {
                     const auto ncap = std::max<std::uint32_t>(4, cap == 0 ? 4 : cap * 2);
-                    const auto nd = host_alloc(ncap * esize);
+                    const auto nd = host_alloc_storage(ncap * esize);
                     if (ctx_.trap) return ctx_.trap;
                     // §4.1：扩容搬运用 memcpy（原先逐字节 1.6 万次 store_mem）
                     if (!mem_copy_bytes(nd, data, len * esize)) return std::nullopt;
@@ -5048,7 +5080,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return ctx_.trap;
                 const auto total = static_cast<std::uint32_t>(va.size() + vb.size());
                 // 先分配（可能 memory.grow 让旧视图失效），再重新取一次视图
-                const auto dst = host_alloc(total + abi::kStringLenBytes + 1);
+                const auto dst = host_alloc_storage(total + abi::kStringLenBytes + 1);
                 if (ctx_.trap) return ctx_.trap;
                 if (!str_view(hdr_a, va) || !str_view(hdr_b, vb)) return ctx_.trap;
                 store_mem(dst, 0, abi::kStringLenBytes, total);
@@ -5280,7 +5312,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
 #endif
                 const auto n = static_cast<std::uint32_t>(names.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(names[k]);
@@ -5349,7 +5381,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 if (text.empty()) lines.clear();
                 const auto n = static_cast<std::uint32_t>(lines.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(lines[k]);
@@ -5407,7 +5439,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     freeaddrinfo(res);
                 }
                 const auto n = static_cast<std::uint32_t>(ips.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto h = alloc_string(ips[k]);
@@ -5601,7 +5633,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     }
                 }
                 const auto n = static_cast<std::uint32_t>(ready.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 8);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 8);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     store_mem(buf + k * 8, 0, 8, static_cast<std::uint64_t>(ready[k]));
@@ -5850,7 +5882,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 std::ranges::sort(names);
                 const auto n = static_cast<std::uint32_t>(names.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(names[k]);
@@ -6149,7 +6181,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 char tmp[24]{};
                 const auto r = std::to_chars(tmp, tmp + sizeof tmp, v);
                 const auto n = static_cast<std::uint32_t>(r.ptr - tmp);
-                const auto dst = host_alloc(n + abi::kStringLenBytes + 1);
+                const auto dst = host_alloc_storage(n + abi::kStringLenBytes + 1);
                 if (ctx_.trap) return ctx_.trap;
                 store_mem(dst, 0, abi::kStringLenBytes, n);
                 if (ctx_.trap) return ctx_.trap;
@@ -6228,7 +6260,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     if (i > start) words.emplace_back(s.substr(start, i - start));
                 }
                 const auto n = static_cast<std::uint32_t>(words.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(words[k]);
@@ -6268,7 +6300,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     }
                 }
                 const auto n = static_cast<std::uint32_t>(parts.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(parts[k]);
@@ -6305,7 +6337,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     }
                 }
                 const auto n = static_cast<std::uint32_t>(parts.size());
-                const auto buf = n == 0 ? 0u : host_alloc(n * 4);
+                const auto buf = n == 0 ? 0u : host_alloc_storage(n * 4);
                 if (ctx_.trap) return ctx_.trap;
                 for (std::uint32_t k = 0; k < n; ++k) {
                     const auto handle = alloc_string(parts[k]);

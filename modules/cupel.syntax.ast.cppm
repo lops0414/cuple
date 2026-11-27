@@ -170,7 +170,8 @@ optional_,
     /// `std::error`（§10 错误模型）：宿主堆上 `{ code:i64, category:i32, message:i32 }`
     /// 16 字节块的 **4 字节句柄**。与 string 同宽度，但语义独立：
     /// `code()` / `category()` / `message()` 是三个内置方法，`message()` 返回字符串。
-    /// 对象不回收（与 expected 箱同策略，记入 `stats_storage_bytes`）。
+    /// 对象不回收（与 expected 箱同策略）；记入 §22.1 第二本账 `stats_storage_bytes`
+    /// （expected 箱子走 `alloc_runtime`，记第三本账，二者口径不同）。
     error_,
     /// 脚本枚举（`Color: @enum type = { red; green; blue; }`）：
     /// `pointee` 存枚举**名字**（名字池下标，与 `user` 同形），底层是 4 字节有符号整数

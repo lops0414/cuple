@@ -7038,3 +7038,208 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"inits=1 v1=7 v2=7\n"});
 }
+
+// ⑧ 初值抛异常：guard 必须回滚到 0（对齐 C++ 的 `__cxa_guard_abort`），下一次进入
+//    重试。不回滚时第二次进入会等满 30s 兜底（用例本身就会因此变慢/超时）。
+//    同时验证：异常确实中断了初值求值（第一次没有把任何值写进 static），
+//    并且重抛保持了原异常（`catch(e: std::string)` 照常按 tag 接住）。
+CUPEL_TEST(sema, static_local_retries_after_init_throws) {
+    auto r = run_source(R"(
+import std;
+attempts: i64 = 0;
+seed: () -> i64 = {
+    attempts += 1;
+    if attempts == 1 {
+        throw("boom");
+    }
+    return 42;
+}
+probe: () -> i64 = {
+    static v: i64 = seed();
+    return v;
+}
+main: () -> int = {
+    try { x := probe(); std::println("unexpected (x)$"); }
+    catch(e: std::string) { std::println("caught (e)$"); }
+    v := probe();
+    std::println("v=(v)$ attempts=(attempts)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"caught boom\nv=42 attempts=2\n"});
+
+    // 同一个回滚路径不关心载荷类型：`std::error` 传播（§23.5）走的是同一个 throw，
+    // 重抛后仍按 tag 被 `catch(e: std::error)` 接住，下一次进入同样能重试。
+    auto r2 = run_source(R"(
+import std;
+attempts: i64 = 0;
+seed: () -> i64 = {
+    attempts += 1;
+    if attempts == 1 {
+        throw(std::error{ .code = 7, .category = "io", .message = "disk" });
+    }
+    return 9;
+}
+probe: () -> i64 = {
+    static v: i64 = seed();
+    return v;
+}
+main: () -> int = {
+    try { x := probe(); std::println("unexpected (x)$"); }
+    catch(e: std::error) { std::println("err (e.message())$"); }
+    v := probe();
+    std::println("v=(v)$ attempts=(attempts)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r2.compiled);
+    if (!r2.compiled) return;
+    CUPEL_CHECK(r2.ran);
+    CUPEL_CHECK_EQ(r2.output, std::string{"err disk\nv=9 attempts=2\n"});
+}
+
+// ⑨ 两个真线程同时首次进入、初值抛一次：回滚后**只有一个**重试者（重试同样走
+//    guard 的 0→1 CAS），两边最终都拿到同一个值。`attempts` 恰好 2 就是"没有
+//    两个线程同时重试"的直接证据（若并行重试，第二次初值求值会被跑两遍）。
+CUPEL_TEST(sema, static_local_concurrent_retry_has_single_winner) {
+    auto r = run_source(R"(
+import std;
+shared attempts: std::atomic<i64> = 0;
+shared seen1: std::atomic<i64> = 0;
+shared seen2: std::atomic<i64> = 0;
+seed: () -> i64 = {
+    n := attempts.fetch_add(1, std::memory_order::relaxed) + 1;
+    if n == 1 {
+        throw("boom");
+    }
+    return 77;
+}
+probe: () -> i64 = {
+    static v: i64 = seed();
+    return v;
+}
+worker1: () = {
+    ok: i64 = 0;
+    while ok == 0 {
+        try { v := probe(); seen1.store(v); ok = 1; }
+        catch(e: std::string) { }
+    }
+}
+worker2: () = {
+    ok: i64 = 0;
+    while ok == 0 {
+        try { v := probe(); seen2.store(v); ok = 1; }
+        catch(e: std::string) { }
+    }
+}
+main: () -> int = {
+    t1 := thread::spawn(worker1);
+    t2 := thread::spawn(worker2);
+    t1.join();
+    t2.join();
+    std::println("attempts=(attempts.load())$ v1=(seen1.load())$ v2=(seen2.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"attempts=2 v1=77 v2=77\n"});
+}
+
+// ⑩ 递归初始化：同一执行体在自己的初值求值过程中又执行到同一声明。
+//    C++ 里是未定义行为/死锁；我们给确定性错误 E_RT_0409，**不**落到 30s 兜底
+//    （若走兜底，这个用例会慢到肉眼可见）。
+CUPEL_TEST(sema, static_local_recursive_init_is_deterministic_error) {
+    auto r = run_source(R"(
+import std;
+f: (n: i64) -> i64 = {
+    static v: i64 = f(1);
+    return v + n;
+}
+main: () -> int = {
+    x := f(0);
+    std::println("unreachable (x)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.has_code(ErrCode::rt_static_recursion));
+}
+
+// ⑪ 初值被 **trap**（不是 throw）打断：wasm trap 不是异常，lowering 的 catch 清理块
+//    不会运行，所以回滚必须发生在执行体终止的收口处。子线程在初值里除零 trap，
+//    主线程 join 之后重试必须成功（guard 已回 0，而不是停 1 等 30s）。
+CUPEL_TEST(sema, static_local_rolls_back_after_init_traps) {
+    auto r = run_source(R"(
+import std;
+shared attempts: std::atomic<i64> = 0;
+shared unused: std::atomic<i64> = 0;
+seed: () -> i64 = {
+    n := attempts.fetch_add(1, std::memory_order::relaxed) + 1;
+    if n == 1 {
+        z: i64 = 0;
+        return 1 / z;
+    }
+    return 5;
+}
+probe: () -> i64 = {
+    static v: i64 = seed();
+    return v;
+}
+boom: () = {
+    v := probe();
+    unused.store(v);
+}
+main: () -> int = {
+    t := thread::spawn(boom);
+    t.join();
+    w := probe();
+    std::println("w=(w)$ attempts=(attempts.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"w=5 attempts=2\n"});
+}
+
+// ⑫ 初值抛异常时「static 回滚块」与「外层栈展开」的交互：函数级 catch_all_ref
+//    照常按 LIFO 析构局部对象，随后 static 的清理块把 guard 回滚，异常再原样
+//    到达调用方的 catch。两个 try_table 嵌套，顺序必须是"先析构、后捕获"。
+CUPEL_TEST(sema, static_local_throw_unwind_still_runs_scope_dtors) {
+    auto r = run_source(R"(
+import std;
+Guard: @value type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+attempts: i64 = 0;
+boom: () -> i64 = {
+    attempts += 1;
+    throw("bang");
+    return 0;
+}
+f: () -> i64 = {
+    g := Guard("f");
+    static v: i64 = boom();
+    return v;
+}
+main: () -> int = {
+    try { x := f(); std::println("unexpected (x)$"); }
+    catch(e: std::string) { std::println("caught (e)$ attempts=(attempts)$"); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"dtor f\ncaught bang attempts=1\n"});
+}

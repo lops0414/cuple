@@ -96,6 +96,7 @@ enum class ErrCode : u32 {
     rt_script_io = 406,              // E_RT_0406 脚本文件打不开（宿主调 run_file）
     rt_thread_already_joined = 407,  // E_RT_0407 重复 join（§6.9）
     rt_thread_cancelled = 408,       // E_RT_0408 线程在取消检查点上被协作式取消（§6.9）
+    rt_static_recursion = 409,       // E_RT_0409 同一执行体重入自己的 static 初值求值（§22.3.1 第 6 条）
 
     // —— 链接（LINK）：模块装不进去，不是脚本运行得不对 ——
     // 与 RT 分开的原因：LINK 发生在"还没有开始执行"的时刻，调用方该做的是
@@ -302,6 +303,7 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_bad_handle: return "E_RT_0405";
         case ErrCode::rt_thread_already_joined: return "E_RT_0407";
         case ErrCode::rt_thread_cancelled: return "E_RT_0408";
+        case ErrCode::rt_static_recursion: return "E_RT_0409";
         case ErrCode::rt_script_io: return "E_RT_0406";
         case ErrCode::link_missing_host: return "E_LINK_0500";
     }
@@ -354,6 +356,7 @@ auto describe(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_bad_handle: return "句柄 generation 已过期";
         case ErrCode::rt_thread_already_joined: return "线程已经 join 过";
         case ErrCode::rt_thread_cancelled: return "线程已被协作式取消";
+        case ErrCode::rt_static_recursion: return "static 局部递归初始化";
         case ErrCode::rt_script_io: return "脚本文件打不开";
         case ErrCode::link_missing_host: return "脚本要求宿主提供该导入，但注册表里没有";
     }

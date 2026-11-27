@@ -460,6 +460,11 @@ private:
         std::vector<PendingCallback> pending_callbacks{};
         std::uint32_t host_callback_base{0xFFFF'FFFFu};
         std::vector<std::vector<std::uint64_t>> thread_globals{};
+        /// §22.3.1 第 6 条：本执行体**正在求值**的 static 初值（guard 全局下标，LIFO）。
+        /// 只给两件事用：①递归初始化检测（重入自己正在初始化的 static → 确定性错误）；
+        /// ②trap 终止执行体时把 guard 回滚到 0（否则其它线程会一直等到 30s 兜底）。
+        /// 挂在 ExecCtx 上而不是 Vm 上：fiber 换出/迁移时它跟着执行体走。
+        std::vector<std::uint32_t> static_inits{};
         bool yield_requested{false};
     };
     /// §22.1 第三本账（fiber 栈）：把 `ExecCtx` 里各 vector 的**容量**换算成宿主字节数。
@@ -520,6 +525,17 @@ private:
     std::uint64_t main_result_{0};
     bool main_finished_{false};
     void save_current_fiber();
+    /// §22.3.1 第 6 条：本执行体是否**正在**初始化 `gi`（= 自己就是 guard 的赢家）。
+    /// 只在 `once_begin` 看到 guard==1 时用：命中就说明是递归初始化，立即报错。
+    [[nodiscard]] auto is_own_static_init(std::uint32_t gi) const -> bool {
+        return std::ranges::find(ctx_.static_inits, gi) != ctx_.static_inits.end();
+    }
+    /// 从"本执行体正在初始化"的记录里移除 `gi`（正常路径是栈顶；非栈顶时删最后一条）。
+    void pop_static_init(std::uint32_t gi);
+    /// 执行体 trap 终止时回滚它名下**未完成**的 static 初始化：guard 1→0 并唤醒等待方。
+    /// trap 不是 wasm 异常，lowering 的 catch 清理块不会运行，所以必须有这个收口，
+    /// 否则 guard 永远停在 1、其它线程要等 30s 兜底。
+    void rollback_static_inits(ExecCtx& c);
     auto switch_to_runnable() -> bool;
     /// F4-b2e 协作量子计数：每 1024 条指令检查一次「是否该让出」。
     std::uint32_t quantum_tick_{0};
@@ -1919,6 +1935,7 @@ auto Vm::exec_ctx_bytes(const ExecCtx& c) noexcept -> std::uint64_t {
     for (const auto& g : c.thread_globals) {
         n += static_cast<std::uint64_t>(g.capacity()) * sizeof(std::uint64_t);
     }
+    n += static_cast<std::uint64_t>(c.static_inits.capacity()) * sizeof(std::uint32_t);
     return n;
 }
 
@@ -1959,6 +1976,33 @@ void Vm::release_fiber_stack(FiberState& f) {
     note_runtime_release(f.stack_bytes + f.fixed_bytes);
     f.stack_bytes = 0;
     f.fixed_bytes = 0;
+}
+
+void Vm::pop_static_init(std::uint32_t gi) {
+    auto& inits = ctx_.static_inits;
+    if (inits.empty()) return;
+    if (inits.back() == gi) {
+        inits.pop_back();
+        return;
+    }
+    const auto it = std::ranges::find(inits, gi);
+    if (it != inits.end()) inits.erase(it);
+}
+
+void Vm::rollback_static_inits(ExecCtx& c) {
+    if (c.static_inits.empty()) return;
+    // 只动**本执行体**记录在案的 guard：别的执行体正在初始化的 static 不归我们回滚。
+    for (const auto gi : c.static_inits) {
+        if (gi >= shared_->shared_values.size()) continue;
+        std::uint64_t expected = 1;
+        if (std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
+                .compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+            // 与 once_abort 完全一致：唤醒等待方，让它们按"未初始化"重试。
+            atomic_sem_of(gi)->release(1024);
+        }
+    }
+    c.static_inits.clear();
 }
 
 void Vm::save_current_fiber() {
@@ -2247,6 +2291,7 @@ void Vm::reset_for_reuse() {
     ctx_.pending_callbacks.clear();
     ctx_.host_callback_base = 0xFFFF'FFFFu;
     ctx_.thread_globals.clear();
+    ctx_.static_inits.clear();
     ctx_.yield_requested = false;
     // §22.1 第三本账：执行体队列被销毁 → 各执行体占的栈字节从**当前占用**扣回
     // （累计分配按定义保留）；`ctx_` 的 vector 容量被刻意保留（复用目的），
@@ -3543,7 +3588,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         for (std::size_t i = 0; i < ft.results.size(); ++i) push(out.values[i]);
         return std::nullopt;
     }
-    for (const auto rt : {abi::Rt::once_begin, abi::Rt::once_end,
+    for (const auto rt : {abi::Rt::once_begin, abi::Rt::once_end, abi::Rt::once_abort,
                           abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
@@ -4399,12 +4444,26 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         if (guard.compare_exchange_strong(expected, 1,
                                                           std::memory_order_acq_rel,
                                                           std::memory_order_acquire)) {
+                            // 赢家登记"本执行体正在初始化它"：递归检测与 trap 收口
+                            // 都靠这份记录。CAS 0→1 只有一个赢家 ⇒ 不会并行重试。
+                            ctx_.static_inits.push_back(gi);
                             push(1);  // 本执行体负责求值初值
                             return std::nullopt;
                         }
                         continue;  // 竞争失败：按 guard 的新值重新判定
                     }
-                    // cur == 1：别的执行体正在初始化。
+                    // cur == 1。先判递归初始化：本执行体自己就是赢家时，等下去只有
+                    // 死路（C++ 里是未定义行为/死锁）。给确定性错误，不落到 30s 兜底。
+                    if (is_own_static_init(gi)) {
+                        return failure(
+                            ErrCode::rt_static_recursion, SourcePos{},
+                            std::format("static 局部递归初始化（guard 全局 #{}）：本执行体在自己"
+                                        "的初值求值过程中又执行到了同一声明——C++ 里这是"
+                                        "未定义行为/死锁，这里给出确定性错误；把初值里的返回"
+                                        "路径与 static 本身解耦（例如先算好再赋值）",
+                                        gi));
+                    }
+                    // 别的执行体正在初始化。
                     // 同 Vm 还有可运行的执行体（协作式 fiber）→ 让出并重放本导入，
                     // 让它先跑完；否则阻塞宿主线程等 once_end 的许可（真跨线程 do-await）。
                     if (has_other_runnable()) {
@@ -4415,17 +4474,18 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     auto sem = atomic_sem_of(gi);
                     shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                     // 带超时的轮询：即使错过来自另一个执行体的许可，也只会晚 100ms
-                    // 重新观察 guard，不会永久挂住（once_end 一次性放足够多的许可）。
-                    // 兜底期限：初始化者若 trap / 递归初始化同一 static，guard 永远停在 1，
-                    // 30s 后明确报错而不是把进程挂死（CI 的 ctest 超时是 900s）。
+                    // 重新观察 guard，不会永久挂住（once_end/once_abort 一次性放足够
+                    // 多的许可）。兜底期限：初始化者若 trap（而不是 throw），guard 本
+                    // 应在收口处被回滚；这里仍留 30s 兜底，避免任何遗漏把进程挂死
+                    // （CI 的 ctest 超时是 900s）。
                     const auto deadline =
                         std::chrono::steady_clock::now() + std::chrono::seconds(30);
                     while (gi < shared_->shared_values.size() &&
                            guard.load(std::memory_order_acquire) == 1) {
                         if (std::chrono::steady_clock::now() >= deadline) {
                             return failure(ErrCode::rt_trap, SourcePos{},
-                                           "static 局部初始化等待超时（30s）：初始化者可能"
-                                           " trap 或递归初始化同一个 static");
+                                           "static 局部初始化等待超时（30s）：初始化者所在的"
+                                           "执行体可能已不再推进（例如它正等待本执行体）");
                         }
                         // STW 协议：阻塞在导入里也必须能停车。否则初始化者的 GC 在等
                         // 这台 Vm 停车、这台 Vm 又在等初始化者 once_end —— 互等死锁
@@ -4442,12 +4502,38 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                    std::format("static 初始化的 guard 全局 {} 越界（内部错误）",
                                                gi));
                 }
+                // 赢家的初值求值成功：从"正在初始化"记录里弹出（递归检测与 trap
+                // 收口都依赖它，留在表里会让同一执行体后续的合法重入被误判）。
+                pop_static_init(gi);
                 // 初值已经写进存储全局：先 release 置 2，再唤醒等待方（acquire 侧
                 // 因此能看到初值）。每个 guard 只会有一次 once_end，所以一次性给的
                 // 许可不会累积（信号量上限 1'000'000，线程数上限默认 256）。
                 std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
                     .store(2, std::memory_order_release);
                 atomic_sem_of(gi)->release(1024);
+                return std::nullopt;
+            }
+            // §22.3.1 第 6 条：初值求值失败（throw / 栈展开）后的回滚，对齐
+            // `__cxa_guard_abort`。lowering 在初值的 catch_all_ref 清理块里调用它，
+            // 然后 throw_ref 原样重抛，所以异常照常到达调用方的 `catch`。
+            case abi::Rt::once_abort: {
+                const auto gi = as_u32(pop());
+                if (gi >= shared_->shared_values.size()) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("static 初始化的 guard 全局 {} 越界（内部错误）",
+                                               gi));
+                }
+                pop_static_init(gi);
+                // 只做 1→0 的 CAS：若 guard 已被别人推进（例如重复清理），把它写回 0
+                // 会造出"两个赢家同时求值"，所以用 CAS 而不是 store。
+                std::uint64_t expected = 1;
+                if (std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
+                        .compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                    // 等待方被唤醒后重新观察 guard：看到 0 ⇒ 按"未初始化"重试，
+                    // 仍然只有一个执行体能 CAS 成功（不会并行重试）。
+                    atomic_sem_of(gi)->release(1024);
+                }
                 return std::nullopt;
             }
             case abi::Rt::atomic_rmw: {
@@ -6876,6 +6962,9 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.trap.reset();
     stats_ = {};
     gc_tick_ = 0;
+    // 上一轮若以 trap 收场，名下未完成的 static 初始化已在收口处回滚；这里再清一次
+    // 记录，保证复用的 Vm 不会把旧记录当成"正在初始化"（递归检测会误报）。
+    ctx_.static_inits.clear();
     }  // !ctx_ready
     // 上一次运行残留的 finalizer 队列不能跨入口：它们指向的对象可能已经被释放。
     // **F4 迁移**：`ctx_ready == true`（接手别的执行体）时不能做这一步——
@@ -8292,7 +8381,17 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     // 只在创建/换出点记过账；这里保证 `run()`/`invoke()` 返回后 `gc_stats()` 的
     // 当前占用与真实容量一致（累计账只会因这一笔增长）。
     account_ctx_stack();
-    if (ctx_.trap) return std::unexpected(*ctx_.trap);
+    if (ctx_.trap) {
+        // §22.3.1 第 6 条：trap 终止执行体时把名下未完成的 static 初始化回滚
+        // （wasm trap 不是异常，lowering 的 catch 清理块不会运行）。当前执行体的
+        // ctx_ 还没落盘，其余 fiber 的记录在各自的 FiberState 里——一起回滚，
+        // 否则共享同一模块的其它线程会一直等到 30s 兜底。
+        rollback_static_inits(ctx_);
+        for (auto& up : fibers_) {
+            if (up) rollback_static_inits(up->ctx);
+        }
+        return std::unexpected(*ctx_.trap);
+    }
     return main_finished_ ? main_result_ : result;
 }
 

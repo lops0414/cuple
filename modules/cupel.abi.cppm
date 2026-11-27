@@ -305,6 +305,8 @@ enum class Rt : std::uint8_t {
     once_begin = 214,
     /// (i32 guard_gi) -> ()：写 2（release）+ 唤醒等待方。由初始化者求值完初值后调用。
     once_end = 215,
+    // 初值失败后的回滚入口 `once_abort` 属于本组，但编号是 219（号段冻结，只能追加）——
+    // 声明在枚举末尾，见那里的注释。
     // —— §22.1 第三本账：运行时内部对象专用分配 ——
     /// (i32 size) -> i32：在宿主堆上分配一块**运行时内部对象**的载荷（无对象头、
     /// 不被 GC 扫描），并把 size 累加进 `stats_runtime_bytes`（累计语义，与
@@ -329,12 +331,20 @@ enum class Rt : std::uint8_t {
     /// 先补一次停车应答再回到解释器循环。参数 token 只提供 API 形状（与
     /// `thread_park` 一致：动作作用于当前线程；线程自己的 token 在 spawn 返回前不可得）。
     thread_blocking = 218,
+    // —— `static` 局部的初始化失败回滚（§22.3.1 第 6 条）——
+    // 语义上属于 214/215 那一组，但 ABI 编号一经发布即冻结，新入口只能往后追加。
+    /// (i32 guard_gi) -> ()：初值求值**失败**（throw / 栈展开）时把 guard 从 1 回滚到 0
+    /// 并唤醒等待方，允许**下一次**进入重试——对齐 C++ 的 `__cxa_guard_abort`。
+    /// 由 lowering 在初值的 `catch_all_ref` 清理块里调用，随后 `throw_ref` 原样重抛；
+    /// 只做 1→0 的 CAS（若已被别人推进就不动），所以不会出现"两个赢家同时重试"。
+    once_abort = 219,
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
-// 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
+// 必须是**枚举值最大者**的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_blocking) + 1;
+// 目前最大枚举值 = 最后声明的 `once_abort = 219`；将来追加更大的编号时要同步这里。
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::once_abort) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -569,6 +579,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::env_has: return "env_has";
         case Rt::once_begin: return "once_begin";
         case Rt::once_end: return "once_end";
+        case Rt::once_abort: return "once_abort";
     }
     return "?";
 }
@@ -789,7 +800,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // static 局部一次性初始化：guard 是共享全局下标，i32 状态机在运行时里。
         case Rt::once_begin: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
-        case Rt::once_end: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::once_end:
+        case Rt::once_abort: return cupel::wasm::FuncType{{V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

@@ -1384,12 +1384,14 @@ private:
             }
         }
         // `static` 局部的一次性初始化（§22.3.1 第 6 条）：guard 的比较交换/等待与
-        // 完成通知是运行时导入（`once_begin` / `once_end`）。只要 sema 收集到任何一个
-        // static 局部就登记——必须在"声明内部函数"之前定下来（funcidx 空间不可变）。
+        // 完成通知是运行时导入（`once_begin` / `once_end`），初值失败后的回滚是
+        // `once_abort`。只要 sema 收集到任何一个 static 局部就登记——必须在"声明内部
+        // 函数"之前定下来（funcidx 空间不可变）。
         for (const auto& g : sema_.globals) {
             if (!g.is_static_local) continue;
             needed_[static_cast<std::size_t>(abi::Rt::once_begin)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::once_end)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::once_abort)] = true;
             break;
         }
         // 按 Rt 的**枚举全序**遍历，不写死清单：新增导入时漏改一处 = 静默少一个 import，
@@ -5442,9 +5444,29 @@ private:
     }
 
     /// `static x: T = <expr>` 的降级（C++11 magic statics，§22.3.1 第 6 条）。
-    /// 形态：`if (once_begin(guard)) { <求值初值>; global.set 存储; once_end(guard) }`。
+    /// 形态：
+    /// ```
+    /// if (once_begin(guard)) {
+    ///   block $done (empty)
+    ///     block (result exnref)                  ;; catch_all_ref 的落点
+    ///       try_table (catch_all_ref @0)
+    ///         <求值初值>; global.set; once_end(guard); br $done
+    ///       end
+    ///     end                                    ;; 落点块：exnref 在栈上
+    ///     once_abort(guard); throw_ref           ;; 初值失败：回滚到 0 再原样重抛
+    ///   end
+    /// }
+    /// ```
     /// guard 的 0→1 比较交换、跨线程 do-await、完成通知都在运行时导入里完成；
     /// 已初始化时只剩一次 acquire load + 分支。
+    /// **回滚块**（对齐 `__cxa_guard_abort`）：初值抛异常时 guard 不能停在 1，
+    /// 否则后续进入者会一直等到 30s 兜底。运行时只做 1→0 的 CAS + 唤醒等待方，
+    /// 下一次进入因此能重新抢到初始化权（CAS 0→1 只有一个赢家，不会并行重试）。
+    /// **退出时的逆序析构（§22.3.1 第 6 条后半句）有意不发码**：static 只允许
+    /// 标量/枚举/`std::string`——标量没有析构；字符串句柄指向线性内存 arena 里的块，
+    /// 运行时不回收字符串，`run()` 结束时整块内存一起丢弃，所以"逆序销毁 + 句柄清零"
+    /// 没有任何可观测效果。等用户类型能作 static（静态对象槽 + 逆序登记表）时再补；
+    /// 论证见 docs/deviations.md 的 2026-11-28 §22.3.1 第 6 条条目。
     void lower_static_decl(NodeId s, const Node& n) {
         const auto sym = sema_.symbols[s];
         const auto gi = sym.index < user_globals_.size() ? user_globals_[sym.index] : kNoSlot;
@@ -5458,7 +5480,19 @@ private:
         cb_->i32_const(static_cast<std::int32_t>(guard));
         cb_->call(rt_index(abi::Rt::once_begin));
         cb_->if_(cupel::wasm::ValType::empty);
+        // `if` 在 wasm 里也是标签：下面的 br 深度由 level() 推出来，必须把它算进
+        // ctrl_，否则跳转深度会少一层（旧实现没跳转，所以没暴露）。
+        push_ctrl();
         {
+            const auto done_level = level();
+            cb_->block(cupel::wasm::ValType::empty);
+            push_ctrl();
+            cb_->block(cupel::wasm::ValType::exnref);
+            push_ctrl();
+            std::vector<cupel::wasm::CatchClause> clauses(1);
+            clauses[0].kind = cupel::wasm::CatchClause::Kind::catch_all_ref;
+            clauses[0].label_depth = 0;  // 落到紧邻的 `block (result exnref)`
+            cb_->try_table(cupel::wasm::ValType::empty, clauses);
             const auto init = n.first_child;
             if (init != kNoNode) {
                 lower_value_as(init, n.b, want);
@@ -5469,16 +5503,29 @@ private:
             cb_->global_set(gi);
             cb_->i32_const(static_cast<std::int32_t>(guard));
             cb_->call(rt_index(abi::Rt::once_end));
+            cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
+            cb_->end();  // try_table end（try_table 不占标签，ctrl_ 不变）
+            cb_->end();  // 落点块 end → exnref 在栈上
+            pop_ctrl();
+            // 只有异常路径能到这里：回滚 guard（1→0 + 唤醒等待方），再原样重抛。
+            // throw_ref 保持异常对象身份，外层 `catch(e: T)` 照常按 tag 匹配。
+            cb_->i32_const(static_cast<std::int32_t>(guard));
+            cb_->call(rt_index(abi::Rt::once_abort));
+            cb_->throw_ref();
+            cb_->end();  // $done end
+            pop_ctrl();
         }
-        cb_->end();
+        cb_->end();  // if end
+        pop_ctrl();
     }
 
     /// 返回 true 表示该语句是终结语句（return/break/continue）。
     auto lower_stmt(NodeId s) -> bool {
         const auto& n = ast_.node(s);
         // `static x: T = <expr>`：首次执行到该声明时求值一次初值并写进模块级全局。
-        // guard 的 0→1 比较交换、跨线程 do-await、完成通知都在运行时导入里；
-        // 这里只发「if (once_begin(guard)) { 求值; store; once_end(guard) }」。
+        // guard 的 0→1 比较交换、跨线程 do-await、完成通知与失败回滚都在运行时导入里；
+        // 这里发「if (once_begin(guard)) { [try_table: 求值; store; once_end(guard)]
+        //         [catch: once_abort(guard); throw_ref] }」（见 lower_static_decl）。
         if (n.kind == NodeKind::decl && (n.flags & kFlagStatic) != 0) {
             lower_static_decl(s, n);
             return false;

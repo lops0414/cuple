@@ -63,7 +63,8 @@ enum class NodeKind : std::uint8_t {
     // —— inspect 模式匹配（§2.4 expressions.md）——
     namespace_decl, // `n: namespace = { ... }`：a = 名字，children = 成员声明（名字已带 `n::` 前缀）
     delete_stmt,    // 释放语句（§2.2）：提前析构 unique_ptr 指向的对象并置空，child0 = 表达式
-    concept_decl,   // `C: concept = <expr>;`（§2.9）：a = 名字，child0 = 条件表达式
+    concept_decl,   // `C: concept = (T) -> bool = { return ...; };`（§2.9）：a = 名字，
+                    // b = 概念参数名（老形态 `C: concept = <expr>;` 为 0），child0 = 条件表达式
     is_type_test,   // `T is X`（concept 条件）：a = 类型参数名，b = 目标类型
     sizeof_type,    // `sizeof(T)`（concept 谓词，§2.9）：a = 类型参数名（求值时取实参类型的尺寸）
     requires_clause,// `requires <条件>`（declarations.md）：child0 = 条件表达式
@@ -163,6 +164,11 @@ optional_,
     /// 函数类型 `(T1, T2) -> R`（§2.8 / generics-plan §6）：`args` 依次是参数类型
     /// 与最后一个返回类型。值表示（funcref table 槽 + call_indirect）尚未实现。
     function_,
+    /// `std::error`（§10 错误模型）：宿主堆上 `{ code:i64, category:i32, message:i32 }`
+    /// 16 字节块的 **4 字节句柄**。与 string 同宽度，但语义独立：
+    /// `code()` / `category()` / `message()` 是三个内置方法，`message()` 返回字符串。
+    /// 对象不回收（与 expected 箱同策略，记入 `stats_storage_bytes`）。
+    error_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。

@@ -242,6 +242,13 @@ enum class Builtin : std::uint8_t {
     /// `s.data()` / `s.ptr()`：视图底层缓冲的线性内存地址（i64）。
     /// 与 `s.len()` 一起构成宿主互操作所需的 `(ptr,len)` 双值。
     span_data,
+    // —— std::error（§10 错误模型）：稳定错误码 + 分类 ——
+    // `std::error` 在 v0.23 起是独立类型（宿主堆 16 字节块 {code,category,message} 的句柄）。
+    // 三个方法都只读对象，不改它，所以不能是 `string` 上的方法（那会把 code/category
+    // 泄漏给所有字符串，等于没有类型区分）。
+    error_code,      // e.code() -> i64（稳定整数码）
+    error_category,  // e.category() -> string（"user" / "bounds" / "runtime" / ...）
+    error_message,   // e.message() -> string（与 v0.22 的 message 语义一致）
 };
 
 /// 一条闭包捕获（§2.9）。v0.1 的捕获是**创建时刻的值拷贝**：lambda 体里读的是
@@ -710,6 +717,7 @@ private:
                 return std::format("std::set<{}>", tname(args[0]));
             }
             case Prim::invalid: break;
+            case Prim::error_: return "std::error";
         }
         return "<invalid>";
     }
@@ -2033,45 +2041,144 @@ private:
         scopes_.clear();
     }
 
-    /// concept 求值：`is_type_test` 比较实参类型；`&&`/`||`/`!` 递归；其余走常量布尔。
-    auto eval_concept(NodeId e, TypeId actual) -> bool {
+    /// concept 求值：`is` 类型谓词 / `is_type_test` 比较实参类型；`&&`/`||`/`!` 递归；
+    /// `has_member(T, v)` 查类型布局；`sizeof(T)` 比较走 eval_concept_int；其余走常量布尔。
+    /// tparam：概念声明的类型参数名（老形态为 0）。非 0 时，谓词里的名字必须是它。
+    auto eval_concept(NodeId e, TypeId actual, std::uint32_t tparam = 0) -> bool {
         if (e == kNoNode) return false;
         const auto& n = ast_.node(e);
-        if (n.kind == NodeKind::is_type_test) return actual == n.b;
+        if (n.kind == NodeKind::is_type_test) return type_matches(n.b, actual);
+        if (n.kind == NodeKind::is_expr) {
+            // `return T is X;`：只接受「概念参数名 is 目标类型」。
+            const auto subject = n.first_child;
+            if (subject == kNoNode || ast_.node(subject).kind != NodeKind::name) return false;
+            if (tparam != 0 && ast_.node(subject).a != tparam) return false;
+            return type_matches(n.b, actual);
+        }
         if (n.kind == NodeKind::unary && n.op == Op::logical_not) {
-            return !eval_concept(n.first_child, actual);
+            return !eval_concept(n.first_child, actual, tparam);
         }
         if (n.kind == NodeKind::binary &&
             (n.op == Op::logical_and || n.op == Op::logical_or)) {
             const auto lhs = n.first_child;
             const auto rhs = ast_.node(lhs).next_sibling;
-            const bool l = eval_concept(lhs, actual);
-            if (n.op == Op::logical_and) return l && eval_concept(rhs, actual);
-            return l || eval_concept(rhs, actual);
+            const bool l = eval_concept(lhs, actual, tparam);
+            if (n.op == Op::logical_and) return l && eval_concept(rhs, actual, tparam);
+            return l || eval_concept(rhs, actual, tparam);
         }
-        // `sizeof(T) <比较> <整数字面量>`：T 用被检查的实参类型求尺寸。
+        // 比较：两侧都可以是 `sizeof(T)` / 整数字面量（顺序不再要求 sizeof 在左边）。
         if (n.kind == NodeKind::binary &&
             (n.op == Op::eq || n.op == Op::ne || n.op == Op::lt || n.op == Op::le ||
              n.op == Op::gt || n.op == Op::ge)) {
             const auto lhs = n.first_child;
             const auto rhs = ast_.node(lhs).next_sibling;
-            auto size_cmp = [&](NodeId sz_node, NodeId lit_node, bool flip) -> std::optional<bool> {
-                if (ast_.node(sz_node).kind != NodeKind::sizeof_type) return std::nullopt;
-                if (ast_.node(lit_node).kind != NodeKind::int_lit) return std::nullopt;
-                const auto szn = ast_.node(sz_node);
-                const auto lhs_v = szn.b != 0
-                                       ? static_cast<std::int64_t>(
-                                             prim_size(static_cast<Prim>(szn.b)))
-                                       : static_cast<std::int64_t>(concept_size_of(actual));
-                const auto rhs_v = ast_.int_at(ast_.node(lit_node).a);
-                return flip ? compare_ints(n.op, rhs_v, lhs_v) : compare_ints(n.op, lhs_v, rhs_v);
-            };
-            if (auto r = size_cmp(lhs, rhs, false)) return *r;
-            if (auto r = size_cmp(rhs, lhs, true)) return *r;
+            const auto lv = eval_concept_int(lhs, actual, tparam);
+            const auto rv = eval_concept_int(rhs, actual, tparam);
+            if (lv && rv) return compare_ints(n.op, *lv, *rv);
+        }
+        // `has_member(T, v)`：编译期查类型布局；也接受一参形式 `has_member(v)`。
+        if (n.kind == NodeKind::call) {
+            const auto cs = ast_.children(e);
+            if (cs.empty() || ast_.node(cs[0]).kind != NodeKind::name) return false;
+            if (ast_.name_text(ast_.node(cs[0]).a) != "has_member") return false;
+            NodeId member = kNoNode;
+            if (cs.size() == 2) {
+                member = cs[1];
+            } else if (cs.size() == 3) {
+                if (ast_.node(cs[1]).kind != NodeKind::name) return false;
+                if (tparam != 0 && ast_.node(cs[1]).a != tparam) return false;
+                member = cs[2];
+            } else {
+                return false;
+            }
+            if (ast_.node(member).kind != NodeKind::name) return false;
+            const auto tidx = type_index_of(actual);
+            return tidx != kNoType && find_member(tidx, ast_.node(member).a) != nullptr;
         }
         bool ok = false;
         const bool v = eval_const_bool(e, ok);
         return ok && v;
+    }
+
+    /// concept 里的整数值：`sizeof(T)`（取实参类型尺寸）、`sizeof(<标量>)`、整数字面量。
+    [[nodiscard]] auto eval_concept_int(NodeId e, TypeId actual, std::uint32_t tparam)
+        -> std::optional<std::int64_t> {
+        if (e == kNoNode) return std::nullopt;
+        const auto& n = ast_.node(e);
+        if (n.kind == NodeKind::int_lit) return ast_.int_at(n.a);
+        if (n.kind == NodeKind::sizeof_type) {
+            if (n.b != 0) return static_cast<std::int64_t>(prim_size(static_cast<Prim>(n.b)));
+            if (actual == kInvalidTypeId) return std::nullopt;
+            return static_cast<std::int64_t>(concept_size_of(actual));
+        }
+        if (n.kind == NodeKind::call) {
+            const auto cs = ast_.children(e);
+            if (cs.size() == 2 && ast_.node(cs[0]).kind == NodeKind::name &&
+                ast_.name_text(ast_.node(cs[0]).a) == "sizeof" &&
+                ast_.node(cs[1]).kind == NodeKind::name) {
+                // `sizeof(T)`：T 必须是概念参数名；具体标量名（`sizeof(i32)`）在表达式
+                // 语法里不是合法实参，老形态的 `C: concept = sizeof(i32) == 4;` 仍支持。
+                if (tparam != 0 && ast_.node(cs[1]).a == tparam &&
+                    actual != kInvalidTypeId) {
+                    return static_cast<std::int64_t>(concept_size_of(actual));
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// 类型谓词：精确类型 / 派生（is-a）/ 内置类型类（integer/floating/numeric/bool/string）。
+    [[nodiscard]] auto type_matches(TypeId target, TypeId actual) -> bool {
+        if (target == kInvalidTypeId || actual == kInvalidTypeId) return false;
+        if (actual == target) return true;
+        const auto tr = ast_.type(target);
+        const auto ar = ast_.type(actual);
+        if (tr.prim == Prim::user && ar.prim == Prim::user && derives_from(actual, target)) {
+            return true;
+        }
+        if (tr.prim != Prim::user || tr.args != 0) return false;
+        // 用户定义了同名类型 → 它就是普通类型，不能被内置类型类顶替。
+        if (types_by_name_.contains(tr.pointee)) return false;
+        const auto name = ast_.name_text(tr.pointee);
+        if (name == "integer" || name == "integral") return is_integer(ar);
+        if (name == "floating" || name == "floating_point") return is_float(ar);
+        if (name == "numeric" || name == "number") return is_numeric(ar);
+        if (name == "bool") return ar.prim == Prim::bool_;
+        if (name == "string") return ar.prim == Prim::string_;
+        if (name == "signed") {
+            switch (ar.prim) {
+                case Prim::int8: case Prim::int16: case Prim::int32: case Prim::int64:
+                    return true;
+                default: return false;
+            }
+        }
+        if (name == "unsigned") {
+            switch (ar.prim) {
+                case Prim::uint8: case Prim::uint16: case Prim::uint32: case Prim::uint64:
+                    return true;
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    /// 约束名求值：用户 concept 优先，其次内置 concept 名。
+    /// 返回 nullopt 表示名字未定义（调用方报 E_SEMA_0200）。
+    [[nodiscard]] auto eval_named_constraint(std::uint32_t cname, TypeId actual)
+        -> std::optional<bool> {
+        if (auto cit = concepts_.find(cname); cit != concepts_.end()) {
+            const auto decl = cit->second;
+            return eval_concept(ast_.node(decl).first_child, actual, ast_.node(decl).b);
+        }
+        if (actual == kInvalidTypeId) return std::nullopt;
+        const auto name = ast_.name_text(cname);
+        const auto ar = ast_.type(actual);
+        if (name == "integer" || name == "integral") return is_integer(ar);
+        if (name == "floating" || name == "floating_point") return is_float(ar);
+        if (name == "numeric" || name == "number") return is_numeric(ar);
+        if (name == "bool") return ar.prim == Prim::bool_;
+        if (name == "string") return ar.prim == Prim::string_;
+        return std::nullopt;
     }
 
     /// concept 里 `sizeof(T)` 的尺寸：复用 size_align_of（标量按字节、托管引用按 4 字节句柄、
@@ -2854,20 +2961,8 @@ private:
             tnames.push_back(ast_.node(c).a);
             tpack.push_back((ast_.node(c).flags & kFlagVariadic) != 0);
             tconcept.push_back(ast_.node(c).b);
-            // `<T: C>`：查 concept 表并求值（条件暂时是常量布尔；类型谓词 `T is X` 见
-            // generics-plan.md §3.0 的第 3、5 步）。
-            if (ast_.node(c).b != kInvalidTypeId) {
-                const auto cname = ast_.node(c).b;
-                const auto cit = concepts_.find(cname);
-                if (cit == concepts_.end()) {
-                    error_at(ErrCode::sema_type_mismatch, tdecl,
-                             std::format("未定义的 concept 约束 '{}'",
-                                         ast_.name_text(cname)));
-                    return kInvalidTypeId;
-                }
-                // 求值推迟到参数循环（那里才有实参类型 `at`）：这里只做「已定义」检查。
-                (void)cit;
-            }
+            // 约束的求值推迟到 `subst` 建好之后：只有那里才同时拿到
+            // 每个类型参数的实参类型（含只出现在返回类型里的参数）。
         }
         const auto params = param_nodes(tdecl);
         std::vector<TypeId> argt{};
@@ -2897,23 +2992,6 @@ private:
                     subst.emplace(pr.pointee, SubstEntry{kInvalidTypeId, std::move(pack), true});
                     break;
                 }
-                // `T is X` 与常量布尔体的 concept 求值（此处 `at` 是实参类型）
-                if (ti < tconcept.size() && tconcept[ti] != 0) {
-                    const auto cname = tconcept[ti];
-                    const auto cit = concepts_.find(cname);
-                    if (cit == concepts_.end()) {
-                        error_at(ErrCode::sema_type_mismatch, tdecl,
-                                 std::format("未定义的 concept 约束 '{}'",
-                                             ast_.name_text(cname)));
-                        return kInvalidTypeId;
-                    }
-                    const auto cond = ast_.node(cit->second).first_child;
-                    if (at != kInvalidTypeId && !eval_concept(cond, at)) {
-                        error_at(ErrCode::sema_type_mismatch, tdecl,
-                                 std::format("类型不满足约束 '{}'", ast_.name_text(cname)));
-                        return kInvalidTypeId;
-                    }
-                }
                 if (ti < tpack.size() && tpack[ti]) {
                     // 类型包（`Ts...: type`）目前只在语法层被接受：展开位置还没实现，
                     // 所以「把包当单个类型用」必须明确报错，不能静默当成普通参数。
@@ -2926,6 +3004,29 @@ private:
                 subst.emplace(pr.pointee, SubstEntry{at, {}, false});
             }
             effective.push_back(subst_type(pt, subst));
+        }
+        // `<T: C>`：在实例化点用每个类型参数的实际类型求值。所有参数（含只出现在
+        // 返回类型里的 T）都在 `subst` 里，避免漏检；类型包暂不参与约束。
+        for (std::size_t i = 0; i < tnames.size() && i < tconcept.size(); ++i) {
+            if (tconcept[i] == 0) continue;
+            const auto sit = subst.find(tnames[i]);
+            if (sit == subst.end() || sit->second.is_pack ||
+                sit->second.single == kInvalidTypeId) {
+                continue;
+            }
+            const auto cname = tconcept[i];
+            const auto sat = eval_named_constraint(cname, sit->second.single);
+            if (!sat.has_value()) {
+                error_at(ErrCode::sema_unknown_identifier, tdecl,
+                         std::format("未定义的 concept 约束 '{}'", ast_.name_text(cname)));
+                return kInvalidTypeId;
+            }
+            if (!*sat) {
+                error_at(ErrCode::sema_concept_unsatisfied, tdecl,
+                         std::format("类型 '{}' 不满足约束 '{}'",
+                                     tname(sit->second.single), ast_.name_text(cname)));
+                return kInvalidTypeId;
+            }
         }
         // `-> _`（GEN-005）：**不再**用「第一个参数类型」猜——把返回类型留空，
         // 克隆后立即分析函数体，由全部 return 表达式推导（见下面的立即分析）。
@@ -3013,8 +3114,12 @@ private:
             return kNoType;
         }
         std::vector<std::uint32_t> tnames{};
+        std::vector<std::uint32_t> tconcepts{};
         for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
-            if (ast_.node(c).kind == NodeKind::type_param) tnames.push_back(ast_.node(c).a);
+            if (ast_.node(c).kind == NodeKind::type_param) {
+                tnames.push_back(ast_.node(c).a);
+                tconcepts.push_back(ast_.node(c).b);
+            }
         }
         if (tnames.size() != args.size()) {
             error_at(ErrCode::sema_type_mismatch, decl,
@@ -3024,6 +3129,23 @@ private:
         SubstMap subst{};
         for (std::size_t i = 0; i < tnames.size(); ++i) {
             subst.emplace(tnames[i], SubstEntry{args[i], {}, false});
+        }
+        // 泛型类型同样在实例化点检查 `<T: C>` 约束（与泛型函数共用求值器）。
+        for (std::size_t i = 0; i < tnames.size() && i < tconcepts.size(); ++i) {
+            if (tconcepts[i] == 0 || args[i] == kInvalidTypeId) continue;
+            const auto sat = eval_named_constraint(tconcepts[i], args[i]);
+            if (!sat.has_value()) {
+                error_at(ErrCode::sema_unknown_identifier, decl,
+                         std::format("未定义的 concept 约束 '{}'",
+                                     ast_.name_text(tconcepts[i])));
+                return kNoType;
+            }
+            if (!*sat) {
+                error_at(ErrCode::sema_concept_unsatisfied, decl,
+                         std::format("类型 '{}' 不满足约束 '{}'", tname(args[i]),
+                                     ast_.name_text(tconcepts[i])));
+                return kNoType;
+            }
         }
         const auto clone = clone_tree(decl, subst, {});
         std::string disp{ast_.name_text(ref.pointee)};
@@ -3137,6 +3259,50 @@ private:
                 auto cs = ast_.children(e);
                 if (cs.empty()) return kInvalidTypeId;
                 const auto name = ast_.node(cs[0]).a;
+                // `std::error{ .code = ..., .category = ..., .message = ... }`（§10）：
+                // 它是内建句柄类型、没有 type_decl 可查，字段表在这里写死，与运行期布局
+                // （lower 的 kError*Off）必须保持一致。三个字段都可省：
+                // 省 code → 0，省 category → "user"（旧 message-only 形态），省 message → ""。
+                if (ast_.name_text(name) == "std::error") {
+                    bool seen_code = false;
+                    bool seen_category = false;
+                    bool seen_message = false;
+                    for (std::size_t i = 1; i + 1 < cs.size(); i += 2) {
+                        const auto fname = ast_.name_text(ast_.node(cs[i]).a);
+                        TypeId want = kInvalidTypeId;
+                        bool* seen = nullptr;
+                        if (fname == "code") {
+                            want = t_prim(Prim::int64);
+                            seen = &seen_code;
+                        } else if (fname == "category") {
+                            want = t_prim(Prim::string_);
+                            seen = &seen_category;
+                        } else if (fname == "message") {
+                            want = t_prim(Prim::string_);
+                            seen = &seen_message;
+                        } else {
+                            error_at(ErrCode::sema_unknown_identifier, cs[i],
+                                     std::format("'std::error' 没有成员 '{}'"
+                                                 "（只有 code / category / message）",
+                                                 fname));
+                            continue;
+                        }
+                        if (*seen) {
+                            error_at(ErrCode::sema_duplicate_symbol, cs[i],
+                                     std::format("'std::error' 的成员 '{}' 重复初始化", fname));
+                        }
+                        *seen = true;
+                        const auto vt = analyze_expr(cs[i + 1], want);
+                        if (vt != kInvalidTypeId && !assignable(want, vt)) {
+                            error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                                     std::format("'std::error' 的成员 '{}' 声明为 {}，初始化器是 {}",
+                                                 fname, tname(want), tname(vt)));
+                        }
+                    }
+                    const auto tid = t_prim(Prim::error_);
+                    n.type = tid;
+                    return tid;
+                }
                 const auto it = types_by_name_.find(name);
                 if (it == types_by_name_.end()) {
                     error_at(ErrCode::sema_unknown_identifier, cs[0],
@@ -4332,6 +4498,12 @@ private:
                 if (name == "split") return Builtin::string_split;
                 if (name == "split_whitespace") return Builtin::str_split_ws;
                 return std::nullopt;
+            case Prim::error_:
+                // §10：std::error 的三个只读访问器。对象布局见 lower 的 kError* 常量。
+                if (name == "code") return Builtin::error_code;
+                if (name == "category") return Builtin::error_category;
+                if (name == "message") return Builtin::error_message;
+                return std::nullopt;
             case Prim::mutex_:
                 if (name == "lock") return Builtin::mutex_lock;
                 if (name == "unlock") return Builtin::mutex_unlock;
@@ -4543,6 +4715,9 @@ private:
             case Builtin::string_replace_first: return {2, 2};
             case Builtin::string_compare: return {1, 1};
             case Builtin::string_message: return {0, 0};
+            case Builtin::error_code:
+            case Builtin::error_category:
+            case Builtin::error_message: return {0, 0};
             case Builtin::string_replace_last: return {2, 2};
             case Builtin::string_find_last_of: return {1, 1};
             case Builtin::string_find_first_of: return {1, 1};
@@ -4609,6 +4784,10 @@ private:
             case Builtin::string_replace_first: return t_prim(Prim::string_);
             case Builtin::string_compare: return t_prim(Prim::int64);
             case Builtin::string_message: return t_prim(Prim::string_);
+            // §10：`std::error` 的稳定错误码是 i64；分类与消息是字符串。
+            case Builtin::error_code: return t_prim(Prim::int64);
+            case Builtin::error_category: return t_prim(Prim::string_);
+            case Builtin::error_message: return t_prim(Prim::string_);
             case Builtin::string_replace_last: return t_prim(Prim::string_);
             case Builtin::string_find_last_of: return t_prim(Prim::int64);
             case Builtin::string_find_first_of: return t_prim(Prim::int64);
@@ -5320,7 +5499,17 @@ private:
                     return kInvalidTypeId;
                 }
                 const auto at = analyze_expr(cs[1], payload);
-                if (payload != kInvalidTypeId && at != kInvalidTypeId && !assignable(payload, at)) {
+                // 兼容 v0.22：`std::error` 当时就是 message 字符串的别名，所以
+                // `std::unexpected("bad")`（E = std::error）必须继续可用。
+                // lowering 在装箱前会补一个 {code:0, category:"user", message:"bad"} 的对象 ——
+                // 这是**唯一**允许 string 隐式变成 std::error 的位置（其它位置请写
+                // `std::error{ .message = ... }`，免得"字符串句柄当 error 句柄"静默串型）。
+                const bool legacy_error_message =
+                    payload != kInvalidTypeId && at != kInvalidTypeId &&
+                    ast_.type(payload).prim == Prim::error_ &&
+                    ast_.type(at).prim == Prim::string_;
+                if (payload != kInvalidTypeId && at != kInvalidTypeId &&
+                    !legacy_error_message && !assignable(payload, at)) {
                     error_at(ErrCode::sema_type_mismatch, cs[1],
                              std::format("unexpected 的载荷应为 {}，实际 {}", tname(payload),
                                          tname(at)));

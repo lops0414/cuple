@@ -176,7 +176,9 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
 /// 标准库类型名（含 `std::` 限定）→ Prim。这些是编译器内建的宿主句柄类型（§8）。
 [[nodiscard]] constexpr auto std_type_of(std::string_view name) noexcept -> Prim {
     if (name == "std::string") return Prim::string_;
-    if (name == "std::error") return Prim::string_;  // v0.22 最小错误类型：以 message 为值
+    // `std::error`：v0.22 是 message 字符串别名；v0.23 起是独立的 {code,category,message}
+    // 句柄类型（4 字节句柄 → 宿主堆 16 字节块），不再与 string 混用（§10）。
+    if (name == "std::error") return Prim::error_;
     if (name == "std::fs::File") return Prim::file_;
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
@@ -745,19 +747,64 @@ auto Parser::parse_file() -> coro::Task<NodeId> {
 
 auto Parser::parse_item() -> coro::Task<NodeId> {
     DepthGuard g{this};
-    // `C: concept = <expr>;`（§2.9）：concept 是上下文关键字（按名字识别）。
-    // 条件暂时只接受常量布尔表达式；类型谓词 `T is X` 见 generics-plan.md §3.0。
+    // `C: concept = <expr>;` 或 `C: concept = (T) -> bool = { return <谓词>; };`（§2.9）。
+    // concept 是上下文关键字（按名字识别）；谓词支持常量布尔、`T is X`、`sizeof(T)`、
+    // `has_member(T, v)` 及其 `&&`/`||`/`!` 组合。
     if (check(Tok::identifier) && kind(1) == Tok::colon && kind(2) == Tok::identifier &&
         ts_.text_of(peek(2)) == "concept" && kind(3) == Tok::eq) {
         const auto cname = take();   // C
         take();                      // :
         take();                      // concept
         take();                      // =
+        // cpp2 形态：`C: concept = (T[: type]) -> bool = { return <谓词>; };`
+        // 参数名记在 concept_decl.b；老形态 `C: concept = <谓词>;` 仍保留（b = 0）。
+        const bool concept_signature =
+            check(Tok::l_paren) && kind(1) == Tok::identifier &&
+            ((kind(2) == Tok::r_paren && kind(3) == Tok::arrow) ||
+             (kind(2) == Tok::colon && kind(3) == Tok::kw_type &&
+              kind(4) == Tok::r_paren && kind(5) == Tok::arrow));
+        std::uint32_t cparam = 0;
         NodeId body = kNoNode;
         const bool starts_with_sizeof = check(Tok::identifier) &&
                                         ts_.text_of(peek()) == "sizeof" &&
                                         kind(1) == Tok::l_paren;
-        if ((check(Tok::identifier) && kind(1) == Tok::kw_is) || starts_with_sizeof) {
+        if (concept_signature) {
+            take();  // '('
+            cparam = ast_->intern(ts_.text_of(take()));  // T
+            if (match(Tok::colon)) {
+                if (!expect(Tok::kw_type)) co_return kNoNode;
+            }
+            if (!expect(Tok::r_paren) || !expect(Tok::arrow)) co_return kNoNode;
+            if (check(Tok::kw_bool)) {
+                take();
+            } else {
+                report(ErrCode::syn_unexpected_token, peek(),
+                       "concept 的返回类型必须是 bool："
+                       "`C: concept = (T) -> bool = { ... };`");
+                co_return kNoNode;
+            }
+            if (!expect(Tok::eq)) co_return kNoNode;
+            if (!check(Tok::l_brace)) {
+                error_expected(Tok::l_brace);
+                co_return kNoNode;
+            }
+            const auto blk = co_await parse_block();
+            if (blk == kNoNode) co_return kNoNode;
+            // 目前只接受「单条 return」的谓词体：不引入概念体内的局部变量/控制流，
+            // 保证 concept 求值只看类型、没有运行期副作用（超出范围时明确报错）。
+            const auto stmts = ast_->children(blk);
+            if (stmts.size() == 1 && ast_->node(stmts[0]).kind == NodeKind::return_stmt) {
+                const auto rets = ast_->children(stmts[0]);
+                if (rets.size() == 1) body = rets[0];
+            }
+            if (body == kNoNode) {
+                report(ErrCode::syn_invalid_decl, cname,
+                       "concept 体目前只支持单条 `return <类型谓词>;`（例如 "
+                       "`return T is integer;`、`return has_member(T, v);`、"
+                       "`return sizeof(T) == 4;`）");
+                co_return kNoNode;
+            }
+        } else if ((check(Tok::identifier) && kind(1) == Tok::kw_is) || starts_with_sizeof) {
             // `T is X`（可与 `&&`/`||` 组合）：类型谓词是 concept 的核心形态
             auto atom = [&]() -> NodeId {
                 // `sizeof(T) <比较> <整数字面量>`（§2.9，2026-11-26）：concept 的尺寸谓词。
@@ -838,6 +885,7 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
         if (!expect(Tok::semicolon)) co_return kNoNode;
         auto node = ast_->make(NodeKind::concept_decl, span_of(cname));
         ast_->node(node).a = ast_->intern(ts_.text_of(cname));
+        ast_->node(node).b = cparam;  // 0 = 老形态（条件里自带类型参数名）
         ast_->add_child(node, body);
         co_return node;
     }
@@ -1027,7 +1075,8 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
                 take();  // type
                 type_params_concept.push_back(0);
             } else if (check(Tok::identifier)) {
-                // `<T: C>`：C 是 concept/约束名（语法就绪；求值见 generics-plan.md §3）
+                // `<T: C>`：C 是 concept 名或内置类型类（integer/floating/numeric/bool/string），
+                // 约束在实例化点用实参类型求值（见 cupel.sema 的 eval_named_constraint）。
                 type_params_concept.push_back(ast_->intern(ts_.text_of(take())));
             } else {
                 report(ErrCode::syn_unexpected_token, peek(),

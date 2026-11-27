@@ -849,6 +849,34 @@ private:
         return false;
     }
 
+    /// 程序里是否可能出现 `std::error` 对象（决定要不要登记 `alloc` 导入）。
+    /// 判据刻意保守：任何节点的类型是 error_（`std::error` 的声明/catch/expected 实参/
+    /// 构造都会带这个 TypeId），或 `std::unexpected` 的载荷类型是 error_（旧 message 形态）。
+    /// 多登记一个用不到的导入不改变语义；漏登记会在 `rt_index` 处报"导入在函数声明之后
+    /// 才登记"的内部错误（funcidx 空间不可变）。
+    [[nodiscard]] auto uses_std_error_value(NodeId id) const -> bool {
+        if (id == kNoNode) return false;
+        const auto& n = ast_.node(id);
+        if (n.type != kInvalidType && ast_.type(n.type).prim == Prim::error_) return true;
+        if (n.kind == NodeKind::call) {
+            const auto cal = n.first_child;
+            if (cal != kNoNode && sema_.symbols[cal].kind == sema::SymKind::builtin) {
+                const auto bi = static_cast<sema::Builtin>(sema_.symbols[cal].index);
+                if (bi == sema::Builtin::make_unexpected) {
+                    const auto ut = ast_.type(n.type);
+                    if (ut.prim == Prim::unexpected_ &&
+                        ast_.type(ut.pointee).prim == Prim::error_) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (uses_std_error_value(c)) return true;
+        }
+        return false;
+    }
+
     /// 该类型（含成员/泛型实参递归）是否含 vector：值语义拷贝需要 vector_clone。
     [[nodiscard]] auto type_has_vector(TypeId t, int depth = 0) const -> bool {
         if (depth > 8 || t == kInvalidType) return false;
@@ -1158,6 +1186,14 @@ private:
         if (uses_throw_object(ast_.root())) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
+        // std::error（§10）：对象是宿主堆上的 16 字节块，构造点一律走 alloc。
+        // 覆盖三条构造路径：用户 `std::error{...}`、旧 message-only（unexpected(string)）、
+        // 以及 `--checked-bounds` 插桩在越界点插入的 bounds error。
+        // 插桩模式不看具体节点：`s.at(i)` 也会走同一条边界检查，漏登记就会在 rt_index
+        // 处炸成"导入在函数声明之后才登记"的内部错误。
+        if (uses_std_error_value(ast_.root()) || opt_.checked_bounds) {
+            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+        }
         // 只要程序里定义了 @managed 类型，构造点就需要 gc_alloc 这个导入。
         // 静态就能判定，不必等真正降级到构造点才发现"少了导入"。
         for (const auto& ti : sema_.types) {
@@ -1405,6 +1441,8 @@ private:
             case Prim::int64:
             case Prim::uint64: needed_[static_cast<std::size_t>(abi::Rt::print_i64)] = true; break;
             case Prim::string_: needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true; break;
+            // `std::error` 直接打印的是消息字符串（见 emit_print_value）
+            case Prim::error_: needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true; break;
             default: needed_[static_cast<std::size_t>(abi::Rt::print_i32)] = true; break;
         }
     }
@@ -1897,12 +1935,25 @@ private:
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
                     }
+                    // 旧 message-only 形态：`std::unexpected("bad")` 且 E = std::error，
+                    // lowering 要先把消息装进一个 std::error 对象（句柄暂存 1 格）。
+                    if (cb2 == sema::Builtin::make_unexpected) {
+                        const auto ut = ast_.type(ast_.node(c).type);
+                        const bool err_payload = ut.prim == Prim::unexpected_ &&
+                                                 ast_.type(ut.pointee).prim == Prim::error_;
+                        if (err_payload && ccs.size() > 1 &&
+                            ast_.type(ast_.node(ccs[1]).type).prim == Prim::string_) {
+                            out.push_back(ValType::i32);
+                        }
+                    }
                     if (cb2 == sema::Builtin::vector_span) {
                         out.push_back(ValType::i32);  // 源 vector 头地址
                     }
                     if (cb2 == sema::Builtin::span_at) {
                         out.push_back(ValType::i32);  // span 头地址
                         out.push_back(ValType::i32);  // 下标
+                        // --checked-bounds 在越界点要造一个 std::error（句柄暂存）
+                        if (opt_.checked_bounds) out.push_back(ValType::i32);
                     }
                     if (cb2 == sema::Builtin::str_split_ws ||
                         cb2 == sema::Builtin::string_split) {
@@ -1964,6 +2015,8 @@ private:
                 out.push_back(ValType::i32);  // 容器头地址
                 out.push_back(ValType::i32);  // 下标
                 out.push_back(ValType::i32);  // 元素地址（赋值用）
+                // --checked-bounds 在越界点要造一个 std::error（句柄暂存）
+                if (opt_.checked_bounds) out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::interp_string) {
                 // 插值作为值：acc（已拼接的串）+ tmp（下一段）
                 out.push_back(ValType::i32);
@@ -2069,6 +2122,82 @@ private:
             emit_store_as(payload_type, ok ? abi::kExpectedValueOffset : abi::kExpectedErrorOffset,
                           payload);
         }
+        cb_->local_get(slot);
+    }
+
+    // —— std::error（§10 错误模型）：宿主堆上 16 字节块，脚本侧的值是 4 字节句柄 ——
+    //
+    // 布局（与 abi 的 expected 箱同域，但**独立分配**，所以不进 kExpectedSize）：
+    //   code     i64 @ 0   稳定整数码（ScriptErrCode 或用户给的任意 i64）
+    //   category i32 @ 8   分类字符串句柄（"user"/"bounds"/"runtime"/...）
+    //   message  i32 @ 12  消息字符串句柄（与 v0.22 的 message 语义一致）
+    //
+    // 为什么是句柄而不是帧内聚合：`throw` 的 tag 载荷只能是单个 wasm 值，而 error 要
+    // 活着穿过栈帧（catch 到作用域外、塞进 expected 的 error 格）。16 字节按值传需要
+    // 多重返回值或隐式 sret，代价与风险都远大于一次 16 字节 alloc；
+    // 分配来自 `abi::Rt::alloc`（宿主堆 bump arena），计入 `stats_storage_bytes`
+    // （容器/字符串原始存储账），**不**计入 GC 的 live bytes —— 与 expected 箱同策略。
+    static constexpr std::uint32_t kErrorBytes = 16;
+    static constexpr std::uint32_t kErrorCodeOff = 0;
+    static constexpr std::uint32_t kErrorCategoryOff = 8;
+    static constexpr std::uint32_t kErrorMessageOff = 12;
+
+    /// 把 `std::error` 的规范化 TypeId 拿到（`ast_.add_type` 去重，所以与脚本里
+    /// `catch(e: std::error)` / `std::expected<T, std::error>` 用的是同一个 id ⇒ tag 一致）。
+    auto error_type_id() -> TypeId {
+        if (checked_bounds_type_ != kInvalidType) return checked_bounds_type_;
+        cupel::syntax::TypeRef r{};
+        r.prim = Prim::error_;
+        checked_bounds_type_ = ast_.add_type(r);
+        return checked_bounds_type_;
+    }
+
+    /// 构造一个 std::error，句柄留在栈上。三格各允许「表达式」或「字面量」二选一：
+    /// - code：code_expr 为 kNoNode 时用 literal_code（默认 0）
+    /// - category：category_expr 为 kNoNode 时把 literal_category intern 成字符串
+    /// - message：message_expr 为 kNoNode 时用 literal_message（已是字符串句柄，
+    ///   0 表示空串）
+    /// 需要 1 个 i32 scratch 槽存句柄（alloc 的结果要写三次字段）；调用方负责预留。
+    void emit_error_object(std::uint32_t slot, NodeId code_expr, NodeId category_expr,
+                           NodeId message_expr, std::int64_t literal_code,
+                           std::string_view literal_category, std::uint32_t literal_message) {
+        if (slot == kNoSlot) {
+            error(ErrCode::low_unsupported, kNoNode,
+                  "内部错误：std::error 构造需要 1 个临时局部，预扫描没算够");
+            cb_->i32_const(0);
+            return;
+        }
+        cb_->i32_const(static_cast<std::int32_t>(kErrorBytes));
+        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->local_set(slot);
+        // code：i64 @ 0（8 字节对齐，alloc 保证 8 字节对齐）
+        cb_->local_get(slot);
+        if (code_expr != kNoNode) {
+            const auto got = lower_expr(code_expr, ValType::i64);
+            coerce(*cb_, got, ValType::i64);
+        } else {
+            cb_->i64_const(literal_code);
+        }
+        cb_->load(WOp::i64_store, 3, kErrorCodeOff);
+        // category：i32 字符串句柄 @ 8
+        cb_->local_get(slot);
+        if (category_expr != kNoNode) {
+            const auto got = lower_expr(category_expr, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        } else {
+            cb_->i32_const(static_cast<std::int32_t>(intern_string(literal_category)));
+        }
+        cb_->load(WOp::i32_store, 2, kErrorCategoryOff);
+        // message：i32 字符串句柄 @ 12（缺省是空串，**不是** 0：0 号句柄没有字符串头）
+        cb_->local_get(slot);
+        if (message_expr != kNoNode) {
+            const auto got = lower_expr(message_expr, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+        } else {
+            cb_->i32_const(static_cast<std::int32_t>(
+                literal_message != 0 ? literal_message : intern_string("")));
+        }
+        cb_->load(WOp::i32_store, 2, kErrorMessageOff);
         cb_->local_get(slot);
     }
 
@@ -3787,12 +3916,17 @@ private:
         cb_->if_(ValType::empty);
         push_ctrl();
         if (opt_.checked_bounds) {
-            // §23.5：插桩模式显式抛 std::error（message），脚本可 catch。
+            // §23.5：插桩模式显式抛 std::error（分类 "bounds"），脚本可 catch。
+            // 码用 ScriptErrCode::bounds（稳定契约，见 cupel.core:types）；消息保持
+            // v0.22 的原文，`catch(e: std::error) { e.message() }` 的输出不变。
             const auto msg = intern_string(
                 is_span ? "span 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）"
                         : "vector 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）");
-            cb_->i32_const(static_cast<std::int32_t>(msg));
-            cb_->throw_(tag_for(string_type_id()));
+            const auto err_slot = scratch_local(ValType::i32);
+            emit_error_object(err_slot, kNoNode, kNoNode, kNoNode,
+                              static_cast<std::int64_t>(ScriptErrCode::bounds),
+                              error_category_of(ScriptErrCode::bounds), msg);
+            cb_->throw_(tag_for(error_type_id()));
         } else {
             emit_print_str(is_span ? "span 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n"
                                    : "vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
@@ -3888,6 +4022,31 @@ private:
         const auto oi = add_temp_slot(e, t);
         const ObjSlot o = obj_slots_[oi];  // 同上：后续 lower_expr 可能让 vector 扩容
         const auto* ti = type_info(t);
+        // `std::error{ .code = ..., .category = ..., .message = ... }`（§10）：
+        // 对象在宿主堆上，表达式值就是句柄（i32）——不在帧里造对象，所以
+        // 越过作用域仍然有效。三个字段都可省（缺省 code=0 / category="user" / message=""），
+        // 因此 `std::error{ .message = "m" }` 就是 v0.22 的 message-only 形态。
+        if (ast_.type(t).prim == Prim::error_) {
+            NodeId code = kNoNode;
+            NodeId category = kNoNode;
+            NodeId message = kNoNode;
+            auto fields = ast_.children(e);
+            for (std::size_t i = 1; i + 1 < fields.size(); i += 2) {
+                const auto fname = ast_.name_text(ast_.node(fields[i]).a);
+                if (fname == "code") {
+                    code = fields[i + 1];
+                } else if (fname == "category") {
+                    category = fields[i + 1];
+                } else if (fname == "message") {
+                    message = fields[i + 1];
+                }
+            }
+            emit_error_object(o.ptr_slot, code, category, message,
+                              static_cast<std::int64_t>(ScriptErrCode::user),
+                              error_category_of(ScriptErrCode::user), 0);
+            out_type = ValType::i32;
+            return;
+        }
         emit_temp_address(o);
         cb_->i32_const(0);
         cb_->local_set(o.live_local);
@@ -4175,6 +4334,24 @@ private:
         const auto r = ast_.type(t);
         if (r.prim != Prim::user) return sema::kNoType;
         return type_idx(t);
+    }
+
+    /// 静态类型是否多态（对象首格是 vptr）。只有多态静态类型（含指针/unique_ptr 的
+    /// 目标类型）上的 `is` 才需要运行期比较；值语义类型之间的 `is` 是编译期可判定的，
+    /// 不能去读首格——那其实是它的第一个字段。
+    [[nodiscard]] auto is_polymorphic_type(TypeId t) const -> bool {
+        if (t == TypeId{}) return false;
+        const auto r = ast_.type(t);
+        if (r.prim == Prim::pointer) return is_polymorphic_type(r.pointee);
+        if (r.prim == Prim::unique_ptr_) {
+            const auto args = ast_.type_args_at(r.args);
+            return !args.empty() && is_polymorphic_type(args[0]);
+        }
+        if (r.prim != Prim::user) return false;
+        const auto idx = type_idx_of(t);
+        if (idx == sema::kNoType) return false;
+        const auto& ti = sema_.types[idx];
+        return ti.is_interface || ti.is_polymorphic || !ti.vtable.empty();
     }
 
     /// 方法声明若是某个 @interface 的虚函数，返回 (接口类型, 槽号)。
@@ -4742,39 +4919,10 @@ private:
 
     // —— 异常（§23.4）——
 
-    /// checked-bounds 的异常载荷类型：std::error 在 v0.22 就是 string。
-    /// 优先复用脚本里 catch 子句已用的 string 类型 id（保证 tag 一致），否则新建一个。
-    auto string_type_id() -> TypeId {
-        if (checked_bounds_type_ != kInvalidType) return checked_bounds_type_;
-        checked_bounds_type_ = find_catch_string_type(ast_.root());
-        if (checked_bounds_type_ == kInvalidType) {
-            cupel::syntax::TypeRef r{};
-            r.prim = Prim::string_;
-            checked_bounds_type_ = ast_.add_type(r);
-        }
-        return checked_bounds_type_;
-    }
-
-    /// 深度优先找第一个 `catch(e: string/std::error)` 的类型 id。
-    [[nodiscard]] auto find_catch_string_type(NodeId id) const -> TypeId {
-        const auto& n = ast_.node(id);
-        if (n.kind == NodeKind::try_stmt) {
-            auto cs = ast_.children(id);
-            for (std::size_t i = 1; i < cs.size(); ++i) {
-                const auto& cl = ast_.node(cs[i]);
-                if (cl.kind != NodeKind::catch_clause) continue;
-                auto inner = ast_.children(cs[i]);
-                if (!inner.empty() && ast_.type(ast_.node(inner[0]).type).prim == Prim::string_) {
-                    return ast_.node(inner[0]).type;
-                }
-            }
-        }
-        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
-            const auto found = find_catch_string_type(c);
-            if (found != kInvalidType) return found;
-        }
-        return kInvalidType;
-    }
+    // checked-bounds 的异常载荷类型就是 `std::error` 的规范化 TypeId（见 error_type_id）。
+    // 之所以不再"优先复用脚本里 catch 子句的类型 id"：`Ast::add_type` 对 TypeRef 去重，
+    // 所以 `catch(e: std::error)`、`std::expected<T, std::error>` 与这里拿到的是**同一个**
+    // TypeId，`tag_for` 自然一致；而"找第一个 catch"在多个 catch 块下会错配 tag。
 
     /// tag 按**源类型**分配（即使两种类型都映射到 i32，也必须是不同 tag，
     /// 否则 catch 无法区分异常种类）。
@@ -5621,6 +5769,8 @@ private:
                     return ValType::i32;
                 }
                 // 动态向下判断：对象首格是 vptr，目标类型有方法表时比较 vptr。
+                // 前提是**静态类型多态**；值语义类型的 `is` 已在 sema 里判定为 false，
+                // 这里直接给 0，绝不能把第一个字段当 vptr 读（那是静默的语义错误）。
                 const auto tt = ast_.type(n.b);
                 std::uint32_t tidx = 0xFFFF'FFFFu;
                 if (tt.prim == Prim::user) {
@@ -5631,7 +5781,10 @@ private:
                         }
                     }
                 }
-                if (!cs.empty() && tidx != 0xFFFF'FFFFu) {
+                const auto static_type =
+                    cs.empty() ? TypeId{} : ast_.node(cs[0]).type;
+                if (!cs.empty() && tidx != 0xFFFF'FFFFu &&
+                    is_polymorphic_type(static_type)) {
                     const auto vit = vtable_addr_.find(tidx);
                     if (vit != vtable_addr_.end()) {
                         (void)lower_expr(cs[0], ValType::i32);
@@ -5737,6 +5890,10 @@ private:
                         const auto t = ast_.type(cn.type);
                         if (t.prim == Prim::string_) {
                             (void)lower_expr(c, ValType::i32);
+                        } else if (t.prim == Prim::error_) {
+                            // `std::error` 段取消息字符串（与直接打印一致；码/分类要显式取）
+                            (void)lower_expr(c, ValType::i32);
+                            cb_->load(WOp::i32_load, 2, kErrorMessageOff);
                         } else if (t.prim == Prim::int64 || t.prim == Prim::uint64 ||
                                    t.prim == Prim::int32 || t.prim == Prim::uint32 ||
                                    t.prim == Prim::int16 || t.prim == Prim::uint16 ||
@@ -8694,6 +8851,27 @@ private:
                 }
                 return ValType::i32;
             }
+            // —— std::error 的三个只读访问器（§10）：对象是宿主堆上的 16 字节块 ——
+            // 接收者求值出的是**句柄**（i32），不是对象地址；字段偏移见 kError*Off。
+            case sema::Builtin::error_code:
+            case sema::Builtin::error_category:
+            case sema::Builtin::error_message: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (bi == sema::Builtin::error_code) {
+                    cb_->load(WOp::i64_load, 3, kErrorCodeOff);
+                    return ValType::i64;
+                }
+                cb_->load(WOp::i32_load, 2,
+                          bi == sema::Builtin::error_category ? kErrorCategoryOff
+                                                              : kErrorMessageOff);
+                return ValType::i32;
+            }
             case sema::Builtin::string_compare: {
                 const auto& cal = ast_.node(cs[0]);
                 if (cal.kind == NodeKind::member) {
@@ -8974,6 +9152,19 @@ private:
             case sema::Builtin::make_unexpected: {
                 // 只把载荷算出来；装箱由消费方（return / 初始化 / 赋值）负责
                 const auto ue = ast_.type(ast_.node(e).type);
+                // 兼容 v0.22 的 message-only 形态：E = std::error 而实参是 string 时，
+                // 在装箱前补一个 {code:0, category:"user", message:<实参>} 的对象
+                //（sema 在 make_unexpected 里对这一个位置开了白名单，别处不允许隐式转换）。
+                const bool legacy_error_message =
+                    ast_.type(ue.pointee).prim == Prim::error_ && cs.size() > 1 &&
+                    ast_.type(ast_.node(cs[1]).type).prim == Prim::string_;
+                if (legacy_error_message) {
+                    const auto slot = scratch_local(ValType::i32);
+                    emit_error_object(slot, kNoNode, kNoNode, cs[1],
+                                      static_cast<std::int64_t>(ScriptErrCode::user),
+                                      error_category_of(ScriptErrCode::user), 0);
+                    return ValType::i32;
+                }
                 const auto payload_vt = sema::to_valtype(ast_.type(ue.pointee));
                 if (cs.size() > 1) {
                     const auto got = lower_expr(cs[1], payload_vt);
@@ -10662,6 +10853,13 @@ private:
             }
             cb_->call(rt_index(abi::Rt::print_str));
         };
+        if (ref.prim == Prim::error_) {
+            // `std::error` 带格式说明符时按**消息字符串**排版（与 v0.22 打印 error 的观感一致）。
+            (void)lower_expr(arg, ValType::i32);
+            cb_->load(WOp::i32_load, 2, kErrorMessageOff);
+            pad_and_print();
+            return;
+        }
         if (ref.prim == Prim::float32 || ref.prim == Prim::float64) {
             int prec = -1;
             if (!suffix.empty() && suffix[0] == '.') {
@@ -10734,6 +10932,14 @@ private:
         switch (ref.prim) {
             case Prim::string_: {
                 (void)lower_expr(arg, ValType::i32);
+                cb_->call(rt_index(abi::Rt::print_str));
+                break;
+            }
+            case Prim::error_: {
+                // 直接打印 std::error 打印的是**消息**（与 v0.22 的 message 字符串一致），
+                // 而不是对象句柄的数字。要码/分类请显式写 `e.code()` / `e.category()`。
+                (void)lower_expr(arg, ValType::i32);
+                cb_->load(WOp::i32_load, 2, kErrorMessageOff);
                 cb_->call(rt_index(abi::Rt::print_str));
                 break;
             }

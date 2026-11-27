@@ -4449,7 +4449,7 @@ main: () -> int = {
 }
 )");
     CUPEL_CHECK(!bad.compiled);
-    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
 }
 // FEAT-CONCEPT-002：concept 注册与求值（常量布尔体）：`<T: Always>` 通过、`<T: Never>` 报错。
 CUPEL_TEST(container, concept_constraint_evaluated) {
@@ -4477,7 +4477,7 @@ main: () -> int = {
 }
 )");
     CUPEL_CHECK(!bad.compiled);
-    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
 }
 // FEAT-CONCEPT-001：`C: concept = <常量布尔>;` 定义语法被接受（求值待接）。
 CUPEL_TEST(container, concept_definition_syntax) {
@@ -4500,7 +4500,7 @@ main: () -> int = {
 }
 )");
     CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
 }
 // FEAT-F4-MIGRATE-003：steal_and_resume 在池空时安全返回 false（不误跑、不崩）。
 CUPEL_TEST(container, steal_and_resume_empty_pool) {

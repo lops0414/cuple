@@ -248,7 +248,7 @@
 - [x] `expected` API 完整（has_value/value/error/value_or/error_or + 直接初始化）
 - [x] `std::error` 最小消息类型（message 字符串 + `error().message()`）
 - [x] 编译期错误码体系：ErrCode 枚举 ↔ `docs/reference/errors.md` 双向一致性门禁（`tools/ci/check_error_codes.py`，38 个枚举值全覆盖）
-- [ ] 脚本侧 `std::error` 错误码/分类（当前 `std::error` 只是 message 字符串别名，`e.message()` 可用但无 code/分类）
+- [x] **脚本侧 `std::error` 错误码/分类**（FEAT-ERR-CODE-001）：真内建类型（16 字节块：`code:i64` / `category` / `message`），`e.code()`/`e.category()`/`e.message()`；`--checked-bounds` 越界给 `bounds` 分类；`std::unexpected("...")` 旧形态保留（code=0 / category=user）。**两处用户可见语义变化**：`catch(e: std::string)` 不再接住 bounds 越界；`throw("msg")` 抛 string 不再被 `catch(e: std::error)` 接住
 
 ## 7. 宿主互操作（§9）
 
@@ -391,4 +391,4 @@
 - [x] `?:` 三元表达式（右结合，数值统一）
 - [x] pack 展开（`...`）与类型参数包：值变长 `xs...: T`（FEAT-VAR-001）、`requires` 约束（FEAT-REQ-001）、类型参数包 `Ts...: type` 与 `xs: Ts...` 展开（FEAT-PACK-001/002）
 - [x] 泛型特化/偏特化：同名多声明分组 + `requires T is X` 条件 + 优先选特化（FEAT-SPEC-001/002）
-- [ ] concept 定义与 `is` 约束
+- [x] **concept 定义与 `is` 约束（cpp2 签名式 + 内置约束名 + has_member/sizeof/is 谓词）**：`C: concept = (T) -> bool = { return ...; };`、`<T: C>` 在实例化点求值、约束不满足报 `E_SEMA_0213`、未定义约束名报 `E_SEMA_0200`；泛型类型的约束同样检查（FEAT-GENERIC-008，2026-11-27）。边界：概念体只允许单条 `return`、不能调用另一个 concept、`has_member` 只查字段

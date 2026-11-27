@@ -170,3 +170,192 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+
+// —— concept 定义 / `<T: C>` 约束 / is 表达式（§2.9）——
+// FEAT-CONCEPT-003：cpp2 形态的概念定义 `C: concept = (T) -> bool = { ... };`。
+// 概念体是一条 `return <类型谓词>;`，在实例化点用实参类型求值。
+CUPEL_TEST(generic, concept_definition_cpp2_signature) {
+    auto r = run_source(R"(
+import std;
+
+IsInteger: concept = (T) -> bool = { return T is integer; };
+
+keep: <T: IsInteger>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    std::println("(keep(42))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42\n"});
+}
+
+// 带类型标注的形态 `(T: type) -> bool`；不满足约束时必须是稳定错误码 E_SEMA_0213。
+CUPEL_TEST(generic, concept_constraint_violation_rejected) {
+    auto bad = run_source(R"(
+import std;
+
+IsInteger: concept = (T: type) -> bool = { return T is integer; };
+
+keep: <T: IsInteger>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    y := keep(2.5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
+}
+
+// FEAT-CONCEPT-003：编译期成员检测 `has_member(T, v)`：有成员通过、无成员在实例化点拒绝。
+CUPEL_TEST(generic, concept_has_member_predicate) {
+    auto ok = run_source(R"(
+import std;
+
+HasV: concept = (T) -> bool = { return has_member(T, v); };
+
+WithV: @value type = { v: i64 = 1; }
+
+keep: <T: HasV>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    w := WithV{};
+    z := keep(w);
+    std::println("(z.v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1\n"});
+
+    auto bad = run_source(R"(
+import std;
+
+HasV: concept = (T) -> bool = { return has_member(T, v); };
+
+WithoutV: @value type = { w: i64 = 2; }
+
+keep: <T: HasV>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    z := WithoutV{};
+    q := keep(z);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
+}
+
+// FEAT-CONCEPT-005：签名式概念体里的 `sizeof(T)`：取实参类型尺寸，编译期求值。
+CUPEL_TEST(generic, concept_sizeof_predicate_in_body) {
+    auto ok = run_source(R"(
+import std;
+
+FourBytes: concept = (T) -> bool = { return sizeof(T) == 4; };
+
+keep: <T: FourBytes>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    std::println("(keep(1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"1\n"});
+
+    auto bad = run_source(R"(
+import std;
+
+FourBytes: concept = (T) -> bool = { return sizeof(T) == 4; };
+
+keep: <T: FourBytes>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    y := keep(2.5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
+}
+
+// FEAT-CONCEPT-003：内置 concept 名 `integer`（不写用户定义）也能直接约束。
+CUPEL_TEST(generic, concept_builtin_integer_constraint) {
+    auto ok = run_source(R"(
+import std;
+
+keep: <T: integer>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    std::println("(keep(7))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+    CUPEL_CHECK_EQ(ok.output, std::string{"7\n"});
+
+    auto bad = run_source(R"(
+import std;
+
+keep: <T: integer>(x: T) -> T = { return x; }
+
+main: () -> int = {
+    y := keep(2.5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_concept_unsatisfied));
+}
+
+// FEAT-IS-001：is 表达式的正负两种情况：同一值语义类型为 true，不同类型为 false。
+CUPEL_TEST(generic, is_expr_static_true_and_false) {
+    auto r = run_source(R"(
+import std;
+
+P: @value type = { x: i64 = 1; }
+// Q 带虚函数（有自己的方法表）：`p is Q` 仍是编译期可判定的 false，
+// lower 不能把 P 的第一个字段当 vptr 去比较。
+Q: type = {
+    y: i64 = 2;
+    f: (virtual this) -> i64 = { return 7; }
+}
+
+main: () -> int = {
+    p := P{};
+    a := p is P;
+    b := p is Q;
+    c := 5 is i32;
+    d := 5 is i64;
+    std::println("a=(a)$ b=(b)$ c=(c)$ d=(d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=true b=false c=true d=false\n"});
+}
+
+// is 在泛型实例化后按具体 T 静态判定：同一个函数对 i32 为 true、对 f64 为 false。
+CUPEL_TEST(generic, is_expr_in_generic_instantiation) {
+    auto r = run_source(R"(
+import std;
+
+is_i32: <T: type>(x: T) -> bool = { return x is i32; }
+
+main: () -> int = {
+    std::println("(is_i32(7))$ (is_i32(2.5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true false\n"});
+}

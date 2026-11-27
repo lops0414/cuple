@@ -76,6 +76,7 @@ enum class ErrCode : u32 {
     sema_closure_capture_type = 210,  // E_SEMA_0210 捕获值的类型暂不支持（仅标量/字符串句柄）
     sema_closure_capture_write = 211, // E_SEMA_0211 捕获变量是创建时的只读快照，不能赋值
     sema_closure_context = 212,       // E_SEMA_0212 捕获闭包不能用于该上下文（直接调用/sort/线程/回调）
+    sema_concept_unsatisfied = 213,   // E_SEMA_0213 实参类型不满足 concept 约束（实例化点拒绝）
 
     // —— 下层/编码（LOW / WASM）——
     low_unsupported = 300,           // E_LOW_0300 该构造在 v0.1 子集中尚未实现
@@ -100,6 +101,36 @@ enum class ErrCode : u32 {
     // 补齐注册项（宿主代码问题），而不是改脚本（§9.4）。
     link_missing_host = 500,         // E_LINK_0500 脚本 import 的宿主模块/符号未注册
 };
+
+/// 脚本侧 `std::error` 的稳定错误码（§10 错误模型 / §23.5）。
+///
+/// 与上面的 `ErrCode` **刻意分两套编号**：
+/// - `ErrCode` 是**编译器/VM 诊断**的码，`docs/reference/errors.md` 与
+///   `tools/ci/check_error_codes.py` 对其做双向一致性门禁；
+/// - `ScriptErrCode` 是**脚本可读**的契约（`e.code()` 的返回值），只由语言运行时
+///   在构造 `std::error` 时写入，用户自己给的码不受这套编号约束（任意 i64）。
+///
+/// 一旦发布即视为契约：改号等于破坏脚本兼容（与 §18.2 同一条规则）。
+enum class ScriptErrCode : std::int64_t {
+    user = 0,     ///< 用户 `throw std::error{...}` / 只给 message 的旧形态
+    bounds = 1,   ///< `--checked-bounds` 插桩的越界（分类 "bounds"）
+    runtime = 2,  ///< 运行时/宿主产生的错误（分类 "runtime"）
+    io = 3,       ///< 宿主 IO 失败（分类 "io"）
+    parse = 4,    ///< 解析/转换失败（分类 "parse"）
+};
+
+/// `ScriptErrCode` 的分类字符串（`std::error.category()` 的默认取值）。
+/// 分类是**稳定小写标识符**，不是人类可读消息；消息在 `message()` 里。
+[[nodiscard]] constexpr auto error_category_of(ScriptErrCode c) noexcept -> std::string_view {
+    switch (c) {
+        case ScriptErrCode::user: return "user";
+        case ScriptErrCode::bounds: return "bounds";
+        case ScriptErrCode::runtime: return "runtime";
+        case ScriptErrCode::io: return "io";
+        case ScriptErrCode::parse: return "parse";
+    }
+    return "runtime";
+}
 
 /// 稳定的错误码文本（"E_LEX_0001"），供 CLI、日志与测试断言使用。
 [[nodiscard]] auto to_code_string(ErrCode c) noexcept -> std::string_view;
@@ -255,6 +286,7 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::sema_closure_capture_type: return "E_SEMA_0210";
         case ErrCode::sema_closure_capture_write: return "E_SEMA_0211";
         case ErrCode::sema_closure_context: return "E_SEMA_0212";
+        case ErrCode::sema_concept_unsatisfied: return "E_SEMA_0213";
         case ErrCode::low_unsupported: return "E_LOW_0300";
         case ErrCode::wasm_magic_mismatch: return "E_WASM_0301";
         case ErrCode::wasm_bad_section: return "E_WASM_0302";
@@ -305,6 +337,7 @@ auto describe(ErrCode c) noexcept -> std::string_view {
             return "闭包只能捕获标量/字符串句柄（用户类型与容器在 v0.1 未支持）";
         case ErrCode::sema_closure_capture_write: return "闭包捕获的是创建时的值快照，不能赋值";
         case ErrCode::sema_closure_context: return "带捕获的闭包不能用于该上下文";
+        case ErrCode::sema_concept_unsatisfied: return "类型实参不满足 concept 约束";
         case ErrCode::low_unsupported: return "该语言构造在 v0.1 子集中尚未实现";
         case ErrCode::wasm_magic_mismatch: return "wasm 魔数或版本不符";
         case ErrCode::wasm_bad_section: return "wasm section 顺序或长度非法";

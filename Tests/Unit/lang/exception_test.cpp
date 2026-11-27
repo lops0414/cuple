@@ -50,6 +50,30 @@ struct Ran {
     return out;
 }
 
+/// 同上，但带编译选项（`--checked-bounds` 插桩等）。
+[[nodiscard]] auto run_source_with(std::string_view src, driver::CompileOptions co) -> Ran {
+    Ran out{};
+    auto c = driver::compile_text(std::string{src}, "<exc-opt>", co);
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    auto rc = vm->run("_start");
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    out.output = std::string{vm->output()};
+    return out;
+}
+
 }  // namespace
 
 // §23.1 throw(x) / catch(e: T)：标量载荷走 tag 参数，捕获变量拿到原值。
@@ -691,4 +715,101 @@ main: () -> int = { boom(); return 0; }
     const auto& msg = r.diagnostics.front().message;
     CUPEL_CHECK(msg.find("at boom") != std::string::npos);
     CUPEL_CHECK(msg.find("at main") != std::string::npos);
+}
+
+// —— 脚本侧 std::error 的错误码/分类（§10 错误模型）——
+// 期望值来自 modules/cupel.core.types.cppm 的 ScriptErrCode：
+// user=0 / bounds=1 / runtime=2 / io=3 / parse=4。
+
+// 运行时插桩产生的越界 error：分类 "bounds"、码 ScriptErrCode::bounds（1），
+// message 与 v0.22 完全一致（既有用例 assert 过那句原文）。
+CUPEL_TEST(err, error_code_bounds_from_checked_bounds) {
+    driver::CompileOptions co{};
+    co.lower.checked_bounds = true;
+    auto r = run_source_with(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    v.push_back(1);
+    try {
+        x := v[5];
+        std::println("no-throw=(x)$");
+    } catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+    }
+    return 0;
+}
+)",
+                            co);
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"code=1 category=[bounds] msg=[vector 下标越界（--checked-bounds "
+                               "插桩，可被 catch(e: std::error) 捕获）]\n"});
+}
+
+// 用户 throw 的 error：码与分类都由用户给定，message() 行为不变。
+CUPEL_TEST(err, error_code_user_throw_carries_code_and_category) {
+    auto r = run_source(R"(
+import std;
+fail: () = {
+    throw(std::error{ .code = 7, .category = "io", .message = "boom" });
+}
+main: () -> int = {
+    try {
+        fail();
+        std::println("no-throw");
+    } catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+        // 直接打印 error 打印的是消息（v0.22 观感不变），不是句柄数字。
+        std::println("direct=[(e)$]");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"code=7 category=[io] msg=[boom]\ndirect=[boom]\n"});
+}
+
+// 旧形态：只给 message 的 std::error → 码 0、分类 "user"（不破坏 v0.22 的写法）。
+CUPEL_TEST(err, error_code_message_only_defaults_to_user) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    try {
+        throw(std::error{ .message = "just a message" });
+    } catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"code=0 category=[user] msg=[just a message]\n"});
+}
+
+// 旧形态（v0.22 的真实用法）：expected<T, std::error> + std::unexpected("msg")。
+// string 隐式变成 std::error 只允许在这一个位置（sema 的白名单），且必须补
+// code=0 / category="user"。
+CUPEL_TEST(err, error_code_expected_unexpected_string_legacy) {
+    auto r = run_source(R"(
+import std;
+fail: () -> std::expected<i64, std::error> = {
+    return std::unexpected("bad");
+}
+main: () -> int = {
+    e := fail();
+    err := e.error();
+    std::println("has=(e.has_value())$ code=(err.code())$ category=[(err.category())$] msg=[(err.message())$]");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"has=false code=0 category=[user] msg=[bad]\n"});
 }

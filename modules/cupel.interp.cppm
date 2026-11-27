@@ -832,6 +832,10 @@ struct SharedState {
     /// 分配热路径上只做一次加法）。分区里的 `alloc_since` 每次清扫都会清零，
     /// 不能用来做"每 4 MiB 才停一次车"的节流判据。
     std::chrono::steady_clock::time_point gc_last_stw_try_{};
+    /// STW 期间的 Vm 快照（停车计数与根扫描必须针对同一批执行体）。
+    std::vector<Vm*> vms_snapshot_{};
+    /// 快照是否有效：只有 STW 路径会设它，扫描后立即清除。
+    bool snapshot_valid_{false};
 
     /// 本 Vm 的身份号（阶段 B：判断"这轮标记是我发起的吗"，用来统计并行参与度）。
     std::uint64_t vm_id_{[] {
@@ -2049,6 +2053,10 @@ void Vm::gc_start_async() {
         }
     }
     if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
+    // 阶段 B：这一轮是不是在 worker 活跃期启动的（并发标记的证据之一）。
+    if (shared_->workers_active.load(std::memory_order_acquire) > 0) {
+        shared_->gc_concurrent_starts.fetch_add(1, std::memory_order_relaxed);
+    }
     // 标记位清零按分区做：锁序必须是「分区锁 → gc_mu」，绝不能持 gc_mu 再取分区锁
     // （gc_mark_handle/清扫走的是相反顺序，持锁顺序反了就是死锁）。
     for (auto& up : shared_->gc_parts) {
@@ -2065,8 +2073,20 @@ void Vm::gc_start_async() {
         gc_thread_->barrier.clear();
         gc_thread_->gray.clear();
         gc_thread_->assist_active = 0;
-        for (Vm* v : shared_->vms) {
-            if (v != nullptr) gc_mark_roots_of(*v);
+        if (snapshot_valid_) {
+            // STW 路径：只能扫"停车到齐"时那批执行体（快照）。STW 期间新注册的
+            // Vm 不在这批里——它自己的根在注册时会补扫（见 register_vm 之后那段）。
+            snapshot_valid_ = false;
+            for (Vm* v : vms_snapshot_) {
+                if (v != nullptr) gc_mark_roots_of(*v);
+            }
+        } else {
+            // solo / deferred 路径：此时没有别的 mutator 在跑（workers_active==0 或
+            // 主执行体阻塞在 join），扫活列表是安全的——**不能**用快照，
+            // 否则这批 Vm 的根会被整体漏掉（ASan 实测：活对象被 finalize）。
+            for (Vm* v : shared_->vms) {
+                if (v != nullptr) gc_mark_roots_of(*v);
+            }
         }
         gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);
         shared_->gc_starter_id.store(vm_id_, std::memory_order_relaxed);
@@ -2452,18 +2472,15 @@ void Vm::gc_stw_collect() {
     shared_->gc_stop_request.store(true, std::memory_order_release);
     shared_->gc_epoch.fetch_add(1, std::memory_order_release);
     std::size_t expected = 0;
+    // 快照必须**同时**定下来：停车计数按这批 Vm 算，根扫描也只能扫这批。
+    // 否则 STW 期间新起的线程（新 Vm 注册）会在"停车到齐"之后被扫到——它正在跑，
+    // 读它的 locals/stack 就是数据竞争（ASan 实测：gc_mark_roots_of 读越界/脏字）。
+    vms_snapshot_.clear();
     {
         while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
-        expected = shared_->vms.size();
-        // 阻塞在 `join` 上的执行体到不了安全点（它等的是信号量，不再跑解释器循环）。
-        // 它的 ctx 在这个窗口里稳定，可以安全扫描，所以从"需要停车到齐"里剔除——
-        // 但必须**逐个 Vm** 判断：只看全局标志会把仍在跑的 worker 也当成已停车。
-        for (const auto* v : shared_->vms) {
-            if (v != nullptr && v != this && v->gc_thread_ != nullptr &&
-                v->gc_thread_->in_join.load(std::memory_order_acquire)) {
-                if (expected > 1) --expected;
-            }
-        }
+        vms_snapshot_ = shared_->vms;
+        snapshot_valid_ = true;
+        expected = vms_snapshot_.size();
         shared_->vm_lock.clear(std::memory_order_release);
     }
     // 停车到齐用信号量唤醒（不再 1ms 轮询）：每个执行体 park 后 release 一次，
@@ -3159,7 +3176,15 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     if (idx < shared_->thread_tasks.size()) {
                         gc_thread_->in_join.store(true, std::memory_order_release);
                         shared_->main_blocked_in_join.store(true, std::memory_order_release);
-                        shared_->thread_tasks[idx]->done.acquire();
+                        // join 等待期间必须**能响应停车请求**：把"阻塞在 join"当成
+                        // 可停车状态，用轮询（2ms）+ gc_poll_stop 参与 STW 协议。
+                        // 曾经把 join 中的 Vm 排除在"需要停车"之外、直接扫描它的 ctx，
+                        // 结果扫描与恢复执行并发（ASan：gc_mark_roots_of 读到正在被
+                        // 修改/重分配的 locals，debug 下踩 vector 越界断言）。
+                        while (!shared_->thread_tasks[idx]->done.try_acquire_for(
+                            std::chrono::milliseconds(2))) {
+                            gc_poll_stop();
+                        }
                         shared_->main_blocked_in_join.store(false, std::memory_order_release);
                         gc_thread_->in_join.store(false, std::memory_order_release);
                     }

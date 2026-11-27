@@ -1078,5 +1078,8 @@ main: () -> int = {
     // 的队列里偷到活（steals > 0）。这证明"灰色队列已经按执行体分开、且能跨队列取活"，
     // 是并行标记的地基；`mark_by_others` 需要更长的持续标记窗口才能稳定观测，
     // 目前只在压力基准里出现，见 docs/internals/scheduler.md §14 的阶段 B 状态。
+    // 阶段 B 的可证事实：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活
+    // （`mark_steals > 0`）。worker 主动发起并发回收目前默认关闭（见 scheduler.md §14：
+    // ASan 仍报 container-overflow，说明"被扫描的 Vm 必须真的停住"这条还没封死）。
     CUPEL_CHECK(r.stats.mark_steals > 0u);
 }

@@ -535,7 +535,7 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 |---|---|---|
 | A（下一步）| **分区堆**：每个 worker 一个 `GcPartition`（bump arena + 分块对象表 + 自由表 + 统计）；线性内存先在容量内增长、**不搬移**（阶段 A 的第一个前置；本轮试做后发现会破坏接口对象构造，已回退，见 deviations 2026-11-25）| 分配路径无全局锁；4 worker alloc 扩展 ≥2.5× |
 | B | **并行标记**：每 worker 一个 mark stack + work stealing，SATB 屏障写**本地**缓冲、批量发布；标记只读已被安全点固定的分区 | 标记吞吐随 worker 数增长；GC 高压测试全绿 |
-| B（**地基已落地**，2026-11-27）| 根快照按 Vm **分片**、灰色队列跨 Vm **偷取**（`gc_steal_gray`）、全局 STW 归属（CAS）、停车到齐按 Vm 精确计数（`join` 阻塞的 Vm 不计入）。**worker 主动发起停车快照默认关闭**（`CUPEL_GC_STW_FROM_WORKER=1` 可开）：开启后 ASan 报 `gc_mark_roots_of` 读到正被 mutator 修改的 locals，debug 构建还会踩 CRT assert——说明‘标记只读已固定分区’这条还没封住 | 已证：`mark_steals > 0`（FEAT-GC-024，根分片 + 跨队列取活）；**未证**：`mark_by_others > 0`、以及 worker 发起并发回收的安全性 |
+| B（**地基已落地**，2026-11-27）| 根快照按 Vm **分片**、灰色队列跨 Vm **偷取**（`gc_steal_gray`）、全局 STW 归属（CAS）、**停车到齐改用 Vm 快照**（快照外的 Vm 不扫）、`join` 期间参与停车协议（轮询 + `gc_poll_stop`）。worker 主动发起停车快照仍**默认关闭**（`CUPEL_GC_STW_FROM_WORKER=1` 可开）：开启后 ASan 报 `gc_mark_roots_of` container-overflow，说明「被扫描的 Vm 必须真的停住」还差一个逐 Vm 的 epoch 握手 | 已证：`mark_steals > 0`（FEAT-GC-024）；未证：`mark_by_others > 0`、worker 发起并发回收的安全性 |
 | C | **并发清扫**：各分区自行清扫，释放的块先回本地自由表（有界跨线程回收，参考 Go mcentral 的批量化）| 清扫不停顿 mutator；RSS 不随 worker 数膨胀 |
 | D | **TLAB**：per-P 分配缓冲，把 bump 游标放进线程局部，跨分区回收走批次 | 分配 ns/op 与单线程持平 |
 

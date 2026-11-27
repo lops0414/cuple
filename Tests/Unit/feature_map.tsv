@@ -571,4 +571,5 @@ FEAT-SEMA-014	§2.1	成员默认值表达式进 sema 分析：类型错误编译
 FEAT-STD-OPT-004	§17.2	`vector<optional<T>>` 的 `fill`/`insert`/`assign`（成员）与 `std::fill`：裸 T / `()` / 现成 optional 都先在 lowering 装箱成句柄再进运行时裸 i64 通道；载荷不可装箱时仍明确拒绝	done	Tests/Unit/lang/container_test.cpp	7
 FEAT-SEMA-015	§2.1	成员默认值里构造用户类型（`Point()` / `Point{...}` / 宿主多返回值）：按「本帧会构造哪些类型」做传递闭包预扫描，类型闭包每个函数扫一次、scratch 按发射次数加权；顺带修掉 16 字节用户类型成员默认值被 `i32.store` 只写前 4 字节	done	Tests/Unit/lang/container_test.cpp	4
 FEAT-RT-SLA-001	§4.1	`std::start_lifetime_as_array<T>` 类型化访问：元素存储按宽度取类型化视图（先建对象再下标读），未对齐/越界回退逐字节路径；算法读元素走它	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-RT-SLA-002	§4.1	容器整段操作的写路径：`fill`/`reverse`/`assign`/`insert`/`erase`/`swap` 走类型化视图或 memcpy/memmove（原先逐字节 load/store，每字节一次边界检查）	done	Tests/Unit/lang/container_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

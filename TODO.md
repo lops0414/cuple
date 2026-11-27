@@ -75,7 +75,7 @@
 - [x] 按值返回聚合 sret / NRVO（标量与用户类型）
 - [x] `std::unique_ptr` / `make_unique`（move-only、虚析构、空句柄幂等）
 - [x] §22.11 容器整体深拷贝：vector 深拷贝 + map/set 声明/赋值克隆
-- [ ] `std::start_lifetime_as` 全对象路径（§4.1/§11 完整落地）。**第一步已落地**（FEAT-RT-SLA-001，2026-11-27）：新增 `typed_span<T>`/`typed_span_mut<T>`——对齐 + 界内检查后用 `std::start_lifetime_as_array<T>` 先建对象再类型化访问，未对齐/越界回退逐字节；算法读元素已走它，交替 A/B 实测 **2851 → 1947 ms（−32%）**。**仍缺**：①容器写路径与 GC 载荷字段访问未全走类型化视图；②缺「分配即建生存期」的统一入口；③未在 UBSan 下验证对齐不变式
+- [ ] `std::start_lifetime_as` 全对象路径（§4.1/§11 完整落地）。**已完成**（FEAT-RT-SLA-001/002）：①读侧：`typed_span<T>`/`typed_span_mut<T>`（对齐+界内检查 → `start_lifetime_as_array` → 类型化访问），算法读元素走它，交替 A/B **−32%**；②写侧：`fill/reverse/assign/insert/erase/swap` 走类型化视图或 `memcpy`/`memmove`，200k×100 轮 fill+reverse **8.4s → 29ms（≈290×）**。**仍缺**：①GC 载荷字段访问仍是裸字节（异构布局需要按类型的 C++ 镜像，成本远高于收益）；②`rt::Heap::make` 之外没有「分配即建生存期」的统一入口；③对齐不变式未在 UBSan 下验证
 - [ ] Slab/quarantine/poison 分配器与 §4.1 骨架逐项对齐（当前是 bump + 复用）
 
 ## 4. GC（§5）

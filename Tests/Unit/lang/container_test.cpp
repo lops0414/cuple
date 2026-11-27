@@ -6794,3 +6794,41 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find(std::string{"f64=1 sumf64=-1.25"} + nl) != std::string::npos);
     CUPEL_CHECK(r.output.find(std::string{"str=1"} + nl) != std::string::npos);
 }
+
+// FEAT-RT-SLA-002（§4.1 写路径）：`fill`/`reverse`/`assign`/`insert`/`erase`/`swap` 这些
+// "整段同构元素"的操作原先逐字节 load/store（每字节一次边界检查），现在走类型化视图或 memcpy/memmove。
+// 这条用例一次覆盖它们的**语义**（性能在 performance.md 里另有 A/B 数据）。
+CUPEL_TEST(container, bulk_ops_use_typed_paths) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>();
+    for 0 ..< 6 do (i) { v.push_back(i); }
+    v.reverse();
+    std::println("rev=(v[0])$ (v[5])$");
+    v.fill(9);
+    std::println("fill=(v[0])$ (v[3])$");
+    v.assign(4, 5);
+    std::println("assign=(v.size())$ (v[0])$");
+    v.insert(1, 7);
+    std::println("insert=(v.size())$ (v[1])$ (v[2])$");
+    v.erase(1);
+    std::println("erase=(v.size())$ (v[1])$");
+    w := std::vector<i64>();
+    for 0 ..< 3 do (i) { w.push_back(i * 10); }
+    v.swap(w);
+    std::println("swap=(v.size())$ (v[2])$ (w.size())$ (w[0])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK(r.output.find(std::string{"rev=5 0"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"fill=9 9"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"assign=4 5"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"insert=5 7 5"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"erase=4 5"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"swap=3 20 4 5"} + nl) != std::string::npos);
+}

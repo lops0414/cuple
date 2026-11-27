@@ -525,6 +525,27 @@ private:
         return {objs, n};
     }
 
+    /// §4.1 的配套：整段字节搬运。原先这些地方是「逐字节 load/store」循环——
+    /// 每个字节一次边界检查 + SATB 记账，200k 元素 × 100 轮就是 1.6 亿次调用
+    /// （实测 fill+reverse 8.4 s）。容器元素是**同构字节块**，安全的做法是一次
+    /// 界内检查 + `std::memcpy`；句柄槽的写屏障由 lowering 在调用前单独发射，
+    /// 不依赖这里的逐字节 store。
+    auto mem_copy_bytes(std::uint32_t dst, std::uint32_t src, std::uint32_t n) -> bool {
+        if (n == 0) return true;
+        if (!shared_->memory.in_bounds(dst, n) || !shared_->memory.in_bounds(src, n)) return false;
+        auto bytes = shared_->memory.bytes();
+        std::memcpy(bytes.data() + dst, bytes.data() + src, n);
+        return true;
+    }
+    /// 同指针方向可能重叠的搬运用它（插入/删除的挪位）。
+    auto mem_move_bytes(std::uint32_t dst, std::uint32_t src, std::uint32_t n) -> bool {
+        if (n == 0) return true;
+        if (!shared_->memory.in_bounds(dst, n) || !shared_->memory.in_bounds(src, n)) return false;
+        auto bytes = shared_->memory.bytes();
+        std::memmove(bytes.data() + dst, bytes.data() + src, n);
+        return true;
+    }
+
     auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
     [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
         -> std::uint64_t;
@@ -4397,6 +4418,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) return std::nullopt;
                 const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
                 const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                // §4.1：整段填充走**类型化视图**（先建对象再写），未对齐/越界才回退逐字节。
+                if (esize == 8) {
+                    auto sp = typed_span_mut<std::uint64_t>(data, len);
+                    if (!sp.empty()) {
+                        std::ranges::fill(sp, value);
+                        return std::nullopt;
+                    }
+                } else if (esize == 4) {
+                    auto sp = typed_span_mut<std::uint32_t>(data, len);
+                    if (!sp.empty()) {
+                        std::ranges::fill(sp, static_cast<std::uint32_t>(value));
+                        return std::nullopt;
+                    }
+                }
                 for (std::uint32_t i = 0; i < len; ++i) {
                     for (std::uint32_t b = 0; b < esize && b < 8; ++b) {
                         store_mem(data + i * esize + b, 0, 1, value >> (b * 8));
@@ -4584,10 +4619,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (count != 0) {
                     buf = host_alloc(count * esize);
                     if (ctx_.trap) return ctx_.trap;
-                    for (std::uint32_t k = 0; k < count * esize; ++k) {
-                        store_mem(buf + k, 0, 1, load_mem(data + from * esize + k, 0, 1));
+                    // §4.1：整段搬运（一次界内检查 + memcpy），不再逐字节。
+                    if (!mem_copy_bytes(buf, data + from * esize, count * esize)) {
+                        return std::nullopt;
                     }
-                    if (ctx_.trap) return ctx_.trap;
                 }
                 store_mem(dst, 0, 4, buf);
                 store_mem(dst, 4, 4, count);
@@ -4610,6 +4645,22 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     store_mem(hdr, 0, 4, data);
                     store_mem(hdr, 8, 4, cap);
                 }
+                // §4.1：填充走类型化视图（与 vector_fill 同一路径），未对齐/越界才回退。
+                if (esize == 8) {
+                    auto sp = typed_span_mut<std::uint64_t>(data, n);
+                    if (!sp.empty()) {
+                        std::ranges::fill(sp, value);
+                        store_mem(hdr, 4, 4, n);
+                        return std::nullopt;
+                    }
+                } else if (esize == 4) {
+                    auto sp = typed_span_mut<std::uint32_t>(data, n);
+                    if (!sp.empty()) {
+                        std::ranges::fill(sp, static_cast<std::uint32_t>(value));
+                        store_mem(hdr, 4, 4, n);
+                        return std::nullopt;
+                    }
+                }
                 for (std::uint32_t i = 0; i < n; ++i) {
                     for (std::uint32_t b = 0; b < esize && b < 8; ++b) {
                         store_mem(data + i * esize + b, 0, 1, value >> (b * 8));
@@ -4625,6 +4676,15 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     b + 12 > shared_->memory.size_bytes()) {
                     return std::nullopt;
                 }
+                // §4.1：12 字节头 = ptr/len/cap 三个 u32，按类型化视图整体交换（不再逐字节）。
+                {
+                    auto va = typed_span_mut<std::uint32_t>(a, 3);
+                    auto vb = typed_span_mut<std::uint32_t>(b, 3);
+                    if (!va.empty() && !vb.empty()) {
+                        for (std::size_t k = 0; k < 3; ++k) std::swap(va[k], vb[k]);
+                        return std::nullopt;
+                    }
+                }
                 for (int i = 0; i < 12; ++i) {
                     const auto va = load_mem(a, i, 1);
                     const auto vb = load_mem(b, i, 1);
@@ -4639,6 +4699,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) return std::nullopt;
                 const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
                 const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+                // §4.1：反转是"同构元素整体翻转"，正好用类型化视图 + std::ranges::reverse。
+                if (esize == 8) {
+                    auto sp = typed_span_mut<std::uint64_t>(data, len);
+                    if (!sp.empty()) {
+                        std::ranges::reverse(sp);
+                        return std::nullopt;
+                    }
+                } else if (esize == 4) {
+                    auto sp = typed_span_mut<std::uint32_t>(data, len);
+                    if (!sp.empty()) {
+                        std::ranges::reverse(sp);
+                        return std::nullopt;
+                    }
+                }
                 for (std::uint32_t i = 0; i < len / 2; ++i) {
                     const auto j = len - 1 - i;
                     for (std::uint32_t b = 0; b < esize; ++b) {
@@ -4664,19 +4738,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     const auto ncap = std::max<std::uint32_t>(4, cap == 0 ? 4 : cap * 2);
                     const auto nd = host_alloc(ncap * esize);
                     if (ctx_.trap) return ctx_.trap;
-                    for (std::uint32_t i = 0; i < len * esize; ++i) {
-                        store_mem(nd + i, 0, 1, load_mem(data, i, 1));
-                    }
+                    // §4.1：扩容搬运用 memcpy（原先逐字节 1.6 万次 store_mem）
+                    if (!mem_copy_bytes(nd, data, len * esize)) return std::nullopt;
                     data = nd;
                     cap = ncap;
                     store_mem(hdr, 0, 4, data);
                     store_mem(hdr, 8, 4, cap);
                 }
-                for (std::uint32_t i = len; i > index; --i) {
-                    for (std::uint32_t b = 0; b < esize; ++b) {
-                        store_mem(data + i * esize + b, 0, 1,
-                                  load_mem(data + (i - 1) * esize + b, 0, 1));
-                    }
+                // §4.1：整段挪位用 memmove（区间重叠，不能 memcpy）
+                if (!mem_move_bytes(data + index * esize + esize, data + index * esize,
+                                    (len - index) * esize)) {
+                    return std::nullopt;
                 }
                 for (std::uint32_t b = 0; b < esize && b < 8; ++b) {
                     store_mem(data + index * esize + b, 0, 1, value >> (b * 8));
@@ -4692,11 +4764,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
                 const auto len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
                 if (index >= len) return std::nullopt;
-                for (std::uint32_t i = index; i + 1 < len; ++i) {
-                    for (std::uint32_t b = 0; b < esize; ++b) {
-                        store_mem(data + i * esize + b, 0, 1,
-                                  load_mem(data + (i + 1) * esize + b, 0, 1));
-                    }
+                // §4.1：删除是整段左移，memmove 一次搞定（原先逐字节 store/load）
+                if (!mem_move_bytes(data + index * esize, data + (index + 1) * esize,
+                                    (len - 1 - index) * esize)) {
+                    return std::nullopt;
                 }
                 store_mem(hdr, 4, 4, len - 1);
                 return std::nullopt;

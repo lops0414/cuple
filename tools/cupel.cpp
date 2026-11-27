@@ -235,6 +235,7 @@ enum class ReplReadStatus : std::uint8_t {
 struct Options {
     std::string input{};
     bool stats{false};
+    bool gc_stats{false};   ///< §22.1：打印 GC 三本账（graph / storage / runtime + live）
     bool dump_wasm{false};
     bool dump_object_kinds{false};
     bool check_only{false};
@@ -258,6 +259,7 @@ void usage(std::ostream& os) {
     std::println(os, "  --checked-bounds  越界插桩：越界抛 std::error，可被 catch(e: std::error) 捕获");
     std::println(os, "  --opt-stats       同 --opt，并把折叠次数打到 stderr");
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
+    std::println(os, "  --gc-stats        打印 GC 三本账（graph/storage/runtime 与 live）");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
     std::println(os, "  --dump-object-kinds 打印每个用户类型的分类（value/resource/graph，§22.4）");
@@ -576,6 +578,10 @@ int main(int argc, char** argv) {
             opt.stats = true;
             continue;
         }
+        if (a == "--gc-stats") {
+            opt.gc_stats = true;
+            continue;
+        }
         if (a == "--dump-wasm") {
             opt.dump_wasm = true;
             continue;
@@ -709,6 +715,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (opt.gc_stats) {
+        // §22.1 三本账：这里**只读**运行时统计，不改任何语义。
+        // 与 `--stats` 分开：`--stats` 是解释器执行统计，`--gc-stats` 是内存账目。
+        const auto g = vm->gc_stats();
+        std::println(std::cerr,
+                     "[cupel] GC 三本账：graph {} 字节，storage {} 字节，runtime {} 字节（当前占用 {}）",
+                     g.graph_bytes, g.storage_bytes, g.runtime_bytes, g.runtime_live_bytes);
+        std::println(std::cerr,
+                     "[cupel] GC 回收：{} 轮（并发 {} 轮），存活 {} 字节，目标 {} 字节，"
+                     "STW 等待 {} µs（最大 {} µs / {} 轮）",
+                     g.runs, g.concurrent_cycles, g.live_bytes, g.goal_bytes,
+                     g.stw_wait_us, g.stw_max_us, g.stw_runs);
+    }
     if (opt.stats) {
         const auto& st = vm->run_stats();
         std::println(std::cerr, "[cupel] 指令 {}，调用栈峰值 {}，操作数栈峰值 {}，内存 {} 字节，"

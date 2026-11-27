@@ -75,6 +75,7 @@ main: () -> int = {
   --checked-bounds  越界插桩：越界抛 std::error，可被 catch(e: std::error) 捕获
   --opt-stats       同 --opt，并把折叠次数打到 stderr
   --stats           打印指令数、调用栈峰值、操作数栈峰值
+  --gc-stats        打印 GC 三本账（graph/storage/runtime 与当前占用）与回收统计
   --max-steps=N     指令预算（默认 200000000，防死循环）
   --dump-wasm       把编出的模块以 wat 形式打印到 stderr
   --dump-object-kinds 打印每个用户类型的分类（value/resource/graph，§22.4）
@@ -172,6 +173,28 @@ $ echo $?
 
 四个数字都是**执行完**才打印的，所以它配的是「先跑通，再谈优化」的顺序；
 要拿它做性能对比，请按 [16](16-performance-tuning.md) 的口径固定构建预设。
+
+### 4.6.1 `--gc-stats`：把三本账摊开（§22.1）
+
+```
+$ cupel bench/gc_stress.cc2 --gc-stats
+gc list = 5000
+[cupel] GC 三本账：graph 80016 字节，storage 0 字节，runtime 225 字节（当前占用 225）
+[cupel] GC 回收：2 轮（并发 1 轮），存活 80016 字节，目标 160000 字节，STW 等待 0 µs（最大 0 µs / 0 轮）
+```
+
+三本账互不重叠（§22.1）：
+
+| 账目 | 含义 |
+|---|---|
+| `graph` | 用户**图类型**对象的载荷（自引用类型，走 GC 堆）|
+| `storage` | 容器与字符串的**原始存储** |
+| `runtime` | **运行时内部**对象：fiber 栈、闭包环境、通道缓冲、optional/expected 箱子、select 等待表…… |
+
+`runtime_bytes` 是**累计分配**，括号里的"当前占用"是累计里尚未释放的部分（`runtime_live_bytes`）——
+两者不能混（混了就看不出"到底还占着多少"）。
+
+输出走 `stderr`（§4.2：stdout 只属于脚本），所以管道用法不需要额外过滤。
 
 ### 4.6 `--dump-wasm`：看见前端到底把你写的代码变成了什么
 

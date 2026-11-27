@@ -205,17 +205,36 @@ struct TypeSig {
     }
 }
 
+/// 多态栈上的"未知类型"（规范 §3.3 附录里的 Bot）。ValType 的底层类型是 uint8_t，
+/// 0xFF 不对应任何合法 valtype 编码，所以拿来当哨兵；它只在 validator 内部流通，
+/// 不会被写回模块（执行期看到它之前，end 已经把声明结果类型补回栈上）。
+constexpr ValType kBot = static_cast<ValType>(0xFF);
+
+/// 实际类型与期望类型是否兼容：未知类型与任何类型兼容（Bot 是"主选择"）。
+[[nodiscard]] constexpr auto matches(ValType actual, ValType expect) noexcept -> bool {
+    return actual == expect || actual == kBot || expect == kBot;
+}
+
+/// 校验期控制帧（规范附录 §3.3 "control frame"）。
+/// 与解码产物 CtrlInfo 的区别：CtrlInfo 只描述结构本身；这里额外记录
+/// 进入结构时的操作数栈高，以及"本帧是否已进入不可达区"，用于多态栈与精确栈高检查。
 struct ControlFrame {
     CtrlInfo::Kind kind{};
-    std::size_t height{};
-    std::uint32_t arity{};
-    ValType result{ValType::empty};
-    // 进入该结构时外层的"不可达"状态，end 时恢复（不可达不跨结构边界泄漏）
-    bool poly_at_entry{};
-    std::size_t poly_height_at_entry{};
-    // try_table 不是标签（不能作 br 目标），跳转深度必须跳过它（§23.4）。
-    bool is_try{false};
+    std::size_t height{};   ///< 进入结构时的栈高：弹栈不可越过这个下界
+    std::uint32_t arity{};  ///< end 处的结果个数（blocktype 只编码 0/1；函数最多 4）
+    std::array<ValType, 4> results{};
+    /// loop 的标签类型是"参数"（br 跳回循环开头），不是结果；
+    /// 当前 blocktype 编码不含参数 ⇒ 恒为 0。将来支持 typeidx blocktype 时在这里填。
+    std::uint32_t param_arity{};
+    bool unreachable{};  ///< 本帧已进入不可达区：取操作数时缺的按未知类型处理
+    bool is_try{};       ///< try_table 不产生标签（§23.4，跳转深度必须跳过它）
+    bool has_else{};     ///< if 帧是否见过 else（end 时判"无 else 却声明结果"）
 };
+
+/// 标签元数：br d 需要多少个操作数。loop 是参数元数，其余是结果元数。
+[[nodiscard]] constexpr auto label_arity(const ControlFrame& f) noexcept -> std::uint32_t {
+    return f.kind == CtrlInfo::Kind::loop ? f.param_arity : f.arity;
+}
 
 [[nodiscard]] auto describe_op(Op op) -> std::string { return std::string{op_name(op)}; }
 
@@ -245,38 +264,83 @@ auto validate(const WasmModule& module) -> Status {
     // —— 函数级：类型栈 ——
     for (std::uint32_t fi = 0; fi < module.funcs.size(); ++fi) {
         const auto& f = module.funcs[fi];
-        std::vector<ValType> stack;
+        std::vector<ValType> stack;  // 操作数栈；kBot 表示未知类型
         std::vector<ControlFrame> ctrl;
-        ctrl.push_back(ControlFrame{CtrlInfo::Kind::block, 0, 0, ValType::empty, false, 0});
-
-        // 规范 §3.3 的"多态栈"：进入不可达区后，该帧内低于 poly_height 的弹出
-        // 一律成功（视为 Unknown 值），这样 unreachable 之后的死代码也能通过校验。
-        bool poly = false;
-        std::size_t poly_height = 0;
-
-        auto pop_expect = [&](ValType want) -> bool {
-            if (stack.size() > poly_height) {
-                if (stack.back() != want) return false;
-                stack.pop_back();
-                return true;
+        // 函数体本身是一层隐式 block：它的标签类型 = 返回类型（br 到函数末尾）。
+        {
+            ControlFrame fn_frame{};
+            fn_frame.kind = CtrlInfo::Kind::block;
+            fn_frame.height = 0;
+            fn_frame.arity = static_cast<std::uint32_t>(f.type.results.size());
+            for (std::size_t k = 0; k < f.type.results.size(); ++k) {
+                fn_frame.results[k] = f.type.results[k];
             }
-            return poly;
+            ctrl.push_back(fn_frame);
+        }
+
+        // 规范 §3.3 附录的校验算法：栈上缺的操作数只有在本帧"不可达"且栈已回到
+        // 帧底时才按未知类型（kBot）补齐；否则就是下溢（读到了外层已消耗的值）。
+        auto pop_any = [&]() -> std::optional<ValType> {
+            if (ctrl.empty()) return std::nullopt;
+            const auto& fr = ctrl.back();
+            if (stack.size() == fr.height) {
+                if (fr.unreachable) return kBot;
+                return std::nullopt;
+            }
+            const auto t = stack.back();
+            stack.pop_back();
+            return t;
+        };
+        auto pop_expect = [&](ValType want) -> bool {
+            const auto actual = pop_any();
+            return actual.has_value() && matches(*actual, want);
+        };
+        /// 按"栈顶优先"弹出 types[0..n)（types 自底向上声明）。
+        auto pop_types = [&](const ValType* types, std::uint32_t n) -> bool {
+            for (std::uint32_t k = n; k > 0; --k) {
+                if (!pop_expect(types[k - 1])) return false;
+            }
+            return true;
+        };
+        auto push_types = [&](const ValType* types, std::uint32_t n) {
+            for (std::uint32_t k = 0; k < n; ++k) stack.push_back(types[k]);
+        };
+        /// 标签类型：loop 是参数（当前恒 0 个），其余是结果。
+        auto label_types = [&](const ControlFrame& fr)
+            -> std::pair<const ValType*, std::uint32_t> {
+            if (fr.kind == CtrlInfo::Kind::loop) return {nullptr, 0};
+            return {fr.results.data(), fr.arity};
+        };
+        /// 进入不可达区：抛弃本帧内已知的操作数类型，之后缺的按未知类型处理。
+        /// 只截断到**当前帧**的帧底（不是跳转目标的高度）——本帧 end 仍要求精确栈高。
+        auto mark_unreachable = [&] {
+            if (ctrl.empty()) return;
+            stack.resize(ctrl.back().height);
+            ctrl.back().unreachable = true;
         };
         auto fail_at = [&](std::uint32_t pc, std::string msg) -> Status {
             return bad(std::format("函数 #{} pc={} 指令 {}: {}", fi, pc,
                                    describe_op(f.code[pc].op), msg));
         };
-        auto enter_unreachable = [&] {
-            poly = true;
-            poly_height = stack.size();
+        /// 弹出一层控件帧：栈上必须正好是本帧的结果，且高度回到进入时的下界。
+        auto pop_ctrl = [&](ControlFrame& out) -> bool {
+            if (ctrl.empty()) return false;
+            auto fr = ctrl.back();
+            if (!pop_types(fr.results.data(), fr.arity)) return false;
+            if (stack.size() != fr.height) return false;
+            ctrl.pop_back();
+            out = fr;
+            return true;
         };
-        auto frame_height_ok = [&](const ControlFrame& fr) -> bool {
-            if (poly) return true;
-            if (fr.arity == 1) {
-                // 结果类型必须与 blocktype 一致
-                return pop_expect(fr.result);
+        /// 按标签深度取目标帧（跳过 try_table；深度 0 = 最内层）。
+        /// 深度落在函数帧上时返回函数帧（解码器目前不接受该深度，保留给未来）。
+        auto resolve_label = [&](std::uint32_t depth) -> const ControlFrame* {
+            for (auto it = ctrl.rbegin(); it != ctrl.rend(); ++it) {
+                if (it->is_try) continue;
+                if (depth == 0) return &*it;
+                --depth;
             }
-            return stack.size() == fr.height;
+            return nullptr;
         };
 
         for (std::uint32_t pc = 0; pc < f.code.size(); ++pc) {
@@ -284,7 +348,7 @@ auto validate(const WasmModule& module) -> Status {
             const auto op = ins.op;
             switch (op) {
                 case Op::unreachable:
-                    enter_unreachable();
+                    mark_unreachable();
                     break;
                 case Op::nop: break;
                 case Op::block:
@@ -295,69 +359,61 @@ auto validate(const WasmModule& module) -> Status {
                     if (op == Op::if_) {
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "条件不是 i32");
                     }
-                    ctrl.push_back(ControlFrame{ci.kind, stack.size(), ci.arity, ci.result, poly,
-                                                poly_height});
+                    ControlFrame fr{};
+                    fr.kind = ci.kind;
+                    fr.height = stack.size();
+                    fr.arity = ci.arity;
+                    if (ci.arity != 0) fr.results[0] = ci.result;
+                    ctrl.push_back(fr);
                     break;
                 }
                 case Op::else_: {
                     if (ctrl.size() <= 1 || ctrl.back().kind != CtrlInfo::Kind::if_) {
                         return fail_at(pc, "else 没有匹配的 if");
                     }
-                    const auto frame = ctrl.back();
-                    if (!frame_height_ok(frame)) {
+                    ControlFrame then_frame{};
+                    if (!pop_ctrl(then_frame)) {
                         return fail_at(pc, "then 分支的结果与 blocktype 不符");
                     }
-                    stack.resize(frame.height,
-                                 frame.result == ValType::empty ? ValType::i32 : frame.result);
-                    poly = frame.poly_at_entry;
-                    poly_height = frame.poly_height_at_entry;
+                    // else 分支从同一个帧底重新开始（then 的不可达状态不泄漏过来）。
+                    ControlFrame fr{};
+                    fr.kind = CtrlInfo::Kind::else_;
+                    fr.height = stack.size();
+                    fr.arity = then_frame.arity;
+                    fr.results = then_frame.results;
+                    fr.param_arity = then_frame.param_arity;
+                    fr.has_else = true;
+                    ctrl.push_back(fr);
                     break;
                 }
                 case Op::end: {
-                    if (ctrl.size() == 1) {
-                        // 函数体结束：栈上必须正好是声明的结果
-                        if (!poly) {
-                            if (stack.size() != f.type.results.size()) {
-                                return fail_at(pc,
-                                               std::format("函数末尾栈高度 {} != 返回个数 {}",
-                                                           stack.size(), f.type.results.size()));
-                            }
-                            for (std::size_t k = 0; k < f.type.results.size(); ++k) {
-                                const auto want = f.type.results[f.type.results.size() - 1 - k];
-                                if (!pop_expect(want)) return fail_at(pc, "返回值类型不符");
-                            }
+                    if (ctrl.empty()) return fail_at(pc, "多余的 end");
+                    const bool at_function_end = ctrl.size() == 1;
+                    const auto want_frame = ctrl.back();
+                    ControlFrame frame{};
+                    if (!pop_ctrl(frame)) {
+                        return fail_at(pc, at_function_end
+                            ? std::format("函数末尾栈高度/类型与返回类型不符（栈高 {}，期望 {}）",
+                                          stack.size(), want_frame.arity)
+                            : std::format("end 处栈高 {} 与 blocktype {}+{} 不符",
+                                          stack.size(), want_frame.height, want_frame.arity));
+                    }
+                    if (frame.kind == CtrlInfo::Kind::if_ && !frame.has_else &&
+                        frame.arity != 0) {
+                        return fail_at(pc, "if 没有 else，但 blocktype 声明了结果");
+                    }
+                    if (frame.is_try && frame.unreachable) {
+                        // 兼容（见 docs：lower 的 static/异常落地块依赖这一点）：
+                        // try_table 的 body 以 br/throw 结束（不可达）时，end 之后只能从
+                        // catch 落点进入，视为仍不可达；本帧结果不落栈。
+                        if (!ctrl.empty()) {
+                            stack.resize(ctrl.back().height);
+                            ctrl.back().unreachable = true;
                         }
                         break;
                     }
-                    const auto frame = ctrl.back();
-                    ctrl.pop_back();
-                    if (frame.is_try) {
-                        // try_table 的 body 正常路径以 br/throw 结束（不可达）；之后的代码
-                        // 只可能从 catch 分支进入，进入时目标 label 的 bt 值已在栈上。
-                        // 校验器据此把 end 之后视为"不可达区"，由目标 block 的 end 补形。
-                        if (poly) {
-                            stack.resize(frame.height);
-                            poly = true;
-                            poly_height = frame.height;
-                        } else {
-                            if (stack.size() != frame.height + frame.arity) {
-                                return fail_at(pc, std::format(
-                                    "try_table 的 body 栈高 {} 与 blocktype {}+{} 不符",
-                                    stack.size(), frame.height, frame.arity));
-                            }
-                            poly = frame.poly_at_entry;
-                            poly_height = frame.poly_height_at_entry;
-                        }
-                        break;
-                    }
-                    if (!frame_height_ok(frame)) {
-                        return fail_at(pc, std::format("end 处的结果与 blocktype 不符（栈高 {}，期望 {}+{}）",
-                                                       stack.size(), frame.height, frame.arity));
-                    }
-                    stack.resize(frame.height + frame.arity,
-                                 frame.result == ValType::empty ? ValType::i32 : frame.result);
-                    poly = frame.poly_at_entry;
-                    poly_height = frame.poly_height_at_entry;
+                    // 正常结束：把自己声明的结果推到外层栈上（多态栈上的 kBot 到此清掉）。
+                    push_types(frame.results.data(), frame.arity);
                     break;
                 }
                 case Op::br:
@@ -365,76 +421,75 @@ auto validate(const WasmModule& module) -> Status {
                     if (op == Op::br_if) {
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "br_if 条件不是 i32");
                     }
-                    // 标签索引空间不含 try_table：按"跳过的 try 帧"逐层向里数。
-                    const ControlFrame* target = nullptr;
-                    std::uint32_t depth = ins.b;
-                    for (auto it = ctrl.rbegin(); it != ctrl.rend(); ++it) {
-                        if (it->is_try) continue;
-                        if (depth == 0) {
-                            target = &*it;
-                            break;
-                        }
-                        --depth;
-                    }
+                    const ControlFrame* target = resolve_label(ins.b);
                     if (target == nullptr) return fail_at(pc, "跳转深度越界");
-                    if (!poly) {
-                        if (stack.size() < target->height + target->arity) {
-                            return fail_at(pc, "跳转目标缺少结果值");
+                    const auto [types, n] = label_types(*target);
+                    if (op == Op::br) {
+                        // 跳转：栈顶必须有目标 label 的那 n 个值（类型匹配），
+                        // 然后当前帧进入不可达区（多余的值随帧一起丢弃，不泄漏到外层）。
+                        if (!pop_types(types, n)) {
+                            return fail_at(pc, std::format("跳转目标需要 {} 个值，栈上缺失或类型不符",
+                                                           n));
                         }
-                        if (target->arity == 1 && stack.back() != target->result) {
-                            return fail_at(pc, "跳转目标的结果类型不符");
+                        mark_unreachable();
+                    } else {
+                        // br_if 是条件跳转：值原样留在栈上（可能是未知类型 kBot）。
+                        ValType popped[4]{};
+                        for (std::uint32_t k = n; k > 0; --k) {
+                            const auto actual = pop_any();
+                            if (!actual.has_value() || !matches(*actual, types[k - 1])) {
+                                return fail_at(pc, std::format(
+                                    "br_if 目标需要 {} 个值，栈上缺失或类型不符", n));
+                            }
+                            popped[k - 1] = *actual;
                         }
+                        for (std::uint32_t k = 0; k < n; ++k) stack.push_back(popped[k]);
                     }
-                    if (op == Op::br) enter_unreachable();
                     break;
                 }
                 case Op::br_table: {
-                    // 索引是 i32；每个标签（含末尾 default）都要能解析到目标，
-                    // 且所有标签的目标签名必须一致（wasm 的 br_table 规则）。
+                    // 规范 §3.3.2.9：索引是 i32；default 标签决定元数，其余标签的元数必须
+                    // 与之一致；类型只要求"与当前栈兼容"（多态栈下可以不同）。
                     if (!pop_expect(ValType::i32)) return fail_at(pc, "br_table 索引不是 i32");
                     if (ins.a >= f.br_tables.size()) {
                         return fail_at(pc, "br_table 标签表下标越界");
                     }
                     const auto& labels = f.br_tables[ins.a];
                     if (labels.empty()) return fail_at(pc, "br_table 标签表为空");
-                    ValType want = ValType::empty;
-                    std::uint32_t want_arity = 0;
-                    bool first = true;
+                    const auto* def = resolve_label(labels.back());
+                    if (def == nullptr) return fail_at(pc, "br_table 标签深度越界");
+                    const auto def_arity = label_arity(*def);
                     for (const auto lab : labels) {
-                        const ControlFrame* target = nullptr;
-                        std::uint32_t depth = lab;
-                        for (auto it = ctrl.rbegin(); it != ctrl.rend(); ++it) {
-                            if (it->is_try) continue;
-                            if (depth == 0) {
-                                target = &*it;
-                                break;
-                            }
-                            --depth;
-                        }
+                        const auto* target = resolve_label(lab);
                         if (target == nullptr) return fail_at(pc, "br_table 标签深度越界");
-                        if (first) {
-                            want = target->result;
-                            want_arity = target->arity;
-                            first = false;
-                        } else if (target->arity != want_arity || target->result != want) {
-                            return fail_at(pc, "br_table 各标签的结果类型不一致");
+                        if (label_arity(*target) != def_arity) {
+                            return fail_at(pc, "br_table 各标签的元数不一致");
                         }
-                        if (!poly && stack.size() < target->height + target->arity) {
-                            return fail_at(pc, "br_table 目标缺少结果值");
+                        const auto [types, n] = label_types(*target);
+                        ValType popped[4]{};
+                        for (std::uint32_t k = n; k > 0; --k) {
+                            const auto actual = pop_any();
+                            if (!actual.has_value() || !matches(*actual, types[k - 1])) {
+                                return fail_at(pc, "br_table 目标的值类型不符");
+                            }
+                            popped[k - 1] = *actual;
                         }
+                        for (std::uint32_t k = 0; k < n; ++k) stack.push_back(popped[k]);
                     }
-                    enter_unreachable();
+                    const auto [def_types, def_n] = label_types(*def);
+                    if (!pop_types(def_types, def_n)) {
+                        return fail_at(pc, "br_table 的目标缺少结果值或类型不符");
+                    }
+                    mark_unreachable();
                     break;
                 }
                 case Op::return_: {
-                    if (!poly) {
-                        if (stack.size() < f.type.results.size()) return fail_at(pc, "return 缺少返回值");
-                        for (std::size_t k = 0; k < f.type.results.size(); ++k) {
-                            const auto want = f.type.results[f.type.results.size() - 1 - k];
-                            if (!pop_expect(want)) return fail_at(pc, "返回值类型不符");
-                        }
+                    // return 的标签是函数帧：需要 n 个返回值，且不能读到当前帧帧底以下。
+                    if (!pop_types(f.type.results.data(),
+                                   static_cast<std::uint32_t>(f.type.results.size()))) {
+                        return fail_at(pc, "返回值缺失或类型不符");
                     }
-                    enter_unreachable();
+                    mark_unreachable();
                     break;
                 }
                 case Op::call: {
@@ -488,9 +543,13 @@ auto validate(const WasmModule& module) -> Status {
                                 f.ctrl[c.target_ctrl].arity, payload));
                         }
                     }
-                    ctrl.push_back(ControlFrame{CtrlInfo::Kind::block, stack.size(), ins.b,
-                                                ins.b != 0 ? ValType::exnref : ValType::empty,
-                                                poly, poly_height, true});
+                    ControlFrame fr{};
+                    fr.kind = CtrlInfo::Kind::block;
+                    fr.height = stack.size();
+                    fr.arity = ins.b;
+                    if (ins.b != 0) fr.results[0] = ValType::exnref;
+                    fr.is_try = true;
+                    ctrl.push_back(fr);
                     break;
                 }
                 case Op::throw_: {
@@ -499,32 +558,28 @@ auto validate(const WasmModule& module) -> Status {
                     for (auto it = params.rbegin(); it != params.rend(); ++it) {
                         if (!pop_expect(*it)) return fail_at(pc, "throw 的实参类型不符");
                     }
-                    enter_unreachable();
+                    mark_unreachable();
                     break;
                 }
                 case Op::throw_ref:
                     if (!pop_expect(ValType::exnref)) return fail_at(pc, "throw_ref 需要 exnref");
-                    enter_unreachable();
+                    mark_unreachable();
                     break;
                 case Op::drop:
-                    if (!poly && stack.empty()) return fail_at(pc, "drop 时栈为空");
-                    if (stack.size() > poly_height) stack.pop_back();
+                    if (!pop_any().has_value()) return fail_at(pc, "drop 时栈为空");
                     break;
                 case Op::select: {
+                    // 规范 §3.3.2.6：两侧类型必须一致；但多态栈上的未知类型（kBot）
+                    // 与任何类型兼容，两边都未知时结果仍是未知——不能默认成 i32。
                     if (!pop_expect(ValType::i32)) return fail_at(pc, "select 条件不是 i32");
-                    if (!poly && stack.size() < 2) return fail_at(pc, "select 缺操作数");
-                    ValType t1 = ValType::i32;
-                    ValType t2 = ValType::i32;
-                    if (stack.size() > poly_height) {
-                        t2 = stack.back();
-                        stack.pop_back();
+                    const auto t2 = pop_any();
+                    if (!t2.has_value()) return fail_at(pc, "select 缺操作数");
+                    const auto t1 = pop_any();
+                    if (!t1.has_value()) return fail_at(pc, "select 缺操作数");
+                    if (*t1 != *t2 && *t1 != kBot && *t2 != kBot) {
+                        return fail_at(pc, "select 两侧类型不同");
                     }
-                    if (stack.size() > poly_height) {
-                        t1 = stack.back();
-                        stack.pop_back();
-                    }
-                    if (t1 != t2) return fail_at(pc, "select 两侧类型不同");
-                    stack.push_back(t1);
+                    stack.push_back(*t1 == kBot ? *t2 : *t1);
                     break;
                 }
                 case Op::local_get: {
@@ -601,7 +656,7 @@ auto validate(const WasmModule& module) -> Status {
                 }
             }
         }
-        if (!ctrl.empty() && ctrl.size() != 1) return bad("函数体缺少 end");
+        if (!ctrl.empty()) return bad(std::format("函数 #{} 的函数体缺少 end", fi));
     }
     return std::nullopt;
 }

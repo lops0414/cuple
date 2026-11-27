@@ -63,10 +63,10 @@
 - [x] 异常处理（`try_table`/tag）与 `catch_ref`/`rethrow`
 - [x] 宿主导入分发（运行时 + `cpp.<mod>`）
 - [ ] `ref/wasm-spec/test/core` 全量一致性通过。**驱动已交付**（FEAT-WAST-001，2026-11-28）：`cupel-wast` 跑 20 个 core 文件 → **6925 通过 / 462 失败 / 333 跳过**；纯数值核心全绿（i32 457/0、i64 413/0、f32 2511/0、f64 2511/0）。失败集中在控制流校验，已归出 10 个根因（下面单列）
-- [ ] **wast 根因**：decoder 的标签空间不含函数隐式 label → `(func (export "f") (br 0))` 直接 `E_WASM_0303`（br_if 91 + func 84 + br 3 = 178 条）
-- [ ] **wast 根因**：validator：`br` 到 block 的多态 end 未把栈顶改写成 block 结果（74 条）
-- [ ] **wast 根因**：validator：多态 `select` 把缺失操作数默认成 i32（88 条）
-- [ ] **wast 根因**：validator：用 loop 的结果元数当**分支**元数（67 条）
+- [x] **wast 根因（已修）**：decoder 的标签空间不含函数隐式 label…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
+- [x] **wast 根因（已修）**：validator：`br` 到 block 的多态 end 未把栈顶改写成 block 结果…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
+- [x] **wast 根因（已修）**：validator：多态 `select` 把缺失操作数默认成 i32…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
+- [x] **wast 根因（已修）**：validator：用 loop 的结果元数当**分支**元数…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
 - [x] **wast 根因（已修）**：解释器 `finish_frame` 从 `stack_base` 取结果 → 改为从**栈顶**（FEAT-WAST-002）。规范里 `return`/`br` 不弹栈、多余值随后丢弃，所以结果只看栈顶 arity 个；旧实现在"return 前还留着别的值"时返回**旧值**（`(i32.const 0) (return (i32.const 6))` → 0）。实测 `return` 62→**76** 通过、`if` 138→**139**，20 文件合计 6925→**6940** 通过
 - [ ] **wast 根因**：validator：block/if 的 end 不要求精确栈高、if 无 else 时也接受结果（10 条）
 - [ ] **wast 根因**：validator：`br`/`return` 可越过当前 block 高度取操作数（9 条）

@@ -107,11 +107,12 @@ CUPEL_TEST(binary_instr, block_else_end_targets_are_backpatched) {
         CUPEL_CHECK(false);
         return;
     }
-    const auto& ci = f->ctrl[0];
+    const auto& ci = f->ctrl[1];  // ctrl[0] 是函数体的隐式 label
     CUPEL_CHECK(ci.kind == CtrlInfo::Kind::if_);
     CUPEL_CHECK_EQ(ci.arity, 1u);
     // pc: 0=i32.const(cond) 1=if 2=i32.const 3=else 4=i32.const 5=end 6=end(func)
-    CUPEL_CHECK_EQ(f->ctrl.size(), std::size_t{1});
+    CUPEL_CHECK_EQ(f->ctrl.size(), std::size_t{2});
+    CUPEL_CHECK_EQ(f->ctrl[0].kind, CtrlInfo::Kind::block);  // 函数体隐式 label
     CUPEL_CHECK_EQ(ci.else_pc, 3u);
     CUPEL_CHECK_EQ(ci.end_pc, 5u);
     CUPEL_CHECK_EQ(ci.jump_pc, 6u);
@@ -136,9 +137,9 @@ CUPEL_TEST(binary_instr, br_target_is_resolved_to_jump_pc) {
     // pc: 0=block 1=i32.const 2=br 3=end 4=end(func)
     CUPEL_CHECK_EQ(f->code[2].op, Op::br);
     CUPEL_CHECK_EQ(f->code[2].b, 0u);            // 标签深度
-    CUPEL_CHECK_EQ(f->code[2].a, f->ctrl[0].jump_pc);  // 已解析落点
+    CUPEL_CHECK_EQ(f->code[2].a, f->ctrl[1].jump_pc);  // 已解析落点
     CUPEL_CHECK_EQ(f->code[2].a, 4u);
-    CUPEL_CHECK_EQ(f->ctrl[0].end_pc, 3u);
+    CUPEL_CHECK_EQ(f->ctrl[1].end_pc, 3u);
 }
 
 CUPEL_TEST(binary_instr, loop_jump_target_is_start_plus_one) {
@@ -156,9 +157,9 @@ CUPEL_TEST(binary_instr, loop_jump_target_is_start_plus_one) {
         return;
     }
     // pc: 0=loop 1=nop 2=br 3=end 4=end(func)
-    CUPEL_CHECK(f->ctrl[0].kind == CtrlInfo::Kind::loop);
-    CUPEL_CHECK_EQ(f->ctrl[0].jump_pc, 1u);  // loop 的 br 落点是循环体首条指令
-    CUPEL_CHECK_EQ(f->ctrl[0].end_pc, 3u);
+    CUPEL_CHECK(f->ctrl[1].kind == CtrlInfo::Kind::loop);
+    CUPEL_CHECK_EQ(f->ctrl[1].jump_pc, 1u);  // loop 的 br 落点是循环体首条指令
+    CUPEL_CHECK_EQ(f->ctrl[1].end_pc, 3u);
     CUPEL_CHECK_EQ(f->code[2].a, 1u);
 }
 
@@ -213,4 +214,132 @@ CUPEL_TEST(binary_instr, params_precede_locals_in_index_space) {
     CUPEL_CHECK(f->local_types_flat[0] == ValType::i32);
     CUPEL_CHECK(f->local_types_flat[1] == ValType::i64);
     CUPEL_CHECK(f->local_types_flat[2] == ValType::f64);
+}
+
+// ————————————————————————————————————————————————————————————————
+// 规范符合项 ①：函数体自身的隐式 label（spec §3.3 valid/instructions.rst）
+// 函数体是一个 label，所以 `br 0` 在函数最外层合法（= 跳到函数末尾，等价 return）。
+// ————————————————————————————————————————————————————————————————
+
+CUPEL_TEST(wasm_binary, implicit_function_label_br0_at_function_top_level) {
+    // 最小复现：(module (func (export "f") (br 0)))；修复前是 E_WASM_0303。
+    auto bytes = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(7);
+        cb.br(0);  // 目标 = 函数体 label
+    });
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+
+    // ctrl[0] 恒为函数体的隐式 label，arity/结果类型来自函数签名。
+    CUPEL_CHECK_EQ(f->ctrl.size(), std::size_t{1});
+    CUPEL_CHECK(f->ctrl[0].kind == CtrlInfo::Kind::block);
+    CUPEL_CHECK_EQ(f->ctrl[0].arity, 1u);
+    CUPEL_CHECK(f->ctrl[0].result == ValType::i32);
+
+    // pc: 0=i32.const 1=br 2=end(func)
+    CUPEL_CHECK_EQ(f->code[1].op, Op::br);
+    CUPEL_CHECK_EQ(f->code[1].b, 0u);  // 编码里的深度
+    // 落点必须是收尾 end 本身（不是 end+1：那已经在函数体之外，解释器会 pc 越界）。
+    CUPEL_CHECK_EQ(f->code[1].a, f->ctrl[0].end_pc);
+    CUPEL_CHECK_EQ(f->code[1].a, 2u);
+}
+
+CUPEL_TEST(wasm_binary, implicit_function_label_counts_as_outermost_block) {
+    // 一层 block 里的 `br 1` 指向函数体的 label；`br 2` 仍然越界。
+    auto bytes = cupel_test::single_func_module({}, {}, {}, [](CodeBuilder& cb) {
+        cb.block(ValType::empty);
+        cb.br(1);
+        cb.end();
+    });
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+    // pc: 0=block 1=br 2=end(block) 3=end(func)
+    CUPEL_CHECK_EQ(f->ctrl.size(), std::size_t{2});
+    CUPEL_CHECK_EQ(f->code[1].op, Op::br);
+    CUPEL_CHECK_EQ(f->code[1].b, 1u);
+    CUPEL_CHECK_EQ(f->code[1].a, f->ctrl[0].end_pc);  // 函数 label 的落点
+    CUPEL_CHECK_EQ(f->code[1].a, 3u);
+
+    auto bad = cupel_test::single_func_module({}, {}, {}, [](CodeBuilder& cb) {
+        cb.block(ValType::empty);
+        cb.br(2);  // 只有 block + 函数 label 两层
+        cb.end();
+    });
+    auto rejected = decode(bad);
+    CUPEL_CHECK(!rejected.has_value());
+}
+
+CUPEL_TEST(wasm_binary, implicit_function_label_br_table_default) {
+    // `br_table` 的标签表与 default 也共享同一个标签空间。
+    auto bytes = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(9);  // 分支值
+        cb.i32_const(0);  // 索引
+        cb.op(Op::br_table);
+        cb.u32(0);  // 标签数
+        cb.u32(0);  // default = 函数体 label
+    });
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+    CUPEL_CHECK_EQ(f->br_tables.size(), std::size_t{1});
+    CUPEL_CHECK_EQ(f->br_tables[0].size(), std::size_t{1});
+    CUPEL_CHECK_EQ(f->br_tables[0][0], 0u);
+    CUPEL_CHECK_EQ(f->code[2].op, Op::br_table);
+    CUPEL_CHECK_EQ(f->code[2].b, 0u);  // default 深度
+}
+
+// ————————————————————————————————————————————————————————————————
+// 规范符合项 ②：浮点常量按位搬运（signaling NaN 不得被 quiet）
+// `(f32.const nan:0x0f1e2)` 的位型是 0x7f80f1e2；经 float 中转会变成 0x7fc0f1e2。
+// ————————————————————————————————————————————————————————————————
+
+CUPEL_TEST(wasm_binary, f32_snan_roundtrip_preserves_bits) {
+    constexpr std::uint32_t kPosSnan = 0x7F80'F1E2u;  // quiet 位为 0 的 NaN
+    constexpr std::uint32_t kNegSnan = 0xFF80'F1E2u;
+    auto bytes = cupel_test::single_func_module({}, {ValType::f32}, {}, [&](CodeBuilder& cb) {
+        cb.f32_const(std::bit_cast<float>(kPosSnan));
+        cb.op(Op::drop);
+        cb.f32_const(std::bit_cast<float>(kNegSnan));
+    });
+
+    // 编码侧：`f32.const` 的立即数必须是原样小端 4 字节。
+    bool encoded_raw = false;
+    for (std::size_t i = 0; i + 4 < bytes.size(); ++i) {
+        if (bytes[i] == std::byte{0x43} && bytes[i + 1] == std::byte{0xE2} &&
+            bytes[i + 2] == std::byte{0xF1} && bytes[i + 3] == std::byte{0x80} &&
+            bytes[i + 4] == std::byte{0x7F}) {
+            encoded_raw = true;
+            break;
+        }
+    }
+    CUPEL_CHECK(encoded_raw);
+
+    // 解码侧：常量池里的位型一字不差。
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+    CUPEL_CHECK_EQ(f->code[0].op, Op::f32_const);
+    CUPEL_CHECK_EQ(f->consts.get_f32_bits(f->code[0].a), kPosSnan);
+    CUPEL_CHECK_EQ(f->consts.get_f32_bits(f->code[2].a), kNegSnan);
+}
+
+CUPEL_TEST(wasm_binary, f32_snan_roundtrip_f64_counterpart_also_exact) {
+    // f64 走的是同一条"按位搬运"路径（不能经 double 中转）；位型取自
+    // ref 语料 float_misc.wast 里的 `f64.const nan:0x0f1e27a6b`。
+    constexpr std::uint64_t kSnan64 = 0x7FF0'0F1E'27A6'B000ull;
+    auto bytes = cupel_test::single_func_module({}, {ValType::f64}, {}, [&](CodeBuilder& cb) {
+        cb.f64_const(std::bit_cast<double>(kSnan64));
+    });
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+    CUPEL_CHECK_EQ(f->code[0].op, Op::f64_const);
+    CUPEL_CHECK_EQ(f->consts.get_f64_bits(f->code[0].a), kSnan64);
 }

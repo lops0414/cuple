@@ -592,4 +592,6 @@ FEAT-GC-033	§6.10	per-partition 分配缓冲（16 KiB arena，零共享锁）�
 FEAT-WAST-001	§16.3	`cupel-wast`：wasm 规范 `.wast` 子集驱动（`assert_return`/`assert_trap`/`assert_invalid`，含 hex float 与 nan 期望）；20 个 core 文件实测 6925 通过 / 462 失败 / 333 跳过，失败已归 10 个根因	done	Tests/Unit/rt/wast_test.cpp	3
 FEAT-GC-034	§6.10	GC 分区回落隐患修复：`page_owner` 每页存「分区 id + 1」（0 只表示非托管页）、三处消费点统一走 `part_of_handle()`、分区数 65→257、`part()` 改轮转取模（不存在回落到特殊分区）、`CUPEL_GC_PARTITIONS` 可下调做确定性复现	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-WAST-002	§16.3	解释器 `finish_frame` 取结果改为**栈顶**（`[size-arity, size)`）：规范里 `return`/`br` 不弹栈、多余值随后丢弃，旧实现从 `stack_base` 取导致 `(i32.const 0) (return (i32.const 6))` 返回 0	done	Tests/Unit/interp/e2e_test.cpp	1
+FEAT-WAST-003	§16.3	解码器规范符合：函数体自身是**隐式 label**（`br 0` 在函数最外层合法；`f.ctrl[0]` 为函数 label，落点=收尾 end 本身）与 `f32.const` signaling NaN **按位**往返（不再经 float 中转被 quiet）	done	Tests/Unit/wasm/binary_instr_test.cpp	5
+FEAT-WAST-004	§16.3	校验器多态栈与分支元数重写：每帧独立 `unreachable` + `kBot` 哨兵、`select` 不默认 i32、loop 用**参数**元数作分支元数、end 要求精确栈高、`br`/`return` 不能越过当前帧高度	done	Tests/Unit/wasm/validate_stack_test.cpp	19
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

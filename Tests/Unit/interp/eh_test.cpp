@@ -70,7 +70,11 @@ CUPEL_TEST(interp_eh, try_table_dispatches_to_catch_label) {
     cb.try_table(ValType::empty, cls);
     cb.i32_const(99);  // 本应被抛出的载荷
     cb.throw_(tag);
-    cb.i32_const(1);  // 死代码：throw 之后不可能到这里
+    // 死代码：throw 之后不可能到这里。保持栈收支平衡（规范 §3.3 的 end 要求精确
+    // 栈高；旧校验器在多态栈下放过了"死代码多留一个值"）。若解释器真的落下来，
+    // 这里会再抛一次载荷 1，rc 就不是 99，测试照样抓住。
+    cb.i32_const(1);
+    cb.throw_(tag);
     cb.end();         // try_table 的 end
     cb.end();         // catch 落点块
     cb.end();
@@ -179,7 +183,10 @@ CUPEL_TEST(interp_eh, catch_clauses_are_tried_in_order) {
     cb.try_table(ValType::empty, cls);
     cb.i32_const(1);
     cb.throw_(tag_b);
+    // 死代码：同样保持栈收支平衡（end 要求精确栈高）。落下来会再抛一个 0，
+    // 于是 rc 变成 0 而不是 1，测试能分辨。
     cb.i32_const(0);
+    cb.throw_(tag_b);
     cb.end();  // try_table
     cb.end();  // 内层落点（tag_b 命中后从这里出来）
     cb.end();  // 外层落点

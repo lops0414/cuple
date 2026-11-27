@@ -106,6 +106,16 @@ struct CtrlFrame {
     std::uint32_t height{};
 };
 
+/// 建帧时压入函数体自身的隐式 label（spec §3.3 valid/instructions.rst）。
+/// 解码器把它放在 `f.ctrl[0]`，校验器也把它当最外层 ControlFrame，解释器这里必须
+/// 同样压一帧，否则 `br 0`（函数最外层）的深度解析与解码/校验口径不一致。
+/// 它的 height = 该帧的操作数栈基址，arity = 函数结果个数（分支到它 = return）。
+inline void push_func_label(std::vector<CtrlFrame>& ctrls, const wasm::Func& fn,
+                            std::uint32_t stack_base) {
+    if (fn.ctrl.empty()) return;  // 非 decode 产物（例如手工构造）：保持旧行为
+    ctrls.push_back(CtrlFrame{&fn.ctrl[0], stack_base});
+}
+
 /// 异常对象（§23.4）：tag + 参数（v0.1 恰好一个 64 位槽）。
 struct ExnObject {
     std::uint32_t tag{};
@@ -2825,6 +2835,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         f.ctx.locals[i] = load_mem(args, i * 8u, 8);
     }
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
+    push_func_label(f.ctx.ctrls, callee, 0);
     f.id = next_fiber_id_++;
     f.worker_id = 0;
     // §22.1 第三本账：新执行体的栈容量（locals/frames 已就绪）与完成信号是运行时
@@ -3050,6 +3061,7 @@ void Vm::start_host_callback() {
     for (std::size_t k = 0; k < n; ++k) ctx_.locals[local_base + k] = cb.args[k];
     ctx_.frames.push_back(
         Frame{&callee, 0, local_base, static_cast<std::uint32_t>(ctx_.ctrls.size()), stack_base});
+    push_func_label(ctx_.ctrls, callee, stack_base);
     ctx_.host_callback_base = local_base;
 }
 
@@ -4138,6 +4150,7 @@ void Vm::gc_safe_point() {
     ctx_.finalizer_base = static_cast<std::uint32_t>(ctx_.frames.size());
     ctx_.frames.push_back(
         Frame{&callee, 0, local_base, static_cast<std::uint32_t>(ctx_.ctrls.size()), stack_base});
+    push_func_label(ctx_.ctrls, callee, stack_base);
     ctx_.finalizer_active = true;
     ctx_.finalizer_offset = job.handle;
 }
@@ -7765,6 +7778,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.local_tags.assign(entry_fn.total_locals(), 0);
     for (std::size_t i = 0; i < args.size() && i < ctx_.locals.size(); ++i) ctx_.locals[i] = args[i];
     ctx_.frames.push_back(Frame{&entry_fn, 0, 0, 0, 0});
+    push_func_label(ctx_.ctrls, entry_fn, 0);
     stats_.max_frames = 1;
     }  // !ctx_ready：已有的 frames/locals 保持原样
 
@@ -7885,35 +7899,52 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         const auto pop_f32 = [this] { return f32_of_bits(pop()); };
         const auto pop_f64 = [this] { return f64_of_bits(pop()); };
 
-        // 执行 br：按标签深度恢复栈并跳到预解析落点。
-        // 参数化是为了让超指令（cmp+br_if）复用同一段语义，避免两份实现漂移。
-        const auto do_br_to = [&](std::uint32_t depth, std::uint32_t target) {
-            if (depth >= ctx_.ctrls.size() - fr.ctrl_base) {
-                trap_now(ErrCode::rt_trap, std::format("br 标签深度 {} 越界", depth));
+        // 跳到 ctrl 栈第 idx 层：把操作数栈收敛成"帧高 + 该结构的结果"，再落到 target。
+        // 结果个数可能 >1（函数体的隐式 label：arity = 函数结果个数），因此按分量搬运，
+        // 不能只保留栈顶一个值。源区间 [size-arity, size) 在目标区间 [height, height+arity)
+        // 右侧，正向拷贝安全。
+        const auto branch_to = [&](std::size_t idx, std::uint32_t target) {
+            if (idx >= ctx_.ctrls.size()) {
+                // 校验已保证深度合法；这里兜底把"控制栈下溢"变成 trap 而不是越界访问。
+                trap_now(ErrCode::rt_trap,
+                         std::format("内部错误：br 目标控制帧下标 {} 越界（ctrls {}）", idx,
+                                     ctx_.ctrls.size()));
                 return;
             }
-            const auto idx = ctx_.ctrls.size() - 1 - depth;
             const auto height = ctx_.ctrls[idx].height;
             const auto arity = ctx_.ctrls[idx].info->arity;
             const auto is_loop = ctx_.ctrls[idx].info->kind == wasm::CtrlInfo::Kind::loop;
-
-            auto saved = std::uint64_t{0};
-            auto saved_tag = std::uint8_t{0};
-            if (arity != 0) {
-                if (ctx_.stack.size() <= height) {
-                    trap_now(ErrCode::rt_trap, "br 目标是带返回值结构，但操作数栈为空");
-                    return;
-                }
-                saved = ctx_.stack.back();
-                saved_tag = ctx_.stack_tags.back();
+            const auto size = ctx_.stack.size();
+            if (size < static_cast<std::size_t>(height) + arity) {
+                const auto have = size > height ? size - height : std::size_t{0};
+                trap_now(ErrCode::rt_trap,
+                         std::format("br 目标缺少结果值（需要 {} 个，栈上只有 {}）", arity, have));
+                return;
             }
-            ctx_.stack.resize(height);
-            ctx_.stack_tags.resize(height);
-            if (arity != 0) push(saved, saved_tag != 0);
-
-            ctx_.ctrls.resize(is_loop ? static_cast<std::size_t>(idx) + 1
-                                  : static_cast<std::size_t>(idx));
+            for (std::uint32_t k = 0; k < arity; ++k) {
+                const auto src = size - arity + k;
+                ctx_.stack[height + k] = ctx_.stack[src];
+                ctx_.stack_tags[height + k] = ctx_.stack_tags[src];
+            }
+            ctx_.stack.resize(static_cast<std::size_t>(height) + arity);
+            ctx_.stack_tags.resize(static_cast<std::size_t>(height) + arity);
+            ctx_.ctrls.resize(is_loop ? idx + 1 : idx);
             fr.pc = target;
+        };
+
+        // 执行 br：按标签深度恢复栈并跳到预解析落点。
+        // 参数化是为了让超指令（cmp+br_if）复用同一段语义，避免两份实现漂移。
+        const auto do_br_to = [&](std::uint32_t depth, std::uint32_t target) {
+            // 本帧的标签层数（含函数体的隐式 label）。ctrls 下溢时按 0 处理，
+            // 避免无符号回绕把越界深度算成合法（随后 branch_to 的兜底也会 trap）。
+            const auto levels = ctx_.ctrls.size() > fr.ctrl_base
+                                    ? ctx_.ctrls.size() - static_cast<std::size_t>(fr.ctrl_base)
+                                    : std::size_t{0};
+            if (depth >= levels) {
+                trap_now(ErrCode::rt_trap, std::format("br 标签深度 {} 越界", depth));
+                return;
+            }
+            branch_to(ctx_.ctrls.size() - 1 - depth, target);
         };
         const auto do_br = [&] { do_br_to(ins.b, ins.a); };
 
@@ -7998,7 +8029,11 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 fr.pc = ins.a + 1;  // ins.a 已回填为该 if 的 end_pc
                 break;
             case wasm::Op::end: {
-                if (ctx_.ctrls.size() > fr.ctrl_base) {
+                // 函数体的隐式 label 也占一层 ctrl 帧：比它更深的才是块/loop/if 的 end。
+                // 落到这里时若只剩函数 label（== ctrl_base+1），或分支到函数 label 时
+                // 已把它弹掉（== ctrl_base），这条 end 就是函数体结束。
+                const auto func_label_depth = fr.fn->ctrl.empty() ? std::size_t{0} : std::size_t{1};
+                if (ctx_.ctrls.size() > fr.ctrl_base + func_label_depth) {
                     ctx_.ctrls.pop_back();
                     ++fr.pc;
                 } else {
@@ -8114,6 +8149,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ctx_.stack_tags.resize(stack_base);
 
                 ctx_.frames.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
+                push_func_label(ctx_.ctrls, callee, stack_base);
                 stats_.max_frames =
                     std::max(stats_.max_frames, static_cast<std::uint32_t>(ctx_.frames.size()));
                 // fr 已失效，此分支结束即重新取 ctx_.frames.back()
@@ -8197,6 +8233,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ctx_.stack.resize(stack_base);
                 ctx_.stack_tags.resize(stack_base);
                 ctx_.frames.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
+                push_func_label(ctx_.ctrls, callee, stack_base);
                 stats_.max_frames =
                     std::max(stats_.max_frames, static_cast<std::uint32_t>(ctx_.frames.size()));
                 break;
@@ -8266,11 +8303,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;
                 break;
             case wasm::Op::f32_const:
-                push(bits_of_f32(consts.get_f32(ins.a)));
+                // 位型直通：不经过 float 寄存器（sNaN 会被硬件 quiet）
+                push(zero_extend(consts.get_f32_bits(ins.a)));
                 ++fr.pc;
                 break;
             case wasm::Op::f64_const:
-                push(bits_of_f64(consts.get_f64(ins.a)));
+                push(consts.get_f64_bits(ins.a));
                 ++fr.pc;
                 break;
 
@@ -9349,8 +9387,18 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             }
 
             // —— f32 运算 ——
+            // abs / neg 只改符号位：规范要求它们对 signaling NaN **不 quiet**，
+            // 所以必须按位处理（走 std::fabs 的 float→double→float 中转会把 sNaN quiet 成
+            // 0x7fc0f1e2，ref 语料 float_misc.wast 的 f32.abs 用例正是靠这条判定）。
             case wasm::Op::f32_abs:
-            case wasm::Op::f32_neg:
+            case wasm::Op::f32_neg: {
+                auto bits = zero_extend(pop_u32());
+                bits = (ins.op == wasm::Op::f32_abs) ? (bits & 0x7FFF'FFFFu)
+                                                     : (bits ^ 0x8000'0000u);
+                push(bits);
+                ++fr.pc;
+                break;
+            }
             case wasm::Op::f32_ceil:
             case wasm::Op::f32_floor:
             case wasm::Op::f32_trunc:
@@ -9359,8 +9407,6 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto a = pop_f32();
                 float r = 0.0F;
                 switch (ins.op) {
-                    case wasm::Op::f32_abs: r = std::fabs(a); break;
-                    case wasm::Op::f32_neg: r = -a; break;
                     case wasm::Op::f32_ceil: r = std::ceil(a); break;
                     case wasm::Op::f32_floor: r = std::floor(a); break;
                     case wasm::Op::f32_trunc: r = std::trunc(a); break;
@@ -9398,8 +9444,16 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             }
 
             // —— f64 运算 ——
+            // 同 f32：abs/neg 只改符号位，按位处理（sNaN 不 quiet）。
             case wasm::Op::f64_abs:
-            case wasm::Op::f64_neg:
+            case wasm::Op::f64_neg: {
+                auto bits = pop();
+                bits = (ins.op == wasm::Op::f64_abs) ? (bits & 0x7FFF'FFFF'FFFF'FFFFull)
+                                                     : (bits ^ 0x8000'0000'0000'0000ull);
+                push(bits);
+                ++fr.pc;
+                break;
+            }
             case wasm::Op::f64_ceil:
             case wasm::Op::f64_floor:
             case wasm::Op::f64_trunc:
@@ -9408,8 +9462,6 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto a = pop_f64();
                 double r = 0.0;
                 switch (ins.op) {
-                    case wasm::Op::f64_abs: r = std::fabs(a); break;
-                    case wasm::Op::f64_neg: r = -a; break;
                     case wasm::Op::f64_ceil: r = std::ceil(a); break;
                     case wasm::Op::f64_floor: r = std::floor(a); break;
                     case wasm::Op::f64_trunc: r = std::trunc(a); break;
@@ -9605,37 +9657,29 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     trap_now(ErrCode::rt_trap, "br_table 标签表为空");
                     break;
                 }
-                const auto label = (idx + 1 < labels.size()) ? labels[idx] : labels.back();
-                if (label >= ctx_.ctrls.size() - fr.ctrl_base) {
+                // 索引越界（含 i32 负数，即位模式下 >= 标签数）一律落到末尾的 default。
+                // 注意不能写成 `idx + 1 < labels.size()`：idx = 0xFFFF'FFFF 时 +1 回绕成 0，
+                // 反而命中 labels[0xFFFF'FFFF]（调试 STL 直接 vector 越界断言）。
+                const auto label = idx < labels.size() - 1 ? labels[idx] : labels.back();
+                const auto levels = ctx_.ctrls.size() > fr.ctrl_base
+                                        ? ctx_.ctrls.size() - static_cast<std::size_t>(fr.ctrl_base)
+                                        : std::size_t{0};
+                if (label >= levels) {
                     trap_now(ErrCode::rt_trap,
                              std::format("br_table 标签深度 {} 越界", label));
                     break;
                 }
-                // 落点与 ctrl 栈收缩必须与 do_br 完全一致：非 loop 目标要把目标帧也弹掉
-                // （否则后续 `end` 会错弹块帧，最终跑到函数体外——2026-11-26 修）。
-                const auto cidx = ctx_.ctrls.size() - 1 - label;
-                const auto height = ctx_.ctrls[cidx].height;
-                const auto arity = ctx_.ctrls[cidx].info->arity;
+                // 落点与 ctrl 栈收缩必须与 br 完全一致：复用 branch_to，避免两份实现漂移。
+                const auto cidx = static_cast<std::size_t>(ctx_.ctrls.size() - 1 - label);
                 const auto is_loop = ctx_.ctrls[cidx].info->kind == wasm::CtrlInfo::Kind::loop;
-                auto saved_value = std::uint64_t{0};
-                auto saved_tag = std::uint8_t{0};
-                if (arity != 0) {
-                    if (ctx_.stack.size() <= height) {
-                        trap_now(ErrCode::rt_trap,
-                                 "br_table 目标是带返回值结构，但操作数栈为空");
-                        break;
-                    }
-                    saved_value = ctx_.stack.back();
-                    saved_tag = ctx_.stack_tags.back();
-                }
-                ctx_.stack.resize(height);
-                ctx_.stack_tags.resize(height);
-                if (arity != 0) push(saved_value, saved_tag != 0);
-                const auto jump =
-                    is_loop ? ctx_.ctrls[cidx].info->jump_pc : ctx_.ctrls[cidx].info->end_pc + 1;
-                ctx_.ctrls.resize(is_loop ? static_cast<std::size_t>(cidx) + 1
-                                          : static_cast<std::size_t>(cidx));
-                fr.pc = jump;
+                // 函数 label（最外层）的落点是它的收尾 end 本身，不是 end+1——后者已经在
+                // 函数体之外（解释器会按 pc 越界 trap）；落到 end 才能正常收帧。
+                const bool is_func_label =
+                    !is_loop && cidx == static_cast<std::size_t>(fr.ctrl_base);
+                const auto jump = is_loop ? ctx_.ctrls[cidx].info->jump_pc
+                                          : (is_func_label ? ctx_.ctrls[cidx].info->end_pc
+                                                           : ctx_.ctrls[cidx].info->end_pc + 1);
+                branch_to(cidx, jump);
                 break;
             }
         }

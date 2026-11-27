@@ -333,6 +333,15 @@ struct ConstPool {
         std::memcpy(&d, &u, sizeof d);
         return d;
     }
+    /// 位型直通：wasm 的浮点常量必须按位搬运。经 `float`/`double` 中转会让硬件把
+    /// signaling NaN quiet 掉（`f32.const nan:0x0f1e2` → `0x7fc0f1e2`），
+    /// 而规范要求常量位型原样进栈（spec：test/core/float_misc.wast 的 f32.abs 用例）。
+    [[nodiscard]] auto get_f32_bits(std::uint32_t i) const noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(bits[i]);
+    }
+    [[nodiscard]] auto get_f64_bits(std::uint32_t i) const noexcept -> std::uint64_t {
+        return bits[i];
+    }
     [[nodiscard]] auto add_i32(std::int32_t v) -> std::uint32_t {
         bits.push_back(static_cast<std::uint32_t>(v));
         return static_cast<std::uint32_t>(bits.size() - 1);
@@ -350,6 +359,15 @@ struct ConstPool {
     [[nodiscard]] auto add_f64(double v) -> std::uint32_t {
         std::uint64_t u{};
         std::memcpy(&u, &v, sizeof u);
+        bits.push_back(u);
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+    /// 位型直通（解码器专用）：不减精、不 quiet，见 `get_f32_bits`。
+    [[nodiscard]] auto add_f32_bits(std::uint32_t u) -> std::uint32_t {
+        bits.push_back(u);
+        return static_cast<std::uint32_t>(bits.size() - 1);
+    }
+    [[nodiscard]] auto add_f64_bits(std::uint64_t u) -> std::uint32_t {
         bits.push_back(u);
         return static_cast<std::uint32_t>(bits.size() - 1);
     }

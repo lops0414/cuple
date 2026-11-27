@@ -720,20 +720,19 @@ struct Reader {
         return static_cast<std::int64_t>(result);
     }
 
-    auto f32() -> float {
+    /// 4/8 字节小端原样读入（浮点常量**必须**走这里）。
+    /// 经 `float`/`double` 中转会把 signaling NaN quiet 掉（`0x7f80f1e2` → `0x7fc0f1e2`），
+    /// 而 wasm 的 `f32.const`/`f64.const` 语义是按位搬运（spec binary/values.rst：F32/F64 = 4/8 字节）。
+    auto f32_bits() -> std::uint32_t {
         std::uint32_t u = 0;
         for (int i = 0; i < 4; ++i) u |= static_cast<std::uint32_t>(u8()) << (8 * i);
-        float v{};
-        std::memcpy(&v, &u, sizeof v);
-        return v;
+        return u;
     }
 
-    auto f64() -> double {
+    auto f64_bits() -> std::uint64_t {
         std::uint64_t u = 0;
         for (int i = 0; i < 8; ++i) u |= static_cast<std::uint64_t>(u8()) << (8 * i);
-        double v{};
-        std::memcpy(&v, &u, sizeof v);
-        return v;
+        return u;
     }
 
     auto name() -> std::string {
@@ -851,7 +850,9 @@ struct RawInstr {
     std::uint32_t u1{};
     std::uint32_t u2{};
     std::int64_t imm{};
-    double fimm{};
+    /// `f32.const` / `f64.const` 的**位型**（低 32 位或全 64 位）。
+    /// 不存 float/double：中转会 quiet sNaN，破坏常量语义。
+    std::uint64_t fbits{};
     ValType blocktype{ValType::empty};
     /// `br_table` 的标签表（含末尾 default）；其它指令为空。
     std::vector<std::uint32_t> label_table{};
@@ -874,6 +875,9 @@ struct OpenStruct {
     // try_table 不是标签（不能作 br 目标），但仍需配对 end 并回填 catch 落点。
     bool is_try{false};
     std::uint32_t catch_idx{0};
+    // 函数体本身的隐式 label（spec §3.3：进入函数体即压入函数的 label）。
+    // 它不是 block/loop/if 指令，闭合它的 `end` 就是函数的收尾 `end`。
+    bool is_func{false};
 };
 
 /// 在"未闭合结构栈"里按标签深度取目标：try_table 不产生标签，必须跳过。
@@ -911,7 +915,25 @@ struct OpenStruct {
     f.local_types_flat = f.type.params;
     for (auto l : f.locals) f.local_types_flat.push_back(l);
 
+    // —— 函数体的隐式 label（spec §3.3 valid/instructions.rst）——
+    // 函数体自身就是一个 label：`br 0` 在函数最外层合法（跳到函数末尾 = return），
+    // `br_table`/`try_table` 的 catch 深度也把它算作一层。解码期必须压进标签空间，
+    // 否则这类分支会被误判成深度越界（E_WASM_0303）。
+    // 它恒为 `f.ctrl[0]`（其后结构顺延）；校验器/解释器/反汇编都只按 `Instr.a` 索引
+    // `f.ctrl`，所以三处口径天然一致。`lower` 发射的 br 深度只指向它自己发射的
+    // block/loop/if——这些都是**内层**标签，相对深度不因最外层多一层而改变，
+    // 因此 lower 侧无需改动（详见交付报告）。
+    CtrlInfo func_ci{};
+    func_ci.kind = CtrlInfo::Kind::block;
+    func_ci.arity = static_cast<std::uint32_t>(f.type.results.size());
+    func_ci.result = f.type.results.empty() ? ValType::empty : f.type.results[0];
+    f.ctrl.push_back(func_ci);
+
     std::vector<OpenStruct> open;
+    OpenStruct func_label{};
+    func_label.ctrl = 0;
+    func_label.is_func = true;
+    open.push_back(func_label);
     std::vector<PendingBr> pending;
 
     auto emit = [&](Instr ins) -> std::uint32_t {
@@ -988,8 +1010,8 @@ struct OpenStruct {
             case Imm::tagidx: raw.u1 = r.u32(); break;
             case Imm::const_i32: raw.imm = r.s64(); break;
             case Imm::const_i64: raw.imm = r.s64(); break;
-            case Imm::const_f32: raw.fimm = r.f32(); break;
-            case Imm::const_f64: raw.fimm = r.f64(); break;
+            case Imm::const_f32: raw.fbits = r.f32_bits(); break;
+            case Imm::const_f64: raw.fbits = r.f64_bits(); break;
             case Imm::br_table: {
                 // 标签表进旁路池：Instr.a = 池下标，Instr.b = default 标签。
                 const auto n = r.u32();
@@ -1114,7 +1136,7 @@ struct OpenStruct {
                 break;
             }
             case Op::else_: {
-                if (open.empty() || open.back().is_try) {
+                if (open.empty() || open.back().is_try || open.back().is_func) {
                     r.fail(ErrCode::wasm_bad_section);
                     return false;
                 }
@@ -1132,11 +1154,27 @@ struct OpenStruct {
                 ins.op = Op::end;
                 emit(ins);
                 if (open.empty()) {
-                    // 函数体终结 end
+                    // 函数体终结 end（正常流程下函数 label 一定还在 open 里，这里只是兜底）
                     return true;
                 }
                 auto top = open.back();
                 open.pop_back();
+                if (top.is_func) {
+                    // 函数 label 的落点**就是这条收尾 end 本身**：分支到这里后由解释器的
+                    // `end` 收帧（语义等价 return）。不能用 end+1——那已经在函数体之外。
+                    auto& fci = f.ctrl[top.ctrl];
+                    fci.end_pc = pc;
+                    fci.jump_pc = pc;
+                    for (auto& p : pending) {
+                        if (p.ctrl != top.ctrl) continue;
+                        if (p.is_catch) {
+                            f.catches[p.catch_table].clauses[p.catch_clause].target_pc = pc;
+                        } else {
+                            f.code[p.instr].a = pc;
+                        }
+                    }
+                    return true;
+                }
                 if (top.is_try) {
                     // try_table 的 end：只记录 end_pc。catch 的落点由 pending 在
                     // 目标结构闭合时回填（目标一定在 try_table 之外，此刻尚未闭合）。
@@ -1165,8 +1203,9 @@ struct OpenStruct {
                 ins.op = op;
                 const auto* target = nth_label(open, raw.u1);
                 if (target == nullptr) {
-                    why = std::format("br/br_if 的标签深度 {} 越界（当前嵌套 {} 层，位于 pc {}）",
-                                      raw.u1, open.size(), f.code.size());
+                    why = std::format(
+                        "br/br_if 的标签深度 {} 越界（当前标签栈 {} 层，位于 pc {}）", raw.u1,
+                        label_count(open), f.code.size());
                     r.fail(ErrCode::wasm_bad_section);
                     return false;
                 }
@@ -1206,14 +1245,15 @@ struct OpenStruct {
             case Op::f32_const: {
                 Instr ins{};
                 ins.op = op;
-                ins.a = f.consts.add_f32(static_cast<float>(raw.fimm));
+                // 位型直通：不能经 float 中转（会 quiet sNaN）
+                ins.a = f.consts.add_f32_bits(static_cast<std::uint32_t>(raw.fbits));
                 emit(ins);
                 break;
             }
             case Op::f64_const: {
                 Instr ins{};
                 ins.op = op;
-                ins.a = f.consts.add_f64(raw.fimm);
+                ins.a = f.consts.add_f64_bits(raw.fbits);
                 emit(ins);
                 break;
             }

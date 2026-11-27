@@ -1112,10 +1112,25 @@ private:
         const auto is_optional_type = [&](TypeId t) {
             return t != kInvalidType && ast_.type(t).prim == Prim::optional_;
         };
+        // 容器元素里的 optional 也要登记导入：`v: std::vector<std::optional<i64>>`
+        // 的元素类型只出现在类型实参里，没有节点带 optional 类型
+        // （`v.push_back(7)` 的实参是 i32），漏判会让 emit_optional_store 在
+        // rt_index 处炸成"导入 'optional_new' 在函数声明之后才登记"。
+        // 只穿过 vector 嵌套（容器元素是唯一"句柄元素也走装箱"的场合）。
+        const std::function<bool(TypeId, int)> boxed_optional_in =
+            [&](TypeId t, int depth) -> bool {
+            if (t == kInvalidType || depth > 8) return false;
+            if (has_opt_scalar(t)) return true;
+            if (ast_.type(t).prim != Prim::vector_) return false;
+            const auto a = ast_.type_args_at(ast_.type(t).args);
+            return a.size() == 1 && boxed_optional_in(a[0], depth + 1);
+        };
         std::function<void(NodeId)> scan_opt = [&](NodeId id) {
             if (id == kNoNode) return;
             const auto& nd = ast_.node(id);
-            if (has_opt_scalar(nd.type) || (nd.kind == NodeKind::decl && has_opt_scalar(nd.b))) {
+            if (boxed_optional_in(nd.type, 0) ||
+                ((nd.kind == NodeKind::decl || nd.kind == NodeKind::param) &&
+                 boxed_optional_in(nd.b, 0))) {
                 need_optional = true;
             }
             if (is_optional_type(nd.type) ||
@@ -2978,8 +2993,10 @@ private:
 
     /// `std::vector<T>{ e1, e2, … }`：一次 alloc 定容（不扩容），元素按序写入。
     /// addr_slot 是"存放 12 字节头地址"的局部——声明初始化时是对象槽，表达式位置是
-    /// 一个 scratch 地址槽。元素只支持标量：聚合元素需要逐个处置所有权（拷贝构造 /
-    /// 头移交），那套逻辑还没做，宁可报错也不写出一半。
+    /// 一个 scratch 地址槽。元素可以是标量、string 句柄、@managed 句柄或
+    /// optional<T> 的 4 字节箱句柄（裸 T 会在这里装箱；见 lower_value_as）。
+    /// 聚合元素（用户类型 / 嵌套容器）需要逐个处置所有权（拷贝构造 / 头移交），
+    /// 那套逻辑还没做，宁可报错也不写出一半。
     void emit_vector_init_at(std::uint32_t addr_slot, NodeId init) {
         auto elems = ast_.children(init);
         const auto elem = vector_elem(ast_.node(init).type);
@@ -3011,8 +3028,10 @@ private:
             cb_->i32_const(static_cast<std::int32_t>(i * esize));
             cb_->op(WOp::i32_add);
             const auto want = sema::to_valtype(ast_.type(elem));
-            const auto got = lower_expr(elems[i], want);
-            coerce(*cb_, got, want);
+            // 走与调用点/赋值同一条 `lower_value_as`：optional 元素在这里把
+            // 裸 T 装箱成 4 字节箱句柄（`{7, (), 9}` 的 7 不能当句柄存），
+            // 已经是 optional 的元素（含 `()` 空箱）原样传句柄。
+            lower_value_as(elems[i], elem, want);
             cb_->load(store_op(esize, eprim), log2_align(esize), 0);
         }
     }
@@ -3035,6 +3054,8 @@ private:
                                     elem_prim != Prim::unique_ptr_ &&
                                     (eti == nullptr || elem_is_managed) &&
                                     (elem_prim != Prim::user || elem_is_managed);
+        // `optional<T>` 元素也落在这里：元素槽是 4 字节**箱句柄**（eti == nullptr），
+        // 裸 T 由下面的 lower_value_as 在写入前装箱，现成句柄/`()` 原样存。
         const auto elem_vt = sema::to_valtype(ast_.type(elem));
         // 实参是否是临时值（字面量/构造调用/make_unique）：只有临时值可以安全移动。
         const bool is_temporary = elem_expr != kNoNode && [&] {
@@ -3137,9 +3158,11 @@ private:
         cb_->op(WOp::i32_add);
         if (!elem_is_scalar) cb_->local_set(ns);  // ns 在扩容结束后闲置：存元素目的地址
         if (elem_is_scalar) {
-            // 标量元素：就地求值（want = 元素类型），按宽度存进元素块
-            const auto got = lower_expr(elem_expr, elem_vt);
-            coerce(*cb_, got, elem_vt);
+            // 标量 / 句柄元素：就地求值（want = 元素类型），按宽度存进元素块。
+            // `optional<T>` 元素是 4 字节箱句柄：裸 T 必须在这里装箱（旧实现直接
+            // `lower_expr(arg, i32)`，把 7 当句柄写进元素槽，读回全是垃圾箱），
+            // 现成 optional 句柄/`()` 原样传——与调用点走同一个 lower_value_as。
+            lower_value_as(elem_expr, elem, elem_vt);
             cb_->load(store_op(vector_elem_size(elem), elem_prim),
                       log2_align(vector_elem_size(elem)), 0);
         } else if (elem_prim == Prim::unique_ptr_) {
@@ -4109,8 +4132,11 @@ private:
             const auto prim = ast_.type(m.type).prim;
             const auto want = sema::to_valtype(ast_.type(m.type));
             cb_->local_get(o.ptr_slot);
-            const auto got = lower_expr(m.init, want);
-            coerce(*cb_, got, want);
+            // 「值 → 成员类型」走与调用点/赋值同一个转换通道：`o: std::optional<i64> = 5`
+            // 之类的裸载荷必须在这里装箱（否则 5 会被当成箱句柄存进成员，
+            // `has_value()` 读到 0 = 空箱）。非 optional 目标与原来的
+            // `lower_expr + coerce` 完全等价。
+            lower_value_as(m.init, m.type, want);
             cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
         }
     }

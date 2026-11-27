@@ -6082,3 +6082,319 @@ main: () -> int = {
                                          "str true hi hi\n"
                                          "reset false -7\n"});
 }
+
+// —— `std::vector<std::optional<T>>`（容器元素编码，2026-11-27）——
+// 元素表示：元素槽里存 **4 字节箱句柄**（0 = 空箱），与 std::string 元素同一模式；
+// 装箱本身是 optional_new 的 16 字节堆箱。所以裸 T 必须经过 lower_value_as
+// 在**写入元素槽之前**装箱，否则 7 被当成句柄写进去、读回的是垃圾箱。
+// 本组覆盖：初始化列表含空箱 / push_back 裸值与现成 optional / 元素读回 /
+// 元素赋值覆盖与重置。
+CUPEL_TEST(container, vec_of_optional_init_list) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 7, (), 9 };
+    std::println("(v.size())$");
+    std::println("(v[0].has_value())$ (v[0].value())$ (v[0].value_or(-1))$");
+    std::println("(v[1].has_value())$ (v[1].value_or(-1))$");
+    std::println("(v[2].has_value())$ (v[2].value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n"
+                                         "true 7 7\n"
+                                         "false -1\n"
+                                         "true 9\n"});
+}
+
+// push_back 三种来源：裸 T（自动装箱）、现成 optional<T>、空箱 `()` / 空 optional。
+// 裸 `()` 由元素类型定型（sema 的 push_elem_hint），不能报"缺少目标类型"。
+CUPEL_TEST(container, vec_of_optional_push_back) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{};
+    v.push_back(11);
+    o: std::optional<i64> = 22;
+    v.push_back(o);
+    e: std::optional<i64> = ();
+    v.push_back(e);
+    v.push_back(());
+    std::println("(v.size())$");
+    std::println("(v[0].has_value())$ (v[0].value())$");
+    std::println("(v[1].has_value())$ (v[1].value())$");
+    std::println("(v[2].has_value())$ (v[2].value_or(-1))$");
+    std::println("(v[3].has_value())$ (v[3].value_or(-1))$");
+    v[0] = ();                    // 元素覆盖：句柄换回空
+    v[2] = 33;                    // 元素覆盖：空槽写入裸值（装箱）
+    std::println("(v[0].has_value())$ (v[2].has_value())$ (v[2].value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4\n"
+                                         "true 11\n"
+                                         "true 22\n"
+                                         "false -1\n"
+                                         "false -1\n"
+                                         "false true 33\n"});
+}
+
+// 元素赋值覆盖：v[i] = 裸 T（装箱）/ v[i] = ()（空箱）/ v[i] = 现成 optional。
+CUPEL_TEST(container, vec_of_optional_element_assign) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, (), 3 };
+    v[0] = 10;
+    v[1] = 20;
+    v[2] = ();
+    std::println("(v[0].has_value())$ (v[0].value())$");
+    std::println("(v[1].has_value())$ (v[1].value())$");
+    std::println("(v[2].has_value())$ (v[2].value_or(-1))$");
+    o: std::optional<i64> = 99;
+    v[0] = o;                     // 现成 optional：句柄直接覆盖
+    std::println("(v[0].value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true 10\ntrue 20\nfalse -1\n99\n"});
+}
+
+// 载荷宽度/位型：i32 / f64 / string 三种 T 的初始化列表 + range-for 逐元素读回。
+CUPEL_TEST(container, vec_of_optional_payloads) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    a := std::vector<std::optional<i32>>{ 42, (), -5 };
+    b := std::vector<std::optional<f64>>{ 1.5, (), 2.5 };
+    c := std::vector<std::optional<std::string>>{ "x", (), "z" };
+    std::println("(a[0].value())$ (a[2].value())$ (a[1].has_value())$");
+    std::println("(b[0].value():.2f)$ (b[2].value():.2f)$ (b[1].has_value())$");
+    std::println("(c[0].value())$ (c[2].value())$ (c[1].value_or("?"))$");
+    d := std::vector<std::optional<f64>>{};
+    d.push_back(2.25);
+    d.push_back(());
+    for d do (x) {
+        std::println("[(x.has_value())$:(x.value_or(-1.0):.2f)$]");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 -5 false\n"
+                                         "1.50 2.50 false\n"
+                                         "x z ?\n"
+                                         "[true:2.25]\n"
+                                         "[false:-1.00]\n"});
+}
+
+// 边界：optional 的载荷没有"装进 16 字节箱"的约定时（用户值类型），
+// push_back 明确拒绝而不是把对象地址当箱句柄存进去。
+CUPEL_TEST(container, vec_of_optional_unsupported_payload) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: type = {
+    x: i64 = 0;
+    y: i64 = 0;
+}
+
+main: () -> int = {
+    v := std::vector<std::optional<Vec2>>{};
+    v.push_back(Vec2());
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 边界：fill / insert / assign 的值通道是裸 i64（运行时按位写元素槽），
+// 没有装箱环节；对 optional 元素明确拒绝，指向 push_back / `v[i] = 值`。
+CUPEL_TEST(container, vec_of_optional_fill_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2 };
+    o: std::optional<i64> = 5;
+    v.fill(o);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 同一条边界的自由函数形态：`std::fill(v, x)` 也走"裸 i64 值通道"，同样拒绝。
+CUPEL_TEST(container, vec_of_optional_fill_free_fn_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2 };
+    o: std::optional<i64> = 5;
+    std::fill(v, o);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 成员默认值（2026-11-27）：`T: type = { o: std::optional<i64> = 5; }` 这类
+// **裸载荷**默认值必须与局部声明/成员赋值走同一条装箱通路。旧实现里
+// `MemberLayout::init` 完全不经过 sema 的 analyze_expr，lowering 拿不到
+// "这是 i64 载荷"的类型信息，5 被当成箱句柄直接写进成员槽 —— `has_value()` 读到 0。
+CUPEL_TEST(container, member_default_optional_boxes) {
+    auto r = run_source(R"(
+import std;
+
+Box: type = {
+    o: std::optional<i64> = 5;
+    f: std::optional<f64> = 1.75;
+    s: std::optional<std::string> = "hi";
+    e: std::optional<i64> = ();
+}
+
+main: () -> int = {
+    b := Box();
+    std::println("i64 (b.o.has_value())$ (b.o.value())$");
+    std::println("f64 (b.f.has_value())$ (b.f.value():.2f)$");
+    std::println("str (b.s.has_value())$ (b.s.value())$");
+    std::println("empty (b.e.has_value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"i64 true 5\n"
+                                         "f64 true 1.75\n"
+                                         "str true hi\n"
+                                         "empty false\n"});
+}
+
+// 默认值的类型错误必须在**编译期**（sema）报，而不是拖到 lowering 甚至静默。
+// 位置还要指向默认值表达式本身（第 4 行），否则等于没定位。
+CUPEL_TEST(container, member_default_type_error_is_compile_time) {
+    auto r = run_source(R"(
+import std;
+
+Bad: type = { n: i64 = "text"; }
+
+main: () -> int = { b := Bad(); return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    bool at_init = false;
+    for (const auto& d : r.diagnostics) {
+        if (d.code == ErrCode::sema_type_mismatch && d.pos.line == 4u) at_init = true;
+    }
+    CUPEL_CHECK(at_init);
+}
+
+// 默认值里引用**未声明**的名字：编译期报 sema_unknown_identifier（位置指向名字）。
+CUPEL_TEST(container, member_default_unknown_name_is_reported) {
+    auto r = run_source(R"(
+import std;
+
+Bad: type = { n: i64 = nope; }
+
+main: () -> int = { b := Bad(); return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
+    bool at_init = false;
+    for (const auto& d : r.diagnostics) {
+        if (d.code == ErrCode::sema_unknown_identifier && d.pos.line == 4u) at_init = true;
+    }
+    CUPEL_CHECK(at_init);
+}
+
+// 默认值可以引用**已声明的**模块级常量（sema 分析后 lowering 有 global 符号）。
+CUPEL_TEST(container, member_default_reads_global_constant) {
+    auto r = run_source(R"(
+import std;
+
+Limit: i64 == 100;
+
+Box: type = { n: i64 = Limit; }
+
+main: () -> int = {
+    b := Box();
+    std::println("n=(b.n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=100\n"});
+}
+
+// 默认值里可以调用已声明的函数（构造点内联展开，与手写在该处等价）。
+CUPEL_TEST(container, member_default_calls_function) {
+    auto r = run_source(R"(
+import std;
+
+base: () -> i64 = { return 3; }
+
+Box: type = { n: i64 = base() * 2; }
+
+main: () -> int = {
+    b := Box();
+    std::println("n=(b.n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=6\n"});
+}
+
+// 默认值在对象存在之前求值：本类型的成员/方法与 `this` 都不可见（C++ 同样禁止）。
+// 旧实现能"过"是因为根本没分析；现在必须明确报错，而不是让 lowering 事后乱解释。
+CUPEL_TEST(container, member_default_cannot_use_members_or_this) {
+    auto member = run_source(R"(
+import std;
+
+Bad: type = {
+    x: i64 = 1;
+    y: i64 = x + 1;
+}
+
+main: () -> int = { b := Bad(); return 0; }
+)");
+    CUPEL_CHECK(!member.compiled);
+    CUPEL_CHECK(member.has_code(ErrCode::sema_type_mismatch));
+
+    auto self = run_source(R"(
+import std;
+
+Bad: type = {
+    x: i64 = 1;
+    y: i64 = this.x;
+}
+
+main: () -> int = { b := Bad(); return 0; }
+)");
+    CUPEL_CHECK(!self.compiled);
+    CUPEL_CHECK(self.has_code(ErrCode::sema_type_mismatch));
+}

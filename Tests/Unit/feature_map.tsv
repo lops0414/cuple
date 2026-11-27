@@ -566,4 +566,6 @@ FEAT-STD-OPT-001	§17.2	`optional<T>` 通用载荷通路：所有标量（i8..u6
 FEAT-ENUM-001	§2.1	脚本侧 `@enum` 类型：成员按声明序号取值、`Color::red` 常量折叠、`==`/`!=`、整数↔枚举显式 `as`、打印成员名（未知值退化为整数）、结构体字段/全局/闭包捕获	done	Tests/Unit/lang/interop_test.cpp	12
 FEAT-INTEROP-OVERLOAD-001	§9.2	宿主同名函数按签名重载：`HostSymbol::link_name`（`名字$(签名)`）+ `find_all` 候选，sema 编译期按「精确匹配数」选；歧义/无匹配给稳定诊断并列出可用重载	done	Tests/Unit/lang/interop_test.cpp	6
 FEAT-STD-OPT-002	§17.2	`optional<T>` 形参接收裸标量（统一走 `lower_value_as` 装箱通道，覆盖自由函数/方法/虚派发/构造/间接调用/fiber/thread）与 `optional` 成员/下标/全局槽赋值（补 `gc_barrier` 预扫描）；`f(())` 合法为空箱	done	Tests/Unit/lang/container_test.cpp	3
+FEAT-STD-OPT-003	§17.2	`std::vector<std::optional<T>>`：元素存 4 字节箱句柄（与 string 元素同模式），初始化列表/push_back/元素赋值接受裸 T 与 `()`（自动装箱），读回 has_value/value/value_or	done	Tests/Unit/lang/container_test.cpp	7
+FEAT-SEMA-014	§2.1	成员默认值表达式进 sema 分析：类型错误编译期报、`optional<i64> = 5` 裸载荷装箱、可引用全局/常量、禁止 `this`/成员引用；泛型实例在函数体分析后补跑一次	done	Tests/Unit/lang/container_test.cpp	6
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

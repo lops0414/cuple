@@ -514,6 +514,10 @@ public:
         collect_globals();
         collect_concepts();
         check_main();
+        // 成员默认值（`x: i64 = <expr>`）必须在类型池/布局、模块级名字、函数签名都
+        // 就绪之后、函数体分析之前分析：默认值可以引用模块级常量、调用函数、构造
+        // 别的类型，而 lowering 直接消费 `ast_.node(init).type`（optional 装箱等通路）。
+        analyze_member_defaults();
         // 成员函数与自由函数用同一套分析流程，区别只在 this 绑定与成员名查找
         for (std::size_t fi = 0; fi < func_order_.size(); ++fi) {
             // 实例化会在分析过程中追加模板实例，所以按索引遍历（size 每轮重取）
@@ -525,6 +529,9 @@ public:
             if (is_lambda_decl(fn)) continue;
             analyze_function(fn, owner_type_of(fn));
         }
+        // 分析函数体的过程中可能实例化泛型类型：那些克隆出来的类型体同样带成员
+        // 默认值，之前没有任何人分析过。这里补一遍（已分析过的类型按下标跳过）。
+        analyze_member_defaults();
         return std::move(result_);
     }
 
@@ -1015,6 +1022,130 @@ private:
         classify_graph_types();  // §22.2：图类型由类型引用图自动判定（v0.21 起没有 @managed）
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) build_vtable(i);
+    }
+
+    // —— 成员默认值（§4：`T: type = { x: i64 = <expr>; }`）——
+
+    /// 把成员默认值表达式送进 `analyze_expr`。
+    ///
+    /// 默认值不写在任何函数体里，旧实现整个跳过分析，于是：
+    ///   * 类型错误要等 lowering 才暴露（甚至静默）；
+    ///   * `o: std::optional<i64> = 5` 的 `5` 不会被识别成"载荷"，lowering 的装箱
+    ///     判定（看 `ast_.node(arg).type`）拿不到正确类型，读回 `value()` 得 0；
+    ///   * 默认值里引用的全局/常量没有符号，lowering 按名字还原不了。
+    ///
+    /// 可见名字（与"默认值在对象构造前求值"的语义一致）：
+    ///   * 模块级变量/常量、枚举成员、函数（含宿主函数）、类型名（构造）；
+    ///   * **不可见**：`this` 与本类型的成员/方法——没有接收者（C++ 同样禁止），
+    ///     命中即报错，而不是让它在 lowering 里静默变成别的意思。
+    ///
+    /// 时机：`collect_types()`（类型池 + 布局）、`collect_globals()`（模块级名字）
+    /// 之后、函数体分析之前——默认值可以引用全局常量、调用函数、构造别的类型。
+    /// 泛型类型实例在分析过程中才会被克隆，所以 `run()` 末尾还会补一遍（按下标去重）。
+    void analyze_member_defaults() {
+        // 分析期间可能实例化泛型类型/函数，会重置分析器状态：先保存再恢复。
+        auto saved_scopes = std::move(scopes_);
+        const auto saved_type = current_type_;
+        const auto saved_return = current_return_;
+        const auto saved_func = current_func_index_;
+        const auto saved_outer = capture_outer_;
+        const bool saved_unsafe = in_unsafe_;
+        // `declare()` 需要一个 FuncInfo 承载槽位（默认值里可以有块表达式）；
+        // 分析结束就移除它——它不是真的 wasm 函数，不能进产物。
+        result_.funcs.push_back(FuncInfo{});
+        const auto scratch = static_cast<std::uint32_t>(result_.funcs.size()) - 1u;
+        current_func_index_ = scratch;
+        current_return_ = kInvalidTypeId;
+        capture_outer_ = kNoOuter;
+        scopes_.clear();
+        scopes_.emplace_back();
+
+        // 按索引遍历（size 每轮重取）：分析可能实例化泛型类型、让 vector 重新分配。
+        for (std::uint32_t i = 0; i < result_.types.size(); ++i) {
+            if (!analyzed_defaults_.insert(i).second) continue;
+            if (result_.types[i].is_enum) continue;  // 枚举没有字段
+            // 让裸名字按"类作用域"解析，才能识别出"引用了成员/方法"并明确拒绝。
+            current_type_ = i;
+            // 成员表按值拷一份：analyze_expr 可能让 `result_.types` 重分配。
+            const auto members = result_.types[i].members;
+            for (const auto& m : members) {
+                if (m.inherited || m.init == kNoNode) continue;
+                analyze_one_member_default(m);
+            }
+        }
+
+        current_func_index_ = saved_func;
+        result_.funcs.erase(result_.funcs.begin() + static_cast<std::ptrdiff_t>(scratch));
+        current_type_ = saved_type;
+        current_return_ = saved_return;
+        capture_outer_ = saved_outer;
+        in_unsafe_ = saved_unsafe;
+        scopes_ = std::move(saved_scopes);
+    }
+
+    /// 一个成员默认值：分析 + 类型检查 + 明确拒绝 `this`/成员引用。
+    void analyze_one_member_default(const MemberLayout& m) {
+        const auto init = m.init;
+        const auto mname = ast_.name_text(m.name);
+        // `this` 没有接收者可用。先给一条明确诊断，并跳过该默认值的分析——否则还会
+        // 跟一条"未声明的标识符 this"，反而看不出真正原因。
+        if (contains_name(init, "this")) {
+            error_at(ErrCode::sema_type_mismatch, init,
+                     std::format("成员 '{}' 的默认值不能引用 this"
+                                 "（默认值在对象构造前求值，没有接收者）",
+                                 mname));
+            return;
+        }
+        const auto vt = analyze_expr(init, m.type);
+        // 本类型的成员/方法同样不可见（旧实现能"过"，只是因为它根本没分析）。
+        if (report_member_refs_in_default(init, mname)) return;
+        if (vt == kInvalidTypeId) return;
+        // `()` / `T()` 默认构造：目标类型由成员声明给出，不做 assignable 判定
+        // （与局部声明 `x: T = ()` 的规则一致）。
+        if (ast_.node(init).kind == NodeKind::default_init) return;
+        // 枚举字段的默认值由 layout_type 里的专门校验负责（它会给出"必须是本枚举
+        // 成员，例如 `Color::red`"这种可操作的改写建议）；这里不再叠一条泛化的
+        // 类型不符，避免同一个错误报两遍。
+        if (ast_.type(m.type).prim == Prim::enum_) return;
+        if (!assignable(m.type, vt)) {
+            error_at(ErrCode::sema_type_mismatch, init,
+                     std::format("成员 '{}' 的默认值类型应为 {}，实际 {}", mname,
+                                 tname(m.type), tname(vt)));
+        }
+    }
+
+    /// 子树里是否出现某个名字（`this` 的显式拒绝用；与解析结果无关）。
+    [[nodiscard]] auto contains_name(NodeId e, std::string_view text) const -> bool {
+        if (e == kNoNode) return false;
+        if (ast_.node(e).kind == NodeKind::name && ast_.name_text(ast_.node(e).a) == text) {
+            return true;
+        }
+        for (auto c : ast_.children(e)) {
+            if (contains_name(c, text)) return true;
+        }
+        return false;
+    }
+
+    /// 默认值里出现"本类型成员/方法"就报错。判据是名字解析结果：普通名字查找里
+    /// 局部/全局先于成员，所以这里不会把同名的全局误判成成员。
+    auto report_member_refs_in_default(NodeId e, std::string_view mname) -> bool {
+        bool bad = false;
+        std::function<void(NodeId)> walk = [&](NodeId id) {
+            if (id == kNoNode) return;
+            if (ast_.node(id).kind == NodeKind::name) {
+                const auto kind = result_.symbols[id].kind;
+                if (kind == SymKind::member || kind == SymKind::method) {
+                    error_at(ErrCode::sema_type_mismatch, id,
+                             std::format("成员 '{}' 的默认值不能引用成员或方法 '{}'"
+                                         "（默认值在对象构造前求值，没有 this）",
+                                         mname, ast_.name_text(ast_.node(id).a)));
+                    bad = true;
+                }
+            }
+            for (auto c : ast_.children(id)) walk(c);
+        };
+        walk(e);
+        return bad;
     }
 
     /// 具体类型的方法表：对基类（接口）的每个虚函数找 `override` 实现。
@@ -5719,7 +5850,20 @@ private:
                                          ast_.name_text(mname), lo, hi, argc));
                 }
             }
-            for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            // `v.push_back(())`：裸 `()` 自身没有目标类型，由**元素类型**定型
+            // （optional 元素 = 空箱）。其余位置仍按"无期望类型"分析，不改变
+            // 既有的字面量/重载规则。
+            const auto push_elem_hint = [&]() -> TypeId {
+                if (*bi != Builtin::vector_push) return kInvalidTypeId;
+                const auto va = ast_.type_args_at(ast_.type(lt).args);
+                if (va.size() != 1 || ast_.type(va[0]).prim != Prim::optional_) {
+                    return kInvalidTypeId;
+                }
+                return va[0];
+            }();
+            for (std::size_t i = 1; i < cs.size(); ++i) {
+                (void)analyze_expr(cs[i], i == 1 ? push_elem_hint : kInvalidTypeId);
+            }
             // §2.9：cv.wait 的谓词在 lower 里是**直接 call**（重试循环内），没有闭包环境。
             if (*bi == Builtin::cv_wait && cs.size() > 2) {
                 const auto& ps = result_.symbols[cs[2]];
@@ -5749,19 +5893,39 @@ private:
                 }
                 // 四种元素：用户类型（逐元素构造/析构）、std::unique_ptr<T>（虚析构）、
                 // 标量数值（直接存取，无构造/析构）、嵌套容器（内层 12 字节头）。
+                // 第五种：`std::optional<T>`（元素槽 = 4 字节**箱句柄**，0 = 空箱；
+                // 与 std::string 元素同一模式：元素是句柄值，不是对象本体）。
                 // 嵌套容器只放行"内层元素没有析构责任"的形态（见下）：容器 buffer 在 v0.4
                 // 只由 alloc 取出、没有 free 导入，所以内层析构不需要释放任何东西；
                 // 但内层元素若有 dtor，销毁就得递归进两层，那套簿记还没做。
                 if (const auto ep = ast_.type(vargs[0]).prim;
                     ep != Prim::user && ep != Prim::unique_ptr_ &&
                     ep != Prim::vector_ && ep != Prim::pair_ && ep != Prim::string_ &&
-                    !is_scalar_elem(ep)) {
+                    ep != Prim::optional_ && !is_scalar_elem(ep)) {
                     error_at(ErrCode::low_unsupported, call,
                              std::format("std::vector<T> 的元素类型 {} 暂不支持"
-                                         "（用户类型 / unique_ptr / 数值标量 / 嵌套容器之外，"
-                                         "随 §17.2 交付）",
+                                         "（用户类型 / unique_ptr / 数值标量 / 嵌套容器 / "
+                                         "optional 之外，随 §17.2 交付）",
                                          tname(vargs[0])));
                     return kInvalidTypeId;
+                }
+                // optional 元素的载荷边界与 `optional<T>` 的装箱通道同源：
+                // 只有能装进 16 字节箱的标量 / string / 指针（is_optional_payload），
+                // 或 @managed（句柄本身即值、不装箱）可以当元素。用户值类型 / 容器的
+                // optional 还没有"箱里怎么放"的约定，明确拒绝而不是写出半套表示。
+                if (ast_.type(vargs[0]).prim == Prim::optional_) {
+                    const auto oa = ast_.type_args_at(ast_.type(vargs[0]).args);
+                    const bool payload_ok =
+                        oa.size() == 1 &&
+                        (is_optional_payload(ast_.type(oa[0])) ||
+                         (ast_.type(oa[0]).prim == Prim::user && is_managed_type(oa[0])));
+                    if (!payload_ok) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("std::vector<{}> 暂不支持：optional 的载荷目前"
+                                             "只能是标量 / std::string / 指针 / @managed",
+                                             tname(vargs[0])));
+                        return kInvalidTypeId;
+                    }
                 }
                 if (ast_.type(vargs[0]).prim == Prim::vector_) {
                     // 往里走到最内层：中间只能是容器，最内层必须是数值标量
@@ -5804,6 +5968,21 @@ private:
                     error_at(ErrCode::sema_type_mismatch, cs[1],
                              std::format("push_back 需要 {}，实际 {}",
                                          tname(vargs[0]), tname(at)));
+                }
+            }
+            // 整段填值类算法（fill / insert / assign）的值通道是**裸 i64**
+            // （运行时只按位写 esize 字节，见 lower 的 vector_fill 等）：optional
+            // 元素需要"裸 T → 箱"的转换，这条通道没有装箱环节，裸值会被当成
+            // 箱句柄写进元素槽。先明确拒绝，让调用方改走 push_back / `v[i] = 值`
+            // （那条路是 lower_value_as，会装箱）。
+            if (*bi == Builtin::vector_fill || *bi == Builtin::vector_insert ||
+                *bi == Builtin::vector_assign) {
+                const auto vargs = ast_.type_args_at(ast_.type(lt).args);
+                if (vargs.size() == 1 && ast_.type(vargs[0]).prim == Prim::optional_) {
+                    error_at(ErrCode::low_unsupported, call,
+                             std::format("'{}.{}' 暂不支持 optional 元素（值通道不装箱）："
+                                         "请改用 push_back 或 `v[i] = 值`",
+                                         tname(lt), ast_.name_text(mname)));
                 }
             }
             // expected 的 value()/error() 返回类型来自泛型实参，不能只查 Builtin
@@ -6777,6 +6956,12 @@ private:
                 }
                 const auto elem = algo_vec_elem(call, cs[1], api);
                 if (fill && elem != kInvalidTypeId) {
+                    // optional 元素的值通道不装箱（运行时按位写裸 i64），明确拒绝。
+                    if (ast_.type(elem).prim == Prim::optional_) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 "std::fill 暂不支持 optional 元素（值通道不装箱）："
+                                 "请改用 push_back 或 `v[i] = 值`");
+                    }
                     // 值实参按元素类型检查（与 `v.fill(x)` 同一条规则）
                     (void)analyze_expr(cs[2], elem);
                     const auto at = ast_.node(cs[2]).type;
@@ -7105,6 +7290,8 @@ private:
     std::vector<NodeId> func_order_{};
     /// 已分析过的函数声明（立即分析 + run() 循环会重复遇到同一个 clone）
     std::unordered_set<NodeId> analyzed_{};
+    /// 已分析过成员默认值的类型下标（泛型实例会在函数体分析期间才出现，run() 末尾补跑）
+    std::unordered_set<std::uint32_t> analyzed_defaults_{};
     /// concept 声明：名字 → 节点（条件在 child0）
     std::unordered_map<std::uint32_t, NodeId> concepts_{};
     std::unordered_map<std::uint32_t, std::uint32_t> types_by_name_{};  // 名 → 类型下标

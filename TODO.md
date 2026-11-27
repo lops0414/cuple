@@ -26,7 +26,8 @@
 - [ ] TSan/UBSan/覆盖率门槛（Linux CI）
 - [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（21/21）
 - [x] `asan` 预设实测锁定（Windows 本机 22/22）
-- [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定
+- [x] **`asan-strict` 预设实测锁定**（Windows 本机 **27/27**，2026-11-28；此前只跑过 `asan`，strict 是第一次验证）
+- [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定——**本机无法验证**：这三个预设在 `CMakePresets.json` 里带 `hostSystemName != Windows` 条件（MSVC 没有 TSan/UBSan/gcov），只能在 Linux CI 上跑。**本机已验证的是 `asan` 与 `asan-strict` 两个预设**（均为 27/27，2026-11-28 复测）
 
 ## 1. 前端语法（§2）
 

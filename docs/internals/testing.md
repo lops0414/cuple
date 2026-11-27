@@ -18,6 +18,17 @@
 
 ## 2. 单元测试
 
+### 2.0.1 sanitizer 预设的本机可验证范围（2026-11-28）
+
+| 预设 | Windows 本机 | 依据 |
+|---|---|---|
+| `asan` | ✅ 27/27 | MSVC ASan |
+| `asan-strict` | ✅ 27/27 | MSVC ASan + 严格选项（`abort_on_error`/`detect_stack_use_after_return` 等）|
+| `ubsan` / `tsan` / `coverage` | ⛔ 预设不适用 | `CMakePresets.json` 里带 `hostSystemName != Windows` 条件：MSVC 没有 TSan、UBSan 与 gcov 那套工具链 |
+
+所以"全预设门禁绿灯"在 Windows 上能核对的只有 `asan` 与 `asan-strict`；另外三个只能由 Linux CI 给出证据，
+这一点写进 TODO 对应条目，避免下一次又用"本机跑不了"当结论而没记录。
+
 ### 2.1 一个域一个可执行文件
 
 `Tests/Unit/CMakeLists.txt` 里每个域一行 `cupel_add_unit_test(cupel_unit_<domain> …)`。

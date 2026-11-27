@@ -3431,7 +3431,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         for (std::size_t i = 0; i < ft.results.size(); ++i) push(out.values[i]);
         return std::nullopt;
     }
-    for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
+    for (const auto rt : {abi::Rt::once_begin, abi::Rt::once_end,
+                          abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
                           abi::Rt::thread_park, abi::Rt::thread_unpark,
@@ -4209,6 +4210,79 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     return std::nullopt;
                 }
                 push(1);
+                return std::nullopt;
+            }
+            // —— `static` 局部的一次性初始化（§22.3.1 第 6 条）——
+            // guard：0 = 未初始化，1 = 正在初始化，2 = 完成。语义对齐 C++11 magic
+            // statics：并发首次进入时只有一个执行体求值初值，其余等它完成。
+            case abi::Rt::once_begin: {
+                const auto gi = as_u32(pop());
+                if (gi >= shared_->shared_values.size()) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("static 初始化的 guard 全局 {} 越界（内部错误）",
+                                               gi));
+                }
+                std::atomic_ref<std::uint64_t> guard(shared_->shared_values[gi]);
+                for (;;) {
+                    const auto cur = guard.load(std::memory_order_acquire);
+                    if (cur == 2) {
+                        push(0);  // 已完成：直接复用上次的值
+                        return std::nullopt;
+                    }
+                    if (cur == 0) {
+                        std::uint64_t expected = 0;
+                        if (guard.compare_exchange_strong(expected, 1,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                            push(1);  // 本执行体负责求值初值
+                            return std::nullopt;
+                        }
+                        continue;  // 竞争失败：按 guard 的新值重新判定
+                    }
+                    // cur == 1：别的执行体正在初始化。
+                    // 同 Vm 还有可运行的执行体（协作式 fiber）→ 让出并重放本导入，
+                    // 让它先跑完；否则阻塞宿主线程等 once_end 的许可（真跨线程 do-await）。
+                    if (has_other_runnable()) {
+                        push(static_cast<std::uint64_t>(gi));
+                        ctx_.yield_requested = true;
+                        return std::nullopt;
+                    }
+                    auto sem = atomic_sem_of(gi);
+                    shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
+                    // 带超时的轮询：即使错过来自另一个执行体的许可，也只会晚 100ms
+                    // 重新观察 guard，不会永久挂住（once_end 一次性放足够多的许可）。
+                    // 兜底期限：初始化者若 trap / 递归初始化同一 static，guard 永远停在 1，
+                    // 30s 后明确报错而不是把进程挂死（CI 的 ctest 超时是 900s）。
+                    const auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                    while (gi < shared_->shared_values.size() &&
+                           guard.load(std::memory_order_acquire) == 1) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            return failure(ErrCode::rt_trap, SourcePos{},
+                                           "static 局部初始化等待超时（30s）：初始化者可能"
+                                           " trap 或递归初始化同一个 static");
+                        }
+                        // STW 协议：阻塞在导入里也必须能停车。否则初始化者的 GC 在等
+                        // 这台 Vm 停车、这台 Vm 又在等初始化者 once_end —— 互等死锁
+                        // （fiber_join 的等待循环出于同一原因每 2ms poll 一次）。
+                        gc_poll_stop();
+                        (void)sem->try_acquire_for(std::chrono::milliseconds(100));
+                    }
+                }
+            }
+            case abi::Rt::once_end: {
+                const auto gi = as_u32(pop());
+                if (gi >= shared_->shared_values.size()) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("static 初始化的 guard 全局 {} 越界（内部错误）",
+                                               gi));
+                }
+                // 初值已经写进存储全局：先 release 置 2，再唤醒等待方（acquire 侧
+                // 因此能看到初值）。每个 guard 只会有一次 once_end，所以一次性给的
+                // 许可不会累积（信号量上限 1'000'000，线程数上限默认 256）。
+                std::atomic_ref<std::uint64_t>(shared_->shared_values[gi])
+                    .store(2, std::memory_order_release);
+                atomic_sem_of(gi)->release(1024);
                 return std::nullopt;
             }
             case abi::Rt::atomic_rmw: {

@@ -297,12 +297,20 @@ enum class Rt : std::uint8_t {
     vector_take = 212,    // (i32 vec, i64 n, i32 esize, i32 dst_hdr) -> ()
     /// `std::skip(v, n)`：同样的拷贝语义，从下标 min(max(n,0), len) 开始取到末尾。
     vector_skip = 213,    // (i32 vec, i64 n, i32 esize, i32 dst_hdr) -> ()
+    // —— `static` 局部的一次性初始化（§22.3.1 第 6 条，C++11 magic statics）——
+    // guard 是**另一个 wasm 全局**（i32）：0 = 未初始化 / 1 = 正在初始化 / 2 = 完成。
+    // 状态机放在运行时而不是 wasm 侧，原因：等待需要跨线程阻塞/协作让出，
+    // 脚本子集没有可移植的 futex 语义（且要让出必须回退 pc 重放导入，见 interp）。
+    /// (i32 guard_gi) -> i32：1 = 本调用者负责初始化；0 = 已完成（等待到 2 才返回）。
+    once_begin = 214,
+    /// (i32 guard_gi) -> ()：写 2（release）+ 唤醒等待方。由初始化者求值完初值后调用。
+    once_end = 215,
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_skip) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::once_end) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -532,6 +540,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::vector_skip: return "vector_skip";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
+        case Rt::once_begin: return "once_begin";
+        case Rt::once_end: return "once_end";
     }
     return "?";
 }
@@ -748,6 +758,9 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
             return cupel::wasm::FuncType{{V::i32, V::i64, V::i32, V::i32}, {}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        // static 局部一次性初始化：guard 是共享全局下标，i32 状态机在运行时里。
+        case Rt::once_begin: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::once_end: return cupel::wasm::FuncType{{V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

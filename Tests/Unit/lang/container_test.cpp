@@ -6832,3 +6832,209 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find(std::string{"erase=4 5"} + nl) != std::string::npos);
     CUPEL_CHECK(r.output.find(std::string{"swap=3 20 4 5"} + nl) != std::string::npos);
 }
+
+// —— `static` 局部的一次性初始化（§22.3.1 第 6 条，C++11 magic statics）——
+// 判据全部走"源码 → 编译 → VM 执行"全通路：初始化时机、副作用次数、
+// 跨线程 do-await 都必须真跑一遍才看得见。
+
+// ① 只初始化一次：两次调用拿到递增值（0 只在首次进入时写进去一次）。
+CUPEL_TEST(sema, static_local_initialized_once_then_increments) {
+    auto r = run_source(R"(
+import std;
+counter: () -> i64 = {
+    static n: i64 = 0;
+    n += 1;
+    return n;
+}
+main: () -> int = {
+    std::println("(counter())$ (counter())$ (counter())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2 3\n"});
+}
+
+// ② 初值表达式有副作用（调用函数）时只执行一次；未执行到声明就没有任何副作用。
+CUPEL_TEST(sema, static_local_initializer_runs_exactly_once) {
+    auto r = run_source(R"(
+import std;
+seed: i64 = 0;
+next_seed: () -> i64 = {
+    seed += 1;
+    return seed * 10;
+}
+f: () -> i64 = {
+    static v: i64 = next_seed();
+    return v;
+}
+main: () -> int = {
+    std::println("(f())$ (f())$ (f())$ seed=(seed)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"10 10 10 seed=1\n"});
+}
+
+// ③ 从未执行到那一行时，初值表达式（带打印副作用）不得被求值。
+CUPEL_TEST(sema, static_local_untouched_never_initializes) {
+    auto r = run_source(R"(
+import std;
+tell: () -> i64 = {
+    std::println("init!");
+    return 1;
+}
+never_called: () -> i64 = {
+    static v: i64 = tell();
+    return v;
+}
+main: () -> int = {
+    std::println("done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"done\n"});
+}
+
+// ④ 标量（f64）与 std::string 都支持，并且在 static 上可以正常读写。
+CUPEL_TEST(sema, static_local_scalar_and_string) {
+    auto r = run_source(R"(
+import std;
+f: () -> f64 = {
+    static x: f64 = 1.5;
+    x = x + 1.0;
+    return x;
+}
+s: () -> std::string = {
+    static t: std::string = "hi";
+    t = t + "!";
+    return t;
+}
+g: () -> i64 = {
+    static b: bool = true;
+    if b { b = false; return 1; }
+    return 2;
+}
+main: () -> int = {
+    std::println("(f())$ (f())$ (s())$ (s())$ (g())$ (g())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2.5 3.5 hi! hi!! 1 2\n"});
+}
+
+// ⑤ 上下文关键字：名字就叫 static 的模块级/局部变量仍然可用，且 `static x := ...`
+//    这种推导声明也保留 static 语义。
+CUPEL_TEST(sema, static_local_is_context_keyword) {
+    auto r = run_source(R"(
+import std;
+static: i64 = 41;
+bump: () -> i64 = {
+    static n := 5;
+    n += 1;
+    return n;
+}
+main: () -> int = {
+    static: i64 = 1;
+    static = static + 1;
+    std::println("(static)$ (bump())$ (bump())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 6 7\n"});
+}
+
+// ⑥ 用户类型 / 容器没有静态存储布局：必须给出稳定错误码，不能静默按普通局部处理。
+CUPEL_TEST(sema, static_local_rejects_unsupported_storage) {
+    auto r1 = run_source(R"(
+import std;
+Point: type = { x: i64 = 0; }
+main: () -> int = {
+    static p: Point = Point();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r1.compiled);
+    CUPEL_CHECK(r1.has_code(ErrCode::low_unsupported));
+
+    auto r2 = run_source(R"(
+import std;
+main: () -> int = {
+    static v: std::vector<i64> = std::vector<i64>{};
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r2.compiled);
+    CUPEL_CHECK(r2.has_code(ErrCode::low_unsupported));
+
+    // 位置校验：文件作用域的 static 没有意义（模块级共享用 `shared`）。
+    auto r3 = run_source(R"(
+import std;
+static g: i64 = 0;
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r3.compiled);
+    CUPEL_CHECK(r3.has_code(ErrCode::sema_type_mismatch));
+}
+
+// ⑦ 多线程 do-await：两个真实 OS 线程同时首次进入同一 static，初值只能求值一次，
+//    另一个线程必须等它完成（而不是读到未初始化的默认值 0）。
+//    用 `entered` 握手把竞争窗口做成确定性的：初始化者先等第二个线程走到 probe
+//    门口，再继续跑 20 万次循环——这期间第二个线程必然已在 once_begin 里等待。
+//    断言只依赖语义（初值一次 + 两边都看到 7），不依赖交错先后，不会 flaky。
+CUPEL_TEST(sema, static_local_multithread_initializes_once) {
+    auto r = run_source(R"(
+import std;
+shared inits: std::atomic<i64> = 0;
+shared entered: std::atomic<i64> = 0;
+shared seen1: std::atomic<i64> = 0;
+shared seen2: std::atomic<i64> = 0;
+slow_seed: () -> i64 = {
+    inits.fetch_add(1, std::memory_order::relaxed);
+    // 等第二个线程走到 probe 门口（它随后会进 once_begin 等待本线程完成）。
+    while entered.load() == 0 { }
+    s: i64 = 0;
+    for 0 ..< 200000 do (i) { s = s + i; }
+    return 7;
+}
+probe: () -> i64 = {
+    static v: i64 = slow_seed();
+    return v;
+}
+worker1: () = {
+    v := probe();
+    seen1.store(v);
+}
+worker2: () = {
+    entered.fetch_add(1, std::memory_order::relaxed);
+    v := probe();
+    seen2.store(v);
+}
+main: () -> int = {
+    t1 := thread::spawn(worker1);
+    t2 := thread::spawn(worker2);
+    t1.join();
+    t2.join();
+    std::println("inits=(inits.load())$ v1=(seen1.load())$ v2=(seen2.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"inits=1 v1=7 v2=7\n"});
+}

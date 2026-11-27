@@ -573,4 +573,5 @@ FEAT-SEMA-015	§2.1	成员默认值里构造用户类型（`Point()` / `Point{..
 FEAT-RT-SLA-001	§4.1	`std::start_lifetime_as_array<T>` 类型化访问：元素存储按宽度取类型化视图（先建对象再下标读），未对齐/越界回退逐字节路径；算法读元素走它	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-RT-SLA-002	§4.1	容器整段操作的写路径：`fill`/`reverse`/`assign`/`insert`/`erase`/`swap` 走类型化视图或 memcpy/memmove（原先逐字节 load/store，每字节一次边界检查）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-GC-030	§22.1	第三本账补全：fiber/主执行体 `ExecCtx` 容量、channel 缓冲、ThreadTask、mutex、cv 信号量、optional 箱子、闭包环境计入 `runtime_bytes`；新增 `runtime_live_bytes`（当前占用）与累计值分开	done	Tests/Unit/lang/gc_test.cpp	2
+FEAT-SEMA-016	§22.3.1	`static` 局部变量的线程安全一次性初始化：`static` 是上下文关键字、存储落模块级 wasm global、guard 位 0/1/2 + 协作让出/信号量 do-await（等待循环调用 `gc_poll_stop` 参与 STW）	done	Tests/Unit/lang/container_test.cpp	7
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

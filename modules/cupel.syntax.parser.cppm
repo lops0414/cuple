@@ -938,14 +938,35 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
 auto Parser::parse_declaration() -> coro::Task<NodeId> {
     DepthGuard g{this};
     // `shared name: T = ...`（§6.3）：跨线程共享的模块级变量。
-    // `shared` 是**上下文关键字**：只有「shared + 标识符 + ':'」这种形状才当修饰符，
-    // 因此 `shared: i64 = 0;`（名字就叫 shared 的变量）仍然可用。
+    // `static name: T = ...`（§22.3.1 第 6 条）：进程内一份存储、首次执行时初始化一次。
+    // 两者都是**上下文关键字**：只有「修饰符 + 标识符 + ':'/':='」这种形状才当修饰符，
+    // 因此 `shared: i64 = 0;` / `static: i64 = 0;`（名字就叫 shared/static 的变量）仍然可用。
+    // 允许叠加（`shared static x: T`，顺序任意），但同一个修饰符不能写两遍。
+    // 叠加时修饰符后面还跟着另一个修饰符，所以要同时看「1 个 token」与「2 个 token」
+    // 两种位置上的 name + ':'/':=' 形状。
+    const auto modifier_shape = [this]() -> bool {
+        const auto is_name = [this](Tok k) {
+            return k == Tok::identifier || (in_type_body_ && k == Tok::kw_this);
+        };
+        const auto is_sep = [](Tok k) { return k == Tok::colon || k == Tok::colon_eq; };
+        if (is_name(kind(1)) && is_sep(kind(2))) return true;
+        return kind(1) == Tok::identifier && is_name(kind(2)) && is_sep(kind(3));
+    };
     bool is_shared = false;
-    if (check(Tok::identifier) && ts_.text_of(peek()) == "shared" &&
-        (kind(1) == Tok::identifier || (in_type_body_ && kind(1) == Tok::kw_this)) &&
-        kind(2) == Tok::colon) {
-        take();
-        is_shared = true;
+    bool is_static = false;
+    while (check(Tok::identifier) && modifier_shape()) {
+        const auto text = ts_.text_of(peek());
+        if (text == "shared" && !is_shared) {
+            take();
+            is_shared = true;
+            continue;
+        }
+        if (text == "static" && !is_static) {
+            take();
+            is_static = true;
+            continue;
+        }
+        break;
     }
     if (!check(Tok::identifier) && !(in_type_body_ && check(Tok::kw_this))) {
         report(ErrCode::syn_invalid_decl, peek(), "期望声明（identifier: type = ...）");
@@ -1025,6 +1046,10 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         auto node = ast_->make(NodeKind::decl, span_of(name_tok));
         ast_->node(node).a = name;
         ast_->node(node).flags |= 1u;  // 推导
+        // 推导形态同样保留修饰符语义（`shared x := 0` / `static x := 0`）：
+        // 早先这里只处理带类型的分支，修饰符会被静默丢掉。
+        if (is_shared) ast_->node(node).flags |= kFlagShared;
+        if (is_static) ast_->node(node).flags |= kFlagStatic;
         if (init != kNoNode) ast_->add_child(node, init);
         if (!expect(Tok::semicolon)) co_return kNoNode;
         co_return node;
@@ -1041,6 +1066,8 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
         take();  // {
         auto ns = ast_->make(NodeKind::namespace_decl, span_of(name_tok));
         ast_->node(ns).a = name;
+        // `static n: namespace = {...}` 由 sema 的位置校验拒绝（不静默忽略）。
+        if (is_static) ast_->node(ns).flags |= kFlagStatic;
         while (!check(Tok::r_brace) && !at_end() && budget_ok()) {
             auto m = co_await parse_declaration();
             if (m == kNoNode) co_return kNoNode;
@@ -1092,6 +1119,9 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     if (!in_type_body_ && (check(Tok::at) || check(Tok::kw_type))) {
         auto td = co_await parse_type_decl(name, name_tok);
         if (td != kNoNode) {
+            // `static T: type = {...}` 不是合法声明：标记打在 type_decl 上，
+            // 由 sema 的 static 位置校验给出明确诊断（不静默接受）。
+            if (is_static) ast_->node(td).flags |= kFlagStatic;
             for (std::size_t i = 0; i < type_params.size(); ++i) {
                 auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
                 ast_->node(p).a = type_params[i];
@@ -1111,6 +1141,8 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     if (check(Tok::l_paren)) {
         auto fn = ast_->make(NodeKind::func_decl, span_of(name_tok));
         ast_->node(fn).a = name;
+        // `static f: (...) = ...` 不是合法声明：标记由 sema 的 static 位置校验拒绝。
+        if (is_static) ast_->node(fn).flags |= kFlagStatic;
         for (std::size_t i = 0; i < type_params.size(); ++i) {
             auto p = ast_->make(NodeKind::type_param, span_of(name_tok));
             ast_->node(p).a = type_params[i];
@@ -1255,6 +1287,7 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
     ast_->node(node).b = type;
     if (is_const) ast_->node(node).pass = Pass::const_;
     if (is_shared) ast_->node(node).flags |= kFlagShared;
+    if (is_static) ast_->node(node).flags |= kFlagStatic;
     // 对象别名（`pi: f64 == 3.14`）：`==` 表示"同义词"，值不可变（等价于 `'` 常量）。
     // 与 `=` 的区别只在语义强调；实现上复用常量声明路径（FEAT-CONST-001）。
     const bool is_synonym = match(Tok::eq_eq);
@@ -1630,8 +1663,21 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
         co_return kNoNode;
     }
 
-    // 声明还是表达式：identifier 后跟 ':' / ':=' 即为声明
-    if (check(Tok::identifier) && (kind(1) == Tok::colon || kind(1) == Tok::colon_eq)) {
+    // 声明还是表达式：identifier 后跟 ':' / ':=' 即为声明。
+    // `shared` / `static` 前缀同样是声明（上下文关键字）。修饰符可以叠加，所以
+    // 要同时看「修饰符 + name + ':'」与「修饰符 + 修饰符 + name + ':'」两种形状。
+    const auto is_modifier_tok = [this](int n) {
+        return kind(n) == Tok::identifier &&
+               (ts_.text_of(peek(n)) == "shared" || ts_.text_of(peek(n)) == "static");
+    };
+    const auto name_then_sep = [this](int n) {
+        return kind(n) == Tok::identifier &&
+               (kind(n + 1) == Tok::colon || kind(n + 1) == Tok::colon_eq);
+    };
+    const bool modifier_prefix =
+        is_modifier_tok(0) && (name_then_sep(1) || (is_modifier_tok(1) && name_then_sep(2)));
+    if (check(Tok::identifier) &&
+        (kind(1) == Tok::colon || kind(1) == Tok::colon_eq || modifier_prefix)) {
         co_return co_await parse_declaration();
     }
 

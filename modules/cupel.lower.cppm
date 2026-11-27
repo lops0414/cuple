@@ -222,6 +222,13 @@ public:
                 }
                 if (vt == cupel::wasm::ValType::i32) bits &= 0xFFFF'FFFFull;
                 user_globals_.push_back(mb_.add_global(cupel::wasm::Global{vt, true, bits}));
+                // `static` 局部多一个 guard 全局（i32，0 = 未初始化）。guard 紧跟在
+                // 存储全局之后，下标单独记下来；真正的初值在首次执行到声明时写入。
+                static_guard_of_.push_back(kNoSlot);
+                if (g.is_static_local) {
+                    static_guard_of_.back() = mb_.add_global(
+                        cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
+                }
             }
             obj_area_ = (obj_area_ + 15u) / 16u * 16u;
             data_base_ = static_cast<std::uint32_t>(kDataBase) + obj_area_;
@@ -354,6 +361,12 @@ public:
             std::vector<std::uint32_t> shared;
             for (std::size_t i = 0; i < sema_.globals.size() && i < user_globals_.size(); ++i) {
                 if (sema_.globals[i].is_shared) shared.push_back(user_globals_[i]);
+                // static 局部的 guard 也必须跨执行体共享：否则 worker 的 fork 会把它
+                // 重置成 0，"已初始化"状态在另一个线程里丢失。guard 不是 sema 全局，
+                // 只能从 static_guard_of_ 拿。
+                if (i < static_guard_of_.size() && static_guard_of_[i] != kNoSlot) {
+                    shared.push_back(static_guard_of_[i]);
+                }
             }
             // 自定义节的载荷和 wasm 其余部分一样用 **LEB128**（解码器按 u32 LEB 读，
             // 写成定长 4 字节会被读成完全不同的值——踩过一次）。
@@ -1326,6 +1339,15 @@ private:
                 needed_[static_cast<std::size_t>(abi::Rt::mem_copy)] = true;
                 break;
             }
+        }
+        // `static` 局部的一次性初始化（§22.3.1 第 6 条）：guard 的比较交换/等待与
+        // 完成通知是运行时导入（`once_begin` / `once_end`）。只要 sema 收集到任何一个
+        // static 局部就登记——必须在"声明内部函数"之前定下来（funcidx 空间不可变）。
+        for (const auto& g : sema_.globals) {
+            if (!g.is_static_local) continue;
+            needed_[static_cast<std::size_t>(abi::Rt::once_begin)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::once_end)] = true;
+            break;
         }
         // 按 Rt 的**枚举全序**遍历，不写死清单：新增导入时漏改一处 = 静默少一个 import，
         // 那种 bug 会以"funcidx 错位 / 实参类型不符"的面目出现在几十行之外。
@@ -3659,6 +3681,11 @@ private:
         return user_globals_[sym.index];
     }
 
+    /// sema 全局下标 → `static` 局部的 guard 全局索引（非 static 局部返回 kNoSlot）。
+    [[nodiscard]] auto static_guard_index(std::uint32_t sema_gi) const -> std::uint32_t {
+        return sema_gi < static_guard_of_.size() ? static_guard_of_[sema_gi] : kNoSlot;
+    }
+
     /// `@managed` 类型的引用：4 字节 GC 句柄，分配走 gc_alloc（§5）。
     [[nodiscard]] auto is_managed(TypeId t) const -> bool {
         const auto* ti = type_info(t);
@@ -5310,9 +5337,48 @@ private:
         }
     }
 
+    /// `static x: T = <expr>` 的降级（C++11 magic statics，§22.3.1 第 6 条）。
+    /// 形态：`if (once_begin(guard)) { <求值初值>; global.set 存储; once_end(guard) }`。
+    /// guard 的 0→1 比较交换、跨线程 do-await、完成通知都在运行时导入里完成；
+    /// 已初始化时只剩一次 acquire load + 分支。
+    void lower_static_decl(NodeId s, const Node& n) {
+        const auto sym = sema_.symbols[s];
+        const auto gi = sym.index < user_globals_.size() ? user_globals_[sym.index] : kNoSlot;
+        const auto guard = static_guard_index(sym.index);
+        if (gi == kNoSlot || guard == kNoSlot) {
+            error(ErrCode::low_unsupported, s,
+                  "内部错误：static 局部缺少存储/guard 全局（sema 与 lower 不一致）");
+            return;
+        }
+        const auto want = sema::to_valtype(ast_.type(n.b));
+        cb_->i32_const(static_cast<std::int32_t>(guard));
+        cb_->call(rt_index(abi::Rt::once_begin));
+        cb_->if_(cupel::wasm::ValType::empty);
+        {
+            const auto init = n.first_child;
+            if (init != kNoNode) {
+                lower_value_as(init, n.b, want);
+            } else {
+                emit_default(want);
+            }
+            // 初值写进共享存储之后才置 guard = 2（release），等待方 acquire 后即可见。
+            cb_->global_set(gi);
+            cb_->i32_const(static_cast<std::int32_t>(guard));
+            cb_->call(rt_index(abi::Rt::once_end));
+        }
+        cb_->end();
+    }
+
     /// 返回 true 表示该语句是终结语句（return/break/continue）。
     auto lower_stmt(NodeId s) -> bool {
         const auto& n = ast_.node(s);
+        // `static x: T = <expr>`：首次执行到该声明时求值一次初值并写进模块级全局。
+        // guard 的 0→1 比较交换、跨线程 do-await、完成通知都在运行时导入里；
+        // 这里只发「if (once_begin(guard)) { 求值; store; once_end(guard) }」。
+        if (n.kind == NodeKind::decl && (n.flags & kFlagStatic) != 0) {
+            lower_static_decl(s, n);
+            return false;
+        }
         switch (n.kind) {
             case NodeKind::throw_stmt: {
                 auto e = n.first_child;
@@ -11934,6 +12000,9 @@ void emit_enum_name(TypeId et, NodeId at) {
     std::uint32_t dtor_sig_{0};  // `(i32) -> ()` 的类型索引（虚析构签名）
     std::unordered_map<std::uint32_t, std::uint32_t> synth_dtor_{};   // 类型下标 → 合成析构函数
     std::vector<std::uint32_t> user_globals_{};  // 用户全局的 wasm 全局索引（按声明序）
+    /// `static` 局部（sema_.globals 下标）→ 它的 guard 全局索引；非 static 局部为 kNoSlot。
+    /// guard 与存储全局同寿：0 = 未初始化 / 1 = 正在初始化 / 2 = 已完成。
+    std::vector<std::uint32_t> static_guard_of_{};
     std::array<bool, abi::kRtCount> needed_{};
     /// 初值**必须**是 kNoImport。默认的零初始化会让"没预扫描到的导入"读到 0，
     /// 而 0 是合法 funcidx（`print_str`）——于是漏登记会退化成"调到别人的函数"，

@@ -373,6 +373,11 @@ struct GlobalInfo {
     bool is_shared{false};
     /// 常量全局（`T' = v` 或对象别名 `T == v`）：赋值是编译期错误。
     bool is_const{false};
+    /// 这是函数体里的 `static` 局部（§22.3.1 第 6 条），不是文件作用域的模块级变量。
+    /// 存储仍是模块级 wasm global（帧会回收），但**名字只在该块内可见**，
+    /// 且 lowering 会为它额外生成一个 guard 全局 + 一次性初始化控制流。
+    /// 这类全局一律是 `is_shared = true`（进程内一份，跨线程可见）。
+    bool is_static_local{false};
 };
 
 /// 宿主符号引用（§9）：只记"哪个模块的哪个符号"，签名回注册表查。
@@ -509,6 +514,9 @@ public:
     }
 
     [[nodiscard]] auto run() -> SemaResult {
+        // 位置校验先做：`static` 只允许出现在函数体内的变量声明上。放在所有收集之前，
+        // 这样 collect_globals / 类型布局都不必再各自猜一遍（它们只负责跳过）。
+        validate_static_decls(ast_.root(), /*in_function_body=*/false);
         collect_types();
         collect_functions();
         collect_globals();
@@ -556,6 +564,30 @@ private:
 
     [[nodiscard]] auto pos_of(std::uint32_t offset) const -> SourcePos {
         return src_ ? src_->pos_of(offset) : SourcePos{};
+    }
+
+    // —— `static` 局部的位置校验 ——
+    /// 只有「函数体内的变量声明」可以带 kFlagStatic。文件作用域的变量、类型/函数/
+    /// namespace 声明、类型体里的成员都不行——这些不是"实现不了"，而是没有意义：
+    /// 把它们静默当成普通声明会让 `static` 看起来生效、实际却没有一次性语义。
+    void validate_static_decls(NodeId id, bool in_function_body) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            const auto& n = ast_.node(c);
+            const bool child_in_body = in_function_body || n.kind == NodeKind::func_decl;
+            // flags 的 16 位按**结点种类**复用：位 15 在 `param`/`type_param` 上是
+            // `kFlagVariadic`（`xs...: T`）。所以只有下面四类声明结点才把该位当
+            // `kFlagStatic` 解释，否则 `count: <Ts...: type>(...)` 会被误判成 static。
+            const bool static_capable_kind =
+                n.kind == NodeKind::decl || n.kind == NodeKind::func_decl ||
+                n.kind == NodeKind::type_decl || n.kind == NodeKind::namespace_decl;
+            if (static_capable_kind && (n.flags & kFlagStatic) != 0 &&
+                !(n.kind == NodeKind::decl && child_in_body)) {
+                error_at(ErrCode::sema_type_mismatch, c,
+                         "static 只能用于函数体内的变量声明（例如 `static n: i64 = 0;`）；"
+                         "模块级变量用 `shared` 表达跨线程共享");
+            }
+            validate_static_decls(c, child_in_body);
+        }
     }
 
     // —— 类型池 ——
@@ -1011,6 +1043,52 @@ private:
         scope.names.emplace(name, SlotBinding{slot, type, is_param, is_const});
         result_.symbols[decl] = Symbol{SymKind::local, slot};
         return slot;
+    }
+
+    /// `static` 局部当前允许的存储类型：标量与 std::string。
+    /// 判据与 lower 的模块级 global 通路一致（to_valtype 只有 i32/i64/f32/f64 四类）；
+    /// 用户类型/容器需要静态对象槽、拷贝构造与退出析构，尚未交付 → 明确拒绝。
+    [[nodiscard]] static auto static_local_storage_ok(const TypeRef& t) noexcept -> bool {
+        switch (t.prim) {
+            case Prim::bool_:
+            case Prim::int8:
+            case Prim::int16:
+            case Prim::int32:
+            case Prim::int64:
+            case Prim::uint8:
+            case Prim::uint16:
+            case Prim::uint32:
+            case Prim::uint64:
+            case Prim::float32:
+            case Prim::float64:
+            case Prim::char8:
+            case Prim::char16:
+            case Prim::string_:
+            case Prim::enum_: return true;
+            default: return false;
+        }
+    }
+
+    /// 把一个 `static` 局部登记成模块级全局（真正可见性仍由作用域管）：
+    /// `GlobalInfo` 追加一条 `is_static_local` 记录，作用域里绑成 `SymKind::global`。
+    /// 这样读/写/复合赋值直接复用既有的"模块级变量走 wasm global"降级通路，
+    /// 不需要在 lower 里再造一套局部变量语义。
+    void add_static_local(NodeId decl, std::uint32_t name, TypeId type) {
+        auto& scope = scopes_.back();
+        if (scope.names.contains(name)) {
+            error_at(ErrCode::sema_duplicate_symbol, decl,
+                     std::format("同一作用域内重复声明 '{}'", ast_.name_text(name)));
+            return;
+        }
+        const auto gi = static_cast<std::uint32_t>(result_.globals.size());
+        const bool is_const = ast_.node(decl).pass == Pass::const_;
+        // static 局部是**进程内一份**（C++ magic statics）：存的是共享全局，
+        // 既参与 `cupel.threads` 的 shared 集合，也让 atomic guard 落在共享单元上。
+        result_.globals.push_back(GlobalInfo{name, type, decl, /*init_bits=*/0,
+                                             /*is_shared=*/true, is_const,
+                                             /*is_static_local=*/true});
+        scope.names.emplace(name, SlotBinding{gi, type, false, is_const, SymKind::global});
+        result_.symbols[decl] = Symbol{SymKind::global, gi, is_const};
     }
 
     // —— 类型表（§2.1 类型定义；§4 布局）——
@@ -1700,6 +1778,9 @@ private:
                 continue;
             }
             if (mn.kind != NodeKind::decl) continue;
+            // 类型体里的 `static` 不是成员：位置校验已报错，这里不建字段（否则
+            // 它会以成员身份进入布局/构造/析构，错误会以更远的形式暴露）。
+            if ((mn.flags & kFlagStatic) != 0) continue;
             if (mn.b == kInvalidType) {
                 error_at(ErrCode::sema_type_mismatch, m, "成员变量缺少类型");
                 continue;
@@ -2022,6 +2103,9 @@ private:
                 continue;
             }
             if (n.kind != NodeKind::decl) continue;
+            // 文件作用域的 `static` 已经由 validate_static_decls 报错；这里跳过，
+            // 避免再叠一条"模块级变量初值必须是字面量"的噪声诊断。
+            if ((n.flags & kFlagStatic) != 0) continue;
             const auto init = n.first_child;
             TypeId declared = n.b;
             std::uint64_t bits = 0;
@@ -2281,6 +2365,27 @@ private:
             const auto& scopes = outer_scopes_[lev].scopes;
             for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
                 if (it->names.contains(name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// lambda 体里引用外层函数里的 `static` 局部：它**不是**捕获——没有环境记录可拷，
+    /// 用的就是同一个模块级全局。`resolve_capture` 若把它当捕获，lower 会按"从环境记录
+    /// 拷贝"降级，读到一个没人写过的槽。这里先按作用域就近找：最近的绑定确实是
+    /// `static` 局部（kind = global）才返回 true；遇到更近的普通局部则交回原捕获规则。
+    [[nodiscard]] auto find_outer_static(std::uint32_t name, SlotBinding& out) const -> bool {
+        if (capture_outer_ == kNoOuter) return false;
+        for (std::size_t lev = capture_outer_ + 1; lev-- > 0;) {
+            const auto& scopes = outer_scopes_[lev].scopes;
+            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+                const auto f = it->names.find(name);
+                if (f == it->names.end()) continue;
+                if (f->second.kind == SymKind::global) {
+                    out = f->second;
+                    return true;
+                }
+                return false;
             }
         }
         return false;
@@ -3024,6 +3129,14 @@ private:
         auto& n = ast_.node(s);
         switch (n.kind) {
             case NodeKind::decl: {
+                // 同一个 static 声明被重复分析（泛型实例化/内联 lambda 的幂等保护失效时）
+                // 会重复追加全局；按符号表判断，命中即跳过。
+                if ((n.flags & kFlagStatic) != 0 &&
+                    result_.symbols[s].kind == SymKind::global &&
+                    result_.symbols[s].index < result_.globals.size() &&
+                    result_.globals[result_.symbols[s].index].is_static_local) {
+                    return kInvalidTypeId;
+                }
                 const auto name = n.a;
                 TypeId declared = n.b;
                 NodeId init = ast_.node(s).first_child;
@@ -3060,6 +3173,22 @@ private:
                 }
                 check_declared_type(declared, s);
                 n.type = declared;
+                // `static` 局部：存储落到模块级全局（帧会回收），名字仍只在当前块可见。
+                // 首次执行到该声明时求值一次初值，之后复用（lowering 的 guard 控制流）。
+                if ((n.flags & kFlagStatic) != 0) {
+                    if (static_local_storage_ok(ast_.type(declared))) {
+                        add_static_local(s, name, declared);
+                        return kInvalidTypeId;
+                    }
+                    error_at(ErrCode::low_unsupported, s,
+                             std::format("static 局部 '{}' 的存储类型 {} 尚未支持：目前只支持"
+                                         "标量（i8..u64 / bool / f32 / f64 / char / 枚举）"
+                                         "与 std::string；用户类型与容器（vector/map/set/"
+                                         "optional/pair/…）没有静态存储布局",
+                                         ast_.name_text(name), tname(declared)));
+                    // 编译已经失败；回退成普通局部只是为了让后续语句继续分析，
+                    // 避免级联成一片"未声明的标识符"。
+                }
                 declare(name, declared, false, s, n.pass == Pass::const_);
                 if (n.pass == Pass::const_) result_.symbols[s].is_const = true;
                 return kInvalidTypeId;
@@ -4139,6 +4268,14 @@ private:
                 // 作用域里绑定成 capture（index = 环境内字节偏移）。祖父层的变量会先
                 // 在中间各层补上捕获（见 resolve_capture）。
                 if (capture_outer_ != kNoOuter) {
+                    // 外层 `static` 局部：同一个模块级全局，不是值快照捕获。
+                    SlotBinding g{};
+                    if (find_outer_static(name, g)) {
+                        scopes_.back().names.emplace(name, g);
+                        result_.symbols[e] = Symbol{SymKind::global, g.slot, g.is_const};
+                        n.type = g.type;
+                        return n.type;
+                    }
                     SlotBinding src{};
                     if (resolve_capture(name, e, src)) {
                         auto& info = cur_func();

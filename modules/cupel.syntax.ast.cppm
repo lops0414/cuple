@@ -231,6 +231,10 @@ inline constexpr std::uint16_t kFlagOperatorCall = 1u << 15;
 /// flags 的 16 位已按**结点种类**复用（13/14/15 分别被 final/range、virtual/label、
 /// variadic/operator-call 占着），这条只在 `type_decl` 上解释，与它们不冲突。
 inline constexpr std::uint16_t kFlagEnum = 1u << 14;
+/// 局部声明带 `static`（`static n: i64 = 0;`）：进程内一份存储，首次执行到声明时
+/// 初始化一次（C++11 magic statics 语义）。只在 `decl` 上解释；`decl` 目前只用到
+/// 位 0（`:=` 推导）与位 11（`shared`），位 15 与它们不冲突（variadic 只查 `param`）。
+inline constexpr std::uint16_t kFlagStatic = 1u << 15;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
@@ -549,6 +553,10 @@ private:
             case NodeKind::func_decl:
                 out += ' ';
                 out += name_text(n.a);
+                if ((n.kind == NodeKind::decl || n.kind == NodeKind::func_decl) &&
+                    (n.flags & kFlagStatic) != 0) {
+                    out += " static";
+                }
                 if (n.b != kInvalidType) {
                     out += ':';
                     out += type_name(n.b);

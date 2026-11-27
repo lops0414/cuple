@@ -18,6 +18,7 @@ struct Ran {
     bool ran{false};
     std::string output{};
     std::int64_t rc{};
+    interp::Vm::GcStats stats{};
     std::vector<Diagnostic> diagnostics{};
 
     [[nodiscard]] auto has_code(ErrCode c) const -> bool {
@@ -48,6 +49,7 @@ struct Ran {
     }
     out.ran = true;
     out.rc = *rc;
+    out.stats = vm->gc_stats();
     return out;
 }
 
@@ -579,4 +581,50 @@ main: () -> int = {
     }
     CUPEL_CHECK(ok);
     CUPEL_CHECK_EQ(lines, static_cast<std::size_t>(200));
+}
+
+// FEAT-F4-THR-001（§6.1）：`thread::spawn` 是宿主 `std::thread` 的投影——
+// 一个 spawn 一个真 OS 线程（旧实现投递到固定 worker 池，与初稿冲突）。
+CUPEL_TEST(thread, spawn_is_a_real_os_thread) {
+    auto r = run_source(R"(
+import std;
+spin: (n: i64) -> i64 = { s: i64 = 0; for 0 ..< n do (i) { s = s + i % 7; } return s; }
+main: () -> int = {
+    t1 := thread::spawn(spin, 2000);
+    t2 := thread::spawn(spin, 2000);
+    t3 := thread::spawn(spin, 2000);
+    t4 := thread::spawn(spin, 2000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    std::println("done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 每个 spawn 都落到**不同的宿主线程**上（池实现会复用固定数量的 worker）。
+    CUPEL_CHECK(r.stats.distinct_threads >= 4u);
+}
+
+// FEAT-F4-THR-001（§6.1）：线程数上限 `CUPEL_MAX_THREADS`（默认 256）超限必须 trap，
+// 而不是静默把任务塞进池里排队。用 `_putenv`（`std::getenv` 同源，`import std` 已提供）。
+CUPEL_TEST(thread, max_threads_is_enforced) {
+    (void)::_putenv("CUPEL_MAX_THREADS=2");
+    auto r = run_source(R"(
+import std;
+spin: (n: i64) -> i64 = { s: i64 = 0; for 0 ..< n do (i) { s = s + i % 7; } return s; }
+main: () -> int = {
+    t1 := thread::spawn(spin, 2000);
+    t2 := thread::spawn(spin, 2000);
+    t3 := thread::spawn(spin, 2000);
+    t1.join(); t2.join(); t3.join();
+    std::println("done");
+    return 0;
+}
+)");
+    (void)::_putenv("CUPEL_MAX_THREADS=");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(!r.ran);  // 第 3 个 spawn 撞上限 → 运行期错误
+    CUPEL_CHECK(!r.diagnostics.empty());
 }

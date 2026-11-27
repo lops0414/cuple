@@ -227,7 +227,7 @@ public:
     [[nodiscard]] auto context_switches() const noexcept -> std::uint64_t {
         return shared_ ? shared_->context_switches.load(std::memory_order_relaxed) : 0;
     }
-    [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
+    [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return *module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
     /// §22.1 **三本账**（分开计数，各自机器可查）：
@@ -258,6 +258,7 @@ public:
         std::uint64_t fiber_handoffs{};  ///< F4：执行体交给其它 worker 的次数
         std::uint64_t vm_retired{};      ///< §14：退役进墓地的 worker Vm 数
         std::uint64_t vm_reaped{};       ///< §14：已被真正销毁的退役 Vm 数
+        std::uint64_t distinct_threads{};  ///< §6.1：观测到的不同宿主线程数
         std::uint64_t satb_items{};    ///< 阶段 B：SATB 屏障记录的条目总数
         std::uint64_t satb_flushes{};  ///< 阶段 B：SATB 批量发布次数（远小于条目数即说明在批量）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
@@ -484,7 +485,9 @@ private:
         return v;
     }
 
-    wasm::WasmModule module_{};
+    /// §6.1：模块在 fork 之间**共享**（worker 线程/每次 spawn 都复制整份模块是
+    /// 350µs/spawn 的主因，也让墓地里的 Vm 各持一份副本）。
+    std::shared_ptr<const wasm::WasmModule> module_{};
     /// 线性内存走 cupel.rt（§4/§21.6）：64 KiB 页语义 + 末尾警戒页毒化都收敛在那里，
     /// 解释器只负责"先 in_bounds 再读写"，不再自己索引 vector。
     std::vector<std::uint64_t> globals_{};
@@ -548,12 +551,12 @@ public:
 
     /// 预解析全部 `cpp.*` 导入：限定名与符号指针缓存到导入下标上。
     void resolve_host_imports() {
-        import_qualified_.assign(module_.imports.size(), std::string{});
-        import_syms_.assign(module_.imports.size(), nullptr);
+        import_qualified_.assign(module_->imports.size(), std::string{});
+        import_syms_.assign(module_->imports.size(), nullptr);
         if (host_schema_ == nullptr) return;
         constexpr std::string_view kHostPrefix = "cpp.";
-        for (std::size_t i = 0; i < module_.imports.size(); ++i) {
-            const auto& imp = module_.imports[i];
+        for (std::size_t i = 0; i < module_->imports.size(); ++i) {
+            const auto& imp = module_->imports[i];
             if (!imp.module.starts_with(kHostPrefix)) continue;
             const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
             import_qualified_[i] = std::format("{}::{}", mod, imp.name);
@@ -605,6 +608,9 @@ struct SharedState {
         /// F4-b2c：thread 型执行体任务（池任务完成时 release）。
         struct ThreadTask {
             std::binary_semaphore done{0};
+            /// §6.1：`thread::spawn` 是宿主 `std::thread` 的投影——一个 spawn 一个真 OS 线程。
+            std::thread th{};
+            std::atomic<bool> joined{false};
         };
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
@@ -775,6 +781,13 @@ struct SharedState {
         /// §14：墓地机制的可观测计数（退役数 / 真正销毁数）。
         std::atomic<std::uint64_t> gc_vm_retired{0};
         std::atomic<std::uint64_t> gc_vm_reaped{0};
+        /// §6.1：观测到的**不同宿主线程**数（"spawn 是真 OS 线程投影"的机器证据）。
+        std::atomic<std::uint64_t> distinct_threads{0};
+        std::atomic_flag thread_ids_lock{};
+        std::vector<std::size_t> thread_ids{};
+        /// §6.1：当前存活线程数（默认上限 256，`CUPEL_MAX_THREADS` 可覆盖）。
+        std::atomic<std::int64_t> live_threads{0};
+        std::int64_t max_threads{256};
         /// §14：退役的 worker Vm。GC 快照/根扫描持有裸 `Vm*`，若 worker Vm 在运行期销毁，
         /// 扫描侧就会读到已释放内存（ASan 实测 heap-use-after-free：`gc_start_async`
         /// 遍历快照读 `v->gc_thread_`）。所以 worker Vm 在任务结束时**不销毁**，
@@ -1305,14 +1318,14 @@ auto Vm::load_module(wasm::WasmModule module) -> Result<Vm> {
     if (auto st = wasm::validate(module)) return std::unexpected(*st);
 
     Vm vm;
-    vm.module_ = std::move(module);
+    vm.module_ = std::make_shared<const wasm::WasmModule>(std::move(module));
     if (auto st = vm.instantiate()) return std::unexpected(*st);
     return vm;
 }
 
 auto Vm::fork_for_thread() const -> Vm {
     Vm vm;
-    vm.module_ = module_;
+    vm.module_ = module_;  // 共享同一份模块（不再按值复制）
     vm.shared_ = shared_;
     vm.host_schema_ = host_schema_;
     vm.host_invoker_ = host_invoker_;
@@ -1324,7 +1337,7 @@ auto Vm::fork_for_thread() const -> Vm {
     vm.argv_header_ = 0;
     for (std::size_t i = 0; i < vm.globals_.size(); ++i) {
         if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
-        if (i < module_.globals.size()) vm.globals_[i] = module_.globals[i].init;
+        if (i < module_->globals.size()) vm.globals_[i] = module_->globals[i].init;
     }
     if (shared_->shared_values.size() != globals_.size()) {
         shared_->shared_values = globals_;
@@ -1337,14 +1350,14 @@ auto Vm::instantiate() -> Status {
     // 1) 线性内存：页数上限来自 memory 段（未声明 max 时按规范上限 65536 页）
     std::uint32_t min_pages = 0;
     std::uint32_t max_pages = rt::kMaxPages;
-    if (module_.has_memory) {
-        if (module_.memory_min_pages > rt::kMaxPages) {
+    if (module_->has_memory) {
+        if (module_->memory_min_pages > rt::kMaxPages) {
             return failure(ErrCode::wasm_bad_section, SourcePos{},
-                           std::format("初始内存页数 {} 超过规范上限 {}", module_.memory_min_pages,
+                           std::format("初始内存页数 {} 超过规范上限 {}", module_->memory_min_pages,
                                        rt::kMaxPages));
         }
-        min_pages = module_.memory_min_pages;
-        if (module_.memory_max_pages != 0) max_pages = module_.memory_max_pages;
+        min_pages = module_->memory_min_pages;
+        if (module_->memory_max_pages != 0) max_pages = module_->memory_max_pages;
         if (max_pages > rt::kMaxPages) max_pages = rt::kMaxPages;
         if (min_pages > max_pages) {
             return failure(ErrCode::wasm_bad_section, SourcePos{},
@@ -1354,7 +1367,7 @@ auto Vm::instantiate() -> Status {
     shared_->memory = rt::LinearMemory{min_pages, max_pages};
 
     // 2) 数据段（越界即实例化失败，规范要求 trap）
-    for (const auto& seg : module_.data) {
+    for (const auto& seg : module_->data) {
         const auto begin = static_cast<std::uint64_t>(seg.offset);
         if (!shared_->memory.in_bounds(begin, static_cast<std::uint32_t>(seg.bytes.size()))) {
             return failure(ErrCode::rt_oob, SourcePos{},
@@ -1366,16 +1379,16 @@ auto Vm::instantiate() -> Status {
 
     // 3) 全局变量（初值在解码期已求值为常量）
     globals_.clear();
-    globals_.reserve(module_.globals.size());
-    for (const auto& g : module_.globals) globals_.push_back(g.init);
+    globals_.reserve(module_->globals.size());
+    for (const auto& g : module_->globals) globals_.push_back(g.init);
 
     // 3.5) 函数表：元素段把函数索引写进槽位，其余槽保持"未初始化"
     table_funcs_.clear();
     funcref_funcs_.clear();
-    if (!module_.tables.empty()) {
-        table_funcs_.assign(module_.tables[0].min, kNoFunc);
-        if (module_.tables.size() > 1) funcref_funcs_.assign(module_.tables[1].min, kNoFunc);
-        for (const auto& seg : module_.elems) {
+    if (!module_->tables.empty()) {
+        table_funcs_.assign(module_->tables[0].min, kNoFunc);
+        if (module_->tables.size() > 1) funcref_funcs_.assign(module_->tables[1].min, kNoFunc);
+        for (const auto& seg : module_->elems) {
             std::vector<std::uint32_t>* slots = nullptr;
             if (seg.table_index == 0) {
                 slots = &table_funcs_;
@@ -1402,7 +1415,7 @@ auto Vm::instantiate() -> Status {
 
     // 4.5) 线程隔离的元数据：cupel.threads 节列出的全局是 shared，其余每线程一份。
     shared_->shared_global.assign(globals_.size(), false);
-    for (auto g : module_.shared_globals) {
+    for (auto g : module_->shared_globals) {
         if (g < shared_->shared_global.size()) shared_->shared_global[g] = true;
     }
 
@@ -1419,10 +1432,19 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
 #pragma warning(disable : 4996)  // getenv 只读环境变量，无需 _dupenv_s 分配
 #endif
     gc_stress_ = std::getenv("CUPEL_GC_STRESS") != nullptr;
+    // §6.1：线程数上限，默认 256；`CUPEL_MAX_THREADS` 覆盖（0/非法值按默认处理）。
+    if (const char* mt = std::getenv("CUPEL_MAX_THREADS"); mt != nullptr) {
+        try {
+            const auto v = std::stoll(mt);
+            if (v > 0) shared_->max_threads = v;
+        } catch (...) {
+            // 非法值保持默认，不改变语义
+        }
+    }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-    const auto* e = module_.find_export(entry);
+    const auto* e = module_->find_export(entry);
     if (e == nullptr) {
         return fail<std::int64_t>(ErrCode::rt_trap, SourcePos{},
                                   std::format("找不到导出项 '{}'", entry));
@@ -1438,7 +1460,7 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
     (void)drain_graveyard();
     if (!raw) return std::unexpected(raw.error());
 
-    const auto& ft = module_.func_type(e->index);
+    const auto& ft = module_->func_type(e->index);
     if (ft.results.empty()) return std::int64_t{0};
     switch (ft.results[0]) {
         case wasm::ValType::i32: return static_cast<std::int64_t>(as_i32(*raw));
@@ -1452,15 +1474,15 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
 
 auto Vm::invoke(std::uint32_t func_index, std::span<const std::uint64_t> args,
                 RunOptions options) -> Result<std::uint64_t> {
-    if (func_index >= module_.imported_func_count() + module_.funcs.size()) {
+    if (func_index >= module_->imported_func_count() + module_->funcs.size()) {
         return fail<std::uint64_t>(ErrCode::rt_trap, SourcePos{},
                                    std::format("函数索引 {} 超出范围", func_index));
     }
-    if (func_index < module_.imported_func_count()) {
+    if (func_index < module_->imported_func_count()) {
         return fail<std::uint64_t>(ErrCode::rt_missing_import, SourcePos{},
                                    std::format("函数 {} 是导入函数，不能作为入口", func_index));
     }
-    const auto& ft = module_.funcs[func_index - module_.imported_func_count()].type;
+    const auto& ft = module_->funcs[func_index - module_->imported_func_count()].type;
     if (args.size() != ft.params.size()) {
         return fail<std::uint64_t>(
             ErrCode::rt_trap, SourcePos{},
@@ -1611,11 +1633,20 @@ auto Vm::has_other_runnable() const -> bool {
 
 auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs,
                       bool is_thread) -> std::uint32_t {
-    const auto imported = module_.imported_func_count();
-    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    const auto imported = module_->imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
     if (func < imported || func >= total) return 0;
-    const auto& callee = module_.funcs[func - imported];
+    const auto& callee = module_->funcs[func - imported];
     if (is_thread) {
+        // §6.1：线程数上限（默认 256，`CUPEL_MAX_THREADS` 覆盖）。
+        if (shared_->live_threads.fetch_add(1, std::memory_order_acq_rel) + 1 >
+            shared_->max_threads) {
+            shared_->live_threads.fetch_sub(1, std::memory_order_acq_rel);
+            ctx_.trap = failure(ErrCode::rt_trap, SourcePos{},
+                                std::format("线程数超过上限 {}（CUPEL_MAX_THREADS）",
+                                            shared_->max_threads));
+            return 0;
+        }
         auto task = std::make_shared<SharedState::ThreadTask>();
         shared_->thread_tasks.push_back(task);
         auto worker = std::make_shared<Vm>(fork_for_thread());
@@ -1634,30 +1665,38 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
             return token;
         }
         auto shared = shared_;
-        default_worker_pool().submit(
-            [worker = std::move(worker), fidx, argv = std::move(argv), task,
-             shared]() mutable {
-                const bool prev = t_on_worker;
-                t_on_worker = true;
-                shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
-                (void)worker->invoke(fidx, argv);
-                // F4「空闲 worker 接手」：本任务跑完后，若共享池里有别的执行体，接着跑。
-                // 安全性依据：①`gc_alloc` 全程持 `shared_->gc_mu`；②sema 已禁止线程体里
-                // 分配 `@managed`；③接手时 `ctx_ready=true` 不重置 GC 全局状态。
-                while (worker->steal_and_resume(interp::RunOptions{})) {
-                    shared->gc_epoch.fetch_add(1, std::memory_order_release);
+        // §6.1：真 `std::thread` 投影（不再投递到 worker 池）。T 不占 P、不被偷取，
+        // 与 F 只共享 GC 参与协议（safepoint / gcmap / 写屏障）。
+        task->th = std::thread([worker = std::move(worker), fidx, argv = std::move(argv), task,
+                                shared]() mutable {
+            const bool prev = t_on_worker;
+            t_on_worker = true;
+            shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
+            // 记录宿主线程 id：用于证明"一个 spawn 一个真 OS 线程"。
+            {
+                const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+                while (shared->thread_ids_lock.test_and_set(std::memory_order_acquire)) {
+                    std::this_thread::yield();
                 }
-                if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    // 最后一个 worker 退出：推进纪元，让主执行体在下一个安全点补做 deferred GC。
-                    shared->gc_epoch.fetch_add(1, std::memory_order_release);
+                if (std::ranges::find(shared->thread_ids, tid) == shared->thread_ids.end()) {
+                    shared->thread_ids.push_back(tid);
+                    shared->distinct_threads.store(shared->thread_ids.size(),
+                                                   std::memory_order_relaxed);
                 }
-                shared->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
-                t_on_worker = prev;
-                // 退役而不是析构：VmScope 已在 `invoke` 返回时注销过它，这里只是**推迟销毁**，
-                // 避免"快照/偷取正在用它、对象已被 free"（见 `vm_graveyard` 说明）。
-                Vm::retire_into(shared, std::move(worker));
-                task->done.release();
-            });
+                shared->thread_ids_lock.clear(std::memory_order_release);
+            }
+            (void)worker->invoke(fidx, argv);
+            if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                // 最后一个线程退出：推进纪元，让主执行体在下一个安全点补做 deferred GC。
+                shared->gc_epoch.fetch_add(1, std::memory_order_release);
+            }
+            shared->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
+            t_on_worker = prev;
+            // 延迟销毁：VmScope 已在 `invoke` 返回时注销过它，这里只是**推迟**，
+            // 避免"快照/偷取正在用它、对象已被 free"（见 `vm_graveyard` 说明）。
+            Vm::retire_into(shared, std::move(worker));
+            task->done.release();
+        });
         return token;
     }
     FiberState f{};
@@ -1668,7 +1707,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         f.globals = globals_;
         for (std::size_t i = 0; i < f.globals.size(); ++i) {
             if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
-            if (i < module_.globals.size()) f.globals[i] = module_.globals[i].init;
+            if (i < module_->globals.size()) f.globals[i] = module_->globals[i].init;
         }
     }
     f.ctx.locals.assign(callee.total_locals(), 0);
@@ -1696,7 +1735,7 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         {
             auto owned = std::make_shared<FiberState>(std::move(f));
             auto worker = std::make_shared<Vm>(fork_for_thread());
-            const auto* src_funcs = module_.funcs.data();
+            const auto* src_funcs = module_->funcs.data();
             auto shared = shared_;
             default_worker_pool().submit(
                 [worker = std::move(worker), owned = std::move(owned), src_funcs,
@@ -1753,7 +1792,7 @@ void Vm::run_handed_fiber(std::shared_ptr<FiberState> f,
     const auto rebase = [&](Frame& fr) {
         if (fr.fn == nullptr || src_funcs == nullptr) return;
         const auto idx = static_cast<std::size_t>(fr.fn - src_funcs);
-        if (idx < module_.funcs.size()) fr.fn = &module_.funcs[idx];
+        if (idx < module_->funcs.size()) fr.fn = &module_->funcs[idx];
     };
     for (auto& fr : f->ctx.frames) rebase(fr);
     (void)resume_fiber(*f, RunOptions{});
@@ -1778,10 +1817,10 @@ void Vm::start_host_callback() {
     if (ctx_.pending_callbacks.empty()) return;
     auto cb = std::move(ctx_.pending_callbacks.front());
     ctx_.pending_callbacks.erase(ctx_.pending_callbacks.begin());
-    const auto imported = module_.imported_func_count();
-    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    const auto imported = module_->imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
     if (cb.func < imported || cb.func >= total) return;
-    const auto& callee = module_.funcs[cb.func - imported];
+    const auto& callee = module_->funcs[cb.func - imported];
     const auto local_base = static_cast<std::uint32_t>(ctx_.locals.size());
     const auto stack_base = static_cast<std::uint32_t>(ctx_.stack.size());
     ctx_.locals.resize(local_base + callee.total_locals(), 0);
@@ -2146,25 +2185,25 @@ void Vm::flush_satb() {
 void Vm::gc_mark_roots_of(Vm& v) {
         // 根快照（§5.3）：全局 + 所有帧局部 + 操作数栈 + 活动异常载荷。
         // 全局：gcmap 给出句柄位图时只扫列出的槽；局部/操作数栈仍保守（F3 剩余）。
-        if (v.module_.gc_global_map) {
-            for (auto gi : v.module_.gc_global_handles) {
+        if (v.module_->gc_global_map) {
+            for (auto gi : v.module_->gc_global_handles) {
                 if (gi < v.globals_.size()) gc_mark_word(v.globals_[gi]);
             }
         } else {
             for (auto w : v.globals_) gc_mark_word(w);
         }
         // 帧局部：有 gcmap 的函数只扫句柄局部槽；没有元数据的函数保守扫整段。
-        if (!v.module_.gc_func_locals.empty()) {
-            const auto imported = v.module_.imported_func_count();
+        if (!v.module_->gc_func_locals.empty()) {
+            const auto imported = v.module_->imported_func_count();
             for (std::size_t fi = 0; fi < v.ctx_.frames.size(); ++fi) {
                 const auto& fr = v.ctx_.frames[fi];
                 const auto start = fr.local_base;
                 const auto end = fi + 1 < v.ctx_.frames.size() ? v.ctx_.frames[fi + 1].local_base
                                                           : static_cast<std::uint32_t>(v.ctx_.locals.size());
                 const auto func_index =
-                    static_cast<std::uint32_t>(fr.fn - v.module_.funcs.data()) + imported;
+                    static_cast<std::uint32_t>(fr.fn - v.module_->funcs.data()) + imported;
                 const wasm::GcFuncLocals* loc = nullptr;
-                for (const auto& e : v.module_.gc_func_locals) {
+                for (const auto& e : v.module_->gc_func_locals) {
                     if (e.func_index == func_index) {
                         loc = &e;
                         break;
@@ -2310,6 +2349,7 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->fiber_handoffs.load(std::memory_order_relaxed),
                    shared_->gc_vm_retired.load(std::memory_order_relaxed),
                    shared_->gc_vm_reaped.load(std::memory_order_relaxed),
+                   shared_->distinct_threads.load(std::memory_order_relaxed),
                    shared_->gc_satb_items.load(std::memory_order_relaxed),
                    shared_->gc_satb_flushes.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
@@ -2352,8 +2392,8 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     }
     if (!shared_->memory.in_bounds(h, o.size)) return;
     // 有 gcmap → 只扫描登记过的句柄字段/容器；没有 → 旧模块保守回退。
-    if (o.layout != 0 && o.layout <= module_.gc_layouts.size()) {
-        for (const auto& f : module_.gc_layouts[o.layout - 1]) {
+    if (o.layout != 0 && o.layout <= module_->gc_layouts.size()) {
+        for (const auto& f : module_->gc_layouts[o.layout - 1]) {
             if (f.kind == 0) {
                 if (f.offset + 4u > o.size) continue;
                 const auto w = static_cast<std::uint32_t>(shared_->memory.read(h + f.offset, 4));
@@ -2771,13 +2811,13 @@ void Vm::gc_safe_point() {
         shared_->gc_jobs.erase(shared_->gc_jobs.begin());
         shared_->gc_jobs_pending.fetch_sub(1, std::memory_order_acq_rel);
     }
-    const auto imported = module_.imported_func_count();
-    const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+    const auto imported = module_->imported_func_count();
+    const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
     if (job.fn < imported || job.fn >= total) {
         gc_release_block(job.handle);  // finalizer 索引无效：直接释放，不让内存泄漏
         return;
     }
-    const auto& callee = module_.funcs[job.fn - imported];
+    const auto& callee = module_->funcs[job.fn - imported];
     const auto local_base = static_cast<std::uint32_t>(ctx_.locals.size());
     const auto stack_base = static_cast<std::uint32_t>(ctx_.stack.size());
     ctx_.locals.resize(local_base + callee.total_locals(), 0);
@@ -2802,7 +2842,7 @@ auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const a
 }
 
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
-    const auto& imp = module_.imports[import_index];
+    const auto& imp = module_->imports[import_index];
     if (imp.module != abi::kRuntimeModule) {
         // 宿主模块（§9）：`cpp.<mod>`。先看注册表里有没有这个符号——没有就是
         // 链接错误（E_LINK_0500），不是运行错误：宿主该做的是补注册，不是改脚本。
@@ -2995,17 +3035,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto code = as_i32(pop());
                 auto msg = std::format("脚本调用 trap({})", code);
                 // 逻辑回溯：函数索引栈（符号名需 name section，暂未接入）。
-                if (!module_.funcs.empty()) {
-                    const auto* base = module_.funcs.data();
+                if (!module_->funcs.empty()) {
+                    const auto* base = module_->funcs.data();
                     for (std::size_t i = ctx_.frames.size(); i-- > 0;) {
                         const auto* fn = ctx_.frames[i].fn;
                         if (fn == nullptr) continue;
                         const auto idx = static_cast<std::size_t>(fn - base);
-                        if (idx < module_.funcs.size()) {
-                            const auto abs = idx + module_.imported_func_count();
-                            if (abs < module_.func_names.size() &&
-                                !module_.func_names[abs].empty()) {
-                                msg += std::format("\n  at {}", module_.func_names[abs]);
+                        if (idx < module_->funcs.size()) {
+                            const auto abs = idx + module_->imported_func_count();
+                            if (abs < module_->func_names.size() &&
+                                !module_->func_names[abs].empty()) {
+                                msg += std::format("\n  at {}", module_->func_names[abs]);
                             } else {
                                 msg += std::format("\n  at func#{}", idx);
                             }
@@ -3399,6 +3439,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         while (!shared_->thread_tasks[idx]->done.try_acquire_for(
                             std::chrono::milliseconds(2))) {
                             gc_poll_stop();
+                        }
+                        // `done` 只是"函数体跑完"的信号；真线程还要 join 掉（§6.1 投影语义）。
+                        auto& tt = *shared_->thread_tasks[idx];
+                        if (tt.th.joinable() && !tt.joined.exchange(true)) {
+                            tt.th.join();
+                            shared_->live_threads.fetch_sub(1, std::memory_order_acq_rel);
                         }
                         shared_->main_blocked_in_join.store(false, std::memory_order_release);
                         gc_thread_->in_join.store(false, std::memory_order_release);
@@ -5313,7 +5359,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 std::vector<std::uint64_t> saved = globals_;
                 for (std::size_t i = 0; i < globals_.size(); ++i) {
                     if (i < shared_->shared_global.size() && shared_->shared_global[i]) continue;
-                    if (i < module_.globals.size()) globals_[i] = module_.globals[i].init;
+                    if (i < module_->globals.size()) globals_[i] = module_->globals[i].init;
                 }
                 ctx_.thread_globals.push_back(std::move(saved));
                 push(ctx_.thread_globals.size());
@@ -5647,7 +5693,7 @@ auto Vm::do_throw(std::uint32_t tag, std::uint64_t payload, std::uint32_t reuse_
 
 auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptions& opt,
               bool ctx_ready) -> Result<std::uint64_t> {
-    const auto imported = module_.imported_func_count();
+    const auto imported = module_->imported_func_count();
 
     if (!ctx_ready) {
     ctx_.stack.clear();
@@ -5698,7 +5744,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     // 通道表属于 SharedState，不随某个执行体的 run 清空（worker 共享）。
 
     if (!ctx_ready) {
-    const auto& entry_fn = module_.funcs[entry - imported];
+    const auto& entry_fn = module_->funcs[entry - imported];
     ctx_.locals.assign(entry_fn.total_locals(), 0);
     ctx_.local_tags.assign(entry_fn.total_locals(), 0);
     for (std::size_t i = 0; i < args.size() && i < ctx_.locals.size(); ++i) ctx_.locals[i] = args[i];
@@ -5910,7 +5956,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 break;
             }
             case wasm::Op::throw_: {
-                if (ins.a >= module_.tags.size()) {
+                if (ins.a >= module_->tags.size()) {
                     trap_now(ErrCode::rt_trap, std::format("throw 的 tag {} 越界", ins.a));
                     break;
                 }
@@ -5932,7 +5978,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             // —— 调用 ——
             case wasm::Op::call: {
                 const auto target = ins.a;
-                const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+                const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
                 if (target >= total) {
                     trap_now(ErrCode::rt_trap,
                              std::format("call 目标索引 {} 超出函数空间 {}", target, total));
@@ -5952,7 +5998,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     }
                     break;
                 }
-                const auto& callee = module_.funcs[target - imported];
+                const auto& callee = module_->funcs[target - imported];
                 const auto nparams = callee.type.params.size();
                 if (ctx_.stack.size() < nparams) {
                     trap_now(ErrCode::rt_trap, "call 实参不足");
@@ -5986,7 +6032,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             case wasm::Op::call_indirect: {
                 // 栈顶是表槽下标；其下是实参（§8 动态派发）
                 const auto slot = as_u32(pop());
-                if (ins.b >= module_.tables.size()) {
+                if (ins.b >= module_->tables.size()) {
                     trap_now(ErrCode::rt_trap, std::format("表索引 {} 越界", ins.b));
                     break;
                 }
@@ -5999,23 +6045,23 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     break;
                 }
                 const auto target = slot_table[slot];
-                const auto total = imported + static_cast<std::uint32_t>(module_.funcs.size());
+                const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
                 if (target >= total) {
                     trap_now(ErrCode::rt_trap,
                              std::format("call_indirect 表槽 {} 未初始化", slot));
                     break;
                 }
                 // 规范 §4.4.8：运行期类型必须与指令的类型索引一致
-                if (ins.a >= module_.types.size() ||
-                    !(module_.func_type(target) == module_.types[ins.a])) {
+                if (ins.a >= module_->types.size() ||
+                    !(module_->func_type(target) == module_->types[ins.a])) {
                     trap_now(ErrCode::rt_trap,
                              std::format("call_indirect 类型不匹配（表槽 {} → 函数 {}；"
                                          "指令类型 ${} = {}，实际 {}）",
                                          slot, target, ins.a,
-                                         ins.a < module_.types.size()
-                                             ? module_.types[ins.a].to_string()
+                                         ins.a < module_->types.size()
+                                             ? module_->types[ins.a].to_string()
                                              : std::string{"<越界>"},
-                                         module_.func_type(target).to_string()));
+                                         module_->func_type(target).to_string()));
                     break;
                 }
                 ++fr.pc;
@@ -6032,7 +6078,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     }
                     break;
                 }
-                const auto& callee = module_.funcs[target - imported];
+                const auto& callee = module_->funcs[target - imported];
                 const auto nparams = callee.type.params.size();
                 if (ctx_.stack.size() < nparams) {
                     trap_now(ErrCode::rt_trap, "call_indirect 实参不足");
@@ -6090,7 +6136,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 if (ins.op == wasm::Op::global_get) {
                     const bool shared = ins.a < shared_->shared_global.size() && shared_->shared_global[ins.a];
                     bool handle = false;
-                    for (auto gi : module_.gc_global_handles) {
+                    for (auto gi : module_->gc_global_handles) {
                         if (gi == ins.a) {
                             handle = true;
                             break;

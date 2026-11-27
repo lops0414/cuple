@@ -54,6 +54,21 @@ void host_span_double(std::span<long long> xs) {
     for (auto& v : xs) v *= 2;
 }
 
+// —— §9.4 多返回值：宿主 C++ 返回 std::pair<A,B>，线上是 wasm multi-value ——
+// 两个结果各自按自己的宽度搬运，脚本侧拿到 std::pair<A',B'> 后 .first/.second 直取。
+std::pair<long long, long long> host_divmod(long long a, long long b) {
+    return {a / b, a % b};
+}
+// 混合宽度：first 是 f64（8 字节），second 是 i64；脚本侧布局 second 偏移 8。
+std::pair<double, long long> host_frac(double x) {
+    const auto whole = std::floor(x);
+    return {x - whole, static_cast<long long>(whole)};
+}
+// 窄宽度：i32 + i32，脚本侧 second 偏移 4（验证不是硬编码 8）。
+std::pair<int, int> host_split_i32(int v) {
+    return {v / 1000, v % 1000};
+}
+
 // 宿主类型（§9.3 handle 路径）：构造 / 字段 / 方法
 struct Point {
     double x = 0.0;
@@ -107,6 +122,10 @@ struct test_host {
         m.span_function<&host_span_sum_i32>("span_sum_i32");
         m.span_function<&host_span_sum_f64>("span_sum_f64");
         m.span_function<&host_span_double>("span_double");
+        // §9.4：一次调用交回两个值（std::pair 载体，wasm multi-value）
+        m.pair_function<&host_divmod>("divmod");
+        m.pair_function<&host_frac>("frac");
+        m.pair_function<&host_split_i32>("split_i32");
         m.class_<Point>("Point")
             .field<&Point::x>("x")
             .field<&Point::y>("y")
@@ -437,15 +456,16 @@ CUPEL_TEST(interop, handle_generation_invalidates_after_release) {
 
     const std::uint64_t ctor_args[2] = {interop::detail::to_bits(3.0),
                                         interop::detail::to_bits(4.0)};
-    const auto handle = (*ctor)(std::span<const std::uint64_t>{ctor_args, 2});
+    // 宿主 thunk 现在交回 HostResult（多返回值统一形状）；单返回值取第一格。
+    const auto handle = (*ctor)(std::span<const std::uint64_t>{ctor_args, 2}).first();
     CUPEL_CHECK(handle != 0);
     const std::uint64_t hargs[1] = {handle};
-    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}),
+    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}).first(),
                    interop::detail::to_bits(5.0));
 
     (void)(*release)(std::span<const std::uint64_t>{hargs, 1});
     // 旧句柄（generation 过期）必须不再命中任何对象。
-    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}), 0u);
+    CUPEL_CHECK_EQ((*norm)(std::span<const std::uint64_t>{hargs, 1}).first(), 0u);
 }
 // FEAT-INT-008：宿主对象在脚本作用域出口自动 __release（generation++、析构调用）。
 CUPEL_TEST(interop, host_object_released_at_scope_exit) {
@@ -680,4 +700,191 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(!r.ran);
     CUPEL_CHECK(r.output.find("span 下标越界") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// §9.4 多返回值跨边界：宿主返回 std::pair<A,B>，脚本一次调用拿回两个值。
+//
+// ABI 表示：wasm multi-value（导入签名两个结果，各按自己的标量宽度），
+// lower 把两个结果写进脚本侧 std::pair 载体的两格（偏移按 pair 自己的布局），
+// 表达式值是载体地址；`.first/.second` 就是普通的 pair 字段读。
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, multi_return_pair_typed) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    q := host_demo::divmod(9000000007, 2);
+    std::println("q=(q.first)$ r=(q.second)$");
+    // 两个 64 位值都必须完整：把 (q,r) 拼进一个 i64 的实现会在这里露馅。
+    check(q.first == 4500000003, "first 被截断或类型不对");
+    check(q.second == 1, "second 被截断或类型不对");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"q=4500000003 r=1\n"});
+}
+
+// 字段宽度不同时，载体布局按 pair 的规则走（不是硬编码 +8 / i64）。
+CUPEL_TEST(interop, multi_return_mixed_field_widths) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    f := host_demo::frac(7.25);          // std::pair<f64, i64>
+    check(f.first == 0.25, "f64 结果损坏");
+    check(f.second == 7, "i64 结果损坏");
+
+    n := host_demo::split_i32(123456);   // std::pair<i32, i32>（second 偏移 4）
+    check(n.first == 123, "i32 结果损坏");
+    check(n.second == 456, "i32 second 偏移错误");
+
+    std::println("frac=(f.first:.2f)$/(f.second)$ split=(n.first)$/(n.second)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"frac=0.25/7 split=123/456\n"});
+}
+
+// 表达式位置：临时 pair 载体在成员访问 / 丢弃语句里都要正确。
+CUPEL_TEST(interop, multi_return_in_expression_position) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    s := host_demo::divmod(17, 5).second;
+    check(s == 2, "表达式位置的 pair 字段读错误");
+    host_demo::divmod(9, 2);   // 结果丢弃：栈必须平衡（校验器会抓）
+    std::println("s=(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"s=2\n"});
+}
+
+// 多返回值还能继续按值传递：脚本函数按值返回 std::pair 走 sret（16 字节整块搬），
+// 调用点 `x := f()` 直接把 x 的存储当返回地址 —— 没有临时载体悬垂。
+CUPEL_TEST(interop, multi_return_pair_as_script_return) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+split: (v: i64) -> std::pair<i64, i64> = {
+    return host_demo::divmod(v, 2);
+}
+
+main: () -> int = {
+    p := split(9000000007);
+    check(p.first == 4500000003, "脚本函数按值返回 pair：first 错误");
+    check(p.second == 1, "脚本函数按值返回 pair：second 错误");
+    std::println("p=(p.first)$/(p.second)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"p=4500000003/1\n"});
+}
+
+// 契约表达式也是表达式位置：其中的宿主多返回值载体必须在序言前预扫描到，
+// 否则临时槽在函数头之后才分配，帧指针/地址就错了。
+CUPEL_TEST(interop, multi_return_pair_in_contract) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+half: (v: i64)
+    pre(host_demo::divmod(v, 2).first >= 0)
+    -> i64 =
+{
+    return v / 2;
+}
+
+main: () -> int = {
+    x := half(8);
+    std::println("x=(x)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"x=4\n"});
+}
+
+// 失败路径（编译期）：脚本侧载体与宿主 schema 不一致必须报类型错，不静默转换。
+CUPEL_TEST(interop, multi_return_wrong_carrier_type_rejected) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    // frac 的 schema 结果是 std::pair<f64, i64>；赋给 pair<i64,i64> 不允许。
+    bad: std::pair<i64, i64> = host_demo::frac(7.25);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// 失败路径（编译期）：pair 结果是两个值，不能悄悄退化成单个标量。
+CUPEL_TEST(interop, multi_return_cannot_collapse_to_scalar) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x: i64 = host_demo::divmod(17, 5);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// 失败路径（运行期）：宿主 thunk 交回的结果个数与导入签名不符 → 明确 trap。
+// 这里用自定义 invoker 模拟"注册项与 schema 形状错位"，而不是让解释器补零。
+CUPEL_TEST(interop, multi_return_result_count_mismatch_traps) {
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+    driver::CompileOptions opt{};
+    opt.host = &reg.schema();
+    auto c = driver::compile_text(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    q := host_demo::divmod(17, 5);
+    std::println("(q.first)$");
+    return 0;
+}
+)", "<interop>", opt);
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    // 只交 1 个结果（签名要 2 个）：必须 trap，不得补 0、不得截断。
+    vm->bind_host(&reg.schema(), [](std::string_view, std::string_view,
+                                    std::span<const std::uint64_t>) -> abi::HostResult {
+        abi::HostResult out{};
+        out.values[0] = 0;
+        out.count = 1;
+        return out;
+    });
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(!rc);
+    if (!rc) {
+        CUPEL_CHECK_EQ(static_cast<int>(rc.error().code), static_cast<int>(ErrCode::rt_trap));
+        CUPEL_CHECK(rc.error().message.find("结果") != std::string::npos);
+    }
 }

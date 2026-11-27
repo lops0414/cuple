@@ -273,12 +273,36 @@ enum class Rt : std::uint8_t {
     /// 闭包环境记录（§2.9）：`[code_slot:i32][pad:i32][captures...]`，返回 8 字节对齐的
     /// 记录地址。计入 §22.1 第三本账 `runtime_bytes`（运行时内部对象，不是容器存储）。
     closure_env_new = 205,     // (i32 size) -> i32 记录地址
+    // —— std::vector 的其余常用算法（§8）——
+    // 元素类型不进入导入签名：`kind` 用一个小整数编码元素的**比较语义**
+    // （0 = 有符号整数，1 = 无符号整数/布尔，2 = f64，3 = f32，4 = string 句柄），
+    // `esize` 给元素字节宽度。这样 vector<i64>/<i32>/<f64>/<f32>/<bool>/<string>
+    // 共用同一组导入，不会为每种元素再长一份 ABI（也就不会漏实现）。
+    /// `std::find(v, x)`：命中时返回 optional<i64> 箱（16 字节，载荷 @8 = 下标），
+    /// 未命中返回 0（空 optional）。箱子从宿主堆分配，与 `optional_new` 同布局。
+    vector_find = 206,    // (i32 vec, i64 needle, i32 esize, i32 kind) -> i32
+    /// `std::count(v, x)`：按同一比较语义数出现次数。
+    vector_count = 207,   // (i32 vec, i64 needle, i32 esize, i32 kind) -> i64
+    /// `std::sum(v)`（整数元素）：按 i64 累加（无符号元素按 u64 位型累加，结果位型一致）。
+    vector_sum_i64 = 208, // (i32 vec, i32 esize, i32 kind) -> i64
+    /// `std::sum(v)`（浮点元素）：按 f64 累加（f32 元素先提升）。
+    vector_sum_f64 = 209, // (i32 vec, i32 esize, i32 kind) -> f64
+    /// `std::min_element` / `std::max_element`：返回 optional<T> 箱（载荷按元素位型存），
+    /// 空容器返回 0。want_max = 0 取最小、1 取最大；相同元素取**第一个**。
+    vector_min_max = 210, // (i32 vec, i32 esize, i32 kind, i32 want_max) -> i32
+    /// `std::unique(v)`：就地相邻去重（保留每段第一个），返回去重后的新长度。
+    vector_unique = 211,  // (i32 vec, i32 esize, i32 kind) -> i64
+    /// `std::take(v, n)`：把 [0, min(max(n,0), len)) 的**元素拷贝**写进 dst_hdr 的 12 字节头。
+    /// 结果是新 vector（新缓冲），不是零拷贝视图。
+    vector_take = 212,    // (i32 vec, i64 n, i32 esize, i32 dst_hdr) -> ()
+    /// `std::skip(v, n)`：同样的拷贝语义，从下标 min(max(n,0), len) 开始取到末尾。
+    vector_skip = 213,    // (i32 vec, i64 n, i32 esize, i32 dst_hdr) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::closure_env_new) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::vector_skip) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -498,6 +522,14 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_park: return "thread_park";
         case Rt::thread_unpark: return "thread_unpark";
         case Rt::closure_env_new: return "closure_env_new";
+        case Rt::vector_find: return "vector_find";
+        case Rt::vector_count: return "vector_count";
+        case Rt::vector_sum_i64: return "vector_sum_i64";
+        case Rt::vector_sum_f64: return "vector_sum_f64";
+        case Rt::vector_min_max: return "vector_min_max";
+        case Rt::vector_unique: return "vector_unique";
+        case Rt::vector_take: return "vector_take";
+        case Rt::vector_skip: return "vector_skip";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
     }
@@ -703,6 +735,17 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_unpark: return cupel::wasm::FuncType{{V::i32}, {}};
         // 闭包环境记录：分配 size 字节（8 字节对齐），返回记录地址。
         case Rt::closure_env_new: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        // vector 算法：kind 编码比较语义（0 有符号 / 1 无符号或布尔 / 2 f64 / 3 f32 / 4 string）
+        case Rt::vector_find: return cupel::wasm::FuncType{{V::i32, V::i64, V::i32, V::i32}, {V::i32}};
+        case Rt::vector_count: return cupel::wasm::FuncType{{V::i32, V::i64, V::i32, V::i32}, {V::i64}};
+        case Rt::vector_sum_i64: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i64}};
+        case Rt::vector_sum_f64: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::f64}};
+        case Rt::vector_min_max:
+            return cupel::wasm::FuncType{{V::i32, V::i32, V::i32, V::i32}, {V::i32}};
+        case Rt::vector_unique: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i64}};
+        case Rt::vector_take:
+        case Rt::vector_skip:
+            return cupel::wasm::FuncType{{V::i32, V::i64, V::i32, V::i32}, {}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
@@ -769,14 +812,17 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback,
 struct HostSymbol {
     std::string name{};
     bool is_constant{false};
-    bool has_result{false};
     /// 宿主类型构造：脚本侧 `mod::Point(...)` 的结果是 `host_object` 句柄。
     bool is_constructor{false};
     /// 构造函数所属的宿主类名（`Point`）；其余符号为空。
     std::string class_name{};
     std::vector<Scalar> params{};
-    Scalar result{Scalar::i32};
-    /// 常量的位模式（按 `result` 解释；i64/f64 用满 64 位）。
+    /// 结果形状（§9.4 多返回值）：空 = void，1 个 = 单标量，2 个 = `std::pair<A,B>`
+    /// 载体。**顺序即脚本侧 first/second 的顺序**，也即 wasm multi-value 的结果顺序。
+    /// 类型只在 schema 里出现一次：lower 据此发导入签名，sema 据此定调用点类型，
+    /// 不得再由宿主 thunk 自己"约定"一遍（那是静默截断的来源）。
+    std::vector<Scalar> results{};
+    /// 常量的位模式（按 `results[0]` 解释；i64/f64 用满 64 位）。
     std::uint64_t const_bits{0};
 };
 
@@ -844,7 +890,8 @@ struct HostSchema {
 };
 
 /// 宿主分发：把实参位模式交给宿主实现，返回结果位模式。
-/// 参数顺序与 `HostSymbol::params` 一致；无返回值时返回值被忽略。
+/// 参数顺序与 `HostSymbol::params` 一致；结果顺序与 `HostSymbol::results` 一致
+///（0 个 / 1 个 / 2 个；2 个即 `std::pair` 载体）。
 /// 宿主调用上下文（§9.5）：字符串编组与脚本回调的唯一库内入口。
 struct HostContext {
     /// 读取脚本字符串（参数是线性内存里的字符串头偏移）。
@@ -867,9 +914,28 @@ struct HostContext {
 /// VM 在调用宿主 thunk 期间设置的线程局部上下文（thunk 不暴露参数，保持 ABI 简单）。
 inline thread_local HostContext* tls_host_ctx = nullptr;
 
+/// 宿主一次调用交回的结果集合（§9.4 多返回值）。
+///
+/// 线上表示就是 wasm 的多返回值：`HostSymbol::results` 有几个，导入签名就有几个结果，
+/// 解释器把 `values[0..count)` 按顺序压栈。宿主 thunk 与 schema 由同一个 C++ 返回类型
+/// 生成（`m.function` / `m.pair_function`），因此类型不会在两侧各写一遍。
+inline constexpr std::size_t kMaxHostResults = 4;
+
+struct HostResult {
+    std::uint64_t values[kMaxHostResults]{};
+    /// 有效结果个数。与导入签名的结果个数不一致时，解释器报 `rt_trap`（ABI 错位），
+    /// **不**做补零/截断。
+    std::uint32_t count{0};
+
+    HostResult() = default;
+    /// 单返回值：让既有 thunk 的 `return to_bits(...);` / `return 0;` 保持原样。
+    HostResult(std::uint64_t v) : values{v}, count{1} {}  // NOLINT(google-explicit-constructor)
+    [[nodiscard]] auto first() const noexcept -> std::uint64_t { return values[0]; }
+};
+
 using HostInvoker =
-    std::function<std::uint64_t(std::string_view mod, std::string_view sym,
-                                std::span<const std::uint64_t> args)>;
+    std::function<HostResult(std::string_view mod, std::string_view sym,
+                             std::span<const std::uint64_t> args)>;
 
 /// `std::expected<T, E>` 的装箱布局（§23.5：一个 bool + 一个联合体）。
 /// 脚本侧只持有这 24 字节箱子的地址（i32 句柄），因此 expected 是值语义的标量。

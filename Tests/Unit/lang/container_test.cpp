@@ -5519,3 +5519,357 @@ main: () -> int = {
     const auto nl = static_cast<char>(10);
     CUPEL_CHECK_EQ(r.output, std::string{"v=[x]"} + nl);
 }
+
+// ===========================================================================
+// §8：vector 的其余常用算法（自由函数形态 `std::xxx(v, ...)`）
+// 容器算法的**容器**是第一个实参；成员形态（v.sort()/v.reverse()/v.fill()）保持不变。
+// ===========================================================================
+
+// std::sort(v) / std::sort(v, cmp)：自由函数形态，与 v.sort(...) 同一条降级路径。
+// 边界：空容器直接跳过（不越界读）。f64 元素走 f64 换位暂存。
+CUPEL_TEST(container, algo_sort_free_function) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := std::vector<i64>{ 5, 3, 9, 1 };
+    std::sort(a);
+    b := std::vector<f64>{ 2.5, 1.5, 3.5 };
+    std::sort(b);
+    c := std::vector<i64>{};
+    std::sort(c);
+    std::println("(a[0])$ (a[1])$ (a[2])$ (a[3])$");
+    std::println("(b[0]:.1f)$ (b[1]:.1f)$ (b[2]:.1f)$");
+    std::println("(c.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"1 3 5 9\n1.5 2.5 3.5\n0\n"});
+}
+
+// std::stable_sort(v[, cmp])：只在**严格逆序**时换位，相等元素保持原相对次序。
+// 用"按奇偶分组"的比较器把稳定性变成可观测的：偶 2/4 与奇 1/3/5 各自保持原序。
+// 不稳定冒泡（等价于 `!cmp(a,b)` 换位）会给出 4 2 5 3 1 之类的乱序。
+CUPEL_TEST(container, algo_stable_sort_is_stable) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 3, 5, 2, 4 };
+    std::stable_sort(v, [](a: i64, b: i64) -> bool = { return a % 2 < b % 2; });
+    std::println("(v[0])$ (v[1])$ (v[2])$ (v[3])$ (v[4])$");
+    w := std::vector<std::string>();
+    w.push_back("b");
+    w.push_back("a");
+    w.push_back("c");
+    std::stable_sort(w);
+    std::println("(w[0])$ (w[1])$ (w[2])$");
+    e := std::vector<i64>{};
+    std::stable_sort(e);
+    std::println("(e.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 4 1 3 5\na b c\n0\n"});
+}
+
+// std::reverse(v)：原地按元素宽度交换；空容器不做事。
+CUPEL_TEST(container, algo_reverse_free_function) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3 };
+    std::reverse(v);
+    f := std::vector<f64>{ 1.5, 2.5 };
+    std::reverse(f);
+    e := std::vector<i64>{};
+    std::reverse(e);
+    std::println("(v[0])$ (v[2])$ (f[0]:.1f)$ (e.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 1 2.5 0\n"});
+}
+
+// std::unique(v) -> i64：**相邻**去重（保留每段第一个），返回新长度并截短 len。
+// 边界：不排序时不相邻的重复不会被合并（1 ... 1 仍是两个）；空容器返回 0。
+CUPEL_TEST(container, algo_unique_adjacent_dedup) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 1, 2, 2, 2, 3, 1 };
+    n := std::unique(v);
+    s := std::vector<std::string>();
+    s.push_back("a");
+    s.push_back("a");
+    s.push_back("b");
+    s.push_back("b");
+    s.push_back("a");
+    m := std::unique(s);
+    e := std::vector<i64>{};
+    z := std::unique(e);
+    std::println("(n)$ (v.size())$ (v[0])$ (v[1])$ (v[2])$ (v[3])$");
+    std::println("(m)$ (s[0])$ (s[1])$ (s[2])$");
+    std::println("(z)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4 4 1 2 3 1\n3 a b a\n0\n"});
+}
+
+// std::fill(v, value)：全区间写入；f64 值按位型写（1.5 不会塌成 1）。
+CUPEL_TEST(container, algo_fill_free_function) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3 };
+    std::fill(v, 7);
+    f := std::vector<f64>{ 1.0, 2.0 };
+    std::fill(f, 2.5);
+    e := std::vector<i64>{};
+    std::fill(e, 9);
+    std::println("(v[0])$ (v[2])$ (f[0]:.1f)$ (f[1]:.1f)$ (e.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7 7 2.5 2.5 0\n"});
+}
+
+// std::find(v, value) -> optional<i64>：命中给**下标**，未命中/空容器给空 optional。
+// i64 / f64 / string 三种元素都按"值"比较（f64 是数值相等，不是位型相等）。
+CUPEL_TEST(container, algo_find_index) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 10, 20, 30 };
+    a := std::find(v, 20);
+    b := std::find(v, 99);
+    e := std::vector<i64>{};
+    c := std::find(e, 1);
+    f := std::vector<f64>{ 1.5, 2.5 };
+    d := std::find(f, 2.5);
+    s := std::vector<std::string>();
+    s.push_back("x");
+    s.push_back("y");
+    g := std::find(s, "y");
+    std::println("(a.has_value())$ (a.value_or(-1))$ (b.has_value())$ (b.value_or(-1))$");
+    std::println("(c.has_value())$ (d.value_or(-1))$ (g.value_or(-1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"true 1 false -1\nfalse 1 1\n"});
+}
+
+// std::count(v, value) -> i64：与 std::find 同一套比较语义；空容器为 0。
+CUPEL_TEST(container, algo_count) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 7, 7, 1, 7 };
+    a := std::count(v, 7);
+    b := std::count(v, 5);
+    e := std::vector<i64>{};
+    c := std::count(e, 0);
+    f := std::vector<f64>{ 1.5, 1.5, 2.5 };
+    d := std::count(f, 1.5);
+    std::println("(a)$ (b)$ (c)$ (d)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3 0 0 2\n"});
+}
+
+// std::sum(v) -> T：结果类型跟随元素类型（i64 -> i64、f64 -> f64）；空容器为 0。
+CUPEL_TEST(container, algo_sum) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3, 4 };
+    a := std::sum(v);
+    f := std::vector<f64>{ 1.5, 2.5 };
+    b := std::sum(f);
+    e := std::vector<i64>{};
+    c := std::sum(e);
+    std::println("(a)$ (b:.1f)$ (c)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"10 4.0 0\n"});
+}
+
+// std::min_element / std::max_element -> optional<T>：空容器给空 optional；
+// 相同元素取**先出现**的那个（严格比较，相等不替换）。字符串按字典序。
+CUPEL_TEST(container, algo_min_max_element) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 3, 1, 4, 1, 5 };
+    a := std::min_element(v);
+    b := std::max_element(v);
+    f := std::vector<f64>{ 2.5, -1.5, 3.5 };
+    c := std::min_element(f);
+    d := std::max_element(f);
+    e := std::vector<i64>{};
+    g := std::min_element(e);
+    s := std::vector<std::string>();
+    s.push_back("pear");
+    s.push_back("apple");
+    s.push_back("z");
+    h := std::max_element(s);
+    c1 := c.value_or(0.0);
+    d1 := d.value_or(0.0);
+    std::println("(a.value_or(-1))$ (b.value_or(-1))$ (c1:.1f)$ (d1:.1f)$");
+    std::println("(g.has_value())$ (h.value_or("?"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 5 -1.5 3.5\nfalse z\n"});
+}
+
+// std::take(v, n) / std::skip(v, n) -> std::vector<T>：**新 vector 的拷贝**
+// （新缓冲 + 帧内 12 字节头），不是零拷贝视图。n 钳位：负数当 0、超长当 len。
+// 拷贝语义：改结果不影响源容器。
+CUPEL_TEST(container, algo_take_skip) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 10, 20, 30, 40 };
+    a := std::take(v, 2);
+    b := std::take(v, 99);
+    c := std::take(v, -1);
+    d := std::take(v, 0);
+    e := std::skip(v, 1);
+    f := std::skip(v, 99);
+    g := std::skip(v, -1);
+    a[0] = 999;
+    fv := std::vector<f64>{ 1.5, 2.5, 3.5 };
+    h := std::skip(fv, 1);
+    sv := std::vector<std::string>();
+    sv.push_back("a");
+    sv.push_back("b");
+    sv.push_back("c");
+    t := std::take(sv, 2);
+    std::println("(a.size())$ (a[1])$ (v[0])$");
+    std::println("(b.size())$ (c.size())$ (d.size())$");
+    std::println("(e.size())$ (e[0])$ (e[2])$ (f.size())$ (g.size())$ (g[0])$");
+    std::println("(h.size())$ (h[0]:.1f)$ (t.size())$ (t[1])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"2 20 10\n4 0 0\n3 20 40 0 4 10\n2 2.5 2 b\n"});
+}
+
+// std::for_each(v, f)：f 是**无捕获** lambda 或函数名，按 (T) -> void 直接调用。
+// 覆盖 i64/f64/string 元素与空容器（空容器一次都不调）。
+CUPEL_TEST(container, algo_for_each) {
+    auto r = run_source(R"(
+import std;
+show: (x: i64) -> void = { std::println("i=(x)$"); }
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3 };
+    std::for_each(v, show);
+    e := std::vector<i64>{};
+    std::for_each(e, show);
+    fs := std::vector<f64>{ 1.5 };
+    std::for_each(fs, [](x: f64) -> void = { std::println("f=(x:.1f)$"); });
+    ss := std::vector<std::string>();
+    ss.push_back("a");
+    ss.push_back("b");
+    std::for_each(ss, [](s: std::string) -> void = { std::println("s=(s)$"); });
+    std::println("done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"i=1\ni=2\ni=3\nf=1.5\ns=a\ns=b\ndone\n"});
+}
+
+// std::for_each 的函数必须是"无捕获 + (T) -> void"：
+// 带捕获的闭包走不了直接调用（跨宿主边界的闭包环境尚未支持），签名不对也要拒绝。
+CUPEL_TEST(container, algo_for_each_rejects_bad_function) {
+    auto cap = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    y := 3;
+    std::for_each(v, [](x: i64) -> void = { std::println("(x)$ (y)$"); });
+    return 0;
+}
+)");
+    CUPEL_CHECK(!cap.compiled);
+    CUPEL_CHECK(cap.has_code(ErrCode::sema_closure_context));
+
+    auto sig = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    std::for_each(v, [](x: i64) -> i64 = { return x; });
+    return 0;
+}
+)");
+    CUPEL_CHECK(!sig.compiled);
+    CUPEL_CHECK(sig.has_code(ErrCode::sema_type_mismatch));
+}
+
+// std::min_element / std::max_element 的结果是 optional<T>：只有 i64 / f64 / string
+// 的 optional 有完整的 value()/value_or() 通路，其他元素宽度必须**编译期**拒绝
+// （而不是给一个越界读出来的垃圾值）。
+CUPEL_TEST(container, algo_min_max_element_rejects_unsupported_elem) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i32>{ 3, 1 };
+    m := std::min_element(v);
+    std::println("(m.value_or(0))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+// std::find / std::count 的值实参必须能赋给元素类型：`std::find(v_i64, "x")` 在编译期
+// 拒绝（否则字符串句柄会被当整数比较，静默给出错误下标）。
+CUPEL_TEST(container, algo_find_rejects_value_type_mismatch) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    a := std::find(v, "x");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}

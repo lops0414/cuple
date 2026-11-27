@@ -234,6 +234,19 @@ enum class Builtin : std::uint8_t {
     vector_swap,
     vector_assign,
     vector_fill,
+    // —— §8：vector 的其余常用算法（**自由函数**形式 `std::xxx(v, ...)`）——
+    // 成员形式（v.sort()/v.reverse()/v.fill()）保持不变，这里是补上算法库惯用的
+    // "容器作为第一个实参" 形态，并新增一批只在自由函数形态下提供的算法。
+    vector_stable_sort,  // std::stable_sort(v[, cmp]) -> void（稳定：相等元素保持原相对序）
+    vector_unique,       // std::unique(v) -> i64（相邻去重后的新长度）
+    vector_find,         // std::find(v, x) -> optional<i64>（下标；空 optional = 未找到）
+    vector_count,        // std::count(v, x) -> i64
+    vector_sum,          // std::sum(v) -> T（T = 元素类型；只接受数值元素）
+    vector_min_element,  // std::min_element(v) -> optional<T>（空容器给空）
+    vector_max_element,  // std::max_element(v) -> optional<T>（空容器给空）
+    vector_take,         // std::take(v, n) -> std::vector<T>（**元素拷贝**，不是视图）
+    vector_skip,         // std::skip(v, n) -> std::vector<T>（同上，从下标 n 起）
+    vector_for_each,     // std::for_each(v, f) -> void（f 为无捕获 lambda / 函数名）
     // —— std::span<T>（§9.5 跨边界参数映射）——
     /// `v.span()`：从 std::vector<T> 取一个非拥有视图（不复制元素、不接管所有权）。
     vector_span,
@@ -537,6 +550,37 @@ private:
         return kInvalidTypeId;
     }
 
+    /// `std::pair<A, B>` 的规范 TypeId（`add_type` 去重：与脚本里手写的同一个实例，
+    /// 因此 `x: std::pair<i64,i64> = mod::f()` 的赋值检查走普通 `assignable`）。
+    [[nodiscard]] auto t_pair(TypeId a, TypeId b) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::pair_;
+        r.args = ast_.add_type_args({a, b});
+        return ast_.add_type(r);
+    }
+
+    /// 宿主符号的结果类型（§9.4）：0 → void（`kInvalidTypeId` 哨兵），1 → 标量，
+    /// 2 → `std::pair<A, B>` 载体。>2 个结果说明注册表用了脚本侧不存在的载体，
+    /// 编译期直接报诊断——**不**退化成"塞进 i64"或截断。
+    [[nodiscard]] auto host_result_type(const abi::HostSymbol& hs, NodeId at,
+                                        std::string_view qualified) -> TypeId {
+        if (hs.results.empty()) return kInvalidTypeId;
+        if (hs.results.size() == 1) return scalar_type(hs.results[0]);
+        if (hs.results.size() == 2) {
+            return t_pair(scalar_type(hs.results[0]), scalar_type(hs.results[1]));
+        }
+        error_at(ErrCode::sema_type_mismatch, at,
+                 std::format("宿主符号 '{}' 返回 {} 个值；脚本侧载体只支持 1 个标量或 "
+                             "2 个值的 std::pair",
+                             qualified, hs.results.size()));
+        return kInvalidTypeId;
+    }
+
+    /// 常量 / 字段 getter 这类"schema 保证单结果"的读取。
+    [[nodiscard]] auto single_host_result(const abi::HostSymbol& hs) -> TypeId {
+        return hs.results.empty() ? t_void() : scalar_type(hs.results[0]);
+    }
+
     /// 宿主符号 → host_refs 下标（同一符号只记一条：lower 按它发 import）。
     [[nodiscard]] auto host_index(const abi::HostSymbol& sym, std::string_view qualified)
         -> std::uint32_t {
@@ -608,12 +652,8 @@ private:
             }
         }
         result_.symbols[callee] = Symbol{SymKind::host, host_index(hs, qualified)};
-        if (!hs.has_result) {
-            ast_.node(call).type = t_void();
-            return kInvalidTypeId;
-        }
-        const auto t = scalar_type(hs.result);
-        ast_.node(call).type = t;
+        const auto t = host_result_type(hs, call, qualified);
+        ast_.node(call).type = (t == kInvalidTypeId && hs.results.empty()) ? t_void() : t;
         return t;
     }
 
@@ -1409,6 +1449,14 @@ private:
         return ast_.add_type(r);
     }
 
+    /// `std::optional<T>`（值类型）：16 字节装箱，句柄 0 = 空。
+    [[nodiscard]] auto t_optional_of(TypeId inner) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::optional_;
+        r.args = ast_.add_type_args(std::vector<TypeId>{inner});
+        return ast_.add_type(r);
+    }
+
     /// `std::span<T>` 的 T（非 span 返回 kInvalidTypeId）。
     [[nodiscard]] auto span_elem_of(TypeId id) -> TypeId {
         if (id == kInvalidTypeId) return kInvalidTypeId;
@@ -1961,10 +2009,13 @@ private:
         // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
         // std::span<T> 同样是 12 字节头（ptr,len,cap=0），但视图不拥有缓冲：
         // 返回它只复制头，底层数据仍归原 vector（调用方要保证原 vector 还活着）。
+        // std::pair<A,B>（§9.4 多返回值载体）也是 16 字节聚合：按值返回走 sret，
+        // 否则"返回地址"会指向被调方帧内的临时载体。
         if ((ast_.type(current_return_).prim == Prim::user &&
              !is_managed_type(current_return_)) ||
             ast_.type(current_return_).prim == Prim::vector_ ||
-            ast_.type(current_return_).prim == Prim::span_) {
+            ast_.type(current_return_).prim == Prim::span_ ||
+            ast_.type(current_return_).prim == Prim::pair_) {
             cur_func().has_sret = true;
             cur_func().sret_type = current_return_;
             cur_func().sret_slot = cur_func().param_count;
@@ -3560,7 +3611,7 @@ private:
                             return kInvalidTypeId;
                         }
                         result_.symbols[e] = Symbol{SymKind::host, host_index(*hs, text)};
-                        n.type = scalar_type(hs->result);
+                        n.type = single_host_result(*hs);
                         return n.type;
                     }
                 }
@@ -4083,7 +4134,7 @@ private:
                     if (const auto* hs = host_ != nullptr ? host_->find(qual) : nullptr;
                         hs != nullptr) {
                         result_.symbols[e] = Symbol{SymKind::host, host_index(*hs, qual)};
-                        n.type = scalar_type(hs->result);
+                        n.type = single_host_result(*hs);
                         return n.type;
                     }
                     error_at(ErrCode::sema_unknown_identifier, e,
@@ -5057,12 +5108,8 @@ private:
                 }
             }
             result_.symbols[callee] = Symbol{SymKind::host, host_index(*hs, qual)};
-            if (!hs->has_result) {
-                ast_.node(call).type = t_void();
-                return kInvalidTypeId;
-            }
-            const auto t = scalar_type(hs->result);
-            ast_.node(call).type = t;
+            const auto t = host_result_type(*hs, call, qual);
+            ast_.node(call).type = (t == kInvalidTypeId && hs->results.empty()) ? t_void() : t;
             return t;
         }
         if (const auto tidx = type_index_of(lt); tidx != kNoType) {
@@ -5112,30 +5159,7 @@ private:
                 }
             }
             if (*bi == Builtin::vector_sort && cs.size() > 1) {
-                const auto& asy = result_.symbols[cs[1]];
-                if (asy.kind != SymKind::func) {
-                    error_at(ErrCode::sema_type_mismatch, cs[1],
-                             "sort 的比较器必须是无捕获 lambda（[](a, b) -> bool = { ... }）"
-                             "或函数名");
-                } else if (has_captures(asy.index)) {
-                    // 比较器在 lower 里是**直接 call**（冒泡循环内），没有闭包环境可设。
-                    error_at(ErrCode::sema_closure_context, cs[1],
-                             "sort 的比较器不能是带捕获的闭包（比较器走直接调用，"
-                             "不经过闭包环境；v0.1 边界）");
-                } else {
-                    // 找比较器的 FuncInfo：返回类型必须是 bool，参数必须 2 个
-                    bool ok = false;
-                    for (const auto& fi : result_.funcs) {
-                        if (fi.decl != asy.index) continue;
-                        ok = ast_.type(fi.return_type).prim == Prim::bool_ &&
-                             fi.param_count == 2;
-                        break;
-                    }
-                    if (!ok) {
-                        error_at(ErrCode::sema_type_mismatch, cs[1],
-                                 "比较器必须是 (T, T) -> bool（两个参数、返回 bool）");
-                    }
-                }
+                check_sort_comparator(call, cs[1], "sort");
                 const auto vargs = ast_.type_args_at(ast_.type(lt).args);
                 if (vargs.size() == 1 &&
                     !is_scalar_elem(ast_.type(vargs[0]).prim) &&
@@ -5309,6 +5333,64 @@ private:
         error_at(ErrCode::sema_unknown_identifier, callee,
                  std::format("'{}' 没有成员函数 '{}'", tname(lt), ast_.name_text(mname)));
         return kInvalidTypeId;
+    }
+
+    /// 自由函数形式的容器算法：取第一个实参的 vector 元素类型。
+    /// 不是 vector / 泛型实参不完整时当场报错并返回 kInvalidTypeId。
+    [[nodiscard]] auto algo_vec_elem(NodeId call, NodeId vec_expr, std::string_view api) -> TypeId {
+        const auto vt = analyze_expr(vec_expr, kInvalidTypeId);
+        if (vt == kInvalidTypeId) return kInvalidTypeId;
+        if (ast_.type(vt).prim != Prim::vector_) {
+            error_at(ErrCode::sema_type_mismatch, vec_expr,
+                     std::format("{} 的第一个实参必须是 std::vector<T>，实际 {}", api,
+                                 tname(vt)));
+            return kInvalidTypeId;
+        }
+        const auto vargs = ast_.type_args_at(ast_.type(vt).args);
+        if (vargs.size() != 1) {
+            error_at(ErrCode::sema_type_mismatch, call,
+                     std::format("'{}' 的元素类型不完整", tname(vt)));
+            return kInvalidTypeId;
+        }
+        return vargs[0];
+    }
+
+    /// 元素能否用于"按值比较"的算法：数值标量 / 布尔（可选 string）。
+    [[nodiscard]] auto algo_elem_ok(TypeId elem, bool allow_string) const -> bool {
+        if (elem == kInvalidTypeId) return false;
+        const auto p = ast_.type(elem).prim;
+        if (is_scalar_elem(p)) return true;
+        return allow_string && p == Prim::string_;
+    }
+
+    /// 比较器校验：无捕获 lambda / 函数名，且必须是 `(T, T) -> bool`。
+    /// sort / stable_sort 共用（lower 里都是**直接 call**，没有闭包环境可设）。
+    void check_sort_comparator(NodeId call, NodeId cmp_expr, std::string_view api) {
+        const auto& asy = result_.symbols[cmp_expr];
+        if (asy.kind != SymKind::func) {
+            error_at(ErrCode::sema_type_mismatch, cmp_expr,
+                     std::format("{} 的比较器必须是无捕获 lambda（[](a, b) -> bool = {{ ... }})"
+                                 "或函数名",
+                                 api));
+            return;
+        }
+        if (has_captures(asy.index)) {
+            error_at(ErrCode::sema_closure_context, cmp_expr,
+                     std::format("{} 的比较器不能是带捕获的闭包（比较器走直接调用，"
+                                 "不经过闭包环境；v0.1 边界）",
+                                 api));
+            return;
+        }
+        for (const auto& fi : result_.funcs) {
+            if (fi.decl != asy.index) continue;
+            if (ast_.type(fi.return_type).prim != Prim::bool_ || fi.param_count != 2) {
+                error_at(ErrCode::sema_type_mismatch, cmp_expr,
+                         std::format("{} 的比较器必须是 (T, T) -> bool（两个参数、返回 bool）",
+                                     api));
+            }
+            break;
+        }
+        (void)call;
     }
 
     auto analyze_builtin_call(NodeId call, Builtin bi, const std::vector<NodeId>& cs,
@@ -6075,6 +6157,232 @@ private:
                 n.type = t_void();
                 return kInvalidTypeId;
             }
+            // —— §8：vector 算法的自由函数形态（容器作为第一个实参）——
+            case Builtin::vector_sort:
+            case Builtin::vector_stable_sort: {
+                const bool stable = bi == Builtin::vector_stable_sort;
+                const std::string_view api = stable ? "std::stable_sort" : "std::sort";
+                if (cs.size() < 2 || cs.size() > 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("{} 需要 1..2 个实参（vector[, cmp]）", api));
+                    return kInvalidTypeId;
+                }
+                // 实参先全部分析（lambda 比较器要先完成提升），再校验比较器。
+                const auto elem = algo_vec_elem(call, cs[1], api);
+                if (cs.size() == 3) {
+                    (void)analyze_expr(cs[2], kInvalidTypeId);
+                    check_sort_comparator(call, cs[2], api);
+                }
+                if (elem != kInvalidTypeId) {
+                    const auto ep = ast_.type(elem).prim;
+                    if (!is_scalar_elem(ep) && ep != Prim::string_ && ep != Prim::pair_) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("{} 只支持标量 / std::string / std::pair 元素", api));
+                    }
+                }
+                n.type = t_void();
+                return kInvalidTypeId;
+            }
+            case Builtin::vector_reverse:
+            case Builtin::vector_fill: {
+                const bool fill = bi == Builtin::vector_fill;
+                const std::string_view api = fill ? "std::fill" : "std::reverse";
+                const std::size_t want = fill ? 3 : 2;
+                if (cs.size() != want) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("{} 需要 {} 个实参（vector{})", api, want - 1,
+                                         fill ? ", value" : ""));
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], api);
+                if (fill && elem != kInvalidTypeId) {
+                    // 值实参按元素类型检查（与 `v.fill(x)` 同一条规则）
+                    (void)analyze_expr(cs[2], elem);
+                    const auto at = ast_.node(cs[2]).type;
+                    if (at != kInvalidTypeId && !assignable(elem, at)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[2],
+                                 std::format("std::fill 的值实参需要 {}，实际 {}", tname(elem),
+                                             tname(at)));
+                    }
+                }
+                n.type = t_void();
+                return kInvalidTypeId;
+            }
+            case Builtin::vector_unique: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::unique 需要 1 个实参（vector）");
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], "std::unique");
+                if (!algo_elem_ok(elem, /*allow_string=*/true)) {
+                    if (elem != kInvalidTypeId) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("std::unique 只支持数值 / 布尔 / 字符串元素，实际 {}",
+                                             tname(elem)));
+                    }
+                }
+                n.type = t_prim(Prim::int64);
+                return n.type;
+            }
+            case Builtin::vector_find:
+            case Builtin::vector_count: {
+                const bool find = bi == Builtin::vector_find;
+                const std::string_view api = find ? "std::find" : "std::count";
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("{} 需要 2 个实参（vector, value）", api));
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], api);
+                if (elem != kInvalidTypeId) {
+                    if (!algo_elem_ok(elem, /*allow_string=*/true)) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("{} 只支持数值 / 布尔 / 字符串元素，实际 {}", api,
+                                             tname(elem)));
+                    }
+                    (void)analyze_expr(cs[2], elem);  // 期望类型只用于引导字面量
+                    // analyze_expr 的"期望类型"不强制（字面量可以不理它），所以再做一次
+                    // 可赋值性检查：`std::find(v_i64, "x")` 必须在编译期拒绝，不能把
+                    // 字符串句柄当整数去比。
+                    const auto at = ast_.node(cs[2]).type;
+                    if (at != kInvalidTypeId && !assignable(elem, at)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[2],
+                                 std::format("{} 的值实参需要 {}，实际 {}", api, tname(elem),
+                                             tname(at)));
+                    }
+                }
+                // find 的载荷是**下标**（optional<i64>），不是元素值：调用方拿它去
+                // 下标访问/切片，比拿元素副本更通用（元素类型不必可比较装箱）。
+                n.type = find ? t_optional_of(t_prim(Prim::int64)) : t_prim(Prim::int64);
+                return n.type;
+            }
+            case Builtin::vector_sum: {
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::sum 需要 1 个实参（vector）");
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], "std::sum");
+                if (elem != kInvalidTypeId) {
+                    if (!is_numeric(ast_.type(elem))) {
+                        error_at(ErrCode::sema_type_mismatch, call,
+                                 std::format("std::sum 需要数值元素（整数或浮点），实际 {}",
+                                             tname(elem)));
+                        n.type = t_prim(Prim::int64);
+                        return n.type;
+                    }
+                }
+                // 累加结果的类型跟随元素类型（i64 → i64、f64 → f64）
+                n.type = elem != kInvalidTypeId ? elem : t_prim(Prim::int64);
+                return n.type;
+            }
+            case Builtin::vector_min_element:
+            case Builtin::vector_max_element: {
+                const bool want_max = bi == Builtin::vector_max_element;
+                const std::string_view api = want_max ? "std::max_element" : "std::min_element";
+                if (cs.size() != 2) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("{} 需要 1 个实参（vector）", api));
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], api);
+                if (elem != kInvalidTypeId) {
+                    const auto ep = ast_.type(elem).prim;
+                    // 结果类型是 optional<T>：只有 i64 / f64 / std::string 的
+                    // optional 有完整的 value()/value_or() 降级通路（载荷在箱内 +8 处，
+                    // 其余宽度目前会退回"把句柄当值"的旧路径，给出垃圾值）。
+                    // f32 同理（optional<f32> 还没有完整通路），故这里一并拒绝。
+                    const bool ok = ep == Prim::int64 || ep == Prim::float64 ||
+                                    ep == Prim::string_;
+                    if (!ok) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("{} 返回 optional<T>，目前只支持 i64 / f64 / "
+                                             "std::string 元素（实际 {}）；其他宽度请先换成 "
+                                             "i64 容器或改用 v.index_of(v, x) 拿下标",
+                                             api, tname(elem)));
+                        n.type = t_optional_of(t_prim(Prim::int64));
+                        return n.type;
+                    }
+                }
+                n.type = elem != kInvalidTypeId ? t_optional_of(elem)
+                                                : t_optional_of(t_prim(Prim::int64));
+                return n.type;
+            }
+            case Builtin::vector_take:
+            case Builtin::vector_skip: {
+                const bool take = bi == Builtin::vector_take;
+                const std::string_view api = take ? "std::take" : "std::skip";
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             std::format("{} 需要 2 个实参（vector, n）", api));
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], api);
+                if (elem != kInvalidTypeId) {
+                    if (!algo_elem_ok(elem, /*allow_string=*/true)) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("{} 只支持数值 / 布尔 / 字符串元素，实际 {}", api,
+                                             tname(elem)));
+                    }
+                    const auto nt = analyze_expr(cs[2], t_prim(Prim::int64));
+                    if (nt != kInvalidTypeId && !is_integer(ast_.type(nt))) {
+                        error_at(ErrCode::sema_type_mismatch, cs[2],
+                                 std::format("{} 的第二个实参必须是整数，实际 {}", api, tname(nt)));
+                    }
+                }
+                n.type = elem != kInvalidTypeId ? t_vector_of(elem) : t_vector_of(t_prim(Prim::int64));
+                return n.type;
+            }
+            case Builtin::vector_for_each: {
+                if (cs.size() != 3) {
+                    error_at(ErrCode::sema_arity_mismatch, call,
+                             "std::for_each 需要 2 个实参（vector, f）");
+                    return kInvalidTypeId;
+                }
+                const auto elem = algo_vec_elem(call, cs[1], "std::for_each");
+                (void)analyze_expr(cs[2], kInvalidTypeId);  // 让 lambda 先在符号表里落地
+                const auto& fsym = result_.symbols[cs[2]];
+                if (fsym.kind != SymKind::func) {
+                    error_at(ErrCode::sema_type_mismatch, cs[2],
+                             "std::for_each 的第二个实参必须是无捕获 lambda 或函数名"
+                             "（带捕获的闭包跨宿主边界尚未支持）");
+                } else if (has_captures(fsym.index)) {
+                    error_at(ErrCode::sema_closure_context, cs[2],
+                             "std::for_each 的函数不能是带捕获的闭包（逐元素调用走直接调用，"
+                             "不经过闭包环境；v0.1 边界）");
+                } else if (elem != kInvalidTypeId) {
+                    bool ok = false;
+                    bool param_ok = true;
+                    for (const auto& fi : result_.funcs) {
+                        if (fi.decl != fsym.index) continue;
+                        ok = fi.param_count == 1 &&
+                             ast_.type(fi.return_type).prim == Prim::void_;
+                        if (ok) {
+                            for (auto pc : ast_.children(fi.decl)) {
+                                if (ast_.node(pc).kind != NodeKind::param) continue;
+                                if ((ast_.node(pc).flags & kFlagThisParam) != 0) continue;
+                                // 形参类型必须能接收元素（否则 wasm 调用签名对不上）
+                                param_ok = assignable(ast_.node(pc).b, elem);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if (!ok) {
+                        error_at(ErrCode::sema_type_mismatch, cs[2],
+                                 std::format("std::for_each 的函数必须是 ({}) -> void"
+                                             "（一个参数、返回 void）",
+                                             tname(elem)));
+                    } else if (!param_ok) {
+                        error_at(ErrCode::sema_type_mismatch, cs[2],
+                                 std::format("std::for_each 的函数形参类型必须能接收元素 {}",
+                                             tname(elem)));
+                    }
+                }
+                n.type = t_void();
+                return kInvalidTypeId;
+            }
         }
         return kInvalidTypeId;
     }
@@ -6093,6 +6401,20 @@ private:
         if (name == "std::min") return Builtin::min_value;
         if (name == "std::max") return Builtin::max_value;
         if (name == "std::abs") return Builtin::abs_value;
+        // vector 算法的自由函数形态（§8）：容器是第一个实参。
+        if (name == "std::sort") return Builtin::vector_sort;
+        if (name == "std::stable_sort") return Builtin::vector_stable_sort;
+        if (name == "std::reverse") return Builtin::vector_reverse;
+        if (name == "std::fill") return Builtin::vector_fill;
+        if (name == "std::unique") return Builtin::vector_unique;
+        if (name == "std::find") return Builtin::vector_find;
+        if (name == "std::count") return Builtin::vector_count;
+        if (name == "std::sum") return Builtin::vector_sum;
+        if (name == "std::min_element") return Builtin::vector_min_element;
+        if (name == "std::max_element") return Builtin::vector_max_element;
+        if (name == "std::take") return Builtin::vector_take;
+        if (name == "std::skip") return Builtin::vector_skip;
+        if (name == "std::for_each") return Builtin::vector_for_each;
         if (name == "std::fs_exists") return Builtin::fs_exists;
         if (name == "std::fs_is_directory") return Builtin::fs_is_directory;
         if (name == "std::fs_current_path") return Builtin::fs_current_path;

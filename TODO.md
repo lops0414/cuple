@@ -197,7 +197,7 @@
 - [x] `vector.index_of` / `vector.contains`（线性扫描；`vector<f64>` 按位型比较，FEAT-STD-152，2026-11-26）
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）
 - [x] `vector.fill(value)` 全区间填充
-- [ ] 迭代器/views/ranges 管道等其余算法
+- [x] **迭代器/views/ranges 其余算法**（FEAT-STD-ALGO-001）：`std::sort`/`stable_sort`/`reverse`/`unique`/`fill`/`find`/`count`/`sum`/`min_element`/`max_element`/`take`/`skip`/`for_each` 的自由函数形态。**边界**：`take/skip` 是拷贝不是零拷贝视图、sort 仍是 O(n²) 冒泡、`min/max_element` 当前只支持 i64/f64/string 元素（其它宽度是 `optional::value_or` 的既有缺口，sema 显式拒绝而不是给垃圾值）、`for_each` 不接受带捕获闭包。顺带修掉 `v.sort()` 空容器时 `len-1` 回绕导致的越界
 - [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename` / `fs_copy_file`
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
 - [x] `std::fs_read_dir(path)` -> `vector<string>`

@@ -77,6 +77,22 @@ struct scalar_map<std::string> {
     static constexpr bool supported = true;
     static constexpr abi::Scalar value = abi::Scalar::string;
 };
+/// 多返回值载体（§9.4）：宿主函数返回 `std::pair<A, B>`，脚本侧拿到 `std::pair<A',B'>`。
+/// 只有 `pair_function` 走这条；普通 `function` 仍只接受标量返回。
+template <class>
+struct pair_traits {
+    static constexpr bool is_pair = false;
+    using first = void;
+    using second = void;
+};
+template <class A, class B>
+struct pair_traits<std::pair<A, B>> {
+    static constexpr bool is_pair = true;
+    using first = std::remove_cvref_t<A>;
+    using second = std::remove_cvref_t<B>;
+};
+template <class T>
+inline constexpr bool is_pair_v = pair_traits<std::remove_cvref_t<T>>::is_pair;
 /// 宿主→脚本回调形参：std::function<void(标量/字符串...)>（§9.5）。
 template <class R, class... A>
 struct scalar_map<std::function<R(A...)>> {
@@ -276,8 +292,8 @@ template <class T>
 // 注册：ModuleBuilder（宏里那个 `m`）+ HostRegistry（VM 持有的表）
 // ————————————————————————————————————————————————————————————————————————
 
-/// 一个可调用的宿主实现：实参是位模式数组，返回值是位模式。
-using HostThunk = std::function<std::uint64_t(std::span<const std::uint64_t>)>;
+/// 一个可调用的宿主实现：实参是位模式数组，返回结果位模式集合（§9.4 多返回值）。
+using HostThunk = std::function<abi::HostResult(std::span<const std::uint64_t>)>;
 
 class HostRegistry;
 
@@ -301,14 +317,13 @@ public:
 
         abi::HostSymbol sym{};
         sym.name = std::string{name};
-        sym.has_result = !std::is_void_v<Ret>;
-        if constexpr (!std::is_void_v<Ret>) sym.result = detail::scalar_of<Ret>;
+        if constexpr (!std::is_void_v<Ret>) sym.results.push_back(detail::scalar_of<Ret>);
         add_params<typename Tr::args>(sym);
         desc_.symbols.push_back(std::move(sym));
 
         auto* self = this;
         impl_.push_back(Impl{desc_.name, std::string{name},
-                             [self](std::span<const std::uint64_t> a) -> std::uint64_t {
+                             [self](std::span<const std::uint64_t> a) -> abi::HostResult {
                                  return self->template call<F, Tr>(a);
                              }});
     }
@@ -338,8 +353,7 @@ public:
 
         abi::HostSymbol sym{};
         sym.name = std::string{name};
-        sym.has_result = !std::is_void_v<Ret>;
-        if constexpr (!std::is_void_v<Ret>) sym.result = detail::scalar_of<Ret>;
+        if constexpr (!std::is_void_v<Ret>) sym.results.push_back(detail::scalar_of<Ret>);
         // 线上表示是 (ptr,len) 两个 i64；脚本侧据此把 span 拆成两格传出来。
         sym.params.push_back(abi::Scalar::i64);
         sym.params.push_back(abi::Scalar::i64);
@@ -347,13 +361,13 @@ public:
 
         const auto fn = F;
         impl_.push_back(Impl{desc_.name, std::string{name},
-                             [fn](std::span<const std::uint64_t> a) -> std::uint64_t {
+                             [fn](std::span<const std::uint64_t> a) -> abi::HostResult {
                                  if (a.size() < 2) return 0;
                                  if constexpr (detail::span_arg<Arg>::writable) {
                                      auto s = detail::script_span_mut<Elem>(a[0], a[1]);
                                      if constexpr (std::is_void_v<Ret>) {
                                          fn(s);
-                                         return 0;
+                                         return {};  // 无结果：count = 0
                                      } else {
                                          return to_result(fn(s));
                                      }
@@ -361,11 +375,54 @@ public:
                                      auto s = detail::script_span<Elem>(a[0], a[1]);
                                      if constexpr (std::is_void_v<Ret>) {
                                          fn(s);
-                                         return 0;
+                                         return {};  // 无结果：count = 0
                                      } else {
                                          return to_result(fn(s));
                                      }
                                  }
+                             }});
+    }
+
+    /// 注册"一次调用交回**两个**标量"的宿主函数（§9.4 多返回值）。
+    ///
+    /// 宿主 C++ 签名写成 `std::pair<A, B> f(标量...)`，脚本侧这次调用的类型就是
+    /// `std::pair<A', B'>`，`.first` / `.second` 各按**自己的真实类型**取值：
+    ///   `q := mod::divmod(17, 5);  q.first + q.second`
+    /// 线上表示是 wasm 的 multi-value（导入签名有两个结果），**不是**把两个值塞进
+    /// 一个 i64 再在脚本侧拆位；每个结果的宽度由 schema 的 `results` 决定。
+    ///
+    /// 边界（v0.3）：只支持 2 个标量结果（`std::pair` 载体）；形参仍只支持标量，
+    /// 不支持 `std::span` 形参与多返回值组合（要组合得先有 sret + multi-value 的统一约定）。
+    template <auto F>
+    void pair_function(std::string_view name) {
+        using Tr = detail::fn_traits<decltype(F)>;
+        using Ret = std::remove_cvref_t<typename Tr::ret>;
+        static_assert(detail::is_pair_v<Ret>,
+                      "pair_function 的宿主函数必须返回 std::pair<A, B>（多返回值载体）");
+        using First = typename detail::pair_traits<Ret>::first;
+        using Second = typename detail::pair_traits<Ret>::second;
+        static_assert(detail::supported_v<First> && detail::supported_v<Second>,
+                      "pair_function 的两个结果只支持 bool / int / long long / double / "
+                      "std::string");
+        static_assert(detail::scalar_of<First> != abi::Scalar::callback &&
+                          detail::scalar_of<Second> != abi::Scalar::callback &&
+                          detail::scalar_of<First> != abi::Scalar::handle &&
+                          detail::scalar_of<Second> != abi::Scalar::handle,
+                      "pair_function 的结果不支持 callback / handle 载体"
+                      "（多返回值只承载标量/字符串）");
+        check_args<typename Tr::args>();
+
+        abi::HostSymbol sym{};
+        sym.name = std::string{name};
+        sym.results.push_back(detail::scalar_of<First>);
+        sym.results.push_back(detail::scalar_of<Second>);
+        add_params<typename Tr::args>(sym);
+        desc_.symbols.push_back(std::move(sym));
+
+        auto* self = this;
+        impl_.push_back(Impl{desc_.name, std::string{name},
+                             [self](std::span<const std::uint64_t> a) -> abi::HostResult {
+                                 return self->template call_pair<F, Tr>(a);
                              }});
     }
 
@@ -377,8 +434,7 @@ public:
         abi::HostSymbol sym{};
         sym.name = std::string{name};
         sym.is_constant = true;
-        sym.has_result = true;
-        sym.result = detail::scalar_of<T>;
+        sym.results.push_back(detail::scalar_of<T>);
         sym.const_bits = detail::to_bits<T>(value);
         desc_.symbols.push_back(std::move(sym));
     }
@@ -414,15 +470,15 @@ public:
             auto objs = objects_;
             auto gens = gens_;
             owner_.add_symbol(std::move(rel),
-                              [objs, gens](std::span<const std::uint64_t> a) -> std::uint64_t {
+                              [objs, gens](std::span<const std::uint64_t> a) -> abi::HostResult {
                                   const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
                                   const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
-                                  if (idx == 0 || idx > objs->size()) return 0;
-                                  if (gen != (*gens)[idx - 1]) return 0;
+                                  if (idx == 0 || idx > objs->size()) return {};
+                                  if (gen != (*gens)[idx - 1]) return {};
                                   (*objs)[idx - 1].reset();
                                   (*gens)[idx - 1] = static_cast<std::uint16_t>(
                                       (*gens)[idx - 1] == 0xFFFFu ? 1 : (*gens)[idx - 1] + 1);
-                                  return 0;
+                                  return {};
                               });
         }
 
@@ -438,13 +494,13 @@ public:
 
             abi::HostSymbol get{};
             get.name = base + ".get";
-            get.has_result = true;
-            get.result = detail::scalar_of<FT>;
+            get.results.push_back(detail::scalar_of<FT>);
             get.params.push_back(abi::Scalar::i32);
             auto objs = objects_;
             auto gens = gens_;
             owner_.add_symbol(std::move(get),
-                              [objs, gens, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                              [objs, gens, fptr](std::span<const std::uint64_t> a)
+                                  -> abi::HostResult {
                                   const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
                                   const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
                                   if (idx == 0 || idx > objs->size()) return 0;
@@ -457,13 +513,14 @@ public:
             set.params.push_back(abi::Scalar::i32);
             set.params.push_back(detail::scalar_of<FT>);
             owner_.add_symbol(std::move(set),
-                              [objs, gens, fptr](std::span<const std::uint64_t> a) -> std::uint64_t {
+                              [objs, gens, fptr](std::span<const std::uint64_t> a)
+                                  -> abi::HostResult {
                                   const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
                                   const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
-                                  if (idx == 0 || idx > objs->size()) return 0;
-                                  if (gen != (*gens)[idx - 1]) return 0;
+                                  if (idx == 0 || idx > objs->size()) return {};
+                                  if (gen != (*gens)[idx - 1]) return {};
                                   (*objs)[idx - 1].get()->*fptr = detail::from_bits<FT>(a[1]);
-                                  return 0;
+                                  return {};
                               });
             return *this;
         }
@@ -474,8 +531,7 @@ public:
             ctor.name = class_name();
             ctor.is_constructor = true;
             ctor.class_name = class_name();
-            ctor.has_result = true;
-            ctor.result = abi::Scalar::i32;
+            ctor.results.push_back(abi::Scalar::i32);
             (ctor.params.push_back(detail::scalar_of<A>), ...);
             auto objs = objects_;
             auto gens = gens_;
@@ -496,14 +552,13 @@ public:
             using Ret = typename Tr::ret;
             abi::HostSymbol ms{};
             ms.name = class_name() + "." + std::string{mname};
-            ms.has_result = !std::is_void_v<Ret>;
-            if constexpr (!std::is_void_v<Ret>) ms.result = detail::scalar_of<Ret>;
+            if constexpr (!std::is_void_v<Ret>) ms.results.push_back(detail::scalar_of<Ret>);
             ms.params.push_back(abi::Scalar::i32);  // 隐藏的对象句柄
             add_arg_types<typename Tr::args>(ms);
             auto objs = objects_;
             auto gens = gens_;
             owner_.add_symbol(
-                std::move(ms), [objs, gens](std::span<const std::uint64_t> a) -> std::uint64_t {
+                std::move(ms), [objs, gens](std::span<const std::uint64_t> a) -> abi::HostResult {
                     return call_method<M, Tr>(
                         objs, gens, a,
                         std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
@@ -536,17 +591,17 @@ public:
         static auto call_method(const std::shared_ptr<std::vector<std::unique_ptr<T>>>& objs,
                                 const std::shared_ptr<std::vector<std::uint16_t>>& gens,
                                 std::span<const std::uint64_t> a, std::index_sequence<I...>)
-            -> std::uint64_t {
+            -> abi::HostResult {
             const auto idx = static_cast<std::size_t>(a[0] & 0xFFFFu);
             const auto gen = static_cast<std::uint16_t>(a[0] >> 16);
-            if (idx == 0 || idx > objs->size()) return 0;
-            if (gen != (*gens)[idx - 1]) return 0;
+            if (idx == 0 || idx > objs->size()) return {};
+            if (gen != (*gens)[idx - 1]) return {};
             using Args = typename Tr::args;
             using Ret = typename Tr::ret;
             auto& o = *(*objs)[idx - 1];
             if constexpr (std::is_void_v<Ret>) {
                 (o.*M)(detail::from_bits<std::tuple_element_t<I, Args>>(a[I + 1])...);
-                return 0;
+                return {};
             } else {
                 return detail::to_bits<Ret>(
                     (o.*M)(detail::from_bits<std::tuple_element_t<I, Args>>(a[I + 1])...));
@@ -609,19 +664,42 @@ private:
     }
 
     template <auto F, class Tr, std::size_t... I>
-    auto call_impl(std::span<const std::uint64_t> a, std::index_sequence<I...>) -> std::uint64_t {
+    auto call_impl(std::span<const std::uint64_t> a, std::index_sequence<I...>)
+        -> abi::HostResult {
         using Ret = typename Tr::ret;
         using Args = typename Tr::args;
         if constexpr (std::is_void_v<Ret>) {
             F(from_arg<std::tuple_element_t<I, Args>>(a[I])...);
-            return 0;
+            return {};  // count = 0：导入签名没有结果
         } else {
             return to_result(F(from_arg<std::tuple_element_t<I, Args>>(a[I])...));
         }
     }
     template <auto F, class Tr>
-    auto call(std::span<const std::uint64_t> a) -> std::uint64_t {
+    auto call(std::span<const std::uint64_t> a) -> abi::HostResult {
         return call_impl<F, Tr>(a, std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
+    }
+
+    /// 多返回值载体：宿主 `std::pair<A,B>` → 两个位模式结果（顺序 = schema.results）。
+    /// 每个结果按自己的标量宽度编码，不拼接、不截断。
+    template <auto F, class Tr, std::size_t... I>
+    auto call_pair_impl(std::span<const std::uint64_t> a, std::index_sequence<I...>)
+        -> abi::HostResult {
+        using Ret = std::remove_cvref_t<typename Tr::ret>;
+        auto pair = F(from_arg<std::tuple_element_t<I, typename Tr::args>>(a[I])...);
+        abi::HostResult out{};
+        // 每个结果走与单返回值相同的编组：标量走位模式，字符串在脚本内存里分配。
+        out.values[0] =
+            to_result<typename detail::pair_traits<Ret>::first>(std::move(pair.first));
+        out.values[1] =
+            to_result<typename detail::pair_traits<Ret>::second>(std::move(pair.second));
+        out.count = 2;
+        return out;
+    }
+    template <auto F, class Tr>
+    auto call_pair(std::span<const std::uint64_t> a) -> abi::HostResult {
+        return call_pair_impl<F, Tr>(
+            a, std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});
     }
 
     HostRegistry& reg_;
@@ -695,9 +773,11 @@ inline void HostRegistry::add(abi::HostModuleDesc desc, std::vector<HostThunk> t
 
 inline auto HostRegistry::invoker() const -> abi::HostInvoker {
     return [this](std::string_view mod, std::string_view sym,
-                  std::span<const std::uint64_t> args) -> std::uint64_t {
+                  std::span<const std::uint64_t> args) -> abi::HostResult {
         if (const auto* t = thunk_of(mod, sym); t != nullptr && *t) return (*t)(args);
-        return 0;
+        // 没有实现：count = 0，由 interp 按"结果个数与签名不符"报 rt_trap；
+        // 正常路径在 invoke_host 里已经先判过 link_missing_host。
+        return {};
     };
 }
 

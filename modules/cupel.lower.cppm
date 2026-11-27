@@ -1154,6 +1154,27 @@ private:
                         needed_[static_cast<std::size_t>(abi::Rt::vector_grow)] = true;
                     } else if (bi == sema::Builtin::vector_sort) {
                         needed_[static_cast<std::size_t>(abi::Rt::str_compare)] = true;
+                    } else if (bi == sema::Builtin::vector_stable_sort) {
+                        // 稳定排序的比较/换位判定在 wasm 侧做（字符串走 str_compare）
+                        needed_[static_cast<std::size_t>(abi::Rt::str_compare)] = true;
+                    } else if (bi == sema::Builtin::vector_find) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_find)] = true;
+                    } else if (bi == sema::Builtin::vector_count) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_count)] = true;
+                    } else if (bi == sema::Builtin::vector_sum) {
+                        // 元素类型在编译期已知，但两个变体只用一个；多登记一个导入
+                        // 不影响语义（与既有 fs_* 预扫描同一取舍）。
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_sum_i64)] = true;
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_sum_f64)] = true;
+                    } else if (bi == sema::Builtin::vector_min_element ||
+                               bi == sema::Builtin::vector_max_element) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_min_max)] = true;
+                    } else if (bi == sema::Builtin::vector_unique) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_unique)] = true;
+                    } else if (bi == sema::Builtin::vector_take) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_take)] = true;
+                    } else if (bi == sema::Builtin::vector_skip) {
+                        needed_[static_cast<std::size_t>(abi::Rt::vector_skip)] = true;
                     }
                 }
             }
@@ -1293,6 +1314,19 @@ private:
         return nullptr;
     }
 
+    /// 该调用是否是"宿主多返回值"（schema 里 2 个结果 ⇒ 脚本侧 `std::pair<A,B>` 载体）。
+    /// 多返回值的表达式值就是载体的**地址**（i32），与 pair 成员的地址语义一致。
+    [[nodiscard]] auto host_pair_symbol(NodeId call) const -> const abi::HostSymbol* {
+        auto cs = ast_.children(call);
+        if (cs.empty()) return nullptr;
+        const auto sym = sema_.symbols[cs[0]];
+        if (sym.kind != sema::SymKind::host || sym.index >= sema_.host_refs.size()) {
+            return nullptr;
+        }
+        const auto* hs = find_host_symbol(sema_.host_refs[sym.index]);
+        return (hs != nullptr && hs->results.size() == 2) ? hs : nullptr;
+    }
+
     [[nodiscard]] static auto scalar_valtype(abi::Scalar sc) noexcept -> cupel::wasm::ValType {
         using V = cupel::wasm::ValType;
         switch (sc) {
@@ -1310,7 +1344,8 @@ private:
     [[nodiscard]] static auto host_func_type(const abi::HostSymbol& sym) -> cupel::wasm::FuncType {
         cupel::wasm::FuncType ft{};
         for (const auto sc : sym.params) ft.params.push_back(scalar_valtype(sc));
-        if (sym.has_result) ft.results.push_back(scalar_valtype(sym.result));
+        // §9.4：0/1/2 个结果都照 schema 发；2 个就是 wasm multi-value。
+        for (const auto sc : sym.results) ft.results.push_back(scalar_valtype(sc));
         return ft;
     }
 
@@ -1900,6 +1935,13 @@ private:
                     is_managed(ast_.node(c).type)) {
                     out.push_back(ValType::i32);
                 }
+                // §9.4 多返回值：两个 wasm 结果各自先落一个同类型临时局部，
+                // 再按 pair 布局写入载体（栈顶顺序不能直接当"地址底下两个值"用）。
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::host) {
+                    if (const auto* hps = host_pair_symbol(c); hps != nullptr) {
+                        for (const auto sc : hps->results) out.push_back(scalar_valtype(sc));
+                    }
+                }
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::builtin) {
                     const auto cb2 = static_cast<sema::Builtin>(sema_.symbols[ccs[0]].index);
                     if (sema_.symbols[ccs[0]].kind == sema::SymKind::func &&
@@ -1963,12 +2005,18 @@ private:
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                     } else if (cb2 == sema::Builtin::vector_shrink) {
                         out.push_back(ValType::i32);
-                    } else if (cb2 == sema::Builtin::vector_sort) {
-                        // 冒泡排序：va / i / j / 换位地址 4 个 i32 + 换位暂存 1 个 i64
+                    } else if (cb2 == sema::Builtin::vector_sort ||
+                               cb2 == sema::Builtin::vector_stable_sort) {
+                        // 冒泡/稳定冒泡：va / i / j / 换位地址 4 个 i32 + 换位暂存
+                        // （i64 + f64 + f32 + i32 各一份，按元素宽度取用）
                         for (int k = 0; k < 4; ++k) out.push_back(ValType::i32);
                         out.push_back(ValType::i64);
                         out.push_back(ValType::f64);
                         out.push_back(ValType::f32);
+                        out.push_back(ValType::i32);
+                    } else if (cb2 == sema::Builtin::vector_for_each) {
+                        // 逐元素直接调用：va（头地址）+ i（下标）
+                        out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
                     }
                 }
@@ -2998,10 +3046,98 @@ private:
         (void)iter_slot;
     }
 
-    /// sort(cmp)：标量元素的冒泡排序（§15.4：O(n²) 是 v0.1 的诚实边界）。
+    /// vector 元素的 ABI 编码：字节宽度 + 比较语义（与 interp 的 `Vm::ElemKind` 一一对应）。
+    /// kind: 0 有符号整数 / 1 无符号整数或布尔 / 2 f64 / 3 f32 / 4 string 句柄。
+    struct ElemCode {
+        std::uint32_t esize{4};
+        std::uint32_t kind{0};
+        bool ok{false};
+    };
+
+    [[nodiscard]] auto elem_code(TypeId elem) const -> ElemCode {
+        ElemCode c{};
+        if (elem == kInvalidType) return c;
+        c.esize = vector_elem_size(elem);
+        switch (ast_.type(elem).prim) {
+            case Prim::int8:
+            case Prim::int16:
+            case Prim::int32:
+            case Prim::int64:
+                c.kind = 0;
+                c.ok = true;
+                break;
+            case Prim::uint8:
+            case Prim::uint16:
+            case Prim::uint32:
+            case Prim::uint64:
+            case Prim::char8:
+            case Prim::char16:
+            case Prim::bool_:
+                c.kind = 1;
+                c.ok = true;
+                break;
+            case Prim::float64:
+                c.kind = 2;
+                c.ok = true;
+                break;
+            case Prim::float32:
+                c.kind = 3;
+                c.ok = true;
+                break;
+            case Prim::string_:
+                c.kind = 4;
+                c.ok = true;
+                break;
+            default: break;
+        }
+        return c;
+    }
+
+    /// 把一个"待查找的值"按元素的比较语义编码成一个 i64（find/count 的 needle）。
+    /// 整数按符号/零扩展、f64/f32 传 IEEE 位型、string 传句柄——与运行时一致。
+    void emit_algo_value(NodeId expr, TypeId elem, const ElemCode& code) {
+        switch (code.kind) {
+            case 2: {
+                const auto v = lower_expr(expr, ValType::f64);
+                coerce(*cb_, v, ValType::f64);
+                cb_->op(WOp::i64_reinterpret_f64);
+                return;
+            }
+            case 3: {
+                const auto v = lower_expr(expr, ValType::f32);
+                coerce(*cb_, v, ValType::f32);
+                cb_->op(WOp::i32_reinterpret_f32);
+                cb_->op(WOp::i64_extend_i32_u);
+                return;
+            }
+            case 4: {
+                const auto v = lower_expr(expr, ValType::i32);
+                coerce(*cb_, v, ValType::i32);
+                cb_->op(WOp::i64_extend_i32_u);
+                return;
+            }
+            default: {
+                // 无符号且窄于 64 位：零扩展（否则 0xFFFF_FFFF 会被符号扩展成 -1）
+                if (code.kind == 1 && ast_.type(elem).prim != Prim::uint64) {
+                    const auto v = lower_expr(expr, ValType::i32);
+                    coerce(*cb_, v, ValType::i32);
+                    cb_->op(WOp::i64_extend_i32_u);
+                } else {
+                    const auto v = lower_expr(expr, ValType::i64);
+                    coerce(*cb_, v, ValType::i64);
+                }
+                return;
+            }
+        }
+    }
+
+    /// sort(cmp) / stable_sort(cmp)：标量元素的冒泡排序（§15.4：O(n²) 是 v0.1 的诚实边界）。
     /// 比较器 `cmp(x, y) -> bool` 返回「x 应排在 y 之前」；交换条件取反
     /// （cmp(elem[j], elem[j+1]) 为假 = 逆序 = 交换），升序降序由比较器自行决定。
-    void emit_vector_sort(NodeId call, NodeId callee, NodeId cmp_expr, TypeId vec_type) {
+    /// `stable = true` 时把交换条件换成严格逆序（cmp(elem[j+1], elem[j])），
+    /// 于是相等元素不换位——稳定性由比较方向决定，复杂度不变。
+    void emit_vector_sort(NodeId call, NodeId vec_expr, NodeId cmp_expr, TypeId vec_type,
+                          bool stable) {
         const auto elem = vector_elem(vec_type);
         const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
         const auto eprim = ast_.type(elem).prim;
@@ -3041,10 +3177,9 @@ private:
                   "内部错误：sort 需要 5 个临时局部，预扫描没算够");
             return;
         }
-        // 接收者地址（头 {ptr,len,cap}）
-        const auto& cal = ast_.node(callee);
-        if (cal.kind == NodeKind::member) {
-            const auto got = lower_expr(cal.first_child, ValType::i32);
+        // 容器头地址：成员形式取接收者，自由函数形式取第一个实参
+        if (vec_expr != kNoNode) {
+            const auto got = lower_expr(vec_expr, ValType::i32);
             coerce(*cb_, got, ValType::i32);
         } else {
             cb_->i32_const(0);
@@ -3076,10 +3211,12 @@ private:
         cb_->loop(ValType::empty);
         push_ctrl();
         cb_->local_get(iv);
+        cb_->i32_const(1);
+        cb_->op(WOp::i32_add);
         cb_->local_get(va);
         cb_->load(WOp::i32_load, 2, kVecLenOff);
-        cb_->i32_const(1);
-        cb_->op(WOp::i32_sub);
+        // 条件写成 `i + 1 >= len` 而不是 `i >= len - 1`：空容器时 len-1 会回绕成
+        // 0xFFFF_FFFF，外层循环进得去、内层就会读空 vector 的缓冲（越界 trap）。
         cb_->op(WOp::i32_ge_u);
         cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit1));
 
@@ -3102,19 +3239,29 @@ private:
         cb_->op(WOp::i32_ge_u);
         cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit2));
 
-        // cmp(elem[j], elem[j+1]) 为假 → 交换
+        // 交换条件：
+        //   sort（不稳定，保持已交付语义）：`!cmp(elem[j], elem[j+1])` —— 相等也换位；
+        //   stable_sort（稳定）：`cmp(elem[j+1], elem[j])` —— 只有**严格逆序**才换位。
+        // 相等元素永不换位，所以相等元素的相对次序保持原样（冒泡排序本身是稳定的，
+        // 代价与 sort 相同：O(n²)、O(1) 额外空间，比较器每次相邻对只调一次）。
         push_elem_addr(jv, 0);
         cb_->local_set(av);
         const bool agg_elem = (eprim == Prim::pair_);
-        if (agg_elem) {
-            // pair 是聚合：比较器收的是两个元素的**地址**（与 pair 参数同一约定）
-            cb_->local_get(av);
-            push_elem_addr(jv, esize);
+        const auto push_elem_operand = [&](std::int32_t idx_slot, std::int32_t extra) {
+            if (agg_elem) {
+                // pair 是聚合：比较器收的是两个元素的**地址**（与 pair 参数同一约定）
+                push_elem_addr(idx_slot, extra);
+                return;
+            }
+            push_elem_addr(idx_slot, extra);
+            cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+        };
+        if (stable) {
+            push_elem_operand(jv, esize);  // elem[j+1]
+            push_elem_operand(jv, 0);      // elem[j]
         } else {
-            cb_->local_get(av);
-            cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
-            push_elem_addr(jv, esize);
-            cb_->load(load_op(static_cast<std::uint32_t>(esize), eprim), log2_align(esize), 0);
+            push_elem_operand(jv, 0);      // elem[j]
+            push_elem_operand(jv, esize);  // elem[j+1]
         }
         if (cmp_expr != kNoNode) {
             cb_->call(cmp_fn);
@@ -3132,7 +3279,7 @@ private:
                 default: cb_->op(WOp::i32_lt_s); break;
             }
         }
-        cb_->op(WOp::i32_eqz);
+        if (!stable) cb_->op(WOp::i32_eqz);
         cb_->if_(ValType::empty);
         push_ctrl();
         if (agg_elem) {
@@ -3363,8 +3510,19 @@ private:
                                 static_cast<sema::Builtin>(sym.index) ==
                                     sema::Builtin::net_poll ||
                                 static_cast<sema::Builtin>(sym.index) ==
-                                    sema::Builtin::vector_span)) {
+                                    sema::Builtin::vector_span ||
+                                // std::take / std::skip 的结果也是"帧内 12 字节头"形态
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::vector_take ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::vector_skip)) {
                         add_temp_slot(c, n.type);  // 12 字节 vector/span 头
+                    } else if (sym.kind == sema::SymKind::host &&
+                               host_pair_symbol(c) != nullptr) {
+                        // §9.4 多返回值：表达式位置（嵌套、成员访问、实参）需要一块
+                        // 帧内 pair 载体接住两个结果；`x := mod::f()` 走 sret_hint，
+                        // 这条预扫描会白占一块帧存储（和 sret 同策略，简单优先）。
+                        add_temp_slot(c, n.type);
                     }
                 }
             } else if (n.kind == NodeKind::binary || n.kind == NodeKind::index) {
@@ -3509,6 +3667,11 @@ private:
         const auto t_profile0 = std::chrono::steady_clock::now();
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
         if (body != kNoNode) collect_frame_slots(body);
+        // 契约表达式也在本帧求值（pre 在序言之后、post 在 return 之前），
+        // 其中的表达式级临时载体（§9.4 宿主多返回值 / sret）同样要在函数头算进来。
+        for (auto c : ast_.children(info.decl)) {
+            if (ast_.node(c).kind == NodeKind::contract) collect_frame_slots(c);
+        }
         // 形参不在函数体里，必须单独收集（move 参数的对象所有权落在这里）
         for (auto c : ast_.children(info.decl)) {
             const auto& n = ast_.node(c);
@@ -3825,11 +3988,18 @@ private:
         o.live_local = next_local(base);
         const auto* ti = type_info(type);
         const auto prim = ast_.type(type).prim;
-        const auto size = ti ? ti->size
-                             : ((prim == Prim::vector_ || prim == Prim::span_)
-                                    ? kVectorBytes
-                                    : 4u);
-        const auto align = ti ? ti->align : 4u;
+        // pair / vector / span 没有 TypeInfo：尺寸必须按类型自身布局算。
+        // （pair 曾经落到 4 字节，宿主多返回值会写穿帧尾巴。）
+        const auto size = ti != nullptr
+                              ? ti->size
+                              : (prim == Prim::pair_
+                                     ? type_size(type)
+                                     : ((prim == Prim::vector_ || prim == Prim::span_)
+                                            ? kVectorBytes
+                                            : 4u));
+        const auto align = ti != nullptr
+                               ? ti->align
+                               : (prim == Prim::pair_ ? type_align(type) : 4u);
         frame_size_ = (frame_size_ + align - 1) / align * align;
         o.offset = frame_size_;
         frame_size_ += size;
@@ -4202,6 +4372,11 @@ private:
                         cb_->call(f->second);
                     }
                 }
+            } else if (sym.kind == sema::SymKind::host && host_pair_symbol(init) != nullptr) {
+                // §9.4 多返回值：直接把 x 的存储当 `std::pair` 载体交给调用点，
+                // 两个结果就地写进去 —— 没有临时 pair、没有第二次拷贝。
+                (void)lower_call(init, ValType::i32, o.ptr_slot);
+                cb_->op(WOp::drop);
             } else if (sym.kind == sema::SymKind::func && sret_funcs_.contains(sym.index)) {
                 // 按值返回用户类型/vector 的普通函数：把 x 的存储直接当返回地址交给它，
                 // 结果就地构造 —— 没有临时对象、没有搬移（NRVO，§22.4）。
@@ -4227,7 +4402,11 @@ private:
                         static_cast<sema::Builtin>(sym.index) ==
                             sema::Builtin::net_resolve ||
                         static_cast<sema::Builtin>(sym.index) ==
-                            sema::Builtin::net_poll)) {
+                            sema::Builtin::net_poll ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::vector_take ||
+                        static_cast<sema::Builtin>(sym.index) ==
+                            sema::Builtin::vector_skip)) {
                 // split 的结果是临时槽里的 12 字节头：整块拷进 words 的槽
                 cb_->local_get(o.ptr_slot);
                 (void)lower_expr(init, ValType::i32);
@@ -4531,9 +4710,11 @@ private:
         const auto* ti = type_info(current_return_);
         const auto prim = ast_.type(current_return_).prim;
         const auto size = ti ? ti->size
-                             : ((prim == Prim::vector_ || prim == Prim::span_)
-                                    ? kVectorBytes
-                                    : 4u);
+                             : (prim == Prim::pair_
+                                    ? type_size(current_return_)
+                                    : ((prim == Prim::vector_ || prim == Prim::span_)
+                                           ? kVectorBytes
+                                           : 4u));
         cb_->local_get(sret_slot_);
         const auto got = lower_expr(e, ValType::i32);
         coerce(*cb_, got, ValType::i32);
@@ -5982,11 +6163,11 @@ private:
                     // 宿主常量（§9）：注册期已经知道值，直接发一条常量指令。
                     const auto& ref = sema_.host_refs[sym.index];
                     const auto* hs = find_host_symbol(ref);
-                    if (hs == nullptr) {
+                    if (hs == nullptr || hs->results.empty()) {
                         emit_default(want);
                         return want;
                     }
-                    switch (hs->result) {
+                    switch (hs->results[0]) {
                         case abi::Scalar::i32:
                         case abi::Scalar::boolean:
                             cb_->i32_const(static_cast<std::int32_t>(hs->const_bits));
@@ -6106,7 +6287,8 @@ private:
                     const auto got = lower_expr(n.first_child, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                     cb_->call(host_func_of_ref_[hi]);
-                    return scalar_valtype(hs->result);
+                    if (hs->results.empty()) return ValType::empty;
+                    return scalar_valtype(hs->results[0]);
                 }
                 // `std::pair.first / .second`
                 if (ast_.type(recv_type).prim == Prim::pair_) {
@@ -7222,8 +7404,52 @@ private:
                 coerce(*cb_, got, want_vt);
             }
             cb_->call(host_func_of_ref_[sym.index]);
-            if (!hs->has_result) return ValType::empty;
-            return scalar_valtype(hs->result);
+            if (hs->results.empty()) return ValType::empty;
+            if (hs->results.size() == 1) return scalar_valtype(hs->results[0]);
+            // §9.4 多返回值：导入签名交回两个 wasm 结果，这里按 schema 顺序写进
+            // `std::pair` 载体（表达式值 = 载体地址）。每个结果按自己的宽度存，
+            // 不做位拼接 —— 类型来自 schema，sema 已据此把调用点定成 pair<A,B>。
+            const auto pair_t = ast_.node(e).type;
+            const auto parts = ast_.type_args_at(ast_.type(pair_t).args);
+            if (hs->results.size() != 2 || ast_.type(pair_t).prim != Prim::pair_ ||
+                parts.size() != 2) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：宿主多返回值缺少 std::pair 载体（sema 未按 pair 定型）");
+                for (std::size_t k = 0; k < hs->results.size(); ++k) cb_->op(WOp::drop);
+                emit_default(want);
+                return want;
+            }
+            // 目的地址：`x := mod::f()` 直接把 x 的存储当载体（NRVO 同款零拷贝）；
+            // 其它表达式位置退回一个帧内临时槽。
+            std::uint32_t dst = sret_hint;
+            if (dst == kNoSlot) {
+                const auto oi = add_temp_slot(e, pair_t);
+                dst = obj_slots_[oi].ptr_slot;
+            }
+            const auto s1 = scratch_local(scalar_valtype(hs->results[1]));
+            const auto s0 = scratch_local(scalar_valtype(hs->results[0]));
+            if (s0 == kNoSlot || s1 == kNoSlot) {
+                error(ErrCode::low_unsupported, e,
+                      "内部错误：宿主多返回值需要 2 个临时局部，预扫描没算够");
+                cb_->op(WOp::drop);
+                cb_->op(WOp::drop);
+                emit_default(want);
+                return want;
+            }
+            // 栈顶是第二个结果：先落临时局部，再按 pair 布局写回载体。
+            cb_->local_set(s1);
+            cb_->local_set(s0);
+            const auto off1 = pair_second_offset(pair_t);
+            for (std::uint32_t k = 0; k < 2; ++k) {
+                const auto field = parts[k];
+                cb_->local_get(dst);
+                cb_->local_get(k == 0 ? s0 : s1);
+                const auto size = type_size(field);
+                cb_->load(store_op(size, ast_.type(field).prim), log2_align(size),
+                          k == 0 ? 0u : off1);
+            }
+            cb_->local_get(dst);
+            return ValType::i32;
         }
         // 成员函数：先压接收者，再落实参
         if (sym.kind == sema::SymKind::method) {
@@ -9650,20 +9876,25 @@ private:
                 return ValType::empty;
             }
             case sema::Builtin::vector_fill: {
+                // 成员形式 `v.fill(x)` / 自由函数形式 `std::fill(v, x)`
                 const auto& cal = ast_.node(cs[0]);
-                if (cal.kind != NodeKind::member) return ValType::empty;
-                const auto lt = ast_.type(ast_.node(cal.first_child).type);
+                const bool member = cal.kind == NodeKind::member;
+                const auto vec_expr = member ? cal.first_child : (cs.size() > 1 ? cs[1] : kNoNode);
+                const auto val_expr = member ? (cs.size() > 1 ? cs[1] : kNoNode)
+                                             : (cs.size() > 2 ? cs[2] : kNoNode);
+                if (vec_expr == kNoNode) return ValType::empty;
+                const auto lt = ast_.type(ast_.node(vec_expr).type);
                 const auto args = ast_.type_args_at(lt.args);
                 const auto elem = args.empty() ? TypeId{0} : args[0];
                 const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
-                (void)lower_expr(cal.first_child, ValType::i32);
-                if (cs.size() > 1) {
+                (void)lower_expr(vec_expr, ValType::i32);
+                if (val_expr != kNoNode) {
                     if (ast_.type(elem).prim == Prim::float64) {
-                        const auto v = lower_expr(cs[1], ValType::f64);
+                        const auto v = lower_expr(val_expr, ValType::f64);
                         coerce(*cb_, v, ValType::f64);
                         cb_->op(WOp::i64_reinterpret_f64);
                     } else {
-                        const auto v = lower_expr(cs[1], ValType::i64);
+                        const auto v = lower_expr(val_expr, ValType::i64);
                         coerce(*cb_, v, ValType::i64);
                     }
                 } else {
@@ -9717,13 +9948,17 @@ private:
                 return ValType::empty;
             }
             case sema::Builtin::vector_reverse: {
+                // 成员形式 `v.reverse()` / 自由函数形式 `std::reverse(v)`
                 const auto& cal = ast_.node(cs[0]);
-                if (cal.kind != NodeKind::member) return ValType::empty;
-                const auto lt = ast_.type(ast_.node(cal.first_child).type);
+                const auto vec_expr = cal.kind == NodeKind::member
+                                          ? cal.first_child
+                                          : (cs.size() > 1 ? cs[1] : kNoNode);
+                if (vec_expr == kNoNode) return ValType::empty;
+                const auto lt = ast_.type(ast_.node(vec_expr).type);
                 const auto args = ast_.type_args_at(lt.args);
                 const auto elem = args.empty() ? TypeId{0} : args[0];
                 const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
-                (void)lower_expr(cal.first_child, ValType::i32);
+                (void)lower_expr(vec_expr, ValType::i32);
                 cb_->i32_const(static_cast<std::int32_t>(esize));
                 cb_->call(rt_index(abi::Rt::vector_reverse));
                 return ValType::empty;
@@ -10794,12 +11029,213 @@ private:
                 emit_vector_push(e, cs[0], cs.size() > 1 ? cs[1] : kNoNode, vec_type, iter);
                 return ValType::empty;
             }
-            case sema::Builtin::vector_sort: {
+            case sema::Builtin::vector_sort:
+            case sema::Builtin::vector_stable_sort: {
+                // 成员形式 `v.sort(cmp)` 与自由函数形式 `std::sort(v[, cmp])` 共用一条降级路径
+                const bool stable = bi == sema::Builtin::vector_stable_sort;
                 const auto& cal = ast_.node(cs[0]);
-                const auto vec_expr = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
-                const auto vec_type = vec_expr != kNoNode ? ast_.node(vec_expr).type
-                                                         : ast_.node(cs[0]).type;
-                emit_vector_sort(e, cs[0], cs.size() > 1 ? cs[1] : kNoNode, vec_type);
+                NodeId vec_expr = kNoNode;
+                NodeId cmp_expr = kNoNode;
+                TypeId vec_type = kInvalidType;
+                if (cal.kind == NodeKind::member) {
+                    vec_expr = cal.first_child;
+                    cmp_expr = cs.size() > 1 ? cs[1] : kNoNode;
+                } else if (cs.size() > 1) {
+                    vec_expr = cs[1];
+                    cmp_expr = cs.size() > 2 ? cs[2] : kNoNode;
+                }
+                if (vec_expr != kNoNode) vec_type = ast_.node(vec_expr).type;
+                emit_vector_sort(e, vec_expr, cmp_expr, vec_type, stable);
+                return ValType::empty;
+            }
+            case sema::Builtin::vector_unique: {
+                const auto elem = vector_elem(ast_.node(cs[1]).type);
+                const auto code = elem_code(elem);
+                if (!code.ok) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::unique 的元素类型没有 ABI 编码");
+                    cb_->i64_const(0);
+                    return ValType::i64;
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(code.esize));
+                cb_->i32_const(static_cast<std::int32_t>(code.kind));
+                cb_->call(rt_index(abi::Rt::vector_unique));
+                return ValType::i64;
+            }
+            case sema::Builtin::vector_find:
+            case sema::Builtin::vector_count: {
+                const bool find = bi == sema::Builtin::vector_find;
+                const auto elem = vector_elem(ast_.node(cs[1]).type);
+                const auto code = elem_code(elem);
+                if (!code.ok) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::find/std::count 的元素类型没有 ABI 编码");
+                    if (find) {
+                        cb_->i32_const(0);
+                        return ValType::i32;
+                    }
+                    cb_->i64_const(0);
+                    return ValType::i64;
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 2) {
+                    emit_algo_value(cs[2], elem, code);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(code.esize));
+                cb_->i32_const(static_cast<std::int32_t>(code.kind));
+                cb_->call(rt_index(find ? abi::Rt::vector_find : abi::Rt::vector_count));
+                // find → optional<i64> 箱句柄（i32）；count → i64
+                return find ? ValType::i32 : ValType::i64;
+            }
+            case sema::Builtin::vector_sum: {
+                const auto elem = vector_elem(ast_.node(cs[1]).type);
+                const auto code = elem_code(elem);
+                const auto want = sema::to_valtype(ast_.type(elem));
+                if (!code.ok) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::sum 的元素类型没有 ABI 编码");
+                    emit_default(want);
+                    return want;
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(code.esize));
+                cb_->i32_const(static_cast<std::int32_t>(code.kind));
+                if (code.kind == 2 || code.kind == 3) {
+                    cb_->call(rt_index(abi::Rt::vector_sum_f64));
+                    coerce(*cb_, ValType::f64, want);  // f32 元素：累加后降回 f32
+                    return want;
+                }
+                cb_->call(rt_index(abi::Rt::vector_sum_i64));
+                coerce(*cb_, ValType::i64, want);  // i32/u32/… 元素：回写时截断到元素宽度
+                return want;
+            }
+            case sema::Builtin::vector_min_element:
+            case sema::Builtin::vector_max_element: {
+                const bool want_max = bi == sema::Builtin::vector_max_element;
+                const auto elem = vector_elem(ast_.node(cs[1]).type);
+                const auto code = elem_code(elem);
+                if (!code.ok) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::min_element/std::max_element 的元素类型没有 ABI 编码");
+                    cb_->i32_const(0);
+                    return ValType::i32;
+                }
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(code.esize));
+                cb_->i32_const(static_cast<std::int32_t>(code.kind));
+                cb_->i32_const(want_max ? 1 : 0);
+                cb_->call(rt_index(abi::Rt::vector_min_max));
+                return ValType::i32;  // optional<T> 箱句柄（0 = 空）
+            }
+            case sema::Builtin::vector_take:
+            case sema::Builtin::vector_skip: {
+                // 结果是**新 vector**（新缓冲 + 帧内 12 字节头），不是零拷贝视图：
+                // 视图需要"生命周期短于源"的静态约束，v0.1 还没有。
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const ObjSlot o = obj_slots_[oi];
+                emit_temp_address(o);
+                const auto elem = vector_elem(ast_.node(e).type);
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
+                if (cs.size() > 1) {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                } else {
+                    cb_->i32_const(0);
+                }
+                if (cs.size() > 2) {
+                    const auto got = lower_expr(cs[2], ValType::i64);
+                    coerce(*cb_, got, ValType::i64);
+                } else {
+                    cb_->i64_const(0);
+                }
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->local_get(o.ptr_slot);
+                cb_->call(rt_index(bi == sema::Builtin::vector_take ? abi::Rt::vector_take
+                                                                    : abi::Rt::vector_skip));
+                cb_->local_get(o.ptr_slot);
+                return ValType::i32;
+            }
+            case sema::Builtin::vector_for_each: {
+                // `std::for_each(v, f)`：`for i in 0..len { f(elem[i]) }`。
+                // f 是**无捕获** lambda / 函数名，走直接 call（没有闭包环境）。
+                if (cs.size() < 3) return ValType::empty;
+                const auto elem = vector_elem(ast_.node(cs[1]).type);
+                const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
+                const auto eprim = ast_.type(elem).prim;
+                const auto fsym = sema_.symbols[cs[2]];
+                auto fit = fsym.kind == sema::SymKind::func ? func_index_.find(fsym.index)
+                                                            : func_index_.end();
+                if (fit == func_index_.end()) {
+                    error(ErrCode::low_unsupported, cs[2],
+                          "std::for_each 的函数没有函数体（索引缺失）");
+                    return ValType::empty;
+                }
+                const auto va = scratch_local(ValType::i32);
+                const auto iv = scratch_local(ValType::i32);
+                if (va == kNoSlot || iv == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：std::for_each 需要 2 个临时局部，预扫描没算够");
+                    return ValType::empty;
+                }
+                {
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                }
+                cb_->local_set(va);
+                cb_->i32_const(0);
+                cb_->local_set(iv);
+                const int exit = level();
+                cb_->block(ValType::empty);
+                push_ctrl();
+                const int loop = level();
+                cb_->loop(ValType::empty);
+                push_ctrl();
+                cb_->local_get(iv);
+                cb_->local_get(va);
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                cb_->op(WOp::i32_ge_u);
+                cb_->br_if(static_cast<std::uint32_t>(level() - 1 - exit));
+                // f(elem[i])：地址 = data + i * esize（每轮重读 data，扩容后仍有效）
+                cb_->local_get(va);
+                cb_->load(WOp::i32_load, 2, kVecPtrOff);
+                cb_->local_get(iv);
+                cb_->i32_const(static_cast<std::int32_t>(esize));
+                cb_->op(WOp::i32_mul);
+                cb_->op(WOp::i32_add);
+                cb_->load(load_op(esize, eprim), log2_align(esize), 0);
+                cb_->call(fit->second);
+                cb_->local_get(iv);
+                cb_->i32_const(1);
+                cb_->op(WOp::i32_add);
+                cb_->local_set(iv);
+                cb_->br(static_cast<std::uint32_t>(level() - 1 - loop));
+                cb_->end();  // loop
+                pop_ctrl();
+                cb_->end();  // block
+                pop_ctrl();
                 return ValType::empty;
             }
             case sema::Builtin::none: break;

@@ -475,6 +475,28 @@ private:
     /// 取字符串头里的长度与正文起点；越界返回 false（调用方转 trap）。
     [[nodiscard]] auto str_view(std::uint32_t hdr, std::string_view& out) -> bool;
 
+    // —— vector 算法的元素语义（§8：std::find/count/unique/min_element/max_element）——
+    /// 元素的比较语义，与 `abi::Rt` 的 `kind` 实参一一对应。
+    /// 加这一层的原因：导入签名只有标量，元素类型只能在编译期编码成一个小整数，
+    /// 运行期据此决定"符号扩展 / 浮点比较 / 字符串按内容比较"。
+    enum class ElemKind : std::uint32_t {
+        signed_int = 0,    // 有符号整数：按 esize 做符号扩展
+        unsigned_int = 1,  // 无符号整数 / bool：零扩展
+        f64_ = 2,          // 8 字节 IEEE 位型
+        f32_ = 3,          // 低 32 位是 IEEE 位型
+        string_ = 4,       // 4 字节字符串句柄（按内容比较）
+    };
+    /// 取 vector 头的 (元素缓冲, 长度)；头无效（0 / 越界）返回 false，不置 trap。
+    [[nodiscard]] auto vec_parts(std::uint32_t hdr, std::uint32_t& data, std::uint32_t& len)
+        -> bool;
+    /// 第 i 个元素的**规范化位型**：整数按 kind 做符号/零扩展到 64 位，浮点与句柄原样。
+    [[nodiscard]] auto elem_bits(std::uint32_t data, std::uint32_t i, std::uint32_t esize,
+                                 ElemKind kind) -> std::uint64_t;
+    /// 三路比较（-1 / 0 / 1）：整数按值、浮点按数值、字符串按字节字典序。
+    /// 字符串句柄非法时返回 false（`ctx_.trap` 已置）。浮点用**数值**相等
+    /// （-0.0 == 0.0、NaN != NaN），与 `vector.index_of/contains` 的按位比较有意不同。
+    [[nodiscard]] auto elem_cmp(std::uint64_t a, std::uint64_t b, ElemKind kind, int& out) -> bool;
+
     auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
     [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
         -> std::uint64_t;
@@ -1561,6 +1583,73 @@ auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, st
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
     shared_->memory.write(a, n, v);
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
+}
+
+// ---------------------------------------------------------------------------
+// vector 算法的元素语义（std::find / count / unique / min_element / max_element）
+// ---------------------------------------------------------------------------
+// 共同约定：`kind` 由 lowering 按元素类型编码（见 ElemKind），`esize` 是元素字节宽度。
+// 元素一律先规范化成 64 位位型再比较，所以同一个实现覆盖 i8..i64 / u8..u64 / bool /
+// f32 / f64 / string 七类元素。
+
+auto Vm::vec_parts(std::uint32_t hdr, std::uint32_t& data, std::uint32_t& len) -> bool {
+    if (hdr == 0 || hdr + 12 > shared_->memory.size_bytes()) return false;
+    data = static_cast<std::uint32_t>(load_mem(hdr, 0, 4));
+    len = static_cast<std::uint32_t>(load_mem(hdr, 4, 4));
+    return true;
+}
+
+auto Vm::elem_bits(std::uint32_t data, std::uint32_t i, std::uint32_t esize, ElemKind kind)
+    -> std::uint64_t {
+    // esize 只可能是 4 或 8（sema 已把算法限制在数值/布尔/字符串元素上）；
+    // 0 与 >8 只是防御，避免把越界宽度带进 read/write。
+    if (esize == 0) esize = 4;
+    if (esize > 8) esize = 8;
+    const auto raw = load_mem(data, i * esize, esize);
+    if (ctx_.trap) return 0;
+    if (kind != ElemKind::signed_int) return raw;  // 无符号/浮点/句柄：零扩展即可
+    // 有符号整数：按元素宽度符号扩展（i32 元素里的 -1 必须读回 -1，而不是 4294967295）
+    switch (esize) {
+        case 1: return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int8_t>(raw)));
+        case 2: return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int16_t>(raw)));
+        case 4: return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(raw)));
+        default: return raw;
+    }
+}
+
+auto Vm::elem_cmp(std::uint64_t a, std::uint64_t b, ElemKind kind, int& out) -> bool {
+    switch (kind) {
+        case ElemKind::signed_int:
+        case ElemKind::unsigned_int:
+            out = a == b ? 0 : (a < b ? -1 : 1);
+            return true;
+        case ElemKind::f64_: {
+            const auto x = f64_of_bits(a);
+            const auto y = f64_of_bits(b);
+            out = x == y ? 0 : (x < y ? -1 : 1);
+            return true;
+        }
+        case ElemKind::f32_: {
+            const auto x = f32_of_bits(a & 0xFFFF'FFFFu);
+            const auto y = f32_of_bits(b & 0xFFFF'FFFFu);
+            out = x == y ? 0 : (x < y ? -1 : 1);
+            return true;
+        }
+        case ElemKind::string_: {
+            std::string_view x{};
+            std::string_view y{};
+            if (!str_view(static_cast<std::uint32_t>(a), x)) return false;
+            if (!str_view(static_cast<std::uint32_t>(b), y)) return false;
+            // string_view 的字典序（按字节无符号比较）——与 `str_compare` 的语义一致
+            out = x == y ? 0 : (x < y ? -1 : 1);
+            return true;
+        }
+    }
+    out = 0;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3035,13 +3124,12 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             aptr = big_args.data();
         }
         for (std::size_t i = nargs; i-- > 0;) aptr[i] = pop();
-        std::uint64_t r{};
+        abi::HostResult out{};
         try {
             // HostContext 只在 bind_host 时构造一次（6 个 std::function 逐调用构造
             // 是 §9.8 预算里剩余的主要固定成本），这里只切换 TLS 指针。
             auto* prev = abi::tls_host_ctx;
             abi::tls_host_ctx = &host_ctx_;
-            std::uint64_t out{};
             try {
                 out = host_invoker_(mod, imp.name,
                                     std::span<const std::uint64_t>{aptr, nargs});
@@ -3050,7 +3138,6 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 throw;
             }
             abi::tls_host_ctx = prev;
-            r = out;
         } catch (const std::exception& ex) {
             abi::tls_host_ctx = nullptr;
             return failure(ErrCode::rt_trap, SourcePos{},
@@ -3061,7 +3148,22 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             return failure(ErrCode::rt_trap, SourcePos{},
                            std::format("宿主函数 '{}::{}' 抛出未知异常", mod, imp.name));
         }
-        if (!ft.results.empty()) push(r);
+        // §9.4 多返回值：结果个数必须与导入签名一致。不一致说明宿主 thunk 与
+        // schema 不是同一份形状（ABI 错位）——明确 trap，不补零、不截断。
+        if (ft.results.size() > abi::kMaxHostResults) {
+            return failure(ErrCode::rt_trap, SourcePos{},
+                           std::format("宿主函数 '{}::{}' 的导入签名要求 {} 个结果，"
+                                       "超过 HostResult 的上限 {}",
+                                       mod, imp.name, ft.results.size(),
+                                       abi::kMaxHostResults));
+        }
+        if (static_cast<std::size_t>(out.count) != ft.results.size()) {
+            return failure(ErrCode::rt_trap, SourcePos{},
+                           std::format("宿主函数 '{}::{}' 交了 {} 个结果，导入签名要求 "
+                                       "{} 个（宿主注册项与脚本侧载体不一致）",
+                                       mod, imp.name, out.count, ft.results.size()));
+        }
+        for (std::size_t i = 0; i < ft.results.size(); ++i) push(out.values[i]);
         return std::nullopt;
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
@@ -3080,7 +3182,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::gc_alloc, abi::Rt::gc_collect, abi::Rt::gc_live_bytes,
                           abi::Rt::gc_total_bytes, abi::Rt::gc_count,
                           abi::Rt::gc_phase,
-                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_replace_last, abi::Rt::str_find_last_of, abi::Rt::str_find_first_of, abi::Rt::str_find_first_not_of, abi::Rt::str_find_last_not_of, abi::Rt::str_compare, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_split_limit, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_i64_bin_prefix, abi::Rt::str_from_i64_oct_prefix, abi::Rt::str_from_i64_char, abi::Rt::fs_exists, abi::Rt::fs_is_directory, abi::Rt::fs_current_path, abi::Rt::fs_file_size, abi::Rt::fs_create_directory, abi::Rt::fs_remove, abi::Rt::fs_read_text, abi::Rt::fs_write_text, abi::Rt::fs_rename, abi::Rt::fs_copy_file, abi::Rt::env_get, abi::Rt::env_set, abi::Rt::process_id, abi::Rt::process_sleep_ms, abi::Rt::time_now_ms, abi::Rt::time_unix_ms, abi::Rt::fs_read_dir, abi::Rt::fs_join, abi::Rt::fs_parent, abi::Rt::fs_filename, abi::Rt::fs_extension, abi::Rt::fs_stem, abi::Rt::fs_absolute, abi::Rt::fs_is_file, abi::Rt::fs_relative, abi::Rt::fs_canonical, abi::Rt::fs_temp_directory, abi::Rt::fs_remove_all, abi::Rt::fs_copy_directory, abi::Rt::fs_create_directories, abi::Rt::fs_hard_link, abi::Rt::fs_resize_file, abi::Rt::fs_last_write_ms, abi::Rt::fs_is_symlink, abi::Rt::fs_read_symlink, abi::Rt::fs_is_empty, abi::Rt::fs_set_current_path, abi::Rt::net_hostname, abi::Rt::fs_read_lines, abi::Rt::fs_append_text, abi::Rt::fs_write_lines, abi::Rt::env_names, abi::Rt::env_remove, abi::Rt::env_has, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_contains_str, abi::Rt::vector_index_of_str, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::vector_fill, abi::Rt::vector_grow, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
+                          abi::Rt::gc_concurrent_cycles, abi::Rt::vector_clone, abi::Rt::gc_tag_handle, abi::Rt::fiber_new, abi::Rt::select_wait, abi::Rt::fiber_join, abi::Rt::atomic_rmw, abi::Rt::str_find, abi::Rt::str_substr, abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_contains, abi::Rt::str_replace, abi::Rt::str_trim, abi::Rt::str_trim_left, abi::Rt::str_trim_right, abi::Rt::str_count, abi::Rt::str_replace_first, abi::Rt::str_replace_last, abi::Rt::str_find_last_of, abi::Rt::str_find_first_of, abi::Rt::str_find_first_not_of, abi::Rt::str_find_last_not_of, abi::Rt::str_compare, abi::Rt::str_upper, abi::Rt::str_lower, abi::Rt::str_insert, abi::Rt::str_erase, abi::Rt::str_split_sep, abi::Rt::str_split_limit, abi::Rt::str_find_from, abi::Rt::str_rfind, abi::Rt::str_repeat, abi::Rt::atomic_wait, abi::Rt::atomic_notify, abi::Rt::atomic_exchange, abi::Rt::atomic_cas, abi::Rt::atomic_and, abi::Rt::atomic_or, abi::Rt::atomic_xor, abi::Rt::str_pad, abi::Rt::str_pad_fill, abi::Rt::str_from_i64_sign, abi::Rt::str_from_i64_hex_prefix, abi::Rt::str_from_i64_bin_prefix, abi::Rt::str_from_i64_oct_prefix, abi::Rt::str_from_i64_char, abi::Rt::fs_exists, abi::Rt::fs_is_directory, abi::Rt::fs_current_path, abi::Rt::fs_file_size, abi::Rt::fs_create_directory, abi::Rt::fs_remove, abi::Rt::fs_read_text, abi::Rt::fs_write_text, abi::Rt::fs_rename, abi::Rt::fs_copy_file, abi::Rt::env_get, abi::Rt::env_set, abi::Rt::process_id, abi::Rt::process_sleep_ms, abi::Rt::time_now_ms, abi::Rt::time_unix_ms, abi::Rt::fs_read_dir, abi::Rt::fs_join, abi::Rt::fs_parent, abi::Rt::fs_filename, abi::Rt::fs_extension, abi::Rt::fs_stem, abi::Rt::fs_absolute, abi::Rt::fs_is_file, abi::Rt::fs_relative, abi::Rt::fs_canonical, abi::Rt::fs_temp_directory, abi::Rt::fs_remove_all, abi::Rt::fs_copy_directory, abi::Rt::fs_create_directories, abi::Rt::fs_hard_link, abi::Rt::fs_resize_file, abi::Rt::fs_last_write_ms, abi::Rt::fs_is_symlink, abi::Rt::fs_read_symlink, abi::Rt::fs_is_empty, abi::Rt::fs_set_current_path, abi::Rt::net_hostname, abi::Rt::fs_read_lines, abi::Rt::fs_append_text, abi::Rt::fs_write_lines, abi::Rt::env_names, abi::Rt::env_remove, abi::Rt::env_has, abi::Rt::str_from_f64_sci, abi::Rt::str_from_f64_general, abi::Rt::str_from_f64_fixed, abi::Rt::str_from_i64_bin, abi::Rt::str_from_i64_oct, abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_from_f64, abi::Rt::set_new, abi::Rt::set_insert, abi::Rt::set_contains, abi::Rt::set_size, abi::Rt::set_value_at, abi::Rt::set_erase, abi::Rt::set_clear, abi::Rt::set_values, abi::Rt::map_contains, abi::Rt::map_erase, abi::Rt::map_set, abi::Rt::map_clear, abi::Rt::map_clone, abi::Rt::map_get_or, abi::Rt::map_keys, abi::Rt::map_values, abi::Rt::set_clone, abi::Rt::vector_index_of, abi::Rt::vector_contains, abi::Rt::vector_contains_str, abi::Rt::vector_index_of_str, abi::Rt::vector_reserve, abi::Rt::vector_insert, abi::Rt::vector_erase, abi::Rt::vector_reverse, abi::Rt::vector_swap, abi::Rt::vector_assign, abi::Rt::vector_fill, abi::Rt::vector_grow, abi::Rt::vector_find, abi::Rt::vector_count, abi::Rt::vector_sum_i64, abi::Rt::vector_sum_f64, abi::Rt::vector_min_max, abi::Rt::vector_unique, abi::Rt::vector_take, abi::Rt::vector_skip, abi::Rt::argv_vector, abi::Rt::optional_new, abi::Rt::thread_begin,
                           abi::Rt::thread_end, abi::Rt::cv_wait, abi::Rt::cv_notify,
                           abi::Rt::chan_new, abi::Rt::chan_send, abi::Rt::chan_recv,
                           abi::Rt::chan_close, abi::Rt::chan_len, abi::Rt::chan_cap,
@@ -4242,6 +4344,196 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         store_mem(data + i * esize + b, 0, 1, value >> (b * 8));
                     }
                 }
+                return std::nullopt;
+            }
+            case abi::Rt::vector_find: {
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto needle = pop();
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                if (!vec_parts(hdr, data, len)) {
+                    push(0);  // 空容器 / 无效头 → 空 optional
+                    return std::nullopt;
+                }
+                for (std::uint32_t i = 0; i < len; ++i) {
+                    int c = 0;
+                    if (!elem_cmp(needle, elem_bits(data, i, esize, kind), kind, c)) {
+                        return ctx_.trap;
+                    }
+                    if (c != 0) continue;
+                    const auto box = host_alloc(16);
+                    if (ctx_.trap) return ctx_.trap;
+                    store_mem(box, 0, 4, 1);
+                    store_mem(box, 8, 8, i);
+                    if (ctx_.trap) return ctx_.trap;
+                    push(box);
+                    return std::nullopt;
+                }
+                push(0);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_count: {
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto needle = pop();
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                std::uint64_t n = 0;
+                if (vec_parts(hdr, data, len)) {
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        int c = 0;
+                        if (!elem_cmp(needle, elem_bits(data, i, esize, kind), kind, c)) {
+                            return ctx_.trap;
+                        }
+                        if (c == 0) ++n;
+                    }
+                }
+                if (ctx_.trap) return ctx_.trap;
+                push(n);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_sum_i64: {
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                std::uint64_t acc = 0;
+                if (vec_parts(hdr, data, len)) {
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        const auto bits = elem_bits(data, i, esize, kind);
+                        if (ctx_.trap) return ctx_.trap;
+                        acc += bits;  // 二进制补码：有符号/无符号共用一个加法
+                    }
+                }
+                if (ctx_.trap) return ctx_.trap;
+                push(acc);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_sum_f64: {
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                double acc = 0.0;
+                if (vec_parts(hdr, data, len)) {
+                    for (std::uint32_t i = 0; i < len; ++i) {
+                        const auto bits = elem_bits(data, i, esize, kind);
+                        if (ctx_.trap) return ctx_.trap;
+                        acc += (kind == ElemKind::f32_)
+                                   ? static_cast<double>(f32_of_bits(bits & 0xFFFF'FFFFu))
+                                   : f64_of_bits(bits);
+                    }
+                }
+                if (ctx_.trap) return ctx_.trap;
+                push(bits_of_f64(acc));
+                return std::nullopt;
+            }
+            case abi::Rt::vector_min_max: {
+                const auto want_max = as_u32(pop()) != 0;
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                if (!vec_parts(hdr, data, len) || len == 0) {
+                    push(0);  // 空容器 → 空 optional
+                    return std::nullopt;
+                }
+                auto best = elem_bits(data, 0, esize, kind);
+                if (ctx_.trap) return ctx_.trap;
+                for (std::uint32_t i = 1; i < len; ++i) {
+                    const auto cur = elem_bits(data, i, esize, kind);
+                    if (ctx_.trap) return ctx_.trap;
+                    int c = 0;
+                    if (!elem_cmp(cur, best, kind, c)) return ctx_.trap;
+                    // 严格比较：相等时保留**先出现的**那个（std::min_element 语义）
+                    if (want_max ? c > 0 : c < 0) best = cur;
+                }
+                const auto box = host_alloc(16);
+                if (ctx_.trap) return ctx_.trap;
+                store_mem(box, 0, 4, 1);
+                store_mem(box, 8, 8, best);
+                if (ctx_.trap) return ctx_.trap;
+                push(box);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_unique: {
+                const auto kind = static_cast<ElemKind>(as_u32(pop()));
+                const auto esize = as_u32(pop());
+                const auto hdr = as_u32(pop());
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                if (!vec_parts(hdr, data, len)) {
+                    if (ctx_.trap) return ctx_.trap;
+                    push(0);
+                    return std::nullopt;
+                }
+                std::uint32_t out = 0;
+                std::uint64_t last = 0;
+                for (std::uint32_t i = 0; i < len; ++i) {
+                    const auto bits = elem_bits(data, i, esize, kind);
+                    if (ctx_.trap) return ctx_.trap;
+                    if (out != 0) {
+                        int c = 0;
+                        if (!elem_cmp(bits, last, kind, c)) return ctx_.trap;
+                        if (c == 0) continue;  // 与上一个保留的元素相同 → 丢弃
+                    }
+                    if (out != i) {
+                        // 就地左移：逐字节搬（与 vector_insert/erase 同一手法）
+                        for (std::uint32_t b = 0; b < esize; ++b) {
+                            store_mem(data + out * esize + b, 0, 1,
+                                      load_mem(data + i * esize + b, 0, 1));
+                        }
+                        if (ctx_.trap) return ctx_.trap;
+                    }
+                    last = bits;
+                    ++out;
+                }
+                store_mem(hdr, 4, 4, out);
+                if (ctx_.trap) return ctx_.trap;
+                push(out);
+                return std::nullopt;
+            }
+            case abi::Rt::vector_take:
+            case abi::Rt::vector_skip: {
+                const auto dst = as_u32(pop());
+                const auto esize = as_u32(pop());
+                const auto n = as_i64(pop());
+                const auto hdr = as_u32(pop());
+                const bool want_skip = rt == abi::Rt::vector_skip;
+                if (dst == 0 || dst + 12 > shared_->memory.size_bytes()) return std::nullopt;
+                std::uint32_t data = 0;
+                std::uint32_t len = 0;
+                if (!vec_parts(hdr, data, len)) len = 0;  // 无效源按空容器处理
+                if (ctx_.trap) return ctx_.trap;
+                // 钳位（不是 trap）：n < 0 → 0，n > len → len。理由见 API 说明——
+                // views::take 的 n 是"至多取几个"，负值在 C++ 里就是空序列。
+                const auto from = want_skip
+                                      ? static_cast<std::uint32_t>(
+                                            std::clamp<std::int64_t>(n, 0, static_cast<std::int64_t>(len)))
+                                      : 0u;
+                const auto to = want_skip
+                                    ? len
+                                    : static_cast<std::uint32_t>(
+                                          std::clamp<std::int64_t>(n, 0, static_cast<std::int64_t>(len)));
+                const auto count = to > from ? to - from : 0u;
+                std::uint32_t buf = 0;
+                if (count != 0) {
+                    buf = host_alloc(count * esize);
+                    if (ctx_.trap) return ctx_.trap;
+                    for (std::uint32_t k = 0; k < count * esize; ++k) {
+                        store_mem(buf + k, 0, 1, load_mem(data + from * esize + k, 0, 1));
+                    }
+                    if (ctx_.trap) return ctx_.trap;
+                }
+                store_mem(dst, 0, 4, buf);
+                store_mem(dst, 4, 4, count);
+                store_mem(dst, 8, 4, count);
                 return std::nullopt;
             }
             case abi::Rt::vector_assign: {

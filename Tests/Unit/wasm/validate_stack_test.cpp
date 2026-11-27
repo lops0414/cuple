@@ -610,6 +610,237 @@ CUPEL_TEST(wasm_validate, strict_global_init_extended_const_passes) {
     check_valid(module_with_global(ValType::i32, false, init));
 }
 
+// ————————————————————————————————————————————————————————————————
+// §3.3.7 全局初值：`extended-const` 必须**真的被求值**
+//
+// 已登记偏差（docs/deviations.md 2026-11-28 §3.3.7）：`Global::init` 原先只在初值是
+// "单条 `t.const` / 单条 `global.get`"时才填值；`i32`/`i64` 的 add·sub·mul 串起来
+// （extended-const）虽然**校验合法**、`init` 却恒为 0。解释器实例化时只读
+// `init`（`globals_[i] = module->globals[i].init`），于是一个**合法**模块被读成 0。
+// 现在 decode 期对 `init_expr` 做常量折叠，`init_expr` 原样保留。
+// 每条都带逆向验证：把折叠去掉，这些断言立刻红。
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+void push_i32_const(std::vector<std::byte>& out, std::int32_t v) {
+    out.push_back(0x41_b);
+    push_sleb(out, v);
+}
+void push_i64_const(std::vector<std::byte>& out, std::int64_t v) {
+    out.push_back(0x42_b);
+    push_sleb(out, v);
+}
+void push_op(std::vector<std::byte>& out, Op op) { out.push_back(static_cast<std::byte>(op)); }
+void push_global_get(std::vector<std::byte>& out, std::uint32_t idx) {
+    out.push_back(0x23_b);
+    push_uleb(out, idx);
+}
+
+/// 一个 global（初值按原始字节给）+ 一个导出函数 "get"（体是 `global.get 0`）。
+/// 用途：证明折算出来的值**真的进了解释器**，而不是只改了解码后的结构体字段。
+auto module_with_global_getter(ValType type, const std::vector<std::byte>& init)
+    -> std::vector<std::byte> {
+    auto section = [](std::vector<std::byte>& out, std::uint8_t id,
+                      const std::vector<std::byte>& body) {
+        out.push_back(static_cast<std::byte>(id));
+        push_uleb(out, static_cast<std::uint32_t>(body.size()));
+        out.insert(out.end(), body.begin(), body.end());
+    };
+    std::vector<std::byte> out = cupel_test::wasm_header();
+    // type 段：1 个类型 () -> type
+    std::vector<std::byte> tb{};
+    push_uleb(tb, 1);
+    tb.push_back(0x60_b);
+    push_uleb(tb, 0);
+    push_uleb(tb, 1);
+    tb.push_back(static_cast<std::byte>(type));
+    section(out, 0x01, tb);
+    // function 段：1 个函数，类型 0
+    std::vector<std::byte> fb{};
+    push_uleb(fb, 1);
+    push_uleb(fb, 0);
+    section(out, 0x03, fb);
+    // global 段：1 条
+    std::vector<std::byte> gb{0x01_b};
+    append_raw_global(gb, type, false, init);
+    section(out, 0x06, gb);
+    // export 段："get" -> func 0
+    std::vector<std::byte> eb{};
+    push_uleb(eb, 1);
+    push_uleb(eb, 3);
+    for (const char c : std::string_view{"get"}) eb.push_back(static_cast<std::byte>(c));
+    eb.push_back(0x00_b);
+    push_uleb(eb, 0);
+    section(out, 0x07, eb);
+    // code 段：0 个局部 + global.get 0
+    std::vector<std::byte> body{};
+    push_uleb(body, 0);
+    push_global_get(body, 0);
+    body.push_back(0x0B_b);
+    std::vector<std::byte> cb{};
+    push_uleb(cb, 1);
+    push_uleb(cb, static_cast<std::uint32_t>(body.size()));
+    cb.insert(cb.end(), body.begin(), body.end());
+    section(out, 0x0A, cb);
+    return out;
+}
+
+/// 装载 + 校验通过 + 调 "get" 拿到的值（失败返回 nullopt）。
+auto load_and_get(std::vector<std::byte> bytes) -> std::optional<std::uint64_t> {
+    auto vm = interp::Vm::load(std::move(bytes));
+    if (!vm) return std::nullopt;
+    const std::vector<std::uint64_t> no_args{};
+    auto r = vm->invoke(0, no_args);
+    if (!r) return std::nullopt;
+    return std::optional<std::uint64_t>{*r};
+}
+
+}  // namespace
+
+// ① 平坦写法：`(global i32 (i32.const 1) (i32.const 2) (i32.add))` 装载后 init == 3。
+CUPEL_TEST(wasm_global_init, extended_const_flat_add_folds_to_value) {
+    std::vector<std::byte> init{};
+    push_i32_const(init, 1);
+    push_i32_const(init, 2);
+    push_op(init, Op::i32_add);
+
+    const auto bytes = module_with_global(ValType::i32, false, init);
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    if (!m) return;
+    CUPEL_CHECK_EQ(m->globals.size(), std::size_t{1});
+    if (m->globals.empty()) return;
+    CUPEL_CHECK_EQ(m->globals[0].init, std::uint64_t{3});
+    // `init_expr` 必须原样保留（诊断 / 反汇编仍要看原始指令序列）。
+    CUPEL_CHECK_EQ(m->globals[0].init_expr.size(), std::size_t{3});
+
+    // 端到端：解释器实例化只读 `Global::init`，所以它读到的也必须是 3。
+    const auto got = load_and_get(module_with_global_getter(ValType::i32, init));
+    CUPEL_CHECK(got.has_value());
+    if (got) CUPEL_CHECK_EQ(*got, std::uint64_t{3});
+}
+
+// ② 前序全局参与：`(global.get 0) (i32.const 1) (i32.add)` 要按前一条的值算。
+CUPEL_TEST(wasm_global_init, extended_const_reads_preceding_immutable_global) {
+    std::vector<std::byte> body{0x02_b};  // 两个全局
+    append_raw_global(body, ValType::i32, false, init_i32_const(5));
+    std::vector<std::byte> init{};
+    push_global_get(init, 0);
+    push_i32_const(init, 1);
+    push_op(init, Op::i32_add);
+    append_raw_global(body, ValType::i32, false, init);
+
+    auto m = decode(module_with_globals(std::move(body)));
+    CUPEL_CHECK(m.has_value());
+    if (!m) return;
+    CUPEL_CHECK_EQ(m->globals.size(), std::size_t{2});
+    if (m->globals.size() < 2) return;
+    CUPEL_CHECK_EQ(m->globals[0].init, std::uint64_t{5});
+    CUPEL_CHECK_EQ(m->globals[1].init, std::uint64_t{6});
+}
+
+// 位宽语义：i32/i64 的 add·sub·mul 必须按目标位宽**回绕**（wasm 整数运算无 UB、
+// 不饱和），并且 global.wast:19-20 的 z3/z4 形状要算出规范给的值（42 / 43）。
+CUPEL_TEST(wasm_global_init, extended_const_wraps_at_target_width) {
+    // global.wast:19 = 20*2 - 2 + 4 = 42
+    std::vector<std::byte> z3{};
+    push_i32_const(z3, 20);
+    push_i32_const(z3, 2);
+    push_op(z3, Op::i32_mul);
+    push_i32_const(z3, 2);
+    push_op(z3, Op::i32_sub);
+    push_i32_const(z3, 4);
+    push_op(z3, Op::i32_add);
+    auto m32 = decode(module_with_global(ValType::i32, false, z3));
+    CUPEL_CHECK(m32.has_value());
+    if (m32 && !m32->globals.empty()) {
+        CUPEL_CHECK_EQ(m32->globals[0].init, std::uint64_t{42});
+    }
+
+    // global.wast:20 = 20*2 - 2 + 5 = 43（i64 同形）
+    std::vector<std::byte> z4{};
+    push_i64_const(z4, 20);
+    push_i64_const(z4, 2);
+    push_op(z4, Op::i64_mul);
+    push_i64_const(z4, 2);
+    push_op(z4, Op::i64_sub);
+    push_i64_const(z4, 5);
+    push_op(z4, Op::i64_add);
+    auto m64 = decode(module_with_global(ValType::i64, false, z4));
+    CUPEL_CHECK(m64.has_value());
+    if (m64 && !m64->globals.empty()) {
+        CUPEL_CHECK_EQ(m64->globals[0].init, std::uint64_t{43});
+    }
+
+    // 回绕：i32 的 0x4000'0000 * 4 = 2^32 → 0（不能是 UB，也不能饱和成 0xFFFF'FFFF）
+    std::vector<std::byte> wrap32{};
+    push_i32_const(wrap32, 0x40000000);
+    push_i32_const(wrap32, 4);
+    push_op(wrap32, Op::i32_mul);
+    auto mw32 = decode(module_with_global(ValType::i32, false, wrap32));
+    CUPEL_CHECK(mw32.has_value());
+    if (mw32 && !mw32->globals.empty()) {
+        CUPEL_CHECK_EQ(mw32->globals[0].init, std::uint64_t{0});
+    }
+
+    // 回绕：i64 的 (-1) + 1 = 0，再 - 1 = 0xFFFF'FFFF'FFFF'FFFF
+    std::vector<std::byte> wrap64{};
+    push_i64_const(wrap64, -1);
+    push_i64_const(wrap64, 1);
+    push_op(wrap64, Op::i64_add);
+    push_i64_const(wrap64, 1);
+    push_op(wrap64, Op::i64_sub);
+    auto mw64 = decode(module_with_global(ValType::i64, false, wrap64));
+    CUPEL_CHECK(mw64.has_value());
+    if (mw64 && !mw64->globals.empty()) {
+        CUPEL_CHECK_EQ(mw64->globals[0].init, std::uint64_t{0xFFFF'FFFF'FFFF'FFFFull});
+    }
+}
+
+// ③ 负向回归：`global.get` 只能指**前序**且**不可变**的全局。
+// 折叠器不许"猜"——折不出来就保留 0，并且 validate 仍要拒（规则没被放宽）。
+CUPEL_TEST(wasm_global_init, extended_const_global_get_must_be_prior_and_immutable) {
+    // 指向前序**可变**全局：#1 折不出来（保持 0），validate 拒。
+    {
+        std::vector<std::byte> body{0x02_b};
+        append_raw_global(body, ValType::i32, true, init_i32_const(7));  // #0 可变
+        std::vector<std::byte> init{};
+        push_global_get(init, 0);
+        push_i32_const(init, 1);
+        push_op(init, Op::i32_add);
+        append_raw_global(body, ValType::i32, false, init);  // #1 引用 #0
+        auto m = decode(module_with_globals(std::move(body)));
+        CUPEL_CHECK(m.has_value());
+        if (!m) return;
+        if (m->globals.size() >= 2) {
+            CUPEL_CHECK_EQ(m->globals[1].init, std::uint64_t{0});  // 不许把 7+1 算出来
+        }
+        const auto st = validate(*m);
+        CUPEL_CHECK(st.has_value());
+        if (st) CUPEL_CHECK(st->message.contains("可变全局"));
+    }
+    // 指向**后面**的全局（此时它还不在索引空间里）：validate 拒（unknown global）。
+    {
+        std::vector<std::byte> body{0x02_b};
+        std::vector<std::byte> init{};
+        push_global_get(init, 1);  // #0 引用 #1（后序）
+        push_i32_const(init, 1);
+        push_op(init, Op::i32_add);
+        append_raw_global(body, ValType::i32, false, init);
+        append_raw_global(body, ValType::i32, false, init_i32_const(0));
+        auto m = decode(module_with_globals(std::move(body)));
+        CUPEL_CHECK(m.has_value());
+        if (!m) return;
+        if (!m->globals.empty()) {
+            CUPEL_CHECK_EQ(m->globals[0].init, std::uint64_t{0});
+        }
+        const auto st = validate(*m);
+        CUPEL_CHECK(st.has_value());
+        if (st) CUPEL_CHECK(st->message.contains("未知全局"));
+    }
+}
+
 CUPEL_TEST(wasm_validate, strict_data_without_memory_rejected) {
     // memory.wast:18-20 (module (data (i32.const 0))) "unknown memory"：
     // data 段只能初始化已声明的内存。

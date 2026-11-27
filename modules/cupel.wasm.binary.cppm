@@ -1489,6 +1489,88 @@ inline void capture_offset(const std::vector<Instr>& expr, std::uint32_t& offset
     if (expr.size() == 1 && expr[0].op == Op::i32_const) offset = expr[0].a;
 }
 
+/// 全局初值的常量折叠（§3.3.7 的 extended-const 子集）。
+///
+/// 为什么必须在这里算：`Global::init` 是解释器实例化时**唯一**的取值来源
+/// （`globals_[i] = module->globals[i].init`），而以前只有"单条 `t.const` / 单条
+/// `global.get`"才填值。于是 `extended-const` 形态（`i32.add/sub/mul` 等多条指令）
+/// 虽然**校验合法**、`init` 却恒为 0——第三方二进制直接喂解释器就会读到 0。
+///
+/// 认的指令集合**严格对齐** `validate` 的 `check_const_expr`：`t.const`、
+/// `global.get`（指向**前序**且**不可变**的全局）、`i32`/`i64` 的 `add`/`sub`/`mul`。
+/// 出现别的东西、栈形状不对、或最终类型与声明不符时返回 `nullopt`：调用方保留
+/// `init` 的 0，模块是否合法仍由 `validate` 判（解码期不判合法性这条口径不变）。
+///
+/// 整数语义：先按无符号算再截断到目标位宽（wasm 的整数运算是模 2^N 回绕，无 UB；
+/// 不能写成 `uint32_t * uint32_t`——那会先提升到 `int`，溢出即 UB）。
+[[nodiscard]] auto fold_const_init(const std::vector<Instr>& expr, const ConstPool& consts,
+                                  const std::vector<Global>& prior, ValType want)
+    -> std::optional<std::uint64_t> {
+    struct Slot {
+        ValType type{};
+        std::uint64_t bits{};
+    };
+    std::vector<Slot> st{};
+    st.reserve(expr.size());
+    /// 弹出同类型的两个操作数（a = 左，b = 右）；类型不符/下溢都算折叠失败。
+    const auto pop2 = [&st](ValType t, std::uint64_t& a, std::uint64_t& b) -> bool {
+        if (st.size() < 2) return false;
+        if (st[st.size() - 1].type != t || st[st.size() - 2].type != t) return false;
+        b = st.back().bits;
+        a = st[st.size() - 2].bits;
+        st.pop_back();
+        return true;
+    };
+    for (const auto& ins : expr) {
+        switch (ins.op) {
+            case Op::i32_const:
+                st.push_back({ValType::i32, static_cast<std::uint32_t>(consts.get_i32(ins.a))});
+                break;
+            case Op::i64_const:
+                st.push_back({ValType::i64, static_cast<std::uint64_t>(consts.get_i64(ins.a))});
+                break;
+            case Op::f32_const: st.push_back({ValType::f32, consts.get_f32_bits(ins.a)}); break;
+            case Op::f64_const: st.push_back({ValType::f64, consts.get_f64_bits(ins.a)}); break;
+            case Op::global_get:
+                // 只读**前序且不可变**的全局（不可变 ⇒ 值已定型）。越界/可变的模块非法，
+                // 这里不读、直接放弃折叠——不越界访问是对第三方字节的硬要求。
+                if (ins.a >= prior.size() || prior[ins.a].mut) return std::nullopt;
+                st.push_back({prior[ins.a].type, prior[ins.a].init});
+                break;
+            case Op::i32_add:
+            case Op::i32_sub:
+            case Op::i32_mul: {
+                std::uint64_t a = 0;
+                std::uint64_t b = 0;
+                if (!pop2(ValType::i32, a, b)) return std::nullopt;
+                const auto x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a));
+                const auto y = static_cast<std::uint64_t>(static_cast<std::uint32_t>(b));
+                const auto r = ins.op == Op::i32_add   ? x + y
+                               : ins.op == Op::i32_sub ? x - y
+                                                       : x * y;
+                // 结果**覆盖**左操作数所在的槽（pop2 只弹掉了右操作数）。
+                st.back() = {ValType::i32, static_cast<std::uint32_t>(r)};
+                break;
+            }
+            case Op::i64_add:
+            case Op::i64_sub:
+            case Op::i64_mul: {
+                std::uint64_t a = 0;
+                std::uint64_t b = 0;
+                if (!pop2(ValType::i64, a, b)) return std::nullopt;
+                const auto r = ins.op == Op::i64_add   ? a + b
+                               : ins.op == Op::i64_sub ? a - b
+                                                       : a * b;
+                st.back() = {ValType::i64, r};
+                break;
+            }
+            default: return std::nullopt;  // 非法常量指令（nop / i32.ctz / …）：交给 validate
+        }
+    }
+    if (st.size() != 1 || st.front().type != want) return std::nullopt;
+    return st.front().bits;
+}
+
 }  // namespace
 
 auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
@@ -1767,27 +1849,13 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         iexpr.code.pop_back();
                     }
                     g.init_expr = std::move(iexpr.code);
-                    // 单条常量指令照旧把值落进 `init`（解释器/反汇编只看 init）。
-                    if (g.init_expr.size() == 1) {
-                        const auto& i0 = g.init_expr.front();
-                        switch (i0.op) {
-                            case Op::i32_const:
-                                g.init = static_cast<std::uint32_t>(iexpr.consts.get_i32(i0.a));
-                                break;
-                            case Op::i64_const:
-                                g.init = static_cast<std::uint64_t>(iexpr.consts.get_i64(i0.a));
-                                break;
-                            case Op::f32_const: g.init = iexpr.consts.get_f32_bits(i0.a); break;
-                            case Op::f64_const: g.init = iexpr.consts.get_f64_bits(i0.a); break;
-                            case Op::global_get:
-                                // 指向**前序不可变全局**时值等价于它的初值（不可变 ⇒ 已定型）。
-                                // 越界/可变的情况合法性由 validate 拒；这里不读越界。
-                                if (i0.a < mod.globals.size() && !mod.globals[i0.a].mut) {
-                                    g.init = mod.globals[i0.a].init;
-                                }
-                                break;
-                            default: break;
-                        }
+                    // 常量折叠：把初值**求值**成一个值写进 `init`（解释器只读 `init`）。
+                    // 覆盖 `t.const`、`global.get`（前序不可变）与 extended-const 的
+                    // i32/i64 add·sub·mul；折不出来就保留 0，模块合法性交给 validate。
+                    // `init_expr` 原样保留给诊断/反汇编。
+                    if (auto v =
+                            fold_const_init(g.init_expr, iexpr.consts, mod.globals, g.type)) {
+                        g.init = *v;
                     }
                     mod.globals.push_back(std::move(g));
                 }

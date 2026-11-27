@@ -471,6 +471,12 @@ struct Export {
 struct Global {
     ValType type{ValType::i32};
     bool mut{};
+    /// 初值**折叠后的值**（按目标类型位宽存放；i32 是零扩展的 32 位）。
+    /// 解释器实例化时只读这个字段（`globals_[i] = module->globals[i].init`），
+    /// 所以 `extended-const` 形态（多条 t.const / global.get / i32·i64 add·sub·mul）
+    /// 必须在 decode 期折算进来——见 `cupel.wasm.binary` 的 `fold_const_init`。
+    /// 折不出来（非法常量指令 / global.get 越界或指向可变全局 / 栈形状不对）时保持 0，
+    /// 该模块由 validate 拒绝。**不是**合法性依据：合法性看 `init_expr`。
     std::uint64_t init{};
     /// 初值表达式的**平坦化指令序列**（不含收尾 `end`），解码期填。
     /// 解码器不判它合不合法：规范要求"decode 成功、validate 拒绝"（§3.3.7 常量表达式，

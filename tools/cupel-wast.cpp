@@ -206,6 +206,14 @@ struct GlobalDef {
     bool has_raw_init{false};
 };
 
+/// 驱动侧初值求值栈的一格：位型 + 类型。
+/// 带类型是为了在驱动侧也拒绝"值类型与声明的全局类型不符"的初值——否则
+/// 重编码时会把非法模块悄悄修成合法的（旧实现只认单条初值项，没这个口子）。
+struct InitSlot {
+    wasm::ValType type{wasm::ValType::i32};
+    std::uint64_t bits{0};
+};
+
 struct TableDef {
     std::uint32_t min{0};
     std::uint32_t max{0};
@@ -399,6 +407,12 @@ private:
     auto parse_global_type(const Node& n, wasm::ValType& t, bool& mut) -> bool;
     auto eval_init(const Node& n, const std::vector<std::uint64_t>& values,
                    std::uint64_t& out) -> bool;
+    /// 多指令全局初值（`extended-const`）的静态求值：见实现处的注释。
+    auto eval_init_extconst(const std::vector<const Node*>& items,
+                            const std::vector<std::uint64_t>& values, wasm::ValType want,
+                            std::uint64_t& out) -> bool;
+    auto eval_init_item(const Node& n, const std::vector<std::uint64_t>& values,
+                        std::vector<InitSlot>& stack) -> bool;
     auto emit_init(const Node& n, Bytes& out) -> bool;
     auto emit_const_init(Bytes& out, wasm::ValType t, std::uint64_t bits) -> void;
     auto encode_local_runs(Bytes& out, const std::vector<wasm::ValType>& locals) -> void;
@@ -1227,6 +1241,91 @@ auto ModuleCompiler::eval_init(const Node& n, const std::vector<std::uint64_t>& 
     }
 }
 
+// ——— 多指令全局初值（`extended-const`）的静态求值 ———
+//
+// 规范 §3.3.7 的常量表达式在 extended-const 提案下允许 `i32`/`i64` 的
+// add/sub/mul 串起来（`(global i32 (i32.const 1) (i32.const 2) (i32.add))`
+// 是**平坦**写法，不是折叠嵌套）。旧的 run 模式只认"单条初值项"，所以这类
+// 模块整体被计 skip；这里补一个栈机求值器。
+//
+// **只认 validate 的 `check_const_expr` 放的集合**：t.const、global.get
+// （前序全局）、i32/i64 的 add/sub/mul。别的运算（f32.add、i32.and…）在常量
+// 表达式里本来就非法，驱动**不**假装支持——求值失败就照旧 skip。
+//
+// 值口径与 `emit_const_init` 一致：i32 只保留低 32 位，i64 全 64 位。
+auto ModuleCompiler::eval_init_item(const Node& n, const std::vector<std::uint64_t>& values,
+                                    std::vector<InitSlot>& stack) -> bool {
+    if (n.kind != Node::Kind::list || n.items.empty()) return false;
+    const auto head = n.items[0].text;
+    std::uint64_t bits = 0;
+    if (head == "i32.const" && n.items.size() >= 2) {
+        if (!wast::detail::parse_i32_bits(n.items[1].text, bits)) return false;
+        stack.push_back({wasm::ValType::i32, static_cast<std::uint32_t>(bits)});
+        return true;
+    }
+    if (head == "i64.const" && n.items.size() >= 2) {
+        if (!wast::detail::parse_i64_bits(n.items[1].text, bits)) return false;
+        stack.push_back({wasm::ValType::i64, bits});
+        return true;
+    }
+    if (head == "global.get" && n.items.size() >= 2) {
+        std::uint32_t idx = 0;
+        std::string name;
+        const bool named = parse_ref(n.items[1], name, idx);
+        if (named) {
+            const auto it = global_names_.find(name);
+            if (it == global_names_.end()) return false;
+            idx = it->second;
+        }
+        if (idx >= values.size() || idx >= globals_.size()) return false;
+        stack.push_back({globals_[idx].type, values[idx]});
+        return true;
+    }
+    const auto op = wat_op(head);
+    if (!op) return false;
+    const bool is32 = *op == wasm::Op::i32_add || *op == wasm::Op::i32_sub ||
+                      *op == wasm::Op::i32_mul;
+    const bool is64 = *op == wasm::Op::i64_add || *op == wasm::Op::i64_sub ||
+                      *op == wasm::Op::i64_mul;
+    if (!is32 && !is64) return false;
+    // 嵌套折叠写法：先把子项求值进同一个栈（平坦写法里项下没有子项，这里就是空循环）。
+    for (std::size_t i = 1; i < n.items.size(); ++i) {
+        if (!eval_init_item(n.items[i], values, stack)) return false;
+    }
+    if (stack.size() < 2) return false;
+    const auto want = is32 ? wasm::ValType::i32 : wasm::ValType::i64;
+    if (stack.back().type != want || stack[stack.size() - 2].type != want) return false;
+    const auto b = stack.back().bits;
+    const auto a = stack[stack.size() - 2].bits;
+    stack.pop_back();
+    const bool add = *op == (is32 ? wasm::Op::i32_add : wasm::Op::i64_add);
+    const bool sub = *op == (is32 ? wasm::Op::i32_sub : wasm::Op::i64_sub);
+    if (is32) {
+        // 先提升到 64 位再算，最后截断——避免 `uint32_t` 乘法/加法提升到 `int` 溢出。
+        const auto x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(a));
+        const auto y = static_cast<std::uint64_t>(static_cast<std::uint32_t>(b));
+        const auto r = add ? x + y : sub ? x - y : x * y;
+        stack.back() = {want, static_cast<std::uint32_t>(r)};
+    } else {
+        stack.back() = {want, add ? a + b : sub ? a - b : a * b};
+    }
+    return true;
+}
+
+/// 一条全局的全部初值项（平坦写法有多个）→ 一个值。恰好留下 1 个**类型正确**的值才算成功。
+auto ModuleCompiler::eval_init_extconst(const std::vector<const Node*>& items,
+                                        const std::vector<std::uint64_t>& values,
+                                        wasm::ValType want, std::uint64_t& out) -> bool {
+    std::vector<InitSlot> stack{};
+    stack.reserve(items.size());
+    for (const Node* in : items) {
+        if (in == nullptr || !eval_init_item(*in, values, stack)) return false;
+    }
+    if (stack.size() != 1 || stack.front().type != want) return false;
+    out = stack.front().bits;
+    return true;
+}
+
 // strict 模式：把初值表达式按原字节编码（供校验器拒绝）。
 auto ModuleCompiler::emit_init(const Node& n, Bytes& out) -> bool {
     if (n.kind != Node::Kind::list || n.items.empty()) return false;
@@ -1373,14 +1472,22 @@ auto ModuleCompiler::parse_globals() -> void {
             }
             g.raw_init = std::move(raw);
             g.has_raw_init = true;
-        } else {
-            if (decl.init.size() != 1) {
-                fail("global 初值不是单个常量表达式");
-                return;
-            }
+        } else if (decl.init.size() == 1) {
+            // 单条初值项：折叠嵌套写法（`(i32.add (i32.const 1) (i32.const 2))`）
+            // 走老的求值器，行为一字不改。
             std::uint64_t v = 0;
             if (!eval_init(*decl.init[0], values, v)) {
                 fail("global 初值无法静态折叠");
+                return;
+            }
+            g.init = v;
+        } else {
+            // 多条初值项 = 平坦的 extended-const 写法。只认 i32/i64 的 add/sub/mul
+            // 与 t.const / global.get，且值类型必须等于声明的全局类型；其余形态
+            // （含 0 条：类型都没解析出来）仍然 skip。
+            std::uint64_t v = 0;
+            if (!eval_init_extconst(decl.init, values, g.type, v)) {
+                fail("global 初值不是单个常量表达式");
                 return;
             }
             g.init = v;

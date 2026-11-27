@@ -64,6 +64,7 @@
 - [x] 宿主导入分发（运行时 + `cpp.<mod>`）
 - [ ] `ref/wasm-spec/test/core` 全量一致性通过。**驱动已交付**（FEAT-WAST-001）：**20 个核心文件 0 失败**（7387/0/333）；**全语料 97 文件：17463 通过 / 12 失败 / 2590 跳过**（起点 17043/207）。**剩余 12 条**：`labels` 3（`br` 到 loop 的标签类型）、`func_ptrs` 4（表索引/`unknown type` 校验）、`data`/`elem` 2、`binary` 1（`ref null` 超大类型索引）、其余 2
 - [x] **wast 根因（已修）**：decoder 的标签空间不含函数隐式 label…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
+- [x] **`extended-const` 全局初值求值**（FEAT-WAST-009，2026-11-28）：`decode` 期常量折叠（`t.const` / 前序不可变 `global.get` / `i32·i64` 的 add·sub·mul，按目标位宽模回绕）。**诚实结论**：`.wast` 数字**逐字节不变**（17463/12/2590）——原 deviation 里"56 条 skip 由它引起"是**归因错误**，那 56 条来自 `call_ref`/`return_call_ref` 的 typed function reference（`(ref $ll)` 类型解析 + `Op::call_ref` 根本没有），与 extended-const 无关。**同源未修**：`capture_offset` 只认单条 `i32.const`，合法的 extended-const 段偏移仍按 0 写入
 - [x] **wast 根因（已修）**：validator：`br` 到 block 的多态 end 未把栈顶改写成 block 结果…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
 - [x] **wast 根因（已修）**：validator：多态 `select` 把缺失操作数默认成 i32…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
 - [x] **wast 根因（已修）**：validator：用 loop 的结果元数当**分支**元数…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83

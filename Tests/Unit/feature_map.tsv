@@ -189,6 +189,7 @@ FEAT-GC-018	§22.4	`--dump-object-kinds` 的判定语料：Vec2=value / Node·Tr
 FEAT-GC-019	§22.3.1	销毁时机 1/4：局部作用域出口、break/continue、提前 return、move 参数在被调用方作用域结束	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-020	§22.3.1	销毁时机 2：成员按声明逆序销毁（并修掉把转换构造当拷贝构造的 lowering 缺陷）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-021	§22.3.1	销毁时机 3：`out` 参数由调用方提供存储并负责销毁，被调用方在其中构造	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-022	§22.1	三本账分离：graph_bytes（gc_alloc）/ storage_bytes（cupel.alloc）/ runtime_bytes（通道缓冲等内部对象）分别计数	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-006	§5.1	异步 GC：分配超阈值自动启动后台标记/清扫（SATB 写屏障 + 快照根，与 mutator 并行）（统计经 C++ 访问器）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-007	§5.1	高压下的循环引用回收：300 个环（9000 节点）+ 3 万垃圾，自动并发回收后 live=0	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-008	§5.1	SATB 插入屏障压力：标记期间持续把新节点挂到链尾，2 万节点链遍历完整	done	Tests/Unit/lang/gc_test.cpp	1

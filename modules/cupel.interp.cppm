@@ -228,8 +228,18 @@ public:
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
+    /// §22.1 **三本账**（分开计数，各自机器可查）：
+    ///   - `graph_bytes`：用户图类型对象的载荷（走 `gc_alloc`，带对象头、被 GC 扫描）——
+    ///     这是"用户选择了 GC 语义"的唯一来源；
+    ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc`，无对象头）——
+    ///     有容器就有它，与"用户选了 GC"正交；
+    ///   - `runtime_bytes`：运行时内部对象（闭包环境 / channel buffer / fiber 栈，
+    ///     走 `alloc_runtime`，不计入用户类型门禁）。
     struct GcStats {
         std::uint64_t total_bytes{};
+        std::uint64_t graph_bytes{};    ///< 用户图类型对象的载荷字节（§22.1 第一本账）
+        std::uint64_t storage_bytes{};  ///< 容器/字符串存储字节（§22.1 第二本账）
+        std::uint64_t runtime_bytes{};  ///< 运行时内部对象字节（§22.1 第三本账）
         std::uint64_t live_bytes{};
         std::uint64_t goal_bytes{};  ///< 下一次自动回收的分配目标（GOGC）
         std::uint32_t runs{};
@@ -718,6 +728,10 @@ struct SharedState {
         alignas(64) std::atomic<std::uint32_t> gc_jobs_pending{0};
         std::atomic<std::uint64_t> gc_total_bytes{0};
         std::atomic<std::uint64_t> gc_live_bytes{0};
+        /// §22.1 第二本账：容器/字符串存储的累计字节（`cupel.alloc`）。
+        std::atomic<std::uint64_t> stats_storage_bytes{0};
+        /// §22.1 第三本账：运行时内部对象的累计字节（闭包环境 / channel buffer / fiber 栈）。
+        std::atomic<std::uint64_t> stats_runtime_bytes{0};
         std::atomic<std::uint32_t> gc_runs{0};
         std::unordered_set<std::uint32_t> gc_roots{};
     };
@@ -1988,7 +2002,14 @@ auto Vm::gc_stats() -> GcStats {
         live += p.live_bytes;
     }
     std::lock_guard lk(shared_->gc_mu);
-    return GcStats{total, live, gc_thread_->goal_bytes,
+    // §22.1 三本账：graph_bytes 就是 GC 累计分配（用户图类型对象的载荷+对象头），
+    // storage/runtime 各自由对应导入累加，三者互不重叠。
+    return GcStats{total,
+                   total,
+                   shared_->stats_storage_bytes.load(std::memory_order_relaxed),
+                   shared_->stats_runtime_bytes.load(std::memory_order_relaxed),
+                   live,
+                   gc_thread_->goal_bytes,
                    shared_->gc_runs.load(std::memory_order_relaxed),
                    gc_thread_->concurrent_cycles.load(std::memory_order_relaxed),
                    gc_thread_->assist_marks,
@@ -2944,7 +2965,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 return std::nullopt;
             }
             case abi::Rt::alloc: {
-                push(host_alloc(as_u32(pop())));
+                // §22.1 第二本账：容器/字符串的原始存储（无对象头，与用户是否用图类型无关）。
+                const auto n = as_u32(pop());
+                shared_->stats_storage_bytes.fetch_add(n, std::memory_order_relaxed);
+                push(host_alloc(n));
                 return std::nullopt;
             }
             case abi::Rt::mem_copy: {
@@ -4972,6 +4996,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 cnew.data_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
                 cnew.space_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
                 cnew.cap = static_cast<std::size_t>(cap);
+                // §22.1 第三本账：通道缓冲是运行时内部对象（不是用户类型、也不是容器存储）。
+                shared_->stats_runtime_bytes.fetch_add(
+                    static_cast<std::uint64_t>(cap) * abi::kChanElemBytes,
+                    std::memory_order_relaxed);
                 push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }

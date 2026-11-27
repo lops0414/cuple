@@ -949,3 +949,60 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find(std::string{"dtor 9"} + nl) != std::string::npos);
     CUPEL_CHECK(r.output.find("after scope") != std::string::npos);
 }
+
+// FEAT-GC-022（§22.1 三本账）：用户图类型 / 容器存储 / 运行时内部对象必须**分开计数**，
+// 否则"零开销"无法按账核对（旧实现只有 total_bytes 与 live_bytes 两档）。
+CUPEL_TEST(gc, three_accounts_are_separate) {
+    // ① 只有值类型 + 容器：graph_bytes 必须为 0（用户没选图类型），storage_bytes > 0。
+    auto storage_only = run_source(R"(
+import std;
+main: () -> int = {
+    v: std::vector<i64> = {};
+    v.push_back(1);
+    v.push_back(2);
+    s: std::string = "hello world, this is storage";
+    std::println("(v.size())$ (s.size())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(storage_only.compiled);
+    CUPEL_CHECK(storage_only.ran);
+    CUPEL_CHECK_EQ(storage_only.stats.graph_bytes, 0u);
+    CUPEL_CHECK(storage_only.stats.storage_bytes > 0u);
+
+    // ② 图类型：graph_bytes > 0，且不是从容器来的。
+    auto graph = run_source(R"(
+import std;
+Node: type = {
+    id: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    { a := Node(1); a.next = Node(2); }
+    runtime.debug_gc();
+    return 0;
+}
+)");
+    CUPEL_CHECK(graph.compiled);
+    CUPEL_CHECK(graph.ran);
+    CUPEL_CHECK(graph.stats.graph_bytes > 0u);
+
+    // ③ 通道缓冲：运行时内部对象，计入 runtime_bytes 而不是前两本账。
+    auto runtime_only = run_source(R"(
+import std;
+main: () -> int = {
+    ch: chan<i64> = chan<i64>(64);
+    ch <- 7;
+    ch.close();
+    v: i64 = 0;
+    for ch do (x) { v = x; }
+    std::println("(v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(runtime_only.compiled);
+    CUPEL_CHECK(runtime_only.ran);
+    CUPEL_CHECK_EQ(runtime_only.stats.graph_bytes, 0u);
+    CUPEL_CHECK(runtime_only.stats.runtime_bytes > 0u);
+}

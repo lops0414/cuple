@@ -352,15 +352,14 @@
 - [x] **§22.4 `--dump-object-kinds` 验收口径**：已实现（`cupel x.cc2 --dump-object-kinds` 打 `object-kind<TAB>名字<TAB>类别<TAB>字节`）；FEAT-GC-018 用判定语料逐条核对（value/graph/resource）。
 - [x] **§22.3 静态终点**：§22.3.1 的 1/2/4 条已有回归用例（FEAT-GC-019：作用域出口、break/continue、提前 return、move 参数；FEAT-GC-020：成员逆序）。**仍未覆盖**：第 6 条模块级用户类型变量（`g: G = ()` 被 sema 拒绝）。第 3 条 `out` 参数已实现（FEAT-GC-021：用户类型按地址传递，调用方提供存储并负责销毁；标量 out 仍随 v0.2 多值返回交付）。
 
-- [ ] **三本账分离**（§22.1：`alloc_graph` / `cupel.alloc` / `alloc_runtime`）：当前只有 `cupel.alloc` 与对象头两档，
-      门禁无法分别计数。
+- [x] **三本账分离**（§22.1）：`GcStats` 增加 `graph_bytes`（用户图类型对象）/ `storage_bytes`（容器与字符串存储）/ `runtime_bytes`（通道缓冲等运行时内部对象），三者互不重叠；FEAT-GC-022 用三个程序分别核对。**仍缺**：闭包环境与 fiber 栈还没计入 `runtime_bytes`（当前只统计通道缓冲），等闭包落地时补。
 
 ## FAIL（违反初稿约束，按规则必须修或由用户豁免）
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 协作式；`thread::spawn` 跑在 `CUPEL_WORKERS` 个 worker 上（默认 `hardware_concurrency`），每 worker 本地队列 + work stealing；共享全局/chan/cv/futex/join/atomic 与 STW GC 可用；分配堆已分区（每分区 bump arena + 独立锁，分配热路径无全局锁），join 期间由阻塞方 solo 回收，并发 `println` 已逐行原子。**仍缺**：① 阶段 B 并发标记（灰色队列分片 + 原子屏障 + 并行标记，见 scheduler.md §14）；② 运行中执行体迁移/抢占式安全点（F4-b2e）；③ TSan 全绿（仅 Linux CI 可验）；④ §6.10 8 核 ≥6.5× 需同构核环境验收 | 2026-11-26 `run_ns` 口径：并发分配 4 worker **3.21×**（阶段 A ≥2.5× 达标）、8 worker **5.66×**；独立计算 8 worker **2.91×**（本机 6P+8E+2LP 异构核，超过 6 worker 回落 E 核；任务数=worker 数才公平，见 performance.md）。CI 已加 `perf-scaling` job 沉淀同构核数据 | 继续实现 ①②；③④ 需用户确认验收环境或书面豁免 |
-| F22 | §22（v0.21 硬约束） | 已落地：图类型自动判定（SCC）、`@managed` 删除并报错、doccheck 新输出格式；**未落地**：§22.5 图类型含资源字段的编译期错误、§22.4 `--dump-object-kinds` 八行语料门禁、§22.3 六条销毁时机的逐条覆盖、§22.1 三本账分离 | 见 TODO「v0.21 §22 实施状态」 | 按 §22 逐条补齐；在补齐前不得宣称 §22 完成 |
+| F22 | §22（v0.21 硬约束） | 已落地：图类型自动判定（SCC）、`@managed` 删除并报错、doccheck 新输出格式、§22.5 图类型含资源字段的编译期错误、§22.4 `--dump-object-kinds` 判定语料、§22.3.1 第 1/2/3/4 条销毁时机、§22.1 三本账（graph/storage/runtime）。**未落地**：§22.3.1 第 6 条（模块级用户类型变量：线程局部 + 退出析构）、闭包环境与 fiber 栈还没计入 runtime 账 | 见 TODO「v0.21 §22 实施状态」 | 补齐前不宣称 §22 完成 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；fast/full 差分门禁已建立（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；收益上限测算：单遍直发预计 39ms → ~26ms，1MB 可到 100–110ms < 120ms 预算（见 performance.md）| `docs/deviations.md` | **BLOCKED（架构级）**：要把语义检查从「二次遍历 AST」改为「解析时就地检查」，并让 lower 直接消费 token 流；这是 P4 的主体重写，需要独立的一轮完整预算，不适合在零散回合里动 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）

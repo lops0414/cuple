@@ -30,7 +30,7 @@
 | span | `std::span<T>` 12 字节视图 + 跨边界 `(ptr,len)` 映射 | FEAT-SPAN-001/002 |
 | REPL | 回放式持久会话（绑定跨行存活、`:list`/`:save`）、无参数默认进 REPL | FEAT-F9-REPL-001 |
 
-门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 559 特性 / 831 用例。
+门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 569 特性 / 901 用例。
 
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 

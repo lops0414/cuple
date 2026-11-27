@@ -852,3 +852,69 @@ main: () -> int = { return 0; }
     CUPEL_CHECK_EQ(kind_of("Tree"), std::string{"graph"});        // 自环（两处）
     CUPEL_CHECK_EQ(kind_of("FileHolder"), std::string{"resource"});  // 内联资源字段
 }
+
+// FEAT-GC-019（§22.3.1 六条销毁时机中的 1/2/4）：局部对象在作用域出口、break/continue、
+// 函数提前 return、move 参数在**被调用方**作用域结束时都要执行同一个析构函数。
+// 顺带锁住一个修好的 lowering 缺陷：把 `operator=(out this, x: i64)`（转换构造）
+// 误当拷贝构造/赋值运算符，会生成 call(目的地址, 源地址) 去调收 i64 的函数（E_WASM_0304）。
+CUPEL_TEST(gc, destruction_timings_scope_break_continue_return) {
+    auto r = run_source(R"(
+import std;
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+    operator=: (move this) = { std::println("dtor (n)$"); }
+}
+early: (v: i64) -> i64 = {
+    g := G(5);
+    if v > 0 { return 7; }
+    return 8;
+}
+movein: (move g: G) = { std::println("movein"); }
+main: () -> int = {
+    { a := G(1); }
+    for 0 ..< 3 do (i) { b := G(2); if i == 1 { break; } }
+    for 0 ..< 3 do (i) { c := G(3); if i < 2 { continue; } }
+    x := early(1);
+    std::println("x=(x)$");
+    { m := G(4); movein(m); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"dtor 1"} + nl + "dtor 2" + nl + "dtor 2" + nl +
+                       "dtor 3" + nl + "dtor 3" + nl + "dtor 3" + nl + "dtor 5" + nl +
+                       "x=7" + nl + "movein" + nl + "dtor 4" + nl);
+}
+
+// FEAT-GC-020（§22.3.1 第 2 条）：成员按**逆序**销毁（b 先于 a），与声明顺序相反。
+CUPEL_TEST(gc, members_destroy_in_reverse_order) {
+    auto r = run_source(R"(
+import std;
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+    operator=: (move this) = { std::println("dtor (n)$"); }
+}
+Holder: type = {
+    a: G = ();
+    b: G = ();
+    operator=: (out this) = { a = G(1); b = G(2); }
+}
+main: () -> int = {
+    { h := Holder(); }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    // 构造期的两个临时（1、2）先析构，随后按 b、a 逆序析构成员。
+    CUPEL_CHECK_EQ(r.output, std::string{"dtor 2"} + nl + "dtor 1" + nl + "dtor 2" + nl +
+                                 "dtor 1" + nl);
+}

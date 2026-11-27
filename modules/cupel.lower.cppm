@@ -773,7 +773,7 @@ private:
         const auto elem = vector_elem(t);
         if (elem == kInvalidType) return false;
         const auto* eti = type_info(elem);
-        return eti != nullptr && !eti->is_managed && copy_ctor_of(*eti) != kNoNode;
+        return eti != nullptr && !eti->is_managed && copy_ctor_of(*eti, elem) != kNoNode;
     }
 
     /// 函数体内是否出现需要内联循环的容器整体拷贝（决定是否预留 clone 临时槽）。
@@ -1935,18 +1935,46 @@ private:
     // 逐元素的拷贝构造与析构由这里**生成的代码**完成——宿主不认识用户类型。
 
     /// 元素类型的"拷贝构造"：`operator=(out this, that)`（唯一形参是同类对象）。
-    [[nodiscard]] auto copy_ctor_of(const sema::TypeInfo& ti) const -> NodeId {
+    /// 用户自定义**拷贝构造**：`operator=(out this, that)`——唯一实参必须就是本类型。
+    ///
+    /// 反例（2026-11-27 实测踩到）：`operator=(out this, x: i64)` 是**转换构造**，
+    /// 它的唯一实参是 i64。把它当拷贝构造会在 `emit_copy_value` 里生成
+    /// `call(目的地址 i32, 源地址 i32)` 去调一个收 i64 的函数，产物过不了类型栈校验
+    /// （E_WASM_0304 “call 实参类型不符”）。
+    [[nodiscard]] auto copy_ctor_of(const sema::TypeInfo& ti, TypeId self_type) const -> NodeId {
         for (auto c : ti.ctors) {
-            if (ctor_params(c).size() == 1) return c;
+            const auto ps = ctor_params(c);
+            if (ps.size() != 1) continue;
+            const auto pt = ast_.type(ast_.node(ps[0]).b);
+            const auto st = ast_.type(self_type);
+            if (pt.prim != Prim::user || st.prim != Prim::user || pt.pointee != st.pointee) {
+                continue;
+            }
+            return c;
         }
         return kNoNode;
     }
 
     /// 用户赋值运算符：`operator=(inout this, that)`（§22.2）。没有就逐成员拷贝。
-    [[nodiscard]] auto assign_op_of(const sema::TypeInfo& ti) const -> NodeId {
+    /// 找用户写的**赋值**运算符 `operator=(inout this, that)`。
+    ///
+    /// 关键：必须校验唯一实参的类型就是 `self_type` 本身——`operator=(out this, x: i64)`
+    /// 是**转换构造**，不是赋值；把它当赋值会生成 `call(目的地址 i32, 源地址 i32)` 去调
+    /// 一个收 i64 的函数，产物直接过不了类型栈校验
+    /// （2026-11-27 实测：`h.a = G(3)` 报 E_WASM_0304 “call 实参类型不符”）。
+    [[nodiscard]] auto assign_op_of(const sema::TypeInfo& ti, TypeId self_type) const -> NodeId {
         for (auto m : ti.methods) {
             if (ast_.name_text(ast_.node(m).a) != "operator=") continue;
-            if (ctor_params(m).size() == 1) return m;
+            const auto ps = ctor_params(m);
+            if (ps.size() != 1) continue;
+            // 比较"被指类型声明"而不是 TypeId：同一类型在不同书写位置会有不同的
+            // TypeId 节点，但它们 resolved 后的 pointee（type_decl 的 NodeId）相同。
+            const auto pt = ast_.type(ast_.node(ps[0]).b);
+            const auto st = ast_.type(self_type);
+            if (pt.prim != Prim::user || st.prim != Prim::user || pt.pointee != st.pointee) {
+                continue;
+            }
+            return m;
         }
         return kNoNode;
     }
@@ -2122,7 +2150,7 @@ private:
         const auto elem = vector_elem(vec_type);
         const auto* eti = type_info(elem);
         if (eti == nullptr || eti->is_managed) return false;
-        const auto cc = copy_ctor_of(*eti);
+        const auto cc = copy_ctor_of(*eti, elem);
         if (cc == kNoNode) return false;
         const auto f = func_index_.find(cc);
         if (f == func_index_.end()) return false;
@@ -2277,7 +2305,7 @@ private:
         if (const auto* ti = type_info(t); ti != nullptr && !ti->is_managed) {
             // 用户自定义拷贝构造优先（§22.2）：有 operator=(out this, that) 就调它，
             // 没有才走编译期生成的逐成员深拷贝。
-            if (const auto cc = copy_ctor_of(*ti); cc != kNoNode) {
+            if (const auto cc = copy_ctor_of(*ti, t); cc != kNoNode) {
                 if (auto f = func_index_.find(cc); f != func_index_.end()) {
                     dst();
                     src();
@@ -2635,7 +2663,7 @@ private:
             cb_->local_get(ea);  // ea 存的是指针值，不是对象地址
             cb_->load(WOp::i32_store, 2, 0);
         } else {
-            const auto cc = eti != nullptr ? copy_ctor_of(*eti) : kNoNode;
+            const auto cc = eti != nullptr ? copy_ctor_of(*eti, elem) : kNoNode;
             if (cc != kNoNode) {
                 cb_->local_get(ns);
                 cb_->local_get(ea);
@@ -6240,7 +6268,7 @@ private:
             if (lti != nullptr && !lti->is_managed &&
                 ast_.node(rhs).type == ast_.node(lhs).type) {
                 const auto slot = sema_.symbols[lhs].index;
-                const auto op = assign_op_of(*lti);
+                const auto op = assign_op_of(*lti, ast_.node(lhs).type);
                 if (op != kNoNode) {
                     if (auto f = func_index_.find(op); f != func_index_.end()) {
                         cb_->local_get(slot);
@@ -6401,7 +6429,7 @@ private:
             coerce(*cb_, got, ValType::i32);
             cb_->local_set(src);
             const auto* mti = type_info(ln.type);
-            const auto aop = mti != nullptr ? assign_op_of(*mti) : kNoNode;
+            const auto aop = mti != nullptr ? assign_op_of(*mti, ln.type) : kNoNode;
             if (aop != kNoNode) {
                 if (auto f = func_index_.find(aop); f != func_index_.end()) {
                     cb_->local_get(dst);

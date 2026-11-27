@@ -350,8 +350,8 @@
       文档改成新写法后输出比对会静默失效）——已用"故意改错一行"的反例验证会失败。
 - [x] **§22.5 图类型含资源字段 = 编译期错误**：已实现（FEAT-GC-017，`Bad` 含 `std::fs::File` 直接 E_SEMA_0201）。
 - [x] **§22.4 `--dump-object-kinds` 验收口径**：已实现（`cupel x.cc2 --dump-object-kinds` 打 `object-kind<TAB>名字<TAB>类别<TAB>字节`）；FEAT-GC-018 用判定语料逐条核对（value/graph/resource）。
-- [ ] **§22.3 静态终点全覆盖**：`return`/`break`/`continue`/异常展开路径上的析构插入仍按 v0.1 子集，
-      未逐条核对 §22.3.1 的六条时机。
+- [x] **§22.3 静态终点**：§22.3.1 的 1/2/4 条已有回归用例（FEAT-GC-019：作用域出口、break/continue、提前 return、move 参数；FEAT-GC-020：成员逆序）。**仍未覆盖**：第 3 条 `out` 参数（lowering 报 E_LOW_0300，v0.1 子集未实现）、第 6 条模块级用户类型变量（`g: G = ()` 被 sema 拒绝）。
+
 - [ ] **三本账分离**（§22.1：`alloc_graph` / `cupel.alloc` / `alloc_runtime`）：当前只有 `cupel.alloc` 与对象头两档，
       门禁无法分别计数。
 

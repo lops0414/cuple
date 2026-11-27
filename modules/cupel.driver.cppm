@@ -176,6 +176,10 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             r.diagnostics.push_back(Diagnostic{
                 ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
                 std::format("内部错误：lowering 产物未通过类型栈校验：{}", st->message)});
+            // 自检失败时可选地把产物打到 stderr：没有反汇编就只能靠猜（2016 行级别）。
+            if (std::getenv("CUPEL_DUMP_ON_FAIL") != nullptr) {
+                std::println(std::cerr, "{}", wasm::disassemble(*decoded));
+            }
             return r;
         }
     }

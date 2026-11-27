@@ -38,19 +38,17 @@ CUPEL_TEST(sema_scope, shadowing_in_inner_block_is_allowed) {
 // 传参语义的门禁：**只允许明确支持的**，其余必须编译期拒绝——静默接受会让调用点拿到
 // "调用成功但值没写回"的坏程序，比编译失败难查得多。
 //
-// 当前状态（2026-11-28）：`out` 的**标量**形态已按多值返回实现（FEAT-FUNC-011），
-// 因此从"拒绝"名单移到"接受"名单；`inout` 的**标量**形态仍未实现
-//（用户类型/容器走地址那条已有），`forward` 也仍未实现——这两者继续拒绝。
+// 当前状态（2026-11-28）：`out` 与 `inout` 的**标量**形态都已交付（标量 out 走
+// 多值返回 FEAT-FUNC-011；标量 inout 是 F22 最后一项：读入 + 写回，用户类型/容器
+// 继续走地址），两者都从"拒绝"名单移到"接受"名单；只剩 `forward` 仍未实现，继续拒绝。
 CUPEL_TEST(sema_scope, unimplemented_pass_modes_are_rejected) {
-    for (const auto* pass : {"inout", "forward"}) {
-        Analyzed a{std::format("f: ({} x: int) = {{\n    x = 1;\n}}\n", pass)};
-        CUPEL_CHECK(!a.ok());
-        CUPEL_CHECK(a.has(ErrCode::low_unsupported));
-    }
+    Analyzed a{"f: (forward x: int) = {\n    x = 1;\n}\n"};
+    CUPEL_CHECK(!a.ok());
+    CUPEL_CHECK(a.has(ErrCode::low_unsupported));
 }
 
 CUPEL_TEST(sema_scope, implemented_pass_modes_are_accepted) {
-    for (const auto* pass : {"in", "move", "copy", "out"}) {
+    for (const auto* pass : {"in", "move", "copy", "out", "inout"}) {
         Analyzed a{std::format(
             "f: ({} x: int) = {{\n"
             "    y := x;\n"
@@ -58,6 +56,22 @@ CUPEL_TEST(sema_scope, implemented_pass_modes_are_accepted) {
             pass)};
         CUPEL_CHECK(a.ok());
     }
+}
+
+// 标量 inout 的调用约定：形参**占一个 wasm 参数位**（读入），同时登记进
+// `inout_params`（结束时作为额外 result 交回）。标量 out 则两者都不占参数位。
+CUPEL_TEST(sema_scope, scalar_inout_param_occupies_wasm_param_slot) {
+    Analyzed inout{"f: (inout x: int) = {\n    x = x + 1;\n}\n"};
+    CUPEL_CHECK(inout.ok());
+    CUPEL_CHECK_EQ(inout.sema.funcs[0].param_count, 1u);
+    CUPEL_CHECK_EQ(inout.sema.funcs[0].inout_params.size(), 1u);
+    CUPEL_CHECK(inout.sema.funcs[0].out_params.empty());
+
+    Analyzed out{"f: (out x: int) = {\n    x = 1;\n}\n"};
+    CUPEL_CHECK(out.ok());
+    CUPEL_CHECK_EQ(out.sema.funcs[0].param_count, 0u);
+    CUPEL_CHECK_EQ(out.sema.funcs[0].out_params.size(), 1u);
+    CUPEL_CHECK(out.sema.funcs[0].inout_params.empty());
 }
 
 CUPEL_TEST(sema_scope, parameter_without_pass_modifier_is_in) {

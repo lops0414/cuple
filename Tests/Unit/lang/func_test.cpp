@@ -661,3 +661,644 @@ main: () -> int = { return 0; }
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }
+
+// ===========================================================================
+// 标量 `inout` 参数（F22 最后一项）：调用前把实参值**读入**一个普通 wasm 形参，
+// 函数内可读可写；函数结束时的局部值作为额外 result 交回，调用点写回实参变量。
+// 结果序 = `[显式返回值?, out1..outM, inout1..inoutN]`（out 组在前、inout 组在后，
+// 各组内按声明顺序；调用点逆序写回）。用户类型/容器的 inout 仍走地址通路
+// （按"是不是标量"分派），两者可以在同一次调用里共存。
+// ===========================================================================
+
+// 读入 + 写回：`x += 1` 必须基于**调用前**的值（若只写不读，n 会变成 1）。
+CUPEL_TEST(func, inout_param_read_and_write_back) {
+    auto r = run_source(R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    n: i64 = 41;
+    bump(n);
+    std::println("n=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=42\n"});
+}
+
+// 读入这一半单独钉住：累加必须看到实参的原值（10 + 5 = 15，不是 5）。
+CUPEL_TEST(func, inout_param_reads_initial_value) {
+    auto r = run_source(R"(
+import std;
+
+add: (inout x: i64, d: i64) = { x = x + d; }
+
+main: () -> int = {
+    n: i64 = 10;
+    add(n, 5);
+    std::println("(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15\n"});
+}
+
+// 与显式返回值组合：结果序 [返回, x]。`return old` 交回旧值，x 被写回新值。
+CUPEL_TEST(func, inout_param_with_scalar_return) {
+    auto r = run_source(R"(
+import std;
+
+take: (inout x: i64, d: i64) -> i64 = {
+    old := x;
+    x = x + d;
+    return old;
+}
+
+main: () -> int = {
+    n: i64 = 7;
+    prev := take(n, 5);
+    std::println("(prev)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7 12\n"});
+}
+
+// 与 out 混用：out 只写、inout 读写；结果序固定为 [返回, out 组, inout 组]，
+// 与形参在**源语言里的先后**无关（下面两个声明顺序给出同一组值）。
+CUPEL_TEST(func, inout_param_mixed_with_out) {
+    auto r = run_source(R"(
+import std;
+
+mix: (out a: i64, inout b: i64) -> i64 = {
+    a = b * 2;
+    b = b + 1;
+    return a + b;
+}
+
+mix_reversed: (inout b: i64, out a: i64) -> i64 = {
+    a = b * 2;
+    b = b + 1;
+    return a + b;
+}
+
+main: () -> int = {
+    b: i64 = 4;
+    a: i64 = 0;
+    r := mix(a, b);
+    std::println("(r)$ (a)$ (b)$");
+
+    b2: i64 = 4;
+    a2: i64 = 0;
+    r2 := mix_reversed(b2, a2);
+    std::println("(r2)$ (a2)$ (b2)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"13 8 5\n13 8 5\n"});
+}
+
+// 混合车道：f64 按 f64 车道、bool 按 i32 车道各自读入/写回，没有位拼接。
+CUPEL_TEST(func, inout_param_f64_bool_components) {
+    auto r = run_source(R"(
+import std;
+
+adjust: (inout f: f64, inout flag: bool) = {
+    f = f * 2.0;
+    flag = f > 2.0;
+}
+
+main: () -> int = {
+    x: f64 = 1.25;
+    b: bool = false;
+    adjust(x, b);
+    std::println("(x)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2.5 true\n"});
+}
+
+// 提前 `return`（带显式返回值）：每条 return 路径都要把 inout 值带上。
+CUPEL_TEST(func, inout_param_early_return_paths) {
+    auto r = run_source(R"(
+import std;
+
+clamp: (inout x: i64) -> i64 = {
+    if x > 100 {
+        x = 100;
+        return 1;
+    }
+    if x < 0 {
+        x = 0;
+        return -1;
+    }
+    return 0;
+}
+
+main: () -> int = {
+    c1: i64 = 150;
+    rc1 := clamp(c1);
+    c2: i64 = -5;
+    rc2 := clamp(c2);
+    c3: i64 = 50;
+    rc3 := clamp(c3);
+    std::println("(rc1)$ (c1)$ (rc2)$ (c2)$ (rc3)$ (c3)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 100 -1 0 0 50\n"});
+}
+
+// void 函数 + 提前 `return;` 与 if/else 落尾：两条路径都在帧恢复后压 inout 值。
+CUPEL_TEST(func, inout_param_void_early_return_and_fallthrough) {
+    auto r = run_source(R"(
+import std;
+
+step: (inout x: i64, n: i64) = {
+    if n > 0 {
+        x = x + n;
+        return;
+    }
+    x = x - 1;
+}
+
+main: () -> int = {
+    a: i64 = 10;
+    step(a, 5);
+    b: i64 = 10;
+    step(b, 0);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15 9\n"});
+}
+
+// 写回目标是**模块级变量**：结果写回要走 wasm global，而不是局部槽。
+CUPEL_TEST(func, inout_param_targets_global) {
+    auto r = run_source(R"(
+import std;
+
+g: i64 = 10;
+
+bump_global: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    bump_global(g);
+    std::println("(g)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"11\n"});
+}
+
+// 同一次调用里标量 inout（多值返回写回）与用户类型 inout（地址写回）共存：
+// 按"是不是标量"分派，两条通路互不干扰。
+CUPEL_TEST(func, inout_param_coexists_with_user_type_address) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: type = {
+    x: i32;
+    y: i32;
+}
+
+scale: (inout v: Vec2, inout n: i64) = {
+    v.x = v.x * 2;
+    v.y = v.y * 3;
+    n = n + (v.x + v.y) as i64;
+}
+
+main: () -> int = {
+    v: Vec2 = ();
+    v.x = 2;
+    v.y = 5;
+    n: i64 = 100;
+    scale(v, n);
+    std::println("(v.x)$ (v.y)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4 15 119\n"});
+}
+
+// 泛型实例化：模板体的 `inout x: T` 在实例化后是具体标量，走同一条多值返回通路。
+CUPEL_TEST(func, inout_param_generic_instantiation) {
+    auto r = run_source(R"(
+import std;
+
+setv: <T: type> (inout x: T, v: T) = { x = v; }
+
+main: () -> int = {
+    a: i64 = 1;
+    b: f64 = 1.0;
+    setv(a, 7);
+    setv(b, 2.5);
+    std::println("(a)$ (b)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7 2.5\n"});
+}
+
+// 循环里多次调用：每次都重新读入、写回同一个变量（不是只写回一次）。
+CUPEL_TEST(func, inout_param_called_repeatedly) {
+    auto r = run_source(R"(
+import std;
+
+bump5: (inout x: i64) = { x += 5; }
+
+main: () -> int = {
+    n: i64 = 0;
+    i: i64 = 0;
+    while i < 3 {
+        bump5(n);
+        i += 1;
+    }
+    std::println("(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15\n"});
+}
+
+// 按值返回用户类型（sret）+ inout：wasm results 只有 inout 那一个（显式返回值
+// 走隐藏形参），写回之后表达式值仍是对象地址。
+CUPEL_TEST(func, inout_param_with_sret_return) {
+    auto r = run_source(R"(
+import std;
+
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+}
+
+make: (inout x: i64) -> G = {
+    x = x + 1;
+    return G(x);
+}
+
+main: () -> int = {
+    n: i64 = 4;
+    obj := make(n);
+    std::println("(obj.n)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 5\n"});
+}
+
+// 展开保护路径（帧内有对象槽 + 可能抛）：显式返回值走 $done 块带出，
+// inout 值等块结束后从局部压栈——两者都不能丢。
+CUPEL_TEST(func, inout_param_with_unwind_protection) {
+    auto r = run_source(R"(
+import std;
+
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+}
+
+unwind: (inout x: i64) -> i64 = {
+    g: G = G(1);
+    x = 10;
+    if x > 0 {
+        return 7;
+    } else {
+        throw(1);
+    }
+    return 0;
+}
+
+main: () -> int = {
+    m: i64 = 0;
+    r := unwind(m);
+    std::println("(r)$ (m)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7 10\n"});
+}
+
+// 负向：inout 实参既要读入也要写回，必须是**可写变量**；字面量 / 临时值 /
+// 成员访问 / 下标都没有可写回的裸存储。
+CUPEL_TEST(func, inout_param_requires_lvalue) {
+    const char* const cases[] = {
+        R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = { bump(41); return 0; }
+)",
+        R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = { bump(1 + 2); return 0; }
+)",
+        R"(
+import std;
+
+P: type = { n: i64 = 0; }
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    p: P = ();
+    bump(p.n);
+    return 0;
+}
+)",
+        R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    v: std::vector<i64> = ();
+    v.push_back(1);
+    bump(v[0]);
+    return 0;
+}
+)",
+    };
+    for (const auto* src : cases) {
+        auto r = run_source(src);
+        CUPEL_CHECK(!r.compiled);
+        CUPEL_CHECK(r.has_code(ErrCode::sema_inout_const));
+    }
+}
+
+// 负向：标量 inout 只支持自由函数——成员函数与构造函数的调用约定都还没接通
+// 多值结果，明确拒绝而不是静默丢写回。
+CUPEL_TEST(func, inout_param_member_function_rejected) {
+    auto member = run_source(R"(
+import std;
+
+C: type = {
+    n: i64 = 0;
+    add_to: (inout x: i64) = { x += n; }
+}
+
+main: () -> int = {
+    c: C = ();
+    v: i64 = 1;
+    c.add_to(v);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!member.compiled);
+    CUPEL_CHECK(member.has_code(ErrCode::low_unsupported));
+
+    auto ctor = run_source(R"(
+import std;
+
+C: type = {
+    n: i64 = 0;
+    operator=: (out this, inout x: i64) = { n = x; }
+}
+
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!ctor.compiled);
+    CUPEL_CHECK(ctor.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：闭包体内的标量 inout 同样没有写回约定。
+CUPEL_TEST(func, inout_param_closure_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    bump := :(inout x: i64) = { x += 1; };
+    n: i64 = 1;
+    bump(n);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：函数值经 call_indirect 调用时签名表达不出 pass 模式，无法写回；
+// 把带标量 inout 的函数当值使用（含间接调用）必须编译期报错。
+CUPEL_TEST(func, inout_param_function_value_rejected) {
+    auto r = run_source(R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    f := bump;
+    n: i64 = 1;
+    f(n);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：thread::spawn 的入口在新执行体里跑，没有"调用方局部"可写回。
+CUPEL_TEST(func, inout_param_thread_spawn_rejected) {
+    auto r = run_source(R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    n: i64 = 1;
+    t := thread::spawn(bump, n);
+    t.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：fiber 目标同理（执行体切换后没有调用方局部）。
+CUPEL_TEST(func, inout_param_fiber_rejected) {
+    auto r = run_source(R"(
+import std;
+
+bump: (inout x: i64) = { x += 1; }
+
+main: () -> int = {
+    n: i64 = 1;
+    fiber bump(n);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：变长实参走"收进临时 vector 再传头地址"的约定，与多值写回不共存。
+CUPEL_TEST(func, inout_param_with_variadic_rejected) {
+    auto r = run_source(R"(
+import std;
+
+sum: (inout x: i64, xs...: i64) = { x = x + 1; }
+
+main: () -> int = {
+    n: i64 = 0;
+    sum(n, 1, 2);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：标量 inout 与显式多值返回不组合（叠加后调用点无法区分结果位）。
+CUPEL_TEST(func, inout_param_with_multi_return_rejected) {
+    auto r = run_source(R"(
+import std;
+
+both: (inout x: i64) -> (a: i64, b: i64) = {
+    x = 1;
+    return (1, 2);
+}
+
+main: () -> int = {
+    n: i64 = 0;
+    (a, b) := both(n);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：wasm 结果上限 4。显式返回值 1 + out 3 + inout 1 = 5，必须明确报错。
+CUPEL_TEST(func, inout_param_result_limit_exceeded) {
+    auto r = run_source(R"(
+import std;
+
+f: (out a: i64, out b: i64, out c: i64, inout d: i64) -> i64 = {
+    a = 1;
+    b = 2;
+    c = 3;
+    d = d + 1;
+    return 0;
+}
+
+main: () -> int = {
+    d: i64 = 0;
+    a: i64 = 0;
+    b: i64 = 0;
+    c: i64 = 0;
+    f(a, b, c, d);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：非数值标量（string/容器）的 inout 不走多值写回；用户类型走地址，
+// 其余明确拒绝而不是静默按值拷贝。
+CUPEL_TEST(func, inout_param_non_scalar_type_rejected) {
+    auto r = run_source(R"(
+import std;
+
+f: (inout s: std::string) = { s = s + "x"; }
+
+main: () -> int = {
+    s := "a";
+    f(s);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// UFCS 写法 `v.scale(n)`（解析成自由函数 `scale(v, n)`）：两个 inout 各自走
+// 自己的通路——用户类型按地址、标量按多值返回。
+CUPEL_TEST(func, inout_param_ufcs_call) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: type = {
+    x: i32;
+    y: i32;
+}
+
+scale: (inout v: Vec2, inout n: i64) = {
+    v.x = v.x * 2;
+    v.y = v.y * 3;
+    n = n + (v.x + v.y) as i64;
+}
+
+main: () -> int = {
+    v: Vec2 = ();
+    v.x = 2;
+    v.y = 5;
+    n: i64 = 100;
+    v.scale(n);
+    std::println("(v.x)$ (v.y)$ (n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"4 15 119\n"});
+}
+
+// 负向：UFCS 形式的标量 inout 实参同样必须是裸变量（这条路径不走
+// check_call_args，由 UFCS 分支自己的映射检查兜住）。
+CUPEL_TEST(func, inout_param_ufcs_requires_lvalue) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: type = {
+    x: i32;
+    y: i32;
+}
+
+scale: (inout v: Vec2, inout n: i64) = {
+    v.x = v.x * 2;
+    n = n + (v.x + v.y) as i64;
+}
+
+main: () -> int = {
+    v: Vec2 = ();
+    v.scale(42);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::syn_bad_assignment_target));
+}

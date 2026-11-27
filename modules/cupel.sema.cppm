@@ -297,6 +297,13 @@ struct FuncInfo {
     /// 与 `return_types` 互斥——"多值返回 + 标量 out"的组合 sema 明确拒绝。
     /// 用户类型/容器的 out 仍走地址（`inout` 同一条通路），不登记在这里。
     std::vector<cupel::syntax::NodeId> out_params{};
+    /// F22 最后一项：**标量 `inout` 形参**，按声明顺序。
+    /// 与 `out` 的差别只有"进"这一半：形参**占一个 wasm 参数位**（调用方把实参的
+    /// 当前值读进来），函数内可读可写；结束时的局部值作为额外 result 交回，调用点
+    /// 写回实参变量。结果序固定为 `[显式返回值?, out1..outM, inout1..inoutN]`
+    /// ——out 组在前、inout 组在后，各组内按声明顺序（调用点逆序写回）。
+    /// 用户类型/容器的 inout 仍走地址（不登记在这里）。
+    std::vector<cupel::syntax::NodeId> inout_params{};
     std::vector<cupel::wasm::ValType> slot_types{};  // 槽号 → wasm 类型
     std::vector<cupel::syntax::TypeId> slot_ast_types{};
     std::uint32_t owner_type{0xFFFFFFFFu};  // 成员函数：所属类型下标（npos = 自由函数）
@@ -577,9 +584,9 @@ auto type_name(const Ast& ast, TypeId id) -> std::string {
     return "<invalid>";
 }
 
-/// §22.3.1 第 5 条：可以按"多值返回"写回的标量 `out` 形参类型。
+/// §22.3.1 第 5 条：可以按"多值返回"写回的标量 `out` / `inout` 形参类型。
 /// 只收 wasm 单槽标量（i8..u64 / f32 / f64 / bool / char / enum）；
-/// 字符串/容器/用户类型不在这里——用户类型的 `out` 仍走地址通路，
+/// 字符串/容器/用户类型不在这里——用户类型的 `out` / `inout` 仍走地址通路，
 /// 其余聚合按值写回需要拷贝/析构约定，v0.1 明确不支持。
 auto is_scalar_out_type(const TypeRef& t) noexcept -> bool {
     return is_integer(t) || is_float(t) || t.prim == Prim::bool_ ||
@@ -2377,6 +2384,20 @@ private:
         return c != nullptr && !c->empty();
     }
 
+    /// 声明里是否有**标量** `inout` 形参（用户类型/容器走地址通路，不受影响）。
+    /// 标量 inout 的写回依赖"调用方局部"这一层关系：成员函数、闭包、函数值
+    /// （call_indirect）都没有这个约定，调用点因此必须明确拒绝。
+    [[nodiscard]] auto has_scalar_inout_params(NodeId decl) const -> bool {
+        if (decl == kNoNode || ast_.node(decl).kind != NodeKind::func_decl) return false;
+        for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind != NodeKind::param) continue;
+            if (ast_.node(c).pass != Pass::inout) continue;
+            const auto t = ast_.node(c).b;
+            if (t != kInvalidTypeId && ast_.type(t).prim != Prim::user) return true;
+        }
+        return false;
+    }
+
     /// v0.1 能捕获的值：标量 + 字符串句柄（+ 指针/函数值，都是 4 字节标量语义）。
     /// 用户类型 / 容器 / 独占句柄 / 宿主资源句柄一律拒绝（E_SEMA_0210）：
     /// 按值拷贝它们要么双析构、要么共享所有权，都不是"最小可用"的语义。
@@ -2574,8 +2595,10 @@ private:
         scopes_.emplace_back();  // 参数作用域
         // 标量 out 形参不在 wasm 参数表里：等 sret 槽定下来之后再声明成局部
         // （槽序必须是「wasm 形参 → 隐藏 sret → out 局部」，否则 lower 的
-        // 形参下标与槽号对不上）。
+        // 形参下标与槽号对不上）。标量 inout 形参**占 wasm 参数位**，在循环里
+        // 就地 declare，只是额外登记一张"要写回"的名单。
         std::vector<NodeId> pending_scalar_outs{};
+        std::vector<NodeId> pending_scalar_inouts{};
         for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             if (ast_.node(c).kind != NodeKind::param) continue;
             if ((ast_.node(c).flags & kFlagThisParam) != 0) {
@@ -2635,21 +2658,46 @@ private:
                     if (ps.size() >= 2 && ps[1] == c) ast_.node(c).pass = Pass::in;
                 }
             }
-            // 传参语义：in / move 按值；用户类型 inout / out 按地址；标量 out 走多值返回。
-            // 标量 inout 仍是明确拒绝的错误（需要"先读原值再回写"的另一条约定，
-            // 不能复用 out 的追加结果，否则调用点无法区分读/写方向）。
+            // 传参语义：in / move 按值；用户类型 inout / out 按地址；标量 out / inout 走
+            // wasm 多结果——out 只占结果位（不读入），inout **既占参数位也占结果位**
+            // （先读入、结束写回）。两者混用时结果序固定为
+            // `[显式返回值?, out..., inout...]`。
             switch (ast_.node(c).pass) {
                 case Pass::in:
                 case Pass::move_:
                     break;
                 case Pass::inout:
                     // 用户类型按地址传：写回天然成立（§2.1 传参表）。
-                    // 标量 inout 需要把结果写回调用者的局部变量，且入参还要先读原值，
-                    // 目前没有独立的多值结果位来表达；明确拒绝，不静默丢写回。
+                    // 标量 inout（F22 最后一项）：**占一个 wasm 参数位**（调用前把实参的
+                    // 当前值读进来），函数内是普通可写局部；结束时的值作为额外 result
+                    // 交回，调用点写回实参变量。与 out 的区别只在"进"这一半：out 不读
+                    // 入、inout 要读入。两者混用时结果序见 FuncInfo::inout_params 注释。
                     if (ast_.type(ptype).prim == Prim::user) break;
-                    error_at(ErrCode::low_unsupported, c,
-                             "标量 inout 的写回语义尚未实现（out 已可用；inout 还需要"
-                             "先读原值再写回）；暂用返回值替代");
+                    if (owner != kNoType || is_lambda_decl(fn)) {
+                        error_at(ErrCode::low_unsupported, c,
+                                 "标量 inout 参数目前只支持自由函数"
+                                 "（成员函数/构造/闭包的调用约定还没接通多值结果）");
+                    }
+                    if (ast_.name_text(ast_.node(fn).a) == "main") {
+                        error_at(ErrCode::low_unsupported, c,
+                                 "main 不能有标量 inout 参数（_start 包装器只接收一个返回值）");
+                    }
+                    if (!is_scalar_out_type(ast_.type(ptype))) {
+                        error_at(ErrCode::low_unsupported, c,
+                                 std::format("标量 inout 参数只支持数值/布尔标量"
+                                             "（i8..u64 / f32 / f64 / bool / char / enum），"
+                                             "不支持 {}；字符串/容器/用户类型请用用户类型"
+                                             "地址通路或返回值",
+                                             tname(ptype)));
+                    }
+                    if (ast_.node(fn).b != kInvalidTypeId &&
+                        ast_.type(current_return_).prim == Prim::multi_) {
+                        error_at(ErrCode::low_unsupported, c,
+                                 "标量 inout 不能与多值返回（`-> (a, b)`）组合："
+                                 "两条通路都靠 wasm 多结果，叠加后调用点无法区分"
+                                 "“显式返回值”与“inout 回写值”");
+                    }
+                    pending_scalar_inouts.push_back(c);
                     break;
                 case Pass::out:
                     // §22.3.1 第 3 条：`out` 参数由**调用方**提供存储、被调用方在其中构造。
@@ -2712,10 +2760,18 @@ private:
             if (ast_.node(c).kind != NodeKind::param) continue;
             const auto def = ast_.node(c).first_child;
             if (def == kNoNode) continue;
-            // out 是"调用方给存储、被调用方写"的方向；默认值属于入参语义，明确拒绝。
+            // out 是"调用方给存储、被调用方写"的方向；inout 是"读入 + 写回"，
+            // 默认值会让写回落在一个没有存储的表达式上。两者都属于入参语义之外的
+            // 特例，明确拒绝。
             if (ast_.node(c).pass == Pass::out) {
                 error_at(ErrCode::low_unsupported, def,
                          "out 参数不能有默认值（out 的值由被调用方写回，不是入参）");
+                continue;
+            }
+            if (ast_.node(c).pass == Pass::inout && ast_.node(c).b != kInvalidTypeId &&
+                ast_.type(ast_.node(c).b).prim != Prim::user) {
+                error_at(ErrCode::low_unsupported, def,
+                         "标量 inout 参数不能有默认值（inout 要写回实参变量）");
                 continue;
             }
             bool has_name = false;
@@ -2805,27 +2861,35 @@ private:
             declare(ast_.node(c).a, ast_.node(c).b, true, c);
             cur_func().out_params.push_back(c);
         }
-        if (!pending_scalar_outs.empty()) {
+        // 标量 inout 形参的槽已在参数循环里 declare（它们是 wasm 形参，读入值直接
+        // 落在槽里）；这里只登记"结束时追加到 results"的名单。顺序 = 声明顺序。
+        cur_func().inout_params = pending_scalar_inouts;
+        const auto extra_results =
+            pending_scalar_outs.size() + pending_scalar_inouts.size();
+        if (extra_results != 0) {
             // wasm 校验器把函数结果上限卡在 4（多值返回的历史上限，见 wasm.validate）；
-            // 显式返回值占 1 个，其余全给 out。
+            // 显式返回值（sret 不算 wasm result）占 1 个，其余全给 out / inout。
             const auto explicit_results =
-                ast_.type(current_return_).prim == Prim::void_ ? 0u : 1u;
-            if (explicit_results + pending_scalar_outs.size() > 4) {
+                cur_func().has_sret || ast_.type(current_return_).prim == Prim::void_
+                    ? 0u
+                    : 1u;
+            if (explicit_results + extra_results > 4) {
                 error_at(ErrCode::low_unsupported, fn,
-                         std::format("标量 out 参数过多：显式返回值 {} 个 + out {} 个超过"
-                                     "wasm 的 4 个结果上限",
-                                     explicit_results, pending_scalar_outs.size()));
+                         std::format("标量 out/inout 参数过多：显式返回值 {} 个 + out {} 个"
+                                     " + inout {} 个超过 wasm 的 4 个结果上限",
+                                     explicit_results, pending_scalar_outs.size(),
+                                     pending_scalar_inouts.size()));
             }
         }
-        if (!pending_scalar_outs.empty()) {
-            // 变长实参走"收进临时 vector 再传一个头地址"的调用约定，与 out 的
+        if (extra_results != 0) {
+            // 变长实参走"收进临时 vector 再传一个头地址"的调用约定，与 out / inout 的
             // 多值回写不共存；明确拒绝而不是降级成错误语义。
             for (auto c = ast_.node(fn).first_child; c != kNoNode;
                  c = ast_.node(c).next_sibling) {
                 if (ast_.node(c).kind == NodeKind::param &&
                     (ast_.node(c).flags & kFlagVariadic) != 0) {
                     error_at(ErrCode::low_unsupported, c,
-                             "标量 out 参数不能与变长参数（`xs...`）组合");
+                             "标量 out/inout 参数不能与变长参数（`xs...`）组合");
                     break;
                 }
             }
@@ -4062,8 +4126,10 @@ private:
                          std::format("第 {} 个实参应为 {}，实际 {}", i + 1, tname(want),
                                      tname(argt[i])));
             }
-            // 泛型实例化不走 check_call_args，标量 out 的"实参必须是变量"要在这里补。
-            if (ast_.node(cparams[i]).pass == Pass::out && want != kInvalidTypeId &&
+            // 泛型实例化不走 check_call_args，标量 out / inout 的"实参必须是写回目标"
+            // 要在这里补。
+            const auto pass = ast_.node(cparams[i]).pass;
+            if ((pass == Pass::out || pass == Pass::inout) && want != kInvalidTypeId &&
                 ast_.type(want).prim != Prim::user) {
                 const auto argn = cs[i + 1];
                 bool lvalue = ast_.node(argn).kind == NodeKind::name;
@@ -4074,8 +4140,11 @@ private:
                 }
                 if (!lvalue) {
                     error_at(ErrCode::syn_bad_assignment_target, argn,
-                             "标量 out 实参必须是变量（局部/全局），不能是字面量、"
-                             "成员访问或临时值");
+                             pass == Pass::out
+                                 ? "标量 out 实参必须是变量（局部/全局），不能是字面量、"
+                                   "成员访问或临时值"
+                                 : "标量 inout 实参必须是变量（局部/全局），不能是字面量、"
+                                   "成员访问或临时值");
                 }
             }
         }
@@ -4638,6 +4707,15 @@ private:
                     // §2.9：lambda 在**创建点**内联分析（捕获需要外层作用域）。
                     if (is_lambda_decl(f->second.front())) {
                         analyze_lambda_inline(f->second.front());
+                    }
+                    // F22 标量 inout：写回需要调用方的局部变量。函数值经
+                    // `call_indirect` 调用时没有这个约定（签名也表达不出 pass 模式），
+                    // 明确拒绝；否则调用点会错误地按单返回值约定发射。
+                    if (has_scalar_inout_params(f->second.front())) {
+                        error_at(ErrCode::low_unsupported, e,
+                                 std::format("带标量 inout 参数的函数 '{}' 不能作为函数值使用"
+                                             "（间接调用无法把值写回实参变量）",
+                                             ast_.name_text(name)));
                     }
                     // 期望类型是函数类型时，函数名就是一个**函数值**（funcref 槽号）：
                     // 类型直接取期望的签名（arity/类型匹配留待 assignable 检查）。
@@ -5647,7 +5725,23 @@ private:
             if (i < params.size() && ast_.node(params[i]).pass == Pass::inout &&
                 ast_.node(cs[i + 1]).kind != NodeKind::name) {
                 error_at(ErrCode::sema_inout_const, cs[i + 1],
-                         "inout 实参必须是变量，不能是字面量或临时值");
+                         "inout 实参必须是变量（局部/全局），不能是字面量、临时值、"
+                         "成员访问或下标");
+            }
+            // 标量 inout（F22）：实参既要**读入**也要**写回**，必须绑定到可写变量；
+            // 用户类型 inout 只借用地址，沿用上面那条"是名字即可"的检查。
+            if (i < params.size() && ast_.node(params[i]).pass == Pass::inout &&
+                ptype != kInvalidTypeId && ast_.type(ptype).prim != Prim::user &&
+                ast_.node(cs[i + 1]).kind == NodeKind::name) {
+                const auto s = result_.symbols[cs[i + 1]];
+                if (s.kind != SymKind::local && s.kind != SymKind::global) {
+                    error_at(ErrCode::syn_bad_assignment_target, cs[i + 1],
+                             "标量 inout 实参必须绑定到局部变量或模块级变量");
+                } else if (s.is_const) {
+                    error_at(ErrCode::syn_bad_assignment_target, cs[i + 1],
+                             std::format("'{}' 是常量，不能作为 inout 实参",
+                                         ast_.name_text(ast_.node(cs[i + 1]).a)));
+                }
             }
             // §22.3.1 第 5 条：标量 out 的实参是**写回目标**，必须是有存储的变量；
             // 用户类型 out 仍按地址传（对象表达式本身即可），不走这条检查。
@@ -6300,6 +6394,31 @@ private:
                 // UFCS 回退（§2.4 expressions.md）：`x.f(a)` 成员未命中 → 找 `f(x, a)`。
                 if (auto uf = find_ufcs(mname, lt, cs); uf != kNoNode) {
                     result_.symbols[callee] = Symbol{SymKind::func, uf};
+                    // UFCS 的实参序是 `(receiver, cs[1..])`，所以 check_call_args 那条
+                    // 按 `cs[i+1]` 对齐的检查不适用；标量 out / inout 的写回目标必须
+                    // 是裸变量这一点要在这里按同一套映射再查一遍。
+                    const auto ufparams = param_nodes(uf);
+                    for (std::size_t i = 0; i < ufparams.size(); ++i) {
+                        const auto pass = ast_.node(ufparams[i]).pass;
+                        if (pass != Pass::out && pass != Pass::inout) continue;
+                        const auto pt = ast_.node(ufparams[i]).b;
+                        if (pt == kInvalidTypeId || ast_.type(pt).prim == Prim::user) continue;
+                        const auto arg = (i == 0) ? lhs
+                                                  : (i < cs.size() ? cs[i] : kNoNode);
+                        bool lvalue = arg != kNoNode && ast_.node(arg).kind == NodeKind::name;
+                        if (lvalue) {
+                            const auto s = result_.symbols[arg];
+                            lvalue = (s.kind == SymKind::local || s.kind == SymKind::global) &&
+                                     !s.is_const;
+                        }
+                        if (!lvalue) {
+                            error_at(ErrCode::syn_bad_assignment_target,
+                                     arg == kNoNode ? call : arg,
+                                     std::format("标量 {} 实参必须是变量（局部/全局），"
+                                                 "不能是字面量、成员访问或临时值",
+                                                 pass == Pass::out ? "out" : "inout"));
+                        }
+                    }
                     const auto ret = ast_.node(uf).b;
                     ast_.node(call).type = ret;
                     return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
@@ -6891,6 +7010,11 @@ private:
                         if (result_.symbols[fref].kind != SymKind::func) {
                             error_at(ErrCode::sema_type_mismatch, fref,
                                      "thread::spawn 的第一个实参必须是已声明的函数");
+                        } else if (has_scalar_inout_params(result_.symbols[fref].index)) {
+                            // 新执行体没有"调用方局部"这层关系：inout 的写回无处可去。
+                            error_at(ErrCode::low_unsupported, fref,
+                                     "thread::spawn 的入口不能有标量 inout 参数"
+                                     "（跨执行体没有调用方局部可写回）");
                         } else if (has_captures(result_.symbols[fref].index)) {
                             // 新执行体按函数索引直接进入，没有创建点的闭包环境。
                             error_at(ErrCode::sema_closure_context, fref,
@@ -7650,9 +7774,9 @@ private:
                         if (fi.decl != fsym.index) continue;
                         ok = fi.param_count == 1 &&
                              ast_.type(fi.return_type).prim == Prim::void_ &&
-                             // 标量 out 形参不在 wasm 参数表里，for_each 的
-                             // `(头地址, 下标)` 直接调用会对不上签名。
-                             fi.out_params.empty();
+                             // 标量 out 形参不在 wasm 参数表里、标量 inout 还要
+                             // 回写：for_each 的 `(头地址, 下标)` 直接调用都对不上签名。
+                             fi.out_params.empty() && fi.inout_params.empty();
                         if (ok) {
                             for (auto pc : ast_.children(fi.decl)) {
                                 if (ast_.node(pc).kind != NodeKind::param) continue;

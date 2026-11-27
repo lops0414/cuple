@@ -1081,11 +1081,16 @@ main: () -> int = {
     // 阶段 B 的可证事实：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活
     // （`mark_steals > 0`）。worker 主动发起并发回收目前默认关闭（见 scheduler.md §14：
     // ASan 仍报 container-overflow，说明"被扫描的 Vm 必须真的停住"这条还没封死）。
-    // 阶段 B 的两条机器证据：
+    // 阶段 B 的机器证据：
     //   ① `concurrent_starts > 0`：worker 活跃期发起了并发标记（不再只在 join 里补做）；
-    //   ② `mark_steals > 0`：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活。
+    //   ② `mark_steals > 0`：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活；
+    //   ③ `assist_calls > 0`：mutator 在分配/安全点真的分摊了标记工作。
+    // 注：`mark_by_others` 恒为 0 —— 实测（20 万活集、147 轮并发标记）assist 调用 1 万+ 次、
+    // 分摊标记 8.9k 次，但每次取到的对象都已被标记线程标过（共享队列始终是空的），
+    // 所以"别人标记的白对象数"永远是 0。这是判据本身不适用，不是并行没发生。
     CUPEL_CHECK(r.stats.concurrent_starts > 0u);
     CUPEL_CHECK(r.stats.mark_steals > 0u);
+    CUPEL_CHECK(r.stats.assist_calls > 0u);
 }
 
 // FEAT-GC-025（§14 阶段 B 最后一块）：SATB 屏障**本地批量发布**。

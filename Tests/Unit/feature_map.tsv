@@ -195,7 +195,7 @@ FEAT-GC-020	§22.3.1	销毁时机 2：成员按声明逆序销毁（并修掉把
 FEAT-GC-021	§22.3.1	销毁时机 3：`out` 参数由调用方提供存储并负责销毁，被调用方在其中构造	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-022	§22.1	三本账分离：graph_bytes（gc_alloc）/ storage_bytes（cupel.alloc）/ runtime_bytes（通道缓冲等内部对象）分别计数	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-023	§22.3.1	销毁时机 6：模块级用户类型变量（静态槽、每 Vm 一份）在退出时逆序析构	done	Tests/Unit/lang/gc_test.cpp	1
-FEAT-GC-024	§14.2	并行标记：根快照按 Vm 分片 + 跨 Vm 灰色队列偷取 + 按轮次停车握手 + 退出中的 Vm 跳过	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-024	§14.2	并行标记：根快照按 Vm 分片 + 跨 Vm 灰色队列偷取 + 按轮次停车握手 + 退出中的 Vm 跳过（证据：concurrent_starts / mark_steals / assist_calls）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-025	§5.1	SATB 写屏障接线：句柄成员写之前调 `gc_barrier`（旧实现零发射点），本地批量发布	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-026	§5.1	写屏障覆盖成员槽与容器元素槽；局部槽经停车快照扫根（无内存地址，不需要屏障）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-006	§5.1	异步 GC：分配超阈值自动启动后台标记/清扫（SATB 写屏障 + 快照根，与 mutator 并行）（统计经 C++ 访问器）	done	Tests/Unit/lang/gc_test.cpp	1

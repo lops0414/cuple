@@ -666,3 +666,20 @@ A/B（同机、`--fast`、各 11 次）：
 副作用：`.wasm` 的 memory 段 LEB 编码从 1 字节变 3 字节（+2 字节），
 `Tests/Golden/*.wat.txt` 与 `container.opt_golden_snapshot` 的体积断言随之更新
 （381 → 383）。回归用例 FEAT-GC-027：20 万节点的链（≈6.4 MiB）可建可走。
+
+### 2026-11-27：并行标记参与度的判据复核
+
+用 20 万节点活集（内存上限修正后才能建）测并发标记的参与度：
+
+| 指标 | 实测 |
+|---|---:|
+| 并发标记轮数 `concurrent_starts` | 10–147 |
+| 跨 Vm 偷取 `mark_steals` | 56–894 |
+| assist 调用 `assist_calls` | 10 763–11 462 |
+| assist 分摊标记 `assist_marks` | 8 301–8 948 |
+| **`mark_by_others`** | **0** |
+
+`mark_by_others` 恒为 0 的原因不是"并行没发生"：assist 拿到的对象都已被标记线程标过
+（共享灰色队列在标记线程手里始终是空的，assist 只能从 SATB 屏障里拿到"旧值"，
+而那些对象本来就是黑的）。所以这条判据本身不适用，并行参与度改看
+`concurrent_starts` / `mark_steals` / `assist_calls` 三条。

@@ -581,4 +581,5 @@ FEAT-GC-032	§22.1	运行时缓冲归位（第二批）：`std::error` 块 / thr
 FEAT-FUNC-011	§22.3.1	标量 `out` 参数：out 形参不占 wasm 参数位、结果序 = [显式返回值, out1..outN]，调用点一次 call 后逆序写回变量；自由函数/泛型/提前 return/尾表达式/post 契约/展开保护均支持	done	Tests/Unit/lang/func_test.cpp	17
 FEAT-REPL-002	§24.4	REPL 剩余能力：多行续行（括号/块注释/行尾 `{`·`(`·`,`·`->` 触发，`... ` 提示符）、`:type`（只走前端、不执行、拿不到就明说）、`:wat`、`:reset`、`:history`；纯逻辑全在 `cupel.driver`	done	Tests/Unit/lang/driver_diff_test.cpp	7
 FEAT-THR-025	§6.9	`t.cancel()`（协作式取消：复用每 32 条指令的 GC 批次做检查点、`E_RT_0408` 结束形态、park 轮询也可被打断）+ `t.blocking()`（entersyscall：STW 停车届时不等它、根快照仍扫它）；开销 +0.34%（噪声内）	done	Tests/Unit/lang/thread_test.cpp	4
+FEAT-REPL-003	§24.4	REPL 行编辑（退格/←→/Home/End/Delete/Ctrl-K/Ctrl-L，UTF-8 按字符边界、CJK 双列宽）+ Tab 补全（transcript 标识符/关键字/`:` 命令）+ Ctrl-C 三段语义；纯逻辑在 `cupel.driver`，terminal 模式用 4 个最小 Win32 声明	done	Tests/Unit/lang/driver_diff_test.cpp	9
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

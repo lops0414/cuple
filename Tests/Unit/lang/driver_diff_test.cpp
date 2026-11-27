@@ -12,6 +12,7 @@
 import std;
 import cupel.driver;
 import cupel.interp;
+import cupel.syntax;
 import cupel.test;
 #include "framework.hpp"
 
@@ -31,6 +32,16 @@ main: () -> int = {
     return 0;
 }
 )";
+
+// —— REPL 行编辑的测试驱动：喂按键，断言状态/动作（不依赖真控制台）——
+auto press(driver::ReplEditorState& state, driver::ReplKeyKind kind, char text = '\0',
+           const driver::ReplEditorContext& ctx = {}) -> driver::ReplEditResult {
+    return driver::repl_apply_key(state, driver::ReplKey{kind, text}, ctx);
+}
+
+void type_text(driver::ReplEditorState& state, std::string_view text) {
+    for (const char ch : text) (void)press(state, driver::ReplKeyKind::character, ch);
+}
 
 }  // namespace
 
@@ -342,4 +353,305 @@ CUPEL_TEST(driver, repl_diagnostic_remap) {
     CUPEL_CHECK_EQ(out[0].pos.line, 2u);  // 5 - 4 + 1
     CUPEL_CHECK_EQ(out[0].pos.col, 5u);   // 9 - kReplIndent
     CUPEL_CHECK_EQ(out[1].pos.line, 99u); // 不属于本次输入，原样保留
+}
+
+// —— §24.4 行编辑 / Tab 补全 / Ctrl-C：纯逻辑按键状态机 ——
+// 真实终端不可在 CI 里驱动，所以把"字节 → 按键 → 动作"整条链做成可测的纯函数：
+// 下面用字节序列/按键序列直接驱动，断言行内容、光标与动作码。
+
+CUPEL_TEST(driver, repl_keywords_match_lexer) {
+    // 补全表里的每个词都必须真是词法器认的关键字（防止把拼错的词当关键字推荐）。
+    const auto keywords = driver::repl_completion_keywords();
+    CUPEL_CHECK(!keywords.empty());
+    for (const auto keyword : keywords) {
+        CUPEL_CHECK(syntax::keyword_of(keyword).has_value());
+    }
+    // 去重：同一候选不该出现两次。
+    for (std::size_t i = 0; i < keywords.size(); ++i) {
+        for (std::size_t j = i + 1; j < keywords.size(); ++j) {
+            CUPEL_CHECK(keywords[i] != keywords[j]);
+        }
+    }
+    CUPEL_CHECK(syntax::keyword_of("return").has_value());
+    CUPEL_CHECK(!syntax::keyword_of("not_a_keyword_xyz").has_value());
+}
+
+CUPEL_TEST(driver, repl_completion_prefix) {
+    const std::vector<std::string> pool{"alpha", "alpine", "beta", "alpha", ":help"};
+    const auto al = driver::repl_complete_prefix(pool, "al");
+    CUPEL_CHECK_EQ(al.size(), 2uz);
+    CUPEL_CHECK_EQ(al[0], std::string{"alpha"});   // 字典序
+    CUPEL_CHECK_EQ(al[1], std::string{"alpine"});
+    CUPEL_CHECK(driver::repl_complete_prefix(pool, "").empty());  // 空词不刷屏
+    CUPEL_CHECK(driver::repl_complete_prefix(pool, "zzz").empty());
+    const auto cmd = driver::repl_complete_prefix(pool, ":h");
+    CUPEL_CHECK_EQ(cmd.size(), 1uz);
+    CUPEL_CHECK_EQ(cmd[0], std::string{":help"});
+}
+
+CUPEL_TEST(driver, repl_command_names_match_parser) {
+    // 候选表和解析器必须同源：每个命令名都得被 `repl_parse_command` 认出来。
+    CUPEL_CHECK(!driver::repl_command_names().empty());
+    for (const auto name : driver::repl_command_names()) {
+        CUPEL_CHECK(driver::repl_parse_command(name).kind != driver::ReplCommandKind::unknown);
+    }
+    CUPEL_CHECK(driver::repl_parse_command(":q").kind == driver::ReplCommandKind::quit);
+}
+
+CUPEL_TEST(driver, repl_collect_completions_sources) {
+    const std::vector<std::string> transcript{
+        "x := 3;",
+        "std::println(\"ignored dottish text\");",
+        "// 注释里的 nope 不该成为候选",
+    };
+    const auto keywords = driver::repl_completion_keywords();
+
+    // 1) transcript 里的标识符：`std::pri` → `std::println`（限定名整体保留）
+    const auto qualified = driver::repl_collect_completions(transcript, "std::pri", 8, keywords);
+    CUPEL_CHECK_EQ(qualified.begin, 0uz);
+    CUPEL_CHECK_EQ(qualified.end, 8uz);
+    CUPEL_CHECK_EQ(qualified.prefix, std::string{"std::pri"});
+    CUPEL_CHECK_EQ(qualified.candidates.size(), 1uz);
+    CUPEL_CHECK_EQ(qualified.candidates[0], std::string{"std::println"});
+
+    // 字符串字面量与注释里的词不参与补全
+    CUPEL_CHECK(driver::repl_collect_completions(transcript, "dott", 4, keywords)
+                    .candidates.empty());
+    CUPEL_CHECK(driver::repl_collect_completions(transcript, "nope", 4, keywords)
+                    .candidates.empty());
+
+    // 2) 关键字：来自语法域的唯一列表（不是 REPL 里另抄的一份）
+    const auto keyword = driver::repl_collect_completions({}, "ret", 3, keywords);
+    CUPEL_CHECK_EQ(keyword.candidates.size(), 1uz);
+    CUPEL_CHECK_EQ(keyword.candidates[0], std::string{"return"});
+
+    // 3) `:` 命令名：行首冒号算进当前词
+    const auto command = driver::repl_collect_completions({}, ":hi", 3, keywords);
+    CUPEL_CHECK_EQ(command.begin, 0uz);
+    CUPEL_CHECK_EQ(command.candidates.size(), 1uz);
+    CUPEL_CHECK_EQ(command.candidates[0], std::string{":history"});
+
+    // 空词 / 命令参数位置不做补全
+    CUPEL_CHECK(driver::repl_collect_completions({}, "", 0, keywords).candidates.empty());
+    CUPEL_CHECK(driver::repl_collect_completions({}, ":type ", 6, keywords).candidates.empty());
+}
+
+CUPEL_TEST(driver, repl_decode_key_sequences) {
+    using Kind = driver::ReplKeyKind;
+    const auto decode = [](std::initializer_list<std::uint8_t> bytes) {
+        const std::vector<std::uint8_t> data(bytes);
+        return driver::repl_decode_key(data);
+    };
+    CUPEL_CHECK(driver::repl_key_bytes_needed(0xE0) == 2);  // 扩展键前缀
+    CUPEL_CHECK(driver::repl_key_bytes_needed(0x00) == 2);
+    CUPEL_CHECK(driver::repl_key_bytes_needed('a') == 1);
+
+    CUPEL_CHECK(decode({0xE0, 0x4B}).kind == Kind::left);
+    CUPEL_CHECK(decode({0xE0, 0x4D}).kind == Kind::right);
+    CUPEL_CHECK(decode({0xE0, 0x47}).kind == Kind::home);
+    CUPEL_CHECK(decode({0xE0, 0x4F}).kind == Kind::end);
+    CUPEL_CHECK(decode({0xE0, 0x53}).kind == Kind::delete_forward);
+    CUPEL_CHECK(decode({0x00, 0x48}).kind == Kind::up);
+    CUPEL_CHECK(decode({0x00, 0x50}).kind == Kind::down);
+    CUPEL_CHECK(decode({0xE0}).kind == Kind::none);  // 截断的扩展序列：忽略，不误判
+    CUPEL_CHECK(decode({0x1B}).kind == Kind::none);  // 未启用 VT 输入，单独 ESC 不猜
+    CUPEL_CHECK(decode({0x08}).kind == Kind::backspace);
+    CUPEL_CHECK(decode({0x7F}).kind == Kind::backspace);
+    CUPEL_CHECK(decode({0x0B}).kind == Kind::kill_to_end);   // Ctrl-K
+    CUPEL_CHECK(decode({0x0C}).kind == Kind::clear_screen);  // Ctrl-L
+    CUPEL_CHECK(decode({0x09}).kind == Kind::complete);      // Tab
+    CUPEL_CHECK(decode({0x03}).kind == Kind::interrupt);     // Ctrl-C
+    CUPEL_CHECK(decode({0x04}).kind == Kind::eof);           // Ctrl-D
+    CUPEL_CHECK(decode({0x0D}).kind == Kind::enter);
+    CUPEL_CHECK(decode({'A'}).kind == Kind::character);
+    CUPEL_CHECK_EQ(decode({'A'}).text, 'A');
+}
+
+CUPEL_TEST(driver, repl_editor_line_editing) {
+    using Kind = driver::ReplKeyKind;
+    using Action = driver::ReplEditAction;
+
+    driver::ReplEditorState state{};
+    type_text(state, "helo");
+    CUPEL_CHECK_EQ(state.line, std::string{"helo"});
+    CUPEL_CHECK_EQ(state.cursor, 4uz);
+
+    // 左移后在中间插入
+    CUPEL_CHECK(press(state, Kind::left).action == Action::redraw);
+    CUPEL_CHECK_EQ(state.cursor, 3uz);
+    (void)press(state, Kind::character, 'l');
+    CUPEL_CHECK_EQ(state.line, std::string{"hello"});
+    CUPEL_CHECK_EQ(state.cursor, 4uz);
+
+    // Home / End
+    (void)press(state, Kind::home);
+    CUPEL_CHECK_EQ(state.cursor, 0uz);
+    (void)press(state, Kind::end);
+    CUPEL_CHECK_EQ(state.cursor, 5uz);
+
+    // 退格删光标前一个字符
+    (void)press(state, Kind::backspace);
+    CUPEL_CHECK_EQ(state.line, std::string{"hell"});
+    CUPEL_CHECK_EQ(state.cursor, 4uz);
+
+    // Delete 删光标处字符
+    (void)press(state, Kind::home);
+    (void)press(state, Kind::delete_forward);
+    CUPEL_CHECK_EQ(state.line, std::string{"ell"});
+
+    // Ctrl-K：删到行尾；光标已在行尾时是 no-op
+    (void)press(state, Kind::end);
+    CUPEL_CHECK(press(state, Kind::kill_to_end).action == Action::none);
+    CUPEL_CHECK_EQ(state.line, std::string{"ell"});
+    (void)press(state, Kind::home);
+    (void)press(state, Kind::right);
+    (void)press(state, Kind::kill_to_end);
+    CUPEL_CHECK_EQ(state.line, std::string{"e"});
+    CUPEL_CHECK_EQ(state.cursor, 1uz);
+
+    // UTF-8：退格/左右按字符边界走，不切半个字节
+    driver::ReplEditorState zh{};
+    type_text(zh, "中");
+    CUPEL_CHECK_EQ(zh.line.size(), 3uz);
+    (void)press(zh, Kind::backspace);
+    CUPEL_CHECK(zh.line.empty());
+    CUPEL_CHECK_EQ(zh.cursor, 0uz);
+    type_text(zh, "a中b");
+    (void)press(zh, Kind::home);
+    (void)press(zh, Kind::right);
+    CUPEL_CHECK_EQ(zh.cursor, 1uz);
+    (void)press(zh, Kind::right);
+    CUPEL_CHECK_EQ(zh.cursor, 4uz);  // 跳过整个"中"
+
+    // Ctrl-L 只清屏，不动行内容；Enter 只提交，不动状态
+    driver::ReplEditorState keep{};
+    type_text(keep, "keep");
+    CUPEL_CHECK(press(keep, Kind::clear_screen).action == Action::clear_screen);
+    CUPEL_CHECK_EQ(keep.line, std::string{"keep"});
+    CUPEL_CHECK(press(keep, Kind::enter).action == Action::submit);
+    CUPEL_CHECK_EQ(keep.line, std::string{"keep"});
+}
+
+CUPEL_TEST(driver, repl_editor_tab_completion) {
+    using Kind = driver::ReplKeyKind;
+    using Action = driver::ReplEditAction;
+    const std::vector<std::string> transcript{"std::println(\"hi\");", "counter := 0;"};
+    driver::ReplEditorContext ctx{};
+    ctx.transcript = &transcript;
+    ctx.keywords = driver::repl_completion_keywords();
+
+    // 单个候选：直接补全并移动光标
+    driver::ReplEditorState single{};
+    type_text(single, "std::pri");
+    auto result = driver::repl_apply_key(single, {Kind::complete}, ctx);
+    CUPEL_CHECK(result.action == Action::complete_single);
+    CUPEL_CHECK_EQ(single.line, std::string{"std::println"});
+    CUPEL_CHECK_EQ(single.cursor, single.line.size());
+
+    // 多个候选：给出列表，当前行保持原样（不插入公共前缀）
+    driver::ReplEditorState multi{};
+    type_text(multi, ":h");
+    result = driver::repl_apply_key(multi, {Kind::complete}, ctx);
+    CUPEL_CHECK(result.action == Action::complete_multi);
+    CUPEL_CHECK_EQ(result.candidates.size(), 2uz);
+    CUPEL_CHECK_EQ(result.candidates[0], std::string{":help"});
+    CUPEL_CHECK_EQ(result.candidates[1], std::string{":history"});
+    CUPEL_CHECK_EQ(multi.line, std::string{":h"});
+    CUPEL_CHECK_EQ(multi.cursor, 2uz);
+
+    // 唯一候选就等于前缀：不重复插字符
+    driver::ReplEditorState exact{};
+    type_text(exact, "counter");
+    result = driver::repl_apply_key(exact, {Kind::complete}, ctx);
+    CUPEL_CHECK(result.action == Action::complete_none);
+    CUPEL_CHECK_EQ(exact.line, std::string{"counter"});
+
+    // 光标在词中间：替换整个词，而不是在光标处插入
+    driver::ReplEditorState middle{};
+    type_text(middle, "std::priXX");
+    middle.cursor = 8;
+    result = driver::repl_apply_key(middle, {Kind::complete}, ctx);
+    CUPEL_CHECK(result.action == Action::complete_single);
+    CUPEL_CHECK_EQ(middle.line, std::string{"std::println"});
+    CUPEL_CHECK_EQ(middle.cursor, middle.line.size());
+
+    // 没有候选：行不变
+    driver::ReplEditorState none{};
+    type_text(none, "zzz");
+    result = driver::repl_apply_key(none, {Kind::complete}, ctx);
+    CUPEL_CHECK(result.action == Action::complete_none);
+    CUPEL_CHECK_EQ(none.line, std::string{"zzz"});
+}
+
+CUPEL_TEST(driver, repl_editor_ctrl_c) {
+    using Kind = driver::ReplKeyKind;
+    using Action = driver::ReplEditAction;
+    driver::ReplEditorContext ctx{};
+
+    // 有内容：清空当前行并放弃输入
+    driver::ReplEditorState state{};
+    type_text(state, "x + 1");
+    auto result = driver::repl_apply_key(state, {Kind::interrupt}, ctx);
+    CUPEL_CHECK(result.action == Action::interrupt_cleared);
+    CUPEL_CHECK(state.line.empty());
+    CUPEL_CHECK_EQ(state.cursor, 0uz);
+
+    // 空行但正在续行：取消整段续行输入
+    driver::ReplEditorState pending{};
+    ctx.has_pending_input = true;
+    result = driver::repl_apply_key(pending, {Kind::interrupt}, ctx);
+    CUPEL_CHECK(result.action == Action::interrupt_cancelled);
+
+    // 空行、无续行：第一次只提示，第二次才退出；中间任何按键都解除待确认
+    driver::ReplEditorState empty{};
+    ctx.has_pending_input = false;
+    result = driver::repl_apply_key(empty, {Kind::interrupt}, ctx);
+    CUPEL_CHECK(result.action == Action::interrupt_armed);
+    CUPEL_CHECK(empty.interrupt_armed);
+    (void)press(empty, Kind::character, 'x');
+    CUPEL_CHECK(!empty.interrupt_armed);
+    (void)press(empty, Kind::backspace);
+    CUPEL_CHECK(empty.line.empty());
+    result = driver::repl_apply_key(empty, {Kind::interrupt}, ctx);
+    CUPEL_CHECK(result.action == Action::interrupt_armed);  // 重新计数
+    result = driver::repl_apply_key(empty, {Kind::interrupt}, ctx);
+    CUPEL_CHECK(result.action == Action::interrupt_exit);
+
+    // Ctrl-D：空行退出；非空行只删光标处字符
+    driver::ReplEditorState eof_state{};
+    CUPEL_CHECK(press(eof_state, Kind::eof).action == Action::eof);
+    driver::ReplEditorState text{};
+    type_text(text, "ab");
+    (void)press(text, Kind::home);
+    CUPEL_CHECK(press(text, Kind::eof).action == Action::redraw);
+    CUPEL_CHECK_EQ(text.line, std::string{"b"});
+}
+
+CUPEL_TEST(driver, repl_render_and_format) {
+    CUPEL_CHECK_EQ(driver::repl_display_width("abc"), 3uz);
+    CUPEL_CHECK_EQ(driver::repl_display_width("中文"), 4uz);  // 全角按 2 列
+    CUPEL_CHECK_EQ(driver::repl_display_width(std::string{"a中b"}), 4uz);
+    CUPEL_CHECK_EQ(driver::repl_display_width("\x1b"), 0uz);  // 控制字符不占列
+
+    driver::ReplEditorState state{};
+    state.line = "abc";
+    state.cursor = 1;
+    CUPEL_CHECK_EQ(driver::repl_render_line(state, "cupel> ", true),
+                   std::string{"\rcupel> abc\x1b[K\x1b[2D"});
+    CUPEL_CHECK_EQ(driver::repl_render_line(state, "cupel> ", false),
+                   std::string{"\rcupel> abc"});  // 无 ANSI：降级为光标停在行尾
+
+    // 光标前的尾巴按"显示列"回退：中文 2 字 = 4 列（不是 6 字节）
+    state.line = "中文";
+    state.cursor = 0;
+    CUPEL_CHECK(driver::repl_render_line(state, "", true).ends_with("\x1b[4D"));
+
+    CUPEL_CHECK_EQ(driver::repl_clear_screen_sequence(true), std::string{"\x1b[2J\x1b[H"});
+    CUPEL_CHECK_EQ(driver::repl_clear_screen_sequence(false), std::string{"\n"});
+
+    const std::vector<std::string> candidates{"alpha", "beta", "gamma"};
+    CUPEL_CHECK_EQ(driver::repl_format_candidates(candidates, 12),
+                   std::string{"alpha  beta\ngamma\n"});
+    const std::span<const std::string> no_candidates{};
+    CUPEL_CHECK(driver::repl_format_candidates(no_candidates, 80).empty());
 }

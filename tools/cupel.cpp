@@ -12,7 +12,225 @@ import cupel.driver;
 import cupel.wasm;
 import cupel.interp;
 
+// —— 交互终端的按键模式：最小 Win32 声明（照 tools/cupel-bench.cpp 的先例）——
+// 行编辑的前提是关掉终端行缓冲：默认的 `std::getline` 要等到回车才返回，退格/方向键也拿不到。
+// 仓库硬约束禁止 C 头（含 <windows.h>），所以只声明用到的四个入口；管道 stdin 下
+// `GetConsoleMode` 失败 → 保持原来的 `std::getline` 路径，CI 用例完全不受影响。
+// 也不能用 `std::cin.get()`：`check_hygiene.py` 把它当"挂死 CI 的收尾读"禁掉了，
+// 所以交互路径统一走 `ReadConsoleA`（一次一个字节，语义明确）。
+#if defined(_WIN32)
+extern "C" {
+__declspec(dllimport) void* __stdcall GetStdHandle(unsigned long n_std_handle);
+__declspec(dllimport) int __stdcall GetConsoleMode(void* console_handle, unsigned long* mode);
+__declspec(dllimport) int __stdcall SetConsoleMode(void* console_handle, unsigned long mode);
+__declspec(dllimport) int __stdcall ReadConsoleA(void* console_input, void* buffer,
+                                                 unsigned long number_of_chars,
+                                                 unsigned long* chars_read, void* input_control);
+}
+#endif
+
 namespace {
+
+#if defined(_WIN32)
+// console 模式位（wincon.h 的常量；不 include 头，按 ABI 常量写死）：
+//   0xFFFFFFF6 = STD_INPUT_HANDLE (-10)，0xFFFFFFF5 = STD_OUTPUT_HANDLE (-11)。
+inline constexpr unsigned long kStdInputHandle = 0xFFFFFFF6UL;
+inline constexpr unsigned long kStdOutputHandle = 0xFFFFFFF5UL;
+inline constexpr unsigned long kEnableProcessedInput = 0x0001UL;
+inline constexpr unsigned long kEnableLineInput = 0x0002UL;
+inline constexpr unsigned long kEnableEchoInput = 0x0004UL;
+inline constexpr unsigned long kEnableQuickEditMode = 0x0040UL;
+inline constexpr unsigned long kEnableExtendedFlags = 0x0080UL;
+inline constexpr unsigned long kEnableVirtualTerminalProcessing = 0x0004UL;
+#endif
+
+/// 交互终端的按键模式守卫。
+/// - `detect()`：探测 stdin 与 stdout 是否都是控制台并记下原模式（任一是管道 → false，
+///   REPL 走 getline）；
+/// - `resume()`：进入按键模式——关行缓冲/回显/Ctrl-C 系统处理，并打开 stdout 的 ANSI 处理；
+/// - `suspend()`：恢复原模式。**每条输入读完就 suspend**，于是编译/执行期间 Ctrl-C
+///   仍是系统的中止语义（能打断跑飞的脚本），终端也不会在异常退出后停留在 raw 模式。
+/// 关 ENABLE_PROCESSED_INPUT 后 Ctrl-C 是一个 0x03 字节，"清行 / 二次退出"完全由
+/// `repl_apply_key` 的纯逻辑决定，不需要任何信号处理设施。
+class ReplConsoleMode {
+public:
+    ReplConsoleMode() = default;
+    ReplConsoleMode(const ReplConsoleMode&) = delete;
+    auto operator=(const ReplConsoleMode&) -> ReplConsoleMode& = delete;
+    ~ReplConsoleMode() { suspend(); }
+
+    [[nodiscard]] auto detect() -> bool {
+#if defined(_WIN32)
+        input_ = GetStdHandle(kStdInputHandle);
+        if (input_ == nullptr || GetConsoleMode(input_, &input_mode_) == 0) return false;
+        // stdout 不是控制台（重定向到文件/管道）时不进入按键模式：关掉回显后
+        // 用户将看不到自己敲的字，逐行读取（由系统回显）才是可用的降级。
+        output_ = GetStdHandle(kStdOutputHandle);
+        if (output_ == nullptr || GetConsoleMode(output_, &output_mode_) == 0) return false;
+        console_ = true;
+        raw_mode_ = (input_mode_ & ~(kEnableLineInput | kEnableEchoInput |
+                                     kEnableProcessedInput | kEnableQuickEditMode)) |
+                    kEnableExtendedFlags;
+        return true;
+#else
+        // POSIX 的行编辑要 termios（C 头，被门禁禁止）→ 明确不做，退回逐行读取。
+        return false;
+#endif
+    }
+
+    /// 进入按键模式（可重复调用）；false = 切换失败，调用方应退回逐行读取。
+    [[nodiscard]] auto resume() -> bool {
+#if defined(_WIN32)
+        if (!console_) return false;
+        if (!input_raw_) {
+            if (SetConsoleMode(input_, raw_mode_) == 0) return false;
+            input_raw_ = true;
+        }
+        if (!output_vt_) {
+            if (SetConsoleMode(output_, output_mode_ | kEnableVirtualTerminalProcessing) != 0) {
+                output_vt_ = true;
+            }
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    /// 恢复原模式（幂等）。
+    void suspend() noexcept {
+#if defined(_WIN32)
+        if (input_raw_) {
+            SetConsoleMode(input_, input_mode_);
+            input_raw_ = false;
+        }
+        if (output_vt_) {
+            SetConsoleMode(output_, output_mode_);
+            output_vt_ = false;
+        }
+#endif
+    }
+
+    [[nodiscard]] auto console() const noexcept -> bool { return console_; }
+    [[nodiscard]] auto vt() const noexcept -> bool { return output_vt_; }
+
+    /// 从控制台读一个字节；EOF/读失败返回 false。
+    [[nodiscard]] auto read_byte(std::uint8_t& out) -> bool {
+#if defined(_WIN32)
+        char ch = 0;
+        unsigned long read = 0;
+        if (ReadConsoleA(input_, &ch, 1, &read, nullptr) == 0 || read == 0) return false;
+        out = static_cast<std::uint8_t>(static_cast<unsigned char>(ch));
+        return true;
+#else
+        (void)out;
+        return false;
+#endif
+    }
+
+private:
+    void* input_{nullptr};
+    void* output_{nullptr};
+    unsigned long input_mode_{0};
+    unsigned long output_mode_{0};
+    unsigned long raw_mode_{0};
+    bool console_{false};
+    bool input_raw_{false};
+    bool output_vt_{false};
+};
+
+enum class PromptMode : std::uint8_t { automatic, force_on, force_off };
+
+/// 提示符策略：默认按"stdin 是不是控制台"自动判断；`CUPEL_REPL_PROMPT=1/0` 强制开/关。
+/// 管道 stdin 判定为非交互 → 不打印提示符，`cli_exit_codes.cmake` 的输出比对不受影响。
+[[nodiscard]] auto repl_prompt_mode() -> PromptMode {
+    const char* env = std::getenv("CUPEL_REPL_PROMPT");
+    if (env == nullptr) return PromptMode::automatic;
+    if (env[0] == '0') return PromptMode::force_off;
+    if (env[0] != '\0') return PromptMode::force_on;
+    return PromptMode::automatic;
+}
+
+enum class ReplReadStatus : std::uint8_t {
+    line,       ///< 拿到一行（已去掉回车）
+    eof,        ///< Ctrl-D / 二次 Ctrl-C / 控制台 EOF → 结束会话
+    cancelled,  ///< Ctrl-C 放弃了这段输入（可能含续行）→ 清 pending 后重新提示
+};
+
+/// 交互式读一行：按键驱动（行编辑 + Tab 补全 + Ctrl-C），只在按键模式可用时调用。
+[[nodiscard]] auto repl_read_line_interactive(ReplConsoleMode& console, std::string_view prompt,
+                                              const std::vector<std::string>& transcript,
+                                              bool has_pending, std::string& out)
+    -> ReplReadStatus {
+    cupel::driver::ReplEditorState editor{};
+    const bool vt = console.vt();
+    const auto render = [&] {
+        std::cout << cupel::driver::repl_render_line(editor, prompt, vt);
+        std::cout.flush();
+    };
+    render();
+    while (true) {
+        std::uint8_t first = 0;
+        if (!console.read_byte(first)) return ReplReadStatus::eof;
+        std::array<std::uint8_t, 2> bytes{first, 0};
+        std::size_t count = 1;
+        if (cupel::driver::repl_key_bytes_needed(first) == 2) {
+            std::uint8_t second = 0;
+            if (!console.read_byte(second)) return ReplReadStatus::eof;
+            bytes[1] = second;
+            count = 2;
+        }
+        const auto key = cupel::driver::repl_decode_key(
+            std::span<const std::uint8_t>{bytes.data(), count});
+        cupel::driver::ReplEditorContext ctx{};
+        ctx.transcript = &transcript;
+        ctx.keywords = cupel::driver::repl_completion_keywords();
+        ctx.has_pending_input = has_pending;
+        const auto result = cupel::driver::repl_apply_key(editor, key, ctx);
+        using Action = cupel::driver::ReplEditAction;
+        switch (result.action) {
+            case Action::none:
+                break;
+            case Action::redraw:
+                render();
+                break;
+            case Action::clear_screen:
+                std::cout << cupel::driver::repl_clear_screen_sequence(vt);
+                render();
+                break;
+            case Action::complete_single:
+                render();
+                break;
+            case Action::complete_multi:
+                std::cout << '\n' << cupel::driver::repl_format_candidates(result.candidates);
+                render();
+                break;
+            case Action::complete_none:
+                std::cout << '\a';  // 没有候选：响一声，行不变
+                std::cout.flush();
+                break;
+            case Action::submit:
+                out = editor.line;
+                std::cout << '\n';
+                std::cout.flush();
+                return ReplReadStatus::line;
+            case Action::interrupt_cleared:
+            case Action::interrupt_cancelled:
+                std::cout << '\n';
+                std::cout.flush();
+                return ReplReadStatus::cancelled;
+            case Action::interrupt_armed:
+                std::cout << "\n再按一次 Ctrl-C 退出（:quit 亦可）\n";
+                render();
+                break;
+            case Action::interrupt_exit:
+            case Action::eof:
+                std::cout << '\n';
+                std::cout.flush();
+                return ReplReadStatus::eof;
+        }
+    }
+}
 
 struct Options {
     std::string input{};
@@ -170,7 +388,7 @@ void repl_eval_line(std::vector<std::string>& transcript, std::string& last_outp
 }
 
 void repl_print_help() {
-    std::println(":quit, :q     退出会话（同 Ctrl-D）");
+    std::println(":quit, :q     退出会话（同 Ctrl-D；空行连按两次 Ctrl-C 也退出）");
     std::println(":list         打印当前会话源码（可直接当 .cc2 保存）");
     std::println(":save <path>  把会话源码写成可运行的 .cc2 文件");
     std::println(":type <expr>  打印表达式的静态类型（只编译、不执行）");
@@ -178,15 +396,9 @@ void repl_print_help() {
     std::println(":history      打印本会话输入历史（带序号）");
     std::println(":reset        清空 transcript、输入历史与最近一次产物");
     std::println(":help         打印本帮助");
+    std::println("（交互终端：Tab 补全标识符/关键字/命令；Ctrl-C 取消当前输入；"
+                 "左右/Home/End/Ctrl-K/Ctrl-L 见指南 13）");
     std::cout.flush();
-}
-
-/// 是否打印交互提示符。仓库的 include 门禁禁止直接 include 系统头（`<io.h>`/`<unistd.h>`），
-/// 所以这里不做 `isatty` 探测：**默认不打印**（管道与脚本化用法输出保持干净），
-/// 交互使用时用 `CUPEL_REPL_PROMPT=1` 显式打开。
-[[nodiscard]] auto repl_wants_prompt() -> bool {
-    const char* env = std::getenv("CUPEL_REPL_PROMPT");
-    return env != nullptr && env[0] != '0';
 }
 
 auto run_repl(const cupel::interp::RunOptions& run) -> int {
@@ -195,16 +407,40 @@ auto run_repl(const cupel::interp::RunOptions& run) -> int {
     std::string pending{};  ///< 续行累积（非空 = 正在续行）
     std::string last_output{};
     std::vector<std::byte> last_wasm{};
-    const bool interactive = repl_wants_prompt();
+    // 先探测 stdin 是不是控制台；管道/重定向时保持原有的逐行读取（CI 用例依赖这一点）。
+    ReplConsoleMode console{};
+    bool key_mode = console.detect();
+    const auto prompt_mode = repl_prompt_mode();
+    const bool interactive = prompt_mode == PromptMode::force_on ||
+                             (prompt_mode == PromptMode::automatic && console.console());
     std::string line{};
     while (true) {
-        if (interactive) {
-            // 续行时提示符变化（§24.4）：一眼看出上一行还没结束。
-            std::print("{}", pending.empty() ? "cupel> " : "... ");
-            std::cout.flush();
+        // 续行时提示符变化（§24.4）：一眼看出上一行还没结束。
+        const std::string prompt = pending.empty() ? "cupel> " : "... ";
+        bool have_line = false;
+        if (key_mode && interactive) {
+            key_mode = console.resume();  // 上一条读完时 suspend 过，这里重新进入按键模式
+            if (key_mode) {
+                const auto status = repl_read_line_interactive(console, prompt, transcript,
+                                                               !pending.empty(), line);
+                // 读完立刻恢复终端：编译/执行期间 Ctrl-C 回到系统的中止语义。
+                console.suspend();
+                if (status == ReplReadStatus::eof) break;
+                if (status == ReplReadStatus::cancelled) {
+                    pending.clear();  // Ctrl-C 取消整段输入（含已累积的续行）
+                    continue;
+                }
+                have_line = true;
+            }
         }
-        if (!std::getline(std::cin, line)) break;
-        if (!line.empty() && line.back() == '\r') line.pop_back();  // 防御 CRLF 输入
+        if (!have_line) {
+            if (interactive) {
+                std::print("{}", prompt);
+                std::cout.flush();
+            }
+            if (!std::getline(std::cin, line)) break;
+            if (!line.empty() && line.back() == '\r') line.pop_back();  // 防御 CRLF 输入
+        }
 
         if (!pending.empty()) {
             // —— 续行状态 ——

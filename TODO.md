@@ -311,6 +311,7 @@
 - [x] **F9** REPL 持久会话（§24.3 最小版，FEAT-F9-REPL-001）：回放式会话——顶层绑定跨行存活、`:list`/`:save`/`:help`、编译/运行失败不终止会话、表达式自动回显；纯文本合成逻辑放在 `cupel.driver`（`repl_source*`/`repl_looks_like_binding`/`repl_*_statement`）并有单测
 - [x] `cupel` **无参数默认进 REPL**（§24.1，与 `--repl` 等价；CLI 用例 ⑦ 改为喂 stdin 验证）
 - [x] **REPL 剩余**（§24.4–24.6，FEAT-REPL-002，2026-11-28）：多行续行（括号/块注释未闭合或行尾 `{`·`(`·`,`·`->` 触发，提示符切 `... `）、`:type`（只走词法/语法/sema，**不执行**；确定不了就明说，绝不猜）、`:wat`（最近一次成功编译的产物全文）、`:reset`、`:history`（4 位右对齐、多行条目对齐）。纯逻辑全在 `cupel.driver`（7 个单测），`tools/cupel.cpp` 只留 IO。**边界**：行编辑/Tab 补全/Ctrl-C 仍未做；`:type` 用空 HostSchema（宿主类型不可解析）；语法错误贴近行尾时诊断可能指向探针包装记号；仍是回放式 O(n²) 且副作用会重放
+- [x] **REPL 行编辑 / Tab 补全 / Ctrl-C**（FEAT-REPL-003，2026-11-28）：退格/←→/Home/End/Delete/Ctrl-K/Ctrl-L，UTF-8 按字符边界、CJK 按双列宽；Tab 补全候选来自 transcript 可见标识符 + 关键字 + `:` 命令名（单候选直补、多候选列清单）；Ctrl-C 三段语义（有输入→清行/取消续行、空行首次提示、二次退出）。`std::cin.get()` 被 `check_hygiene.py` 的 pause 规则禁止，改用 `ReadConsoleA` + 4 个最小 Win32 声明（零 C 头）；管道 stdin 原样走 `getline`，每条输入读完即 `suspend()` 把 Ctrl-C 还给系统。**边界**：真终端行为无法在 CI 自动验证（建议有人开控制台冒烟一次）；POSIX 无行编辑（termios 是 C 头）；↑↓ 历史导航未做；交互控制台下现在**默认打印提示符**（此前需 `CUPEL_REPL_PROMPT=1`），管道行为逐字节不变
 - [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
 - [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）

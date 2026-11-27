@@ -146,6 +146,122 @@ struct ReplTypeQuery {
 [[nodiscard]] auto repl_remap_diagnostics(std::vector<Diagnostic> diags, std::uint32_t stmt_line,
                                           std::uint32_t input_lines) -> std::vector<Diagnostic>;
 
+// —— REPL 行编辑 / Tab 补全 / Ctrl-C（§24.4 的剩余部分）——
+// 与上面的 REPL 逻辑一样保持**纯函数**：字节序列 → 按键 → 编辑动作 → 重绘字节串。
+// 真实的终端读写与模式切换（Windows `SetConsoleMode` / `ReadConsoleA`）属于 IO，留在 tools；
+// 这样"按某个键会发生什么"可以在单测里直接喂字节断言，不依赖真控制台（CI 里也没有控制台）。
+
+/// 一次按键事件。解码规则见 `repl_decode_key`。
+enum class ReplKeyKind : std::uint8_t {
+    none,            ///< 未识别的序列（忽略）
+    character,       ///< 可打印字符，值在 `ReplKey::text`
+    enter,           ///< CR / LF → 提交当前行
+    backspace,       ///< 0x08 / 0x7F
+    delete_forward,  ///< Delete 键
+    left,            ///< ←
+    right,           ///< →
+    home,            ///< Home
+    end,             ///< End
+    kill_to_end,     ///< Ctrl-K：删到行尾
+    clear_screen,    ///< Ctrl-L
+    complete,        ///< Tab
+    interrupt,       ///< Ctrl-C（0x03）
+    eof,             ///< Ctrl-D（0x04）
+    up,              ///< ↑（本版不解码历史导航，保留）
+    down,            ///< ↓
+};
+
+struct ReplKey {
+    ReplKeyKind kind{ReplKeyKind::none};
+    char text{};  ///< kind == character 时的字节（非 ASCII 输入原样保存单字节）
+};
+
+/// 以该字节开头的按键序列要读几个字节（方向键/Home/End 是 `0x00`/`0xE0` 前缀的 2 字节）。
+[[nodiscard]] auto repl_key_bytes_needed(std::uint8_t first) -> std::size_t;
+
+/// 把 1–2 个字节解码成按键；长度不足或未知序列返回 `ReplKeyKind::none`。
+[[nodiscard]] auto repl_decode_key(std::span<const std::uint8_t> bytes) -> ReplKey;
+
+/// 行编辑状态：光标是**字节下标**，左右移动/退格按 UTF-8 字符边界走。
+struct ReplEditorState {
+    std::string line{};
+    std::size_t cursor{0};
+    bool interrupt_armed{false};  ///< 空行按过一次 Ctrl-C，再按一次退出
+};
+
+/// 按键后的动作：IO 层据此决定重绘、提交、打印候选还是退出。
+enum class ReplEditAction : std::uint8_t {
+    none,               ///< 状态没变（未知键/no-op）
+    redraw,             ///< 单行重绘
+    submit,             ///< 提交当前行（读 `state.line`）
+    complete_single,    ///< 唯一候选：已写回 `state.line`
+    complete_multi,     ///< 多候选：`result.candidates`，当前行保持不变
+    complete_none,      ///< Tab 但没有候选（IO 可以响一声）
+    clear_screen,       ///< 清屏后重绘
+    interrupt_cleared,  ///< Ctrl-C：当前行非空 → 已清空，放弃这段输入
+    interrupt_cancelled,///< Ctrl-C：当前行为空但在续行中 → 放弃整段续行输入
+    interrupt_armed,    ///< Ctrl-C：空行第一次 → 提示"再按一次退出"
+    interrupt_exit,     ///< Ctrl-C：空行第二次 → 退出会话
+    eof,                ///< Ctrl-D：空行 → 退出会话
+};
+
+/// 编辑上下文：补全的候选来源 + 是否处于多行续行（决定 Ctrl-C 该取消到哪一层）。
+struct ReplEditorContext {
+    const std::vector<std::string>* transcript{nullptr};
+    std::span<const std::string_view> keywords{};
+    bool has_pending_input{false};
+};
+
+struct ReplEditResult {
+    ReplEditAction action{ReplEditAction::none};
+    std::vector<std::string> candidates{};  ///< complete_multi 时有效
+};
+
+/// 按键状态机：唯一修改 `state` 的入口（纯函数，单测可以直接驱动按键序列）。
+[[nodiscard]] auto repl_apply_key(ReplEditorState& state, ReplKey key,
+                                  const ReplEditorContext& ctx = {}) -> ReplEditResult;
+
+/// 补全候选的前缀过滤：按字典序 + 去重；空前缀返回空（Tab 不在空词上刷屏）。
+[[nodiscard]] auto repl_complete_prefix(std::span<const std::string> candidates,
+                                        std::string_view prefix) -> std::vector<std::string>;
+
+/// 语言关键字候选：直接取语法域的唯一关键字表，避免在 REPL 里维护第二份列表。
+[[nodiscard]] auto repl_completion_keywords() -> std::span<const std::string_view>;
+
+/// `:` 命令名候选（与 `repl_parse_command` 同一份名字；单测会校验它们都能被解析）。
+[[nodiscard]] auto repl_command_names() -> std::span<const std::string_view>;
+
+/// 一次补全请求的结果：当前词的范围、已输入前缀、以及过滤后的候选。
+struct ReplCompletion {
+    std::size_t begin{0};     ///< 当前词的字节起点（命令名包含行首的 `:`）
+    std::size_t end{0};       ///< 当前词的字节终点（向右延伸到光标之后的词字符）
+    std::string prefix{};     ///< `line[begin, cursor)`，即用户已输入的部分
+    std::vector<std::string> candidates{};
+};
+
+/// 收集补全候选：当前 transcript 里可见的标识符 + 关键字 + `:` 命令名。
+/// 候选按字典序去重；前缀为空时不做补全（返回空候选）。
+[[nodiscard]] auto repl_collect_completions(const std::vector<std::string>& transcript,
+                                            std::string_view line, std::size_t cursor,
+                                            std::span<const std::string_view> keywords)
+    -> ReplCompletion;
+
+/// UTF-8 文本在等宽终端上的显示列数（CJK 全角按 2 列，控制字符 0 列；非法字节按 1 列）。
+[[nodiscard]] auto repl_display_width(std::string_view text) -> std::size_t;
+
+/// 单行重绘串：回车 → 提示符 → 行文本 → 清到行尾 → 光标左移回正确列。
+/// `vt == false`（终端不支持 ANSI）时退化为 `"\r" + prompt + line`：内容正确，
+/// 但光标停在行尾——这是可接受的降级，不是完整 readline。
+[[nodiscard]] auto repl_render_line(const ReplEditorState& state, std::string_view prompt, bool vt)
+    -> std::string;
+
+/// 清屏序列：`vt` 可用时 ANSI 清屏 + 光标归位；否则只换一行。
+[[nodiscard]] auto repl_clear_screen_sequence(bool vt) -> std::string;
+
+/// 多候选的排版：按显示列宽折行，候选之间两个空格，末尾一个换行（空候选返回空串）。
+[[nodiscard]] auto repl_format_candidates(std::span<const std::string> candidates,
+                                          std::size_t width = 80) -> std::string;
+
 /// 从文件走完整流水线（读失败时在 diagnostics 里给出一条 rt 级诊断）。
 [[nodiscard]] auto compile_file(const std::string& path, CompileOptions opt = {})
     -> CompileResult;
@@ -204,6 +320,115 @@ void repl_append_indented(std::string& out, std::string_view text) {
         }
     }
     return syntax::kNoNode;
+}
+
+// —— 补全扫描的小工具 ——
+
+[[nodiscard]] auto repl_is_ident_start(char c) -> bool {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+[[nodiscard]] auto repl_is_ident_char(char c) -> bool {
+    return repl_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+/// 从一段会话语句里扫出"可见标识符"。
+/// 跳过字符串/字符字面量与注释（否则 `std::println("hello")` 里的 hello 会变成候选），
+/// 但保留 `a::b::c` 形式的限定名——`std::pri` 的补全依赖它。
+void repl_scan_identifiers(std::string_view text, std::vector<std::string>& out) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            const auto close = text.find("*/", i + 2);
+            i = close == std::string_view::npos ? text.size() : close + 2;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            const char quote = c;
+            ++i;
+            while (i < text.size()) {
+                if (text[i] == '\\' && i + 1 < text.size()) {
+                    i += 2;
+                    continue;
+                }
+                if (text[i] == quote) {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            continue;
+        }
+        if (!repl_is_ident_start(c)) {
+            ++i;
+            continue;
+        }
+        const auto begin = i;
+        while (i < text.size() && repl_is_ident_char(text[i])) ++i;
+        while (i + 2 < text.size() && text[i] == ':' && text[i + 1] == ':' &&
+               repl_is_ident_start(text[i + 2])) {
+            i += 2;
+            while (i < text.size() && repl_is_ident_char(text[i])) ++i;
+        }
+        out.emplace_back(text.substr(begin, i - begin));
+    }
+}
+
+/// 解一个 UTF-8 码点；非法序列按单字节返回（宽度 1），保证不会卡在半个字符上。
+[[nodiscard]] auto repl_utf8_next(std::string_view s, std::size_t i)
+    -> std::pair<std::uint32_t, std::size_t> {
+    const auto byte = static_cast<unsigned char>(s[i]);
+    const auto cont = [&](std::size_t k) {
+        return k < s.size() && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80;
+    };
+    if (byte < 0x80) return {byte, 1};
+    if ((byte & 0xE0) == 0xC0 && cont(i + 1)) {
+        return {(static_cast<std::uint32_t>(byte & 0x1F) << 6) |
+                    (static_cast<unsigned char>(s[i + 1]) & 0x3F),
+                2};
+    }
+    if ((byte & 0xF0) == 0xE0 && cont(i + 1) && cont(i + 2)) {
+        return {(static_cast<std::uint32_t>(byte & 0x0F) << 12) |
+                    ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                    (static_cast<unsigned char>(s[i + 2]) & 0x3F),
+                3};
+    }
+    if ((byte & 0xF8) == 0xF0 && cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+        return {(static_cast<std::uint32_t>(byte & 0x07) << 18) |
+                    ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                    ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                    (static_cast<unsigned char>(s[i + 3]) & 0x3F),
+                4};
+    }
+    return {byte, 1};
+}
+
+/// 等宽双列字符（CJK/全角）的近似判定：覆盖面足够用于"把光标放回正确列"。
+[[nodiscard]] auto repl_is_wide_codepoint(std::uint32_t cp) -> bool {
+    return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x303E) ||
+           (cp >= 0x3041 && cp <= 0x33FF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+           (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
+           (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+           (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x20000 && cp <= 0x3FFFD);
+}
+
+[[nodiscard]] auto repl_prev_boundary(std::string_view s, std::size_t i) -> std::size_t {
+    if (i == 0) return 0;
+    --i;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
+    return i;
+}
+
+[[nodiscard]] auto repl_next_boundary(std::string_view s, std::size_t i) -> std::size_t {
+    if (i >= s.size()) return s.size();
+    ++i;
+    while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) ++i;
+    return i;
 }
 
 }  // namespace
@@ -484,6 +709,316 @@ auto repl_remap_diagnostics(std::vector<Diagnostic> diags, std::uint32_t stmt_li
         d.pos.col = d.pos.col > kReplIndent ? d.pos.col - kReplIndent : 1;
     }
     return diags;
+}
+
+// —— REPL 行编辑 / Tab 补全 / Ctrl-C ——
+
+auto repl_key_bytes_needed(std::uint8_t first) -> std::size_t {
+    // Windows 控制台把方向键/Home/End 编成 0x00 或 0xE0 前缀的两字节序列。
+    return (first == 0x00 || first == 0xE0) ? 2 : 1;
+}
+
+auto repl_decode_key(std::span<const std::uint8_t> bytes) -> ReplKey {
+    ReplKey key{};
+    if (bytes.empty()) return key;
+    const auto first = bytes[0];
+    if (first == 0x00 || first == 0xE0) {
+        if (bytes.size() < 2) return key;
+        switch (bytes[1]) {
+            case 0x48: key.kind = ReplKeyKind::up; break;
+            case 0x50: key.kind = ReplKeyKind::down; break;
+            case 0x4B: key.kind = ReplKeyKind::left; break;
+            case 0x4D: key.kind = ReplKeyKind::right; break;
+            case 0x47: key.kind = ReplKeyKind::home; break;
+            case 0x4F: key.kind = ReplKeyKind::end; break;
+            case 0x53: key.kind = ReplKeyKind::delete_forward; break;
+            default: break;
+        }
+        return key;
+    }
+    if (first == 0x0D || first == 0x0A) {
+        key.kind = ReplKeyKind::enter;
+    } else if (first == 0x09) {
+        key.kind = ReplKeyKind::complete;
+    } else if (first == 0x03) {
+        key.kind = ReplKeyKind::interrupt;
+    } else if (first == 0x04) {
+        key.kind = ReplKeyKind::eof;
+    } else if (first == 0x0B) {
+        key.kind = ReplKeyKind::kill_to_end;
+    } else if (first == 0x0C) {
+        key.kind = ReplKeyKind::clear_screen;
+    } else if (first == 0x08 || first == 0x7F) {
+        key.kind = ReplKeyKind::backspace;
+    } else if (first >= 0x20) {
+        // 0x80+ 的字节也按"字符"收下：非 ASCII 输入原样进入行缓冲（本版不做 UTF-8 组包校验）。
+        key.kind = ReplKeyKind::character;
+        key.text = static_cast<char>(first);
+    }
+    return key;
+}
+
+auto repl_completion_keywords() -> std::span<const std::string_view> {
+    // 关键字补全表。**唯一事实来源是语法域的词法器**：下面这些词逐个由
+    // `repl_keywords_match_lexer` 单测拿 `syntax::keyword_of` 交叉校验——
+    // 词法器新增关键字而这里漏加时，补全表会缺项（不会给出错误候选），测试守住的是
+    // "这里写的每个词都真的是关键字"，避免把拼错的词当关键字推荐。
+    static constexpr std::string_view kKeywords[] = {
+        "module",   "import",   "export",    "if",        "else",     "elif",
+        "while",    "for",      "return",    "break",     "continue", "true",
+        "false",    "class",    "public",    "protected", "private",  "this",
+        "unsafe",   "override", "is",        "as",        "new",      "delete",
+        "fiber",    "defer",    "inspect",   "in",        "inout",    "move",
+        "out",      "forward",  "copy",      "const",     "void",     "bool",
+        "int8",     "int16",    "int32",     "int64",     "uint8",    "uint16",
+        "uint32",   "uint64",   "float32",   "float64",   "char8",    "char16",
+        "string",   "type",     "int",       "uint",      "f32",      "f64",
+        "i8",       "i16",      "i32",       "i64",       "u8",       "u16",
+        "u32",      "u64",      "short",     "ushort",    "long",     "ulong",
+        "longlong", "ulonglong","float",     "double",    "char",     "_schar",
+        "_uchar",   "char8_t",  "char16_t",
+    };
+    return kKeywords;
+}
+
+auto repl_command_names() -> std::span<const std::string_view> {
+    static constexpr std::string_view kNames[] = {":help",   ":quit",   ":q",     ":list",
+                                                  ":save",   ":reset",  ":history", ":type",
+                                                  ":wat"};
+    return kNames;
+}
+
+auto repl_complete_prefix(std::span<const std::string> candidates, std::string_view prefix)
+    -> std::vector<std::string> {
+    std::vector<std::string> out{};
+    if (prefix.empty()) return out;  // 空词上按 Tab 不刷屏
+    for (const auto& candidate : candidates) {
+        if (candidate.size() >= prefix.size() &&
+            std::string_view{candidate}.starts_with(prefix)) {
+            out.push_back(candidate);
+        }
+    }
+    std::ranges::sort(out);
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+auto repl_collect_completions(const std::vector<std::string>& transcript, std::string_view line,
+                              std::size_t cursor, std::span<const std::string_view> keywords)
+    -> ReplCompletion {
+    ReplCompletion result{};
+    cursor = std::min(cursor, line.size());
+
+    // 1) 光标处的"词"：标识符 / 限定名；`:` 命令名把行首冒号一起算进词里。
+    std::size_t begin = cursor;
+    while (begin > 0 && repl_is_ident_char(line[begin - 1])) --begin;
+    while (begin >= 3 && line[begin - 1] == ':' && line[begin - 2] == ':' &&
+           repl_is_ident_char(line[begin - 3])) {
+        begin -= 2;
+        while (begin > 0 && repl_is_ident_char(line[begin - 1])) --begin;
+    }
+    const auto first_nonspace = line.find_first_not_of(" \t");
+    if (first_nonspace != std::string_view::npos && line[first_nonspace] == ':' &&
+        begin == first_nonspace + 1) {
+        begin = first_nonspace;
+    }
+    std::size_t end = cursor;
+    while (end < line.size() && repl_is_ident_char(line[end])) ++end;
+    while (end + 2 < line.size() && line[end] == ':' && line[end + 1] == ':' &&
+           repl_is_ident_char(line[end + 2])) {
+        end += 2;
+        while (end < line.size() && repl_is_ident_char(line[end])) ++end;
+    }
+    result.begin = begin;
+    result.end = end;
+    result.prefix = std::string{line.substr(begin, cursor - begin)};
+    if (result.prefix.empty()) return result;
+
+    // 2) 候选池：命令名 + 语言关键字 + transcript 里可见的标识符。
+    std::vector<std::string> pool{};
+    for (const auto name : repl_command_names()) pool.emplace_back(name);
+    for (const auto keyword : keywords) pool.emplace_back(keyword);
+    for (const auto& statement : transcript) repl_scan_identifiers(statement, pool);
+    result.candidates = repl_complete_prefix(pool, result.prefix);
+    return result;
+}
+
+auto repl_apply_key(ReplEditorState& state, ReplKey key, const ReplEditorContext& ctx)
+    -> ReplEditResult {
+    ReplEditResult result{};
+    state.cursor = std::min(state.cursor, state.line.size());
+    // 除了 Ctrl-C 本身，任何按键都解除"再按一次退出"的待确认状态。
+    if (key.kind != ReplKeyKind::interrupt) state.interrupt_armed = false;
+
+    switch (key.kind) {
+        case ReplKeyKind::none:
+            break;
+        case ReplKeyKind::character:
+            if (key.text == '\0') break;
+            state.line.insert(state.cursor, 1, key.text);
+            ++state.cursor;
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::enter:
+            result.action = ReplEditAction::submit;
+            break;
+        case ReplKeyKind::backspace: {
+            if (state.cursor == 0) break;
+            const auto from = repl_prev_boundary(state.line, state.cursor);
+            state.line.erase(from, state.cursor - from);
+            state.cursor = from;
+            result.action = ReplEditAction::redraw;
+            break;
+        }
+        case ReplKeyKind::delete_forward: {
+            if (state.cursor >= state.line.size()) break;
+            const auto to = repl_next_boundary(state.line, state.cursor);
+            state.line.erase(state.cursor, to - state.cursor);
+            result.action = ReplEditAction::redraw;
+            break;
+        }
+        case ReplKeyKind::left:
+            if (state.cursor == 0) break;
+            state.cursor = repl_prev_boundary(state.line, state.cursor);
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::right:
+            if (state.cursor >= state.line.size()) break;
+            state.cursor = repl_next_boundary(state.line, state.cursor);
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::home:
+            if (state.cursor == 0) break;
+            state.cursor = 0;
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::end:
+            if (state.cursor == state.line.size()) break;
+            state.cursor = state.line.size();
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::kill_to_end:
+            if (state.cursor >= state.line.size()) break;
+            state.line.resize(state.cursor);
+            result.action = ReplEditAction::redraw;
+            break;
+        case ReplKeyKind::clear_screen:
+            result.action = ReplEditAction::clear_screen;  // 行内容保留
+            break;
+        case ReplKeyKind::complete: {
+            static const std::vector<std::string> kNoTranscript{};
+            const auto& transcript = ctx.transcript != nullptr ? *ctx.transcript : kNoTranscript;
+            const auto completion =
+                repl_collect_completions(transcript, state.line, state.cursor, ctx.keywords);
+            if (completion.candidates.empty()) {
+                result.action = ReplEditAction::complete_none;
+                break;
+            }
+            if (completion.candidates.size() == 1) {
+                const auto& only = completion.candidates.front();
+                if (only == completion.prefix) {
+                    result.action = ReplEditAction::complete_none;  // 已经补全过了
+                    break;
+                }
+                state.line.replace(completion.begin, completion.end - completion.begin, only);
+                state.cursor = completion.begin + only.size();
+                result.action = ReplEditAction::complete_single;
+                break;
+            }
+            // 多候选：打印列表，**保留当前行**（不插入公共前缀，行为可预期）。
+            result.action = ReplEditAction::complete_multi;
+            result.candidates = std::move(completion.candidates);
+            break;
+        }
+        case ReplKeyKind::interrupt:
+            if (!state.line.empty()) {
+                state.line.clear();
+                state.cursor = 0;
+                state.interrupt_armed = false;
+                result.action = ReplEditAction::interrupt_cleared;
+            } else if (ctx.has_pending_input) {
+                state.interrupt_armed = false;
+                result.action = ReplEditAction::interrupt_cancelled;
+            } else if (!state.interrupt_armed) {
+                state.interrupt_armed = true;
+                result.action = ReplEditAction::interrupt_armed;
+            } else {
+                state.interrupt_armed = false;
+                result.action = ReplEditAction::interrupt_exit;
+            }
+            break;
+        case ReplKeyKind::eof:
+            if (state.line.empty()) {
+                result.action = ReplEditAction::eof;
+            } else if (state.cursor < state.line.size()) {
+                // readline 的习惯：行非空时 Ctrl-D 删除光标处字符，不退出。
+                const auto to = repl_next_boundary(state.line, state.cursor);
+                state.line.erase(state.cursor, to - state.cursor);
+                result.action = ReplEditAction::redraw;
+            }
+            break;
+        case ReplKeyKind::up:
+        case ReplKeyKind::down:
+            break;  // 历史导航尚未实现，明确忽略（见指南 13 的边界表）
+    }
+    return result;
+}
+
+auto repl_display_width(std::string_view text) -> std::size_t {
+    std::size_t width = 0;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto [cp, length] = repl_utf8_next(text, i);
+        i += length;
+        if (cp == '\t') {
+            width += 4;  // Tab 正常情况下被当补全键吃掉，这里只做保守处理
+            continue;
+        }
+        if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) continue;
+        width += repl_is_wide_codepoint(cp) ? 2 : 1;
+    }
+    return width;
+}
+
+auto repl_render_line(const ReplEditorState& state, std::string_view prompt, bool vt)
+    -> std::string {
+    const auto cursor = std::min(state.cursor, state.line.size());
+    std::string out{"\r"};
+    out += prompt;
+    out += state.line;
+    if (!vt) return out;  // 无 ANSI：内容正确，但光标停在行尾（降级，不是完整 readline）
+    out += "\x1b[K";
+    const auto back = repl_display_width(std::string_view{state.line}.substr(cursor));
+    if (back > 0) out += std::format("\x1b[{}D", back);
+    return out;
+}
+
+auto repl_clear_screen_sequence(bool vt) -> std::string {
+    return vt ? std::string{"\x1b[2J\x1b[H"} : std::string{"\n"};
+}
+
+auto repl_format_candidates(std::span<const std::string> candidates, std::size_t width)
+    -> std::string {
+    if (candidates.empty()) return std::string{};
+    if (width == 0) width = 80;
+    std::string out{};
+    std::size_t column = 0;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto cell = repl_display_width(candidates[i]);
+        if (i > 0) {
+            if (column + 2 + cell > width) {
+                out += '\n';
+                column = 0;
+            } else {
+                out += "  ";
+                column += 2;
+            }
+        }
+        out += candidates[i];
+        column += cell;
+    }
+    out += '\n';
+    return out;
 }
 
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {

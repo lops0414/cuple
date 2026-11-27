@@ -576,4 +576,5 @@ FEAT-GC-030	§22.1	第三本账补全：fiber/主执行体 `ExecCtx` 容量、ch
 FEAT-SEMA-016	§22.3.1	`static` 局部变量的线程安全一次性初始化：`static` 是上下文关键字、存储落模块级 wasm global、guard 位 0/1/2 + 协作让出/信号量 do-await（等待循环调用 `gc_poll_stop` 参与 STW）	done	Tests/Unit/lang/container_test.cpp	7
 FEAT-GC-031	§22.1	三本账归位：新增 `alloc_runtime`（expected 箱子从 storage 挪进 runtime 账），`str_*`/`vector_*` 存储补进 `storage_bytes`（27 个分配点）；三个"只做一件事"的脚本逐一核对	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-ERR-023	§23.5	`expected<T,E>` 作为局部声明时需要 lowering scratch（旧实现只在 `return_stmt` 预留，循环体内声明就报 `E_WASM_0304 局部索引越界`）	done	Tests/Unit/lang/exception_test.cpp	1
+FEAT-FUNC-010	§2.9	脚本函数真多值返回：`-> (q: i64, r: i64)` 映射成 wasm 多 result（不打包/不 sret），`(q, r) := f(...)` 一次调用解包；2..4 个标量分量、泛型实例、return 转发	done	Tests/Unit/lang/func_test.cpp	9
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

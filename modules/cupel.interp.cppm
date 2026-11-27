@@ -1821,14 +1821,21 @@ auto Vm::elem_cmp(std::uint64_t a, std::uint64_t b, ElemKind kind, int& out) -> 
 auto Vm::finish_frame(std::uint64_t& result) -> bool {
     auto& top = ctx_.frames.back();
     const auto arity = top.fn->type.results.size();
-    if (arity != 0 && ctx_.stack.size() <= top.stack_base) {
+    // F22：wasm multi-value —— 脚本函数可以带多个 result（与宿主导入同机制）。
+    // 结果按声明顺序位于 [stack_base, stack_base+arity)，栈顶是最后一个分量。
+    if (arity != 0 && ctx_.stack.size() < top.stack_base + arity) {
         ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
-                           "函数返回时操作数栈为空（缺少返回值）"};
+                           std::format("函数返回时操作数栈不足：需要 {} 个返回值，实际 {}",
+                                       arity, ctx_.stack.size() - top.stack_base)};
         ctx_.frames.clear();
         return true;
     }
-    const auto rv = arity != 0 ? ctx_.stack.back() : std::uint64_t{0};
-    const auto rv_tag = arity != 0 ? ctx_.stack_tags.back() : std::uint8_t{0};
+    std::array<std::uint64_t, 8> rv{};
+    std::array<std::uint8_t, 8> rv_tag{};
+    for (std::size_t i = 0; i < arity && i < rv.size(); ++i) {
+        rv[i] = ctx_.stack[top.stack_base + i];
+        rv_tag[i] = ctx_.stack_tags[top.stack_base + i];
+    }
     // 本帧的 try_table 保护随帧一起消失（正常 return 不触发 handler）
     while (!ctx_.handlers.empty() && ctx_.handlers.back().frame_index + 1 == ctx_.frames.size()) {
         ctx_.handlers.pop_back();
@@ -1847,10 +1854,11 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     }
 
     if (ctx_.frames.empty()) {
-        result = rv;
+        // 公共 API 只暴露一个整数结果：多值入口取最后一个分量（与"栈顶"一致）。
+        result = arity != 0 ? rv[arity - 1] : std::uint64_t{0};
         return true;
     }
-    if (arity != 0) push(rv, rv_tag != 0);
+    for (std::size_t i = 0; i < arity && i < rv.size(); ++i) push(rv[i], rv_tag[i] != 0);
     return false;
 }
 

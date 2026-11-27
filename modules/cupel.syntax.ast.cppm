@@ -74,6 +74,11 @@ enum class NodeKind : std::uint8_t {
     /// 枚举成员（`red;`，只在 `T: @enum type = { ... }` 的类型体里出现）：
     /// a = 成员名；b 未用。值是**声明顺序**（0 起），由 sema 分配。
     enum_member,
+    /// 多值解包声明：`(q, r) := f(...);`
+    /// children = [name*, init]，前 n-1 个是 `NodeKind::name`（各分量的绑定名），
+    /// 最后一个 child 是产生多值结果的调用表达式（类型为 `Prim::multi_`）。
+    /// 一次调用、多个结果：lowering 只发一次 `call`，再按逆序把结果写进各名字的局部。
+    multi_decl,
 };
 
 /// inspect 分支的模式种类（存 Node::a）。
@@ -178,6 +183,13 @@ optional_,
     /// （与 `int32` 同 wasm 车道）。它**不是**聚合：不进对象槽、不拷贝构造、不析构。
     /// 与整数之间只能显式 `as` 转换，跨枚举禁止（sema 的 assignable 负责）。
     enum_,
+    /// 脚本函数的**多值返回**类型：`-> (q: i64, r: i64)`。
+    /// `args` 依次是各个分量的类型（2..4 个，与 wasm multi-value 结果一一对应）。
+    /// 它只允许出现在**函数返回类型**位置上；表达式里的类型由多值调用产生，
+    /// 必须立刻解包（`(q, r) := f(...)`），不能落变量/当单值用（sema 统一拦截）。
+    /// 与 `pair_` **不是**同一条通路：pair 是 16 字节聚合、按值返回走 sret；
+    /// multi_ 直接映射成 wasm 函数签名的多个 result，零打包开销。
+    multi_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -437,6 +449,7 @@ private:
             case NodeKind::brace_init: return "braceinit";
             case NodeKind::as_expr: return "as";
             case NodeKind::enum_member: return "enum_member";
+            case NodeKind::multi_decl: return "multidecl";
         }
         return "?";
     }
@@ -500,6 +513,7 @@ private:
             case Prim::mutex_: return "std::mutex";
             case Prim::lock_: return "std::unique_lock";
             case Prim::enum_: return "enum";
+            case Prim::multi_: return "multi";
         }
         return "?";
     }

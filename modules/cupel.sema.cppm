@@ -284,6 +284,11 @@ struct FuncInfo {
     std::uint32_t param_count{0};
     std::uint32_t local_count{0};          // 含参数的总槽数
     cupel::syntax::TypeId return_type{};
+    /// F22 **多值返回**（`-> (a: T, b: U)`）：分量类型按声明顺序。
+    /// 非空时 `return_type` 是 `Prim::multi_` 的聚合类型（`args` 与这里同序），
+    /// 并且**一定** `has_sret == false`——多值走 wasm 函数签名的多个 result，
+    /// 与 `std::pair` 的 sret 通路是两条互斥的降级路径。
+    std::vector<cupel::syntax::TypeId> return_types{};
     std::vector<cupel::wasm::ValType> slot_types{};  // 槽号 → wasm 类型
     std::vector<cupel::syntax::TypeId> slot_ast_types{};
     std::uint32_t owner_type{0xFFFFFFFFu};  // 成员函数：所属类型下标（npos = 自由函数）
@@ -986,6 +991,16 @@ private:
                 return std::format("std::set<{}>", tname(args[0]));
             }
             case Prim::invalid: break;
+            case Prim::multi_: {
+                const auto args = ast_.type_args_at(t.args);
+                std::string s{"("};
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    if (i != 0) s += ", ";
+                    s += tname(args[i]);
+                }
+                s += ')';
+                return s;
+            }
             case Prim::error_: return "std::error";
         }
         return "<invalid>";
@@ -1963,6 +1978,14 @@ private:
     void check_declared_type(TypeId t, NodeId at) {
         if (t == kInvalidType) return;
         const auto r = ast_.type(t);
+        if (r.prim == Prim::multi_) {
+            // 多值返回类型只能出现在函数返回类型位置；落变量/参数/成员都没有表示。
+            error_at(ErrCode::sema_type_mismatch, at,
+                     "多值返回类型不能用作变量/参数/成员类型："
+                     "请在调用点写成 `(a, b) := f(...)` 解包");
+            for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
+            return;
+        }
         if (r.prim == Prim::function_) {
             // 函数类型已可用：值是 funcref 表的槽号（i32），调用走 call_indirect。
             // 参数与返回类型也要各自可声明。
@@ -2493,6 +2516,32 @@ private:
         current_return_ = ast_.node(fn).b;
         current_type_ = owner;
 
+        // F22 多值返回：`-> (q: i64, r: i64)`。分量类型存进 FuncInfo::return_types，
+        // `return_type` 继续指向 `Prim::multi_` 聚合类型（args 同序）。
+        // 边界（诚实）：只支持**自由函数**，分量只支持数值/布尔标量；
+        // 方法/闭包/容器分量/用户类型分量都明确报错，不静默降级。
+        if (ast_.type(current_return_).prim == Prim::multi_) {
+            const auto parts = ast_.type_args_at(ast_.type(current_return_).args);
+            if (owner != kNoType || is_lambda_decl(fn)) {
+                error_at(ErrCode::low_unsupported, fn,
+                         "多值返回目前只支持自由函数（成员函数/闭包还没接通对应的调用约定）");
+            }
+            if (parts.size() < 2 || parts.size() > 4) {
+                error_at(ErrCode::low_unsupported, fn,
+                         std::format("多值返回的分量个数必须在 2..4 之间，实际 {}", parts.size()));
+            }
+            for (const auto pt : parts) {
+                const auto pr = ast_.type(pt);
+                if (!(is_integer(pr) || is_float(pr) || pr.prim == Prim::bool_)) {
+                    error_at(ErrCode::low_unsupported, fn,
+                             std::format("多值返回的分量目前只支持数值/布尔标量"
+                                         "（i8..u64 / f32 / f64 / bool），不支持 {}",
+                                         tname(pt)));
+                }
+            }
+            cur_func().return_types = parts;
+        }
+
         scopes_.clear();
         scopes_.emplace_back();  // 参数作用域
         for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
@@ -2623,8 +2672,14 @@ private:
         if (ast_.node(fn).b == kInvalidTypeId) {
             const auto diag_mark = result_.diagnostics.size();
             std::vector<TypeId> rets{};
-            collect_return_types(fn, rets);
+            bool saw_multi = false;
+            collect_return_types(fn, rets, saw_multi);
             if (result_.diagnostics.size() > diag_mark) result_.diagnostics.resize(diag_mark);
+            if (saw_multi) {
+                error_at(ErrCode::low_unsupported, fn,
+                         "多值返回必须显式标注返回类型：`-> (a: T, b: U)`"
+                         "（`-> _` 只推导单值返回）");
+            }
             TypeId common = kInvalidTypeId;
             for (const auto t : rets) {
                 if (t == kInvalidTypeId) continue;
@@ -2673,7 +2728,11 @@ private:
             const bool binding = (ast_.node(c).flags & 4u) != 0;
             scopes_.push_back(Scope{});
             if (binding) {
-                if (cur_func().has_sret) {
+                if (ast_.type(current_return_).prim == Prim::multi_) {
+                    error_at(ErrCode::low_unsupported, c,
+                             "多值返回暂不支持 `post(r: ...)` 绑定（r 应该代表哪一个分量？"
+                             "请改成对解包后的局部变量做断言）");
+                } else if (cur_func().has_sret) {
                     scopes_.back().names.emplace(
                         ast_.node(c).a,
                         SlotBinding{cur_func().sret_slot, current_return_, false});
@@ -2711,7 +2770,19 @@ private:
             const auto body_type = analyze_block(body, /*value_position=*/true);
             in_unsafe_ = prev_unsafe;
             const auto ret = ast_.type(current_return_);
-            if (ret.prim != Prim::void_) {
+            if (ret.prim == Prim::multi_) {
+                // 多值返回必须用显式 `return (a, b);`（或转发另一个多值调用）；
+                // 块尾表达式作值没有"多值栈"的落点，明确拒绝而不是猜。
+                if (body_type != kInvalidTypeId) {
+                    error_at(ErrCode::sema_type_mismatch, body,
+                             "多值返回函数必须用 `return (a, b);` 显式返回值");
+                } else if (!always_returns(body)) {
+                    error_at(ErrCode::sema_missing_return, fn,
+                             std::format("多值返回函数 '{}' 缺少 return（需要返回 {} 个分量）",
+                                         ast_.name_text(ast_.node(fn).a),
+                                         cur_func().return_types.size()));
+                }
+            } else if (ret.prim != Prim::void_) {
                 if (body_type == kInvalidTypeId) {
                     if (!always_returns(body)) {
                         error_at(ErrCode::sema_missing_return, fn,
@@ -2898,7 +2969,9 @@ private:
     }
 
     /// 收集函数体里所有 `return` 表达式的类型（`-> _` 推导用，GEN-005）。
-    void collect_return_types(NodeId fn, std::vector<TypeId>& out) {
+    /// saw_multi：出现多值 return（`return (a, b);`）时为 true —— `-> _` 不推导多值，
+    /// 调用方据此报"必须显式标注返回类型"（否则只会拿第一个分量猜，语义是错的）。
+    void collect_return_types(NodeId fn, std::vector<TypeId>& out, bool& saw_multi) {
         std::vector<NodeId> stack{};
         for (auto c = ast_.node(fn).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto k = ast_.node(c).kind;
@@ -2910,6 +2983,10 @@ private:
             stack.pop_back();
             if (ast_.node(n).kind == NodeKind::return_stmt) {
                 const auto e = ast_.node(n).first_child;
+                if (e != kNoNode && ast_.node(e).next_sibling != kNoNode) {
+                    saw_multi = true;
+                    continue;
+                }
                 out.push_back(e == kNoNode ? kInvalidTypeId : analyze_expr(e, kInvalidTypeId));
                 continue;
             }
@@ -3193,7 +3270,90 @@ private:
                 if (n.pass == Pass::const_) result_.symbols[s].is_const = true;
                 return kInvalidTypeId;
             }
+            case NodeKind::multi_decl: {
+                // F22：`(q, r) := f(...);` —— 一次调用、多个结果。
+                auto cs = ast_.children(s);
+                if (cs.size() < 2) {
+                    error_at(ErrCode::sema_arity_mismatch, s, "多值解包缺少初始化表达式");
+                    return kInvalidTypeId;
+                }
+                const auto init = cs.back();
+                const auto t = analyze_multi_value(init);
+                std::vector<TypeId> parts{};
+                if (t != kInvalidTypeId) {
+                    if (ast_.type(t).prim != Prim::multi_) {
+                        error_at(ErrCode::sema_type_mismatch, init,
+                                 std::format("右侧不是多值返回调用（类型 {}），不能解包",
+                                             tname(t)));
+                    } else {
+                        parts = ast_.type_args_at(ast_.type(t).args);
+                    }
+                }
+                const auto n_names = cs.size() - 1;
+                if (!parts.empty() && parts.size() != n_names) {
+                    error_at(ErrCode::sema_arity_mismatch, s,
+                             std::format("解包需要 {} 个名字，实际 {}", parts.size(), n_names));
+                }
+                for (std::size_t i = 0; i < n_names; ++i) {
+                    // 出错时也把名字声明成 i32：避免后续语句级联成"未声明的标识符"。
+                    const auto ty = i < parts.size() ? parts[i] : t_i32();
+                    declare(ast_.node(cs[i]).a, ty, false, cs[i]);
+                    ast_.node(cs[i]).type = ty;
+                }
+                return kInvalidTypeId;
+            }
             case NodeKind::return_stmt: {
+                const auto mrt = ast_.type(current_return_);
+                if (mrt.prim == Prim::multi_) {
+                    // F22：多值返回。两种合法形态：
+                    //   ① `return (a, b);` —— child 逐个对应分量；
+                    //   ② `return f(...);`  —— 转发另一个同形多值调用。
+                    const auto parts = ast_.type_args_at(mrt.args);
+                    auto cs = ast_.children(s);
+                    if (cs.size() == 1 && ast_.node(cs[0]).kind != NodeKind::call) {
+                        // `return (1);` 这类：只有一个标量值，不可能是多值转发。
+                        error_at(ErrCode::sema_arity_mismatch, s,
+                                 std::format("多值返回需要 {} 个分量，实际 1", parts.size()));
+                        (void)analyze_expr(cs[0], kInvalidTypeId);
+                        return kInvalidTypeId;
+                    }
+                    if (cs.size() == 1) {
+                        const auto t = analyze_multi_value(cs[0]);
+                        if (t != kInvalidTypeId) {
+                            if (ast_.type(t).prim != Prim::multi_) {
+                                error_at(ErrCode::sema_arity_mismatch, s,
+                                         std::format("多值返回需要 {} 个分量，实际 1 个",
+                                                     parts.size()));
+                            } else if (ast_.type_args_at(ast_.type(t).args).size() !=
+                                       parts.size()) {
+                                error_at(ErrCode::sema_arity_mismatch, s,
+                                         std::format("多值返回需要 {} 个分量，转发调用给出 {} 个",
+                                                     parts.size(),
+                                                     ast_.type_args_at(ast_.type(t).args)
+                                                         .size()));
+                            }
+                        }
+                        return kInvalidTypeId;
+                    }
+                    if (cs.size() != parts.size()) {
+                        error_at(ErrCode::sema_arity_mismatch, s,
+                                 std::format("多值返回需要 {} 个分量，实际 {}", parts.size(),
+                                             cs.size()));
+                    }
+                    for (std::size_t i = 0; i < cs.size(); ++i) {
+                        if (i < parts.size()) {
+                            const auto t = analyze_expr(cs[i], parts[i]);
+                            if (t != kInvalidTypeId && !assignable(parts[i], t)) {
+                                error_at(ErrCode::sema_type_mismatch, cs[i],
+                                         std::format("返回的第 {} 个分量应为 {}，实际 {}", i + 1,
+                                                     tname(parts[i]), tname(t)));
+                            }
+                        } else {
+                            (void)analyze_expr(cs[i], kInvalidTypeId);  // 已报个数不符
+                        }
+                    }
+                    return kInvalidTypeId;
+                }
                 NodeId e = n.first_child;
                 TypeId t = kInvalidTypeId;
                 if (e != kNoNode) t = analyze_expr(e, current_return_);
@@ -3918,7 +4078,35 @@ private:
     }
 
     /// 期望类型 expected 用于双向推导（字面量在不同上下文里取不同类型）。
+    /// 多值返回（F22）的统一拦截层：`Prim::multi_` 的表达式只在
+    /// 「解包 RHS / 多值 return 生产者」这一层合法，其它任何位置都是单值语境。
     auto analyze_expr(NodeId e, TypeId expected) -> TypeId {
+        const auto t = analyze_expr_impl(e, expected);
+        if (t != kInvalidTypeId && ast_.type(t).prim == Prim::multi_ && multi_sink_ == 0) {
+            error_at(ErrCode::sema_type_mismatch, e,
+                     "多值返回只能立即解包：`(a, b) := f(...)`，或写成 `return (a, b);`；"
+                     "不能当单值表达式使用");
+            return kInvalidTypeId;
+        }
+        return t;
+    }
+
+    /// 分析一个「整值多值结果」表达式（解包 RHS / 多值 return 的转发）。
+    /// 目前只接受调用；其它形态没有多值表示，明确报错。
+    auto analyze_multi_value(NodeId e) -> TypeId {
+        if (e == kNoNode) return kInvalidTypeId;
+        if (ast_.node(e).kind != NodeKind::call) {
+            error_at(ErrCode::sema_type_mismatch, e, "多值结果只能来自函数调用");
+            (void)analyze_expr(e, kInvalidTypeId);
+            return kInvalidTypeId;
+        }
+        ++multi_sink_;
+        const auto t = analyze_expr(e, kInvalidTypeId);
+        --multi_sink_;
+        return t;
+    }
+
+    auto analyze_expr_impl(NodeId e, TypeId expected) -> TypeId {
         if (e == kNoNode) return kInvalidTypeId;
         auto& n = ast_.node(e);
         switch (n.kind) {
@@ -7489,6 +7677,10 @@ private:
     /// 与它**完全一致**（不能用 assignable 的隐式转换，否则会静默截断）。
     std::unordered_set<NodeId> deduced_ret_funcs_{};
     TypeId current_return_{};
+    /// F22：多值返回表达式只允许在「解包/多值 return」这一层作为整值出现。
+    /// 0 = 普通上下文；>0 = 正在分析多值结果的生产者（sema 的 `analyze_expr` 包装器
+    /// 据此决定是否把 `Prim::multi_` 当作单值误用报错）。
+    std::uint32_t multi_sink_{0};
     bool in_unsafe_{false};
     /// §2.9：内联分析 lambda 时外层作用域的快照栈（捕获解析的兜底）。
     /// 用**下标**而不是指针标记当前层：嵌套 lambda 会让栈重新分配。

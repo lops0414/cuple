@@ -191,7 +191,12 @@ public:
             for (std::uint32_t i = 0; i < info.param_count; ++i) {
                 ft.params.push_back(info.slot_types[i]);
             }
-            if (!is_void(ast_, info.return_type) && !info.has_sret) {
+            if (!info.return_types.empty()) {
+                // F22 多值返回：wasm 函数签名直接带多个 result（与宿主导入的多结果同机制）。
+                for (const auto rt : info.return_types) {
+                    ft.results.push_back(sema::to_valtype(ast_.type(rt)));
+                }
+            } else if (!is_void(ast_, info.return_type) && !info.has_sret) {
                 ft.results.push_back(sema::to_valtype(ast_.type(info.return_type)));
             }
             func_types_[info.decl] = ft;
@@ -4317,8 +4322,11 @@ private:
         for (std::uint32_t i = 0; i < obj_slots_.size(); ++i) {
             if (obj_slots_[i].from_param || obj_slots_[i].copy_param) scopes_[0].push_back(i);
         }
-        // sret 函数的 wasm 返回值是 void：对象是通过隐藏形参（目的地址）交回去的
-        const bool want_value = !is_void(ast_, info.return_type) && !info.has_sret;
+        // sret 函数的 wasm 返回值是 void：对象是通过隐藏形参（目的地址）交回去的。
+        // F22 多值返回不在这里取"一个值"：函数体只允许显式 `return (...)`，
+        // 每条 return 直接把 N 个结果压栈后 `return`；块本身没有结果类型。
+        const bool is_multi = !info.return_types.empty();
+        const bool want_value = !is_multi && !is_void(ast_, info.return_type) && !info.has_sret;
         const auto ret_vt = want_value ? sema::to_valtype(ast_.type(info.return_type))
                                        : ValType::empty;
         sret_slot_ = info.has_sret ? info.sret_slot : kNoSlot;
@@ -4351,6 +4359,11 @@ private:
                 lower_block_sret(body);
             } else {
                 lower_block_stmts(body);
+                // F22 多值返回：sema 保证所有路径都显式 return，但"if/else 两臂都
+                // return"在 wasm 校验里合流后仍是**可达**的（校验器不跨控制流传播
+                // 不可达性），函数 end 会要求栈上有 N 个结果。补一条 unreachable
+                // 只是校验形状：正常路径早已 return，后面的 post/析构本来也不可达。
+                if (is_multi) cb.unreachable();
             }
         } else if (want_value) {
             cb.i32_const(0);  // 空体 + 非 void：给一个确定值（sema 已报警）
@@ -5528,10 +5541,50 @@ private:
                 }
                 return false;
             }
+            case NodeKind::multi_decl: {
+                // F22：`(q, r) := f(...);` —— 只调用一次，再按逆序把结果写进各局部。
+                auto cs = ast_.children(s);
+                if (cs.size() < 2) return false;
+                const auto init = cs.back();
+                const auto mt = ast_.type(ast_.node(init).type);
+                if (mt.prim != Prim::multi_) return false;  // sema 已报错，不会走到这里
+                const auto parts = ast_.type_args_at(mt.args);
+                (void)lower_expr(init, ValType::empty);  // 结果按序留在栈上
+                const auto n_names = cs.size() - 1;
+                for (std::size_t i = parts.size(); i-- > 0;) {
+                    if (i >= n_names) continue;  // sema 已报"名字个数不符"
+                    cb_->local_set(sema_.symbols[cs[i]].index);
+                }
+                return false;
+            }
             case NodeKind::return_stmt: {
+                const auto rt = ast_.type(current_return_);
+                if (rt.prim == Prim::multi_) {
+                    // F22：把 N 个结果按声明顺序压栈，最后一个在栈顶（wasm 约定）。
+                    // 单 child 是"转发另一个同形多值调用"，它自己会把 N 个结果压栈。
+                    const auto parts = ast_.type_args_at(rt.args);
+                    auto cs = ast_.children(s);
+                    if (cs.size() == 1) {
+                        (void)lower_expr(cs[0], ValType::empty);
+                    } else {
+                        for (std::size_t i = 0; i < cs.size() && i < parts.size(); ++i) {
+                            const auto want = sema::to_valtype(ast_.type(parts[i]));
+                            const auto got = lower_expr(cs[i], want);
+                            coerce(*cb_, got, want);
+                        }
+                    }
+                    for (auto c : contracts_of(current_func_->decl, /*pre=*/false)) {
+                        emit_contract_check(c);
+                    }
+                    // 提前返回：作用域内的对象先析构，再恢复帧指针（§22.7 逆序销毁）。
+                    // 结果值留在操作数栈上、位于这些调用的参数之下，return 时原样带走。
+                    emit_destroy_scopes_from(0);
+                    emit_frame_restore();
+                    cb_->op(WOp::return_);
+                    return true;
+                }
                 auto e = n.first_child;
                 if (e != kNoNode) {
-                    const auto rt = ast_.type(current_return_);
                     if (rt.prim == Prim::expected_) {
                         // 三条来源：T（成功值）/ std::unexpected(E)（失败值）/ 现成句柄（转发）
                         const auto et = ast_.type(ast_.node(e).type);
@@ -8268,6 +8321,9 @@ private:
                 return ValType::i32;
             }
             cb_->call(it->second);
+            // F22：多值返回的 N 个结果已按序留在栈上；调用点（解包 / return 转发）
+            // 自己知道 arity，这里返回 empty 只表示"没有单值结果"。
+            if (ft.results.size() > 1) return ValType::empty;
             return ft.results.empty() ? ValType::empty : ft.results[0];
         }
         // UFCS 降级：`x.f(a)` 已被 sema 解析成自由函数 `f`，第一个实参是 receiver。
@@ -8321,6 +8377,7 @@ private:
             cb_->local_get(dst);
             return ValType::i32;
         }
+        if (ft.results.size() > 1) return ValType::empty;  // F22 多值：结果已在栈上
         return ft.results.empty() ? ValType::empty : ft.results[0];
     }
 

@@ -400,6 +400,8 @@ private:
     auto parse_try() -> coro::Task<NodeId>;
     auto parse_stmt() -> coro::Task<NodeId>;
     auto parse_block() -> coro::Task<NodeId>;
+    /// 多值解包声明：`(q, r) := f(...);`（F22 多值返回）
+    auto parse_multi_decl() -> coro::Task<NodeId>;
     auto parse_unsafe_block() -> coro::Task<NodeId>;
     auto parse_while() -> coro::Task<NodeId>;
     auto parse_for() -> coro::Task<NodeId>;
@@ -429,6 +431,11 @@ private:
     [[nodiscard]] auto parse_type() -> TypeId;
     /// 游标 index 处是否像"类型起点"（用于 '->' 后的类型/表达式消歧）。
     [[nodiscard]] auto type_starts_at(std::size_t index) const noexcept -> bool;
+    /// 游标 index 处的括号里是否有**顶层逗号**（用于区分 `return (expr)` 与
+    /// 多值返回 `return (a, b)`；括号/方括号/花括号内的逗号不算）。
+    [[nodiscard]] auto paren_has_top_level_comma(std::size_t index) const noexcept -> bool;
+    /// 游标处是否是 `(name, name, ...) :=` 形态（多值解包声明）。
+    [[nodiscard]] auto tuple_decl_shape() const noexcept -> bool;
     [[nodiscard]] auto parse_param_list(NodeId func) -> coro::Task<bool>;
     void parse_sync();  // panic-mode 同步
 
@@ -468,6 +475,13 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
     const auto k = ts_.tokens[index].kind;
     if (prim_of(k) != Prim::invalid) return true;
     if (k == Tok::star || k == Tok::kw_const) return true;
+    // 多值返回类型 `-> (q: i64, r: i64)`（F22）：括号里是「名字: 类型」表。
+    // 必须在下面的「分组函数类型」判断之前：它同样以 `(` 开头，但第二个记号是名字。
+    if (k == Tok::l_paren && index + 2 < ts_.tokens.size() &&
+        is_name_tok(ts_.tokens[index + 1].kind) &&
+        ts_.tokens[index + 2].kind == Tok::colon) {
+        return true;
+    }
     // 分组函数类型 `((T) -> R)`：只有 `(` 后紧跟 `(` 才当类型，
     // 避免和“表达式体以括号开头”（`-> (x + 1)`）混淆。
     if (k == Tok::l_paren && index + 1 < ts_.tokens.size() &&
@@ -511,6 +525,51 @@ auto Parser::type_starts_at(std::size_t index) const noexcept -> bool {
     return ts_.tokens[i].kind == Tok::eq || ts_.tokens[i].kind == Tok::semicolon;
 }
 
+auto Parser::paren_has_top_level_comma(std::size_t index) const noexcept -> bool {
+    if (index >= ts_.tokens.size() || ts_.tokens[index].kind != Tok::l_paren) return false;
+    int depth = 0;
+    for (std::size_t i = index; i < ts_.tokens.size(); ++i) {
+        switch (ts_.tokens[i].kind) {
+            case Tok::l_paren:
+            case Tok::l_square:
+            case Tok::l_brace:
+                ++depth;
+                break;
+            case Tok::r_paren:
+            case Tok::r_square:
+            case Tok::r_brace:
+                --depth;
+                if (depth == 0) return false;  // 括号已闭合：没有顶层逗号
+                break;
+            case Tok::comma:
+                if (depth == 1) return true;
+                break;
+            case Tok::eof:
+                return false;
+            default: break;
+        }
+    }
+    return false;
+}
+
+auto Parser::tuple_decl_shape() const noexcept -> bool {
+    if (cursor_ >= ts_.tokens.size() || ts_.tokens[cursor_].kind != Tok::l_paren) return false;
+    std::size_t i = cursor_ + 1;
+    if (i >= ts_.tokens.size() || !is_name_tok(ts_.tokens[i].kind)) return false;
+    for (;;) {
+        if (i >= ts_.tokens.size() || !is_name_tok(ts_.tokens[i].kind)) return false;
+        ++i;
+        if (i < ts_.tokens.size() && ts_.tokens[i].kind == Tok::comma) {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (i >= ts_.tokens.size() || ts_.tokens[i].kind != Tok::r_paren) return false;
+    ++i;
+    return i < ts_.tokens.size() && ts_.tokens[i].kind == Tok::colon_eq;
+}
+
 auto Parser::parse_type() -> TypeId {
     if (!budget_ok()) return kInvalidType;
     switch (kind()) {
@@ -523,6 +582,35 @@ auto Parser::parse_type() -> TypeId {
             return ast_->add_type(t);
         }
         case Tok::l_paren: {
+            // 多值返回类型 `-> (q: i64, r: i64)`（F22）：名字 + ':' + 类型列表。
+            // 名字只作文档；调用点用 `(q, r) := f(...)` 自己起名。
+            if (is_name_tok(kind(1)) && kind(2) == Tok::colon) {
+                take();  // '('
+                std::vector<TypeId> parts;
+                for (;;) {
+                    if (!is_name_tok(kind())) {
+                        error_expected(Tok::identifier);
+                        return kInvalidType;
+                    }
+                    take();  // 分量名（未使用）
+                    if (!expect(Tok::colon)) return kInvalidType;
+                    auto pt = parse_type();
+                    if (pt == kInvalidType) return kInvalidType;
+                    parts.push_back(pt);
+                    if (!match(Tok::comma)) break;
+                    if (check(Tok::r_paren)) break;  // 容错：允许末尾逗号
+                }
+                if (!expect(Tok::r_paren)) return kInvalidType;
+                if (parts.size() < 2) {
+                    report(ErrCode::syn_unexpected_token, peek(),
+                           "多值返回至少需要两个分量（单值请直接写类型）");
+                    return kInvalidType;
+                }
+                TypeRef r{};
+                r.prim = Prim::multi_;
+                r.args = ast_->add_type_args(std::move(parts));
+                return ast_->add_type(r);
+            }
             // `((T) -> R)`：外层括号是**分组**，里面是完整的函数类型。
             // 典型写法：函数返回一个函数值 `mk: () -> ((i64) -> i64)`。
             // 不加这条规则时，外层 `(` 会被当成参数表，内层 `(i64)` 又被当成
@@ -1603,8 +1691,22 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
         const auto t = take();
         auto node = ast_->make(NodeKind::return_stmt, span_of(t));
         if (!check(Tok::semicolon)) {
-            auto e = co_await parse_expression(0);
-            if (e != kNoNode) ast_->add_child(node, e);
+            // 多值返回 `return (a, b);`（F22）：顶层逗号列表 → 每个分量一个 child。
+            // `return (expr);` 没有顶层逗号，仍按普通括号表达式解析（不改变老语义）；
+            // `return ();`（默认构造作返回值）也走普通路径。
+            if (check(Tok::l_paren) && paren_has_top_level_comma(cursor_)) {
+                take();  // '('
+                for (;;) {
+                    auto e = co_await parse_expression(0);
+                    if (e == kNoNode) co_return kNoNode;
+                    ast_->add_child(node, e);
+                    if (!match(Tok::comma)) break;
+                }
+                if (!expect(Tok::r_paren)) co_return kNoNode;
+            } else {
+                auto e = co_await parse_expression(0);
+                if (e != kNoNode) ast_->add_child(node, e);
+            }
         }
         if (!expect(Tok::semicolon)) co_return kNoNode;
         co_return node;
@@ -1681,6 +1783,10 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
         co_return co_await parse_declaration();
     }
 
+    // 多值解包声明 `(q, r) := f(...);`（F22）：必须在表达式分派之前识别，
+    // 否则 `(` 会被当成普通括号表达式、在逗号处报错。
+    if (tuple_decl_shape()) co_return co_await parse_multi_decl();
+
     auto e = co_await parse_expression(0);
     if (e == kNoNode) co_return kNoNode;
     auto node = ast_->make(NodeKind::expr_stmt, ast_->node(e).span);
@@ -1693,6 +1799,34 @@ auto Parser::parse_stmt() -> coro::Task<NodeId> {
     }
     error_expected(Tok::semicolon);
     co_return kNoNode;
+}
+
+/// 多值解包声明 `(q, r) := f(...);`（F22）。
+/// 语法层只负责把名字和唯一的调用表达式装进 `multi_decl` 节点；名字的类型来自
+/// 被调函数声明的返回分量（sema 填），lowering 一次调用、逆序写回各局部。
+auto Parser::parse_multi_decl() -> coro::Task<NodeId> {
+    DepthGuard g{this};
+    const auto start = peek();
+    take();  // '('
+    auto node = ast_->make(NodeKind::multi_decl, span_of(start));
+    for (;;) {
+        if (!check(Tok::identifier)) {
+            report(ErrCode::syn_invalid_decl, peek(), "多值解包的名字必须是标识符");
+            co_return kNoNode;
+        }
+        const auto t = take();
+        auto nm = ast_->make(NodeKind::name, span_of(t));
+        ast_->node(nm).a = ast_->intern(ts_.text_of(t));
+        ast_->add_child(node, nm);
+        if (!match(Tok::comma)) break;
+    }
+    if (!expect(Tok::r_paren)) co_return kNoNode;
+    if (!expect(Tok::colon_eq)) co_return kNoNode;  // tuple_decl_shape 已确认是 ':='
+    auto init = co_await parse_expression(0);
+    if (init == kNoNode) co_return kNoNode;
+    ast_->add_child(node, init);
+    if (!expect(Tok::semicolon)) co_return kNoNode;
+    co_return node;
 }
 
 /// `unsafe { ... }`：语句位置与函数体位置共用（§2.1 unsafe 隔离）。

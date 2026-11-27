@@ -230,7 +230,7 @@ auto validate(const WasmModule& module) -> Status {
     for (std::uint32_t i = 0; i < module.funcs.size(); ++i) {
         const auto& f = module.funcs[i];
         if (f.type_index >= module.types.size()) return bad("函数类型索引越界");
-        if (f.type.results.size() > 1) return bad("v0.1 只支持单返回值");
+        if (f.type.results.size() > 4) return bad("函数结果个数超过上限 4（多值返回）");
         if (f.local_types_flat.size() != f.type.params.size() + f.locals.size()) {
             return bad("局部索引空间与声明不一致");
         }

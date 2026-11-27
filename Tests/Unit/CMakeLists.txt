@@ -66,6 +66,7 @@ cupel_add_unit_test(cupel_unit_lang
     lang/interop_test.cpp
     lang/loop_test.cpp
     lang/operator_test.cpp
+    lang/func_test.cpp
     lang/generics_test.cpp
     lang/driver_diff_test.cpp
 )

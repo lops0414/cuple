@@ -16,7 +16,7 @@
 - `gc_live_bytes` 是进程结束时仍未回收的堆字节；后续可在脚本末尾显式 `runtime.debug_gc()` 观察回收后归零。
 - 复现：`build/tools/cupel-bench.exe bench/<name>.cc2 --iterations=3 --json`。
 
-## 2026-11-25 复测：两个专门的扩展性基准（bench/thread_scaling_independent、bench/thread_alloc_scaling）
+## 2026-11-25 复测：两个专门的扩展性基准（bench/diag/thread_scaling_independent、bench/diag/thread_alloc_scaling）
 
 旧基准（`thread_scaling.cc2`）让 8 个线程对**同一个** shared 原子 `fetch_add`，测的是
 cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"分配路径有没有被全局串行化"。
@@ -83,7 +83,7 @@ CI 里那条 job 的每一步都在本机按同样命令跑过一遍（Windows �
 
 ```bash
 cmake --preset bench && cmake --build --preset bench --target cupel-bench cupel
-CUPEL_WORKERS=2 ./build/bench/tools/cupel-bench bench/thread_alloc_scaling.cc2 --iterations=2 --json
+CUPEL_WORKERS=2 ./build/bench/tools/cupel-bench bench/diag/thread_alloc_scaling.cc2 --iterations=2 --json
 ```
 
 结论：`bench` preset 可配置、可构建；`--json` 输出能被 job 里的 `python3 -c` 取到 `run_ns`，
@@ -204,7 +204,7 @@ sanitizer/覆盖率/LTO），对 `thread_scaling_independent` 与 `thread_alloc_
 本机基准（worker 长跑 + 主线程分配触发 7 轮 STW）实测等待为 0µs 量级。
 Mark/Sweep termination 的 < 0.5ms 硬目标仍需专用基准复测，TODO 保留未勾选项。
 
-**2026-11-26 复测（达标）**：新增专用基准 `bench/stw_park.cc2`（一个 worker 长跑分配保持
+**2026-11-26 复测（达标）**：新增专用基准 `bench/diag/stw_park.cc2`（一个 worker 长跑分配保持
 `workers_active>0`，主线程同时高频分配、反复越过 GOGC 目标），`cupel-bench --iterations=3` 实测
 **48 轮 STW，`gc_stw_wait_us` 最近值 0 µs、历史最大 `gc_stw_max_us` 0 µs**（新加的 max 字段就是
 防止"恰好很短的那一轮"掩盖问题）。RSS 8.5 MB、存活 332 KB、1680 万条指令。
@@ -297,6 +297,11 @@ lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch �
 **结论：lower 内部没有单一热点**——四段各占 3–5 ms，发射摊到每个函数只有 1 µs（约 11 条指令）。
 
 ## 基准套件（`bench/`，2026-11-24，release 构建）
+
+> **目录约定（2026-11-27 起）**：`bench/` 根只有**五个正式基准**——`fib` / `method_call` /
+> `binary_trees` / `thread_scaling` / `gc_stress`，它们进 `cupel-bench` 冒烟门禁与 CI 的 `bench-report`。
+> 其余诊断/一次性脚本（线程扩展变体、MIPS 剖面、spawn 成本、STW 停车、deltablue-lite、1MB 生成器…）
+> 全部在 **`bench/diag/`**，不进门禁；理由与清单见 `bench/diag/README.md`。
 
 `cupel-bench <src> --json` 的实测（`iterations` 由脚本自身决定）：
 
@@ -422,7 +427,7 @@ cupelc build/bench_1mb.cc2 -o build/bench_out.wasm
 ### 方法
 
 - `CUPEL_PIN_CPUS` 扩展为支持**显式 CPU 列表**（`2,3,...,9`；`1` 仍表示旧行为“worker i 钉 CPU i”）；
-- 新增 1/2/4/6/12/16 任务基准变体（`bench/thread_scaling_Ntasks.cc2`），保证任务数 = worker 数；
+- 新增 1/2/4/6/12/16 任务基准变体（`bench/diag/thread_scaling_Ntasks.cc2`），保证任务数 = worker 数；
 - 全部用 `bench` 预设（Release）、`--iterations=21` 取中位数、每种配置重复 3 次。
 
 本机拓扑（`GetLogicalProcessorInformationEx`）：**6 个 P 核**（0/1、10/11…18/19，含 SMT）、
@@ -586,7 +591,7 @@ cupelc build/bench_1mb.cc2 -o build/bench_out.wasm
 | 函数体降级 | 19.8–22.2 ms | 19.8–22.2 ms |
 | 编码（encode） | 3.0 ms | 3.0 ms |
 
-**1MB 编译总耗时**（9 次取中位，`bench/gen_1mb.py` 生成，release 预设）：
+**1MB 编译总耗时**（9 次取中位，`bench/diag/gen_1mb.py` 生成，release 预设）：
 
 | 模式 | 中位 | 最小 | 明细（中位） |
 |---|---:|---:|---|
@@ -642,7 +647,7 @@ A/B（同机、`--fast`、各 11 次）：
 ### 2026-11-27（收口）：1MB 编译进入 -O1 预算
 
 三处改动叠加后（prescan 一次遍历、去掉每函数 FuncType 拷贝、`func_index_` 直接下标），
-1MB 编译（`bench/gen_1mb.py`，release，各 15 次）：
+1MB 编译（`bench/diag/gen_1mb.py`，release，各 15 次）：
 
 | 模式 | 最小值 | 中位 | 最大 | 明细（中位） lex/parse/sema/lower/check |
 |---|---:|---:|---:|---|
@@ -702,7 +707,7 @@ A/B（同机、`--fast`、各 11 次）：
 
 ## deltablue-lite 基准（§19.3 对照，2026-11-27）
 
-`bench/deltablue.cc2`。经典 DeltaBlue 是"大量小对象 + 虚派发 + 反复重新规划"的代表性负载，
+`bench/diag/deltablue.cc2`。经典 DeltaBlue 是"大量小对象 + 虚派发 + 反复重新规划"的代表性负载，
 这里保留它的**形态**、砍掉 v3 的 mark/unmark 规划器与 chain 优化（那需要更强的集合/反射能力）。
 
 组成（三段一起计时）：
@@ -713,7 +718,7 @@ A/B（同机、`--fast`、各 11 次）：
    每轮每条约束都走 **`@interface` 虚派发**（`kind/param/left/right`）；
 3. **GC 压力**：12000 个短命 `Var`，逼出多轮标记-清扫。
 
-实测（`cupel-bench bench/deltablue.cc2 --iterations=3`，Debug 构建，3 次中位）：
+实测（`cupel-bench bench/diag/deltablue.cc2 --iterations=3`，Debug 构建，3 次中位）：
 
 | 指标 | 值 |
 |---|---:|
@@ -726,7 +731,7 @@ A/B（同机、`--fast`、各 11 次）：
 | STW 停车等待 | 0 µs（单执行体，无需停车）|
 | RSS | **11.2 MB** |
 
-脚本自测（`cupel bench/deltablue.cc2`）三次：331 / 339 / 355 ms，checksum 恒为 `46995`
+脚本自测（`cupel bench/diag/deltablue.cc2`）三次：331 / 339 / 355 ms，checksum 恒为 `46995`
 （校验和保证"传播真的改了值"，不是跑了但没做事）。
 
 **怎么读这个数**：435ms 里包含 3 轮 GC 与 8016 次虚派发调用

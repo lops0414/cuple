@@ -39,7 +39,7 @@
 - **分区堆**：每线程 bump arena + 独立锁，分配热路径不再有全局锁；页归属表 16 KiB 粒度；
   `gc_stw_*` 停车协议与 `gc_stw_max_us` 观测；join 期间由阻塞方 solo 回收。
   证据：`Tests/Unit/lang/scheduler_test.cpp`（FEAT-F4-GC-001/002/004）、
-  `bench/thread_alloc_scaling.cc2`（4 worker **3.21×**、8 worker **5.66×**，`run_ns` 口径）。
+  `bench/diag/thread_alloc_scaling.cc2`（4 worker **3.21×**、8 worker **5.66×**，`run_ns` 口径）。
 - **并发输出原子性**：运行时新增 `out_begin`/`out_end` 输出事务，一次 `print/println`
   成为一次原子写。修复前压测 150 次出现 5 次单词内交错；修复后 200 次零交错。
   证据：`FEAT-THR-015`（`thread.concurrent_println_is_atomic`）。

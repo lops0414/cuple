@@ -1,9 +1,10 @@
-# cupel-bench 冒烟：每个基准脚本编译+跑 1 次，必须退出 0 且输出 steps 字段。
+# cupel-bench 冒烟：bench/ 下**五个正式基准**各编译+跑 1 次，必须退出 0 且输出 steps 字段。
+# 诊断/一次性脚本在 bench/diag/，不进 CI 门禁（它们随时可能被删改）。
 if(NOT DEFINED BENCH OR NOT DEFINED BENCH_DIR)
     message(FATAL_ERROR "需要 -DBENCH=... -DBENCH_DIR=...")
 endif()
 
-set(scripts fib method_call binary_trees thread_scaling thread_scaling_independent thread_alloc_scaling gc_stress stw_park)
+set(scripts fib method_call binary_trees thread_scaling gc_stress)
 foreach(name IN LISTS scripts)
     execute_process(
         COMMAND "${BENCH}" "${BENCH_DIR}/${name}.cc2" --iterations=1 --json

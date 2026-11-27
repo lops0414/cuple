@@ -112,7 +112,7 @@ jobs:
           bench=./build/bench/tools/cupel-bench
           echo "| 基准 | 执行 | 指令数 | GC | RSS |"
           echo "|---|---:|---:|---|---:|"
-          for f in fib method_call binary_trees gc_stress deltablue; do
+          for f in fib method_call binary_trees gc_stress diag/deltablue; do
             $bench "bench/$f.cc2" --iterations=5 > /tmp/cupel-bench-$f.txt
             run=$(grep "执行中位数" /tmp/cupel-bench-$f.txt | awk '{print $2" "$3}')
             steps=$(grep "指令数" /tmp/cupel-bench-$f.txt | awk '{print $2}')
@@ -149,16 +149,16 @@ jobs:
               echo "- 跳过 ${n} 任务：runner 只有 $cores 核"
               continue
             fi
-            f=bench/thread_scaling_${n}tasks.cc2
+            f=bench/diag/thread_scaling_${n}tasks.cc2
             base=$(field "$(CUPEL_WORKERS=1 $bench "$f" --iterations=21 --json)" run_ns)
             par=$(field "$(CUPEL_WORKERS=$n $bench "$f" --iterations=21 --json)" run_ns)
             echo "- ${n} 任务：serial=$base ns，parallel($n workers)=$par ns"
             python3 -c "print('  加速比 = %.2fx（理想 %sx）' % ($base/$par, $n))"
           done
           echo "## 并发分配（分配堆）"
-          a1=$(field "$(CUPEL_WORKERS=1 $bench bench/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
-          a4=$(field "$(CUPEL_WORKERS=4 $bench bench/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
+          a1=$(field "$(CUPEL_WORKERS=1 $bench bench/diag/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
+          a4=$(field "$(CUPEL_WORKERS=4 $bench bench/diag/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
           echo "- alloc W=1 $a1 ns / W=4 $a4 ns"
           python3 -c "print('  加速比 = %.2fx' % ($a1/$a4))"
           echo "## STW 停车等待"
-          CUPEL_WORKERS=4 $bench bench/stw_park.cc2 --iterations=2
+          CUPEL_WORKERS=4 $bench bench/diag/stw_park.cc2 --iterations=2

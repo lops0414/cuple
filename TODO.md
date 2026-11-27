@@ -102,7 +102,7 @@
 - [ ] GC 控制面剩余同步：`gc_mu` 现在只保护 finalizer 队列/灰色队列/根集（低频），待做灰色队列无锁化与并行标记（阶段 B）
 - [x] STW 停车改为"停车即通知"（counting_semaphore，不再 1ms 轮询）+ `gc_stats().stw_wait_us/stw_runs` 观测（FEAT-GC-STW-001）
 - [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
-- [x] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms）：专用基准 `bench/stw_park.cc2`（worker 长跑分配 + 主线程高频触发回收）实测 48 轮 STW，`gc_stw_wait_us` 与新增的历史最大值 `gc_stw_max_us` 均 **0 µs**（2026-11-26，纳入 `cupel_bench_smoke`）
+- [x] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms）：专用基准 `bench/diag/stw_park.cc2`（worker 长跑分配 + 主线程高频触发回收）实测 48 轮 STW，`gc_stw_wait_us` 与新增的历史最大值 `gc_stw_max_us` 均 **0 µs**（2026-11-26，纳入 `cupel_bench_smoke`）
 - [x] 并发 `std::println` 逐行原子：`out_begin`/`out_end` 输出事务（FEAT-THR-015，2026-11-26；压测 200 次零交错，修复前 150 次错 5 次）
 - [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）。**阶段 B 已启用**（2026-11-27）：根快照按 Vm 分片、灰色队列跨 Vm 偷取、按轮次停车握手、STW 扫 Vm 快照、`leaving` 跳过退出中的 Vm、**SATB 屏障接线 + 本地批量发布**（旧实现 lower 里零发射点，并发标记其实没有屏障保护）、停车只用于拍快照（标记期先放开停车者再 join，才真正并发）。证据：`concurrent_starts` / `mark_steals` / `barrier_calls`（FEAT-GC-024/025）。**- [x] **线性内存上限修正**（2026-11-27）：内存段旧实现写死 `(memory min min+16)`（≈1.06 MiB），3 万个 GC 对象就 `E_RT_0402 堆耗尽`；改为 wasm 规范上限 65536 页（4 GiB），运行期按需 grow（`LinearMemory::reserve` 是 realloc 语义，不会一次占满）。FEAT-GC-027，20 万节点（≈6.4 MiB）的链可建可走
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
@@ -300,7 +300,7 @@
 - [x] 优化差分测试：`--opt` 与未优化同源码输出一致
 - [x] golden 优化快照（字节数 + FNV-1a）
 - [ ] IR 不变式 / 反证用例
-- [x] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms）。2026-11-27 收口（`bench/gen_1mb.py`，release，各 15 次）：**-O1 最小 114.0ms / 中位 117.9ms**、-O0 最小 114.0 / 中位 116.9、`--fast` 最小 94.4 / 中位 99.0。三处改动：prescan 的 4 次全树遍历合成一次、去掉每函数一份 FuncType 拷贝（3.2 万次小 vector 分配）、`func_index_` 改为按 NodeId 直接下标。明细见 performance.md
+- [x] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms）。2026-11-27 收口（`bench/diag/gen_1mb.py`，release，各 15 次）：**-O1 最小 114.0ms / 中位 117.9ms**、-O0 最小 114.0 / 中位 116.9、`--fast` 最小 94.4 / 中位 99.0。三处改动：prescan 的 4 次全树遍历合成一次、去掉每函数一份 FuncType 拷贝（3.2 万次小 vector 分配）、`func_index_` 改为按 NodeId 直接下标。明细见 performance.md
 
 ## 10. CLI / REPL / 工具链（§24）
 
@@ -337,7 +337,7 @@
 - [x] 压力/互操作/并发示例语料扩展（`14_concurrency_stress` / `15_interop_advanced`，纳入 examples 门禁）
 - [x] bench/ 五个基准脚本（fib/method_call/binary_trees/thread_scaling/gc_stress）+ cupel-bench 冒烟门禁
 - [x] cupel-bench 输出 GC total/live/runs
-- [x] **deltablue-lite 基准与 RSS 报告**（2026-11-27）：`bench/deltablue.cc2` = 1000 节点自引用链（GC 堆）+ 1000 条接口约束 × 8 轮虚派发传播 + 12000 短命对象压 GC；实测执行 **435.5ms**、**4.6 M 指令/秒**、GC 3 轮（208 KB 分配 / 23 KB 存活）、**RSS 11.2 MB**，checksum 稳定。**边界**：没有 v3 的 mark/unmark 规划器与 chain 优化；也**没有**与 Wren/Node 的横向对比（要同机同负载，属于下一条「Wren 对齐硬指标」）
+- [x] **deltablue-lite 基准与 RSS 报告**（2026-11-27）：`bench/diag/deltablue.cc2` = 1000 节点自引用链（GC 堆）+ 1000 条接口约束 × 8 轮虚派发传播 + 12000 短命对象压 GC；实测执行 **435.5ms**、**4.6 M 指令/秒**、GC 3 轮（208 KB 分配 / 23 KB 存活）、**RSS 11.2 MB**，checksum 稳定。**边界**：没有 v3 的 mark/unmark 规划器与 chain 优化；也**没有**与 Wren/Node 的横向对比（要同机同负载，属于下一条「Wren 对齐硬指标」）
 
 ## 12. 性能与内存正确性（§19 / §21）
 

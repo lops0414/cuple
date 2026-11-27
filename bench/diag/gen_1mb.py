@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """生成 ~1MB 的编译基准源码（§19.6 编译时间预算用）。
 
-用法：python tools/../bench/gen_1mb.py > build/bench_1mb.cc2
+用法：python tools/../bench/diag/gen_1mb.py > build/bench_1mb.cc2
 或用 gen_1mb.py <输出路径> [函数数]
 
 内容：N 个 `(i64) -> i64` 小函数 + 50 处调用 + main。

@@ -522,8 +522,8 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 
 **硬约束（用户要求）**：不允许出现"一把全局锁保护分配/回收"的设计；真·多线程性能对标 Go。
 验收（可复现、已入 `bench/`）：
-- `bench/thread_alloc_scaling.cc2`（8×100k 次 图类型 分配）4 worker **≥2.5×**（当前 1.15×，因为一把全局锁）；
-- `bench/thread_scaling_independent.cc2`（8×200k 局部计算）在同构核 8 核 **≥6.5×**（§6.10）；
+- `bench/diag/thread_alloc_scaling.cc2`（8×100k 次 图类型 分配）4 worker **≥2.5×**（当前 1.15×，因为一把全局锁）；
+- `bench/diag/thread_scaling_independent.cc2`（8×200k 局部计算）在同构核 8 核 **≥6.5×**（§6.10）；
 - 分配热路径（`host_alloc`/`gc_alloc` 快路径）上**不出现**任何全局同步原语；worker 数增加时分配吞吐应近线性。
 
 **现状差距**：GC 数据面（对象表/索引/自由表/arena）都在 `SharedState` 上，由 `gc_mu` 一把递归锁保护；

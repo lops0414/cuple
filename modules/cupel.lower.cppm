@@ -2500,6 +2500,32 @@ private:
         return ValType::i32;
     }
 
+    /// fill / insert / assign 的值通道：运行时签名是 `(…, i64 value, i32 esize)`，
+    /// 按位把 value 的低 esize 字节写进每个元素槽。
+    ///
+    /// optional<T> 元素的元素槽是 4 字节**箱句柄**（0 = 空箱），所以这里必须先
+    /// 把值实参变成句柄再零扩展到 i64：
+    ///   * 裸 T / `()` / 现成 optional<T> 全部走 `lower_value_as` 这条既有通路
+    ///     （裸 T 在 emit_optional_store 里 optional_new 装箱，`()` 给 0，
+    ///     现成 optional 的句柄原样传）——与 push_back / `v[i] = 值` 同源；
+    ///   * 不装箱就会把 7 当句柄写进元素槽（旧实现因此被 sema 整体拒绝）。
+    /// 标量元素保持原样：f64 用位型，其余按 i64 数值。
+    void lower_vector_bulk_value(NodeId val_expr, TypeId elem) {
+        if (ast_.type(elem).prim == Prim::optional_) {
+            lower_value_as(val_expr, elem, ValType::i32);
+            cb_->op(WOp::i64_extend_i32_u);
+            return;
+        }
+        if (ast_.type(elem).prim == Prim::float64) {
+            const auto v = lower_expr(val_expr, ValType::f64);
+            coerce(*cb_, v, ValType::f64);
+            cb_->op(WOp::i64_reinterpret_f64);
+            return;
+        }
+        const auto v = lower_expr(val_expr, ValType::i64);
+        coerce(*cb_, v, ValType::i64);
+    }
+
     /// set 的元素值：i64 直接；f64 用**位型**（i64.reinterpret_f64）。
     /// 旧实现走数值 coerce，`1.5`/`1.6` 都被截成 `1`——两个元素静默塌成一个
     /// （2026-11-26 实测 `set<f64>` 插 1.5/1.6/2.5 后 size=2，是静默错误）。
@@ -9968,14 +9994,7 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 2) {
-                    if (ast_.type(elem).prim == Prim::float64) {
-                        const auto v = lower_expr(cs[2], ValType::f64);
-                        coerce(*cb_, v, ValType::f64);
-                        cb_->op(WOp::i64_reinterpret_f64);
-                    } else {
-                        const auto v = lower_expr(cs[2], ValType::i64);
-                        coerce(*cb_, v, ValType::i64);
-                    }
+                    lower_vector_bulk_value(cs[2], elem);
                 } else {
                     cb_->i64_const(0);
                 }
@@ -10015,14 +10034,7 @@ private:
                 const auto esize = static_cast<std::uint32_t>(vector_elem_size(elem));
                 (void)lower_expr(vec_expr, ValType::i32);
                 if (val_expr != kNoNode) {
-                    if (ast_.type(elem).prim == Prim::float64) {
-                        const auto v = lower_expr(val_expr, ValType::f64);
-                        coerce(*cb_, v, ValType::f64);
-                        cb_->op(WOp::i64_reinterpret_f64);
-                    } else {
-                        const auto v = lower_expr(val_expr, ValType::i64);
-                        coerce(*cb_, v, ValType::i64);
-                    }
+                    lower_vector_bulk_value(val_expr, elem);
                 } else {
                     cb_->i64_const(0);
                 }
@@ -10045,14 +10057,7 @@ private:
                     cb_->i32_const(0);
                 }
                 if (cs.size() > 2) {
-                    if (ast_.type(elem).prim == Prim::float64) {
-                        const auto v = lower_expr(cs[2], ValType::f64);
-                        coerce(*cb_, v, ValType::f64);
-                        cb_->op(WOp::i64_reinterpret_f64);
-                    } else {
-                        const auto v = lower_expr(cs[2], ValType::i64);
-                        coerce(*cb_, v, ValType::i64);
-                    }
+                    lower_vector_bulk_value(cs[2], elem);
                 } else {
                     cb_->i64_const(0);
                 }

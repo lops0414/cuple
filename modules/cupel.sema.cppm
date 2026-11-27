@@ -5850,19 +5850,28 @@ private:
                                          ast_.name_text(mname), lo, hi, argc));
                 }
             }
-            // `v.push_back(())`：裸 `()` 自身没有目标类型，由**元素类型**定型
-            // （optional 元素 = 空箱）。其余位置仍按"无期望类型"分析，不改变
-            // 既有的字面量/重载规则。
-            const auto push_elem_hint = [&]() -> TypeId {
-                if (*bi != Builtin::vector_push) return kInvalidTypeId;
+            // 裸 `()` 自身没有目标类型，由**元素类型**定型（optional 元素 = 空箱）：
+            // push_back / fill / insert / assign 写的是 optional 元素槽（4 字节箱句柄），
+            // 三者的值实参都要靠这条 hint 才能接受 `()`。其余位置仍按"无期望类型"
+            // 分析，不改变既有的字面量/重载规则。
+            const auto elem_value_hint = [&](std::size_t argi) -> TypeId {
+                std::size_t value_index = 0;
+                switch (*bi) {
+                    case Builtin::vector_push:
+                    case Builtin::vector_fill: value_index = 1; break;
+                    case Builtin::vector_insert:
+                    case Builtin::vector_assign: value_index = 2; break;
+                    default: return kInvalidTypeId;
+                }
+                if (argi != value_index) return kInvalidTypeId;
                 const auto va = ast_.type_args_at(ast_.type(lt).args);
                 if (va.size() != 1 || ast_.type(va[0]).prim != Prim::optional_) {
                     return kInvalidTypeId;
                 }
                 return va[0];
-            }();
+            };
             for (std::size_t i = 1; i < cs.size(); ++i) {
-                (void)analyze_expr(cs[i], i == 1 ? push_elem_hint : kInvalidTypeId);
+                (void)analyze_expr(cs[i], elem_value_hint(i));
             }
             // §2.9：cv.wait 的谓词在 lower 里是**直接 call**（重试循环内），没有闭包环境。
             if (*bi == Builtin::cv_wait && cs.size() > 2) {
@@ -5970,19 +5979,43 @@ private:
                                          tname(vargs[0]), tname(at)));
                 }
             }
-            // 整段填值类算法（fill / insert / assign）的值通道是**裸 i64**
-            // （运行时只按位写 esize 字节，见 lower 的 vector_fill 等）：optional
-            // 元素需要"裸 T → 箱"的转换，这条通道没有装箱环节，裸值会被当成
-            // 箱句柄写进元素槽。先明确拒绝，让调用方改走 push_back / `v[i] = 值`
-            // （那条路是 lower_value_as，会装箱）。
+            // 整段填值类算法（fill / insert / assign）的运行时值通道是**裸 i64**
+            // （运行时只按位写 esize 字节，见 lower 的 vector_fill 等）。optional
+            // 元素的元素槽是 4 字节**箱句柄**，所以 lowering 在调用运行时之前把
+            // 值实参走 lower_value_as 装箱（裸 T → optional_new 箱、现成 optional
+            // → 句柄、`()` → 0），与 push_back / `v[i] = 值` 同一条通路。
+            // 这里只保留**确实无法装箱**的形态（载荷没有 16 字节箱表示）的拒绝。
             if (*bi == Builtin::vector_fill || *bi == Builtin::vector_insert ||
                 *bi == Builtin::vector_assign) {
                 const auto vargs = ast_.type_args_at(ast_.type(lt).args);
                 if (vargs.size() == 1 && ast_.type(vargs[0]).prim == Prim::optional_) {
-                    error_at(ErrCode::low_unsupported, call,
-                             std::format("'{}.{}' 暂不支持 optional 元素（值通道不装箱）："
-                                         "请改用 push_back 或 `v[i] = 值`",
-                                         tname(lt), ast_.name_text(mname)));
+                    const auto oa = ast_.type_args_at(ast_.type(vargs[0]).args);
+                    const bool boxable =
+                        oa.size() == 1 &&
+                        (is_optional_payload(ast_.type(oa[0])) ||
+                         (ast_.type(oa[0]).prim == Prim::user && is_managed_type(oa[0])));
+                    if (!boxable) {
+                        error_at(ErrCode::low_unsupported, call,
+                                 std::format("'{}.{}' 不支持 {}：optional 的载荷目前"
+                                             "只能是标量 / std::string / 指针 / @managed"
+                                             "（没有 16 字节箱表示）",
+                                             tname(lt), ast_.name_text(mname), tname(lt)));
+                        return kInvalidTypeId;
+                    }
+                    // 值实参类型检查：允许同型 optional<T>、裸 T（装箱）与 `()`。
+                    const std::size_t vi =
+                        (*bi == Builtin::vector_fill) ? 1u : 2u;
+                    if (cs.size() > vi) {
+                        const auto at = ast_.node(cs[vi]).type;
+                        if (at != kInvalidTypeId && !assignable(vargs[0], at)) {
+                            error_at(ErrCode::sema_type_mismatch, cs[vi],
+                                     std::format("'{}.{}' 的值实参需要 {} 或 {}，实际 {}",
+                                                 tname(lt), ast_.name_text(mname),
+                                                 tname(vargs[0]),
+                                                 tname(oa.empty() ? vargs[0] : oa[0]),
+                                                 tname(at)));
+                        }
+                    }
                 }
             }
             // expected 的 value()/error() 返回类型来自泛型实参，不能只查 Builtin
@@ -6956,11 +6989,22 @@ private:
                 }
                 const auto elem = algo_vec_elem(call, cs[1], api);
                 if (fill && elem != kInvalidTypeId) {
-                    // optional 元素的值通道不装箱（运行时按位写裸 i64），明确拒绝。
+                    // optional 元素：lowering 在调用 vector_fill 之前把值实参装箱
+                    // （裸 T → 箱句柄、现成 optional → 句柄、`()` → 0）。
+                    // 只有"载荷没有 16 字节箱表示"的形态仍然拒绝。
                     if (ast_.type(elem).prim == Prim::optional_) {
-                        error_at(ErrCode::low_unsupported, call,
-                                 "std::fill 暂不支持 optional 元素（值通道不装箱）："
-                                 "请改用 push_back 或 `v[i] = 值`");
+                        const auto oa = ast_.type_args_at(ast_.type(elem).args);
+                        const bool boxable =
+                            oa.size() == 1 &&
+                            (is_optional_payload(ast_.type(oa[0])) ||
+                             (ast_.type(oa[0]).prim == Prim::user && is_managed_type(oa[0])));
+                        if (!boxable) {
+                            error_at(ErrCode::low_unsupported, call,
+                                     std::format("std::fill 不支持 {}：optional 的载荷目前"
+                                                 "只能是标量 / std::string / 指针 / @managed"
+                                                 "（没有 16 字节箱表示）",
+                                                 tname(elem)));
+                        }
                     }
                     // 值实参按元素类型检查（与 `v.fill(x)` 同一条规则）
                     (void)analyze_expr(cs[2], elem);

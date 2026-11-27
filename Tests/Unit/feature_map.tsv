@@ -568,4 +568,5 @@ FEAT-INTEROP-OVERLOAD-001	§9.2	宿主同名函数按签名重载：`HostSymbol:
 FEAT-STD-OPT-002	§17.2	`optional<T>` 形参接收裸标量（统一走 `lower_value_as` 装箱通道，覆盖自由函数/方法/虚派发/构造/间接调用/fiber/thread）与 `optional` 成员/下标/全局槽赋值（补 `gc_barrier` 预扫描）；`f(())` 合法为空箱	done	Tests/Unit/lang/container_test.cpp	3
 FEAT-STD-OPT-003	§17.2	`std::vector<std::optional<T>>`：元素存 4 字节箱句柄（与 string 元素同模式），初始化列表/push_back/元素赋值接受裸 T 与 `()`（自动装箱），读回 has_value/value/value_or	done	Tests/Unit/lang/container_test.cpp	7
 FEAT-SEMA-014	§2.1	成员默认值表达式进 sema 分析：类型错误编译期报、`optional<i64> = 5` 裸载荷装箱、可引用全局/常量、禁止 `this`/成员引用；泛型实例在函数体分析后补跑一次	done	Tests/Unit/lang/container_test.cpp	6
+FEAT-STD-OPT-004	§17.2	`vector<optional<T>>` 的 `fill`/`insert`/`assign`（成员）与 `std::fill`：裸 T / `()` / 现成 optional 都先在 lowering 装箱成句柄再进运行时裸 i64 通道；载荷不可装箱时仍明确拒绝	done	Tests/Unit/lang/container_test.cpp	7
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

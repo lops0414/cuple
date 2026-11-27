@@ -6088,7 +6088,7 @@ main: () -> int = {
 // 装箱本身是 optional_new 的 16 字节堆箱。所以裸 T 必须经过 lower_value_as
 // 在**写入元素槽之前**装箱，否则 7 被当成句柄写进去、读回的是垃圾箱。
 // 本组覆盖：初始化列表含空箱 / push_back 裸值与现成 optional / 元素读回 /
-// 元素赋值覆盖与重置。
+// 元素赋值覆盖与重置 / 整段填值类算法（fill / insert / assign，含自由函数 std::fill）。
 CUPEL_TEST(container, vec_of_optional_init_list) {
     auto r = run_source(R"(
 import std;
@@ -6224,8 +6224,9 @@ main: () -> int = {
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }
 
-// 边界：fill / insert / assign 的值通道是裸 i64（运行时按位写元素槽），
-// 没有装箱环节；对 optional 元素明确拒绝，指向 push_back / `v[i] = 值`。
+// 上一轮这里是"拒绝"用例（E_LOW_0300：值通道是裸 i64、没有装箱环节）。
+// 现在 lowering 在调用 vector_fill 之前把值实参走 lower_value_as 装箱，
+// 现成 optional<T> 的句柄原样传（0 = 空箱），所以这里改成正向用例。
 CUPEL_TEST(container, vec_of_optional_fill_rejected) {
     auto r = run_source(R"(
 import std;
@@ -6234,27 +6235,50 @@ main: () -> int = {
     v := std::vector<std::optional<i64>>{ 1, 2 };
     o: std::optional<i64> = 5;
     v.fill(o);
+    std::println("(v.size())$");
+    std::println("(v[0].has_value())$ (v[0].value())$");
+    std::println("(v[1].has_value())$ (v[1].value())$");
+    v.fill(());
+    std::println("(v[0].has_value())$ (v[0].value_or(-1))$");
+    std::println("(v[1].has_value())$ (v[1].value_or(-1))$");
     return 0;
 }
 )");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2\n"
+                                         "true 5\n"
+                                         "true 5\n"
+                                         "false -1\n"
+                                         "false -1\n"});
 }
 
-// 同一条边界的自由函数形态：`std::fill(v, x)` 也走"裸 i64 值通道"，同样拒绝。
+// 同一条装箱通路的自由函数形态：`std::fill(v, x)`（裸 T / 现成 optional / `()`）。
 CUPEL_TEST(container, vec_of_optional_fill_free_fn_rejected) {
     auto r = run_source(R"(
 import std;
 
 main: () -> int = {
-    v := std::vector<std::optional<i64>>{ 1, 2 };
-    o: std::optional<i64> = 5;
+    v := std::vector<std::optional<i64>>{ 1, 2, 3 };
+    std::fill(v, 9);
+    std::println("(v.size())$");
+    std::println("(v[0].value())$ (v[1].value())$ (v[2].value())$");
+    o: std::optional<i64> = 42;
     std::fill(v, o);
+    std::println("(v[0].value())$ (v[2].value())$");
+    std::fill(v, ());
+    std::println("(v[0].has_value())$ (v[1].has_value())$ (v[2].has_value())$");
     return 0;
 }
 )");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n"
+                                         "9 9 9\n"
+                                         "42 42\n"
+                                         "false false false\n"});
 }
 
 // 成员默认值（2026-11-27）：`T: type = { o: std::optional<i64> = 5; }` 这类
@@ -6397,4 +6421,185 @@ main: () -> int = { b := Bad(); return 0; }
 )");
     CUPEL_CHECK(!self.compiled);
     CUPEL_CHECK(self.has_code(ErrCode::sema_type_mismatch));
+}
+
+// —— fill / insert / assign 对 `std::vector<std::optional<T>>` 元素（2026-11-27）——
+// 这三条运行时通道的值参数是裸 i64（`vector_fill`/`vector_insert`/`vector_assign`
+// 按位把低 esize 字节写进元素槽）。元素槽是 4 字节箱句柄，所以 lowering 在调用
+// 运行时之前走 lower_value_as 装箱，再把句柄零扩展到 i64；现成 optional 的句柄
+// 原样传，`()` 给 0（空箱）。
+// 裸值 fill：每个元素都必须是非空箱且 value() 等于写入值；覆盖 i64/i32/f64/string/bool
+// 的载荷宽度与位型（宽度错了会把 7 截断或把句柄当数值）。
+CUPEL_TEST(container, vec_of_optional_fill_raw_value) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2, 3 };
+    v.fill(7);
+    std::println("(v.size())$");
+    for v do (x) {
+        std::println("(x.has_value())$ (x.value())$");
+    }
+    a := std::vector<std::optional<i32>>{ 1 };
+    a.push_back(());
+    a.fill(-5);
+    std::println("(a[0].value())$ (a[1].value())$");
+    b := std::vector<std::optional<f64>>{ 1.5, 2.5 };
+    b.fill(3.25);
+    std::println("(b[0].value():.2f)$ (b[1].value():.2f)$");
+    c := std::vector<std::optional<std::string>>{ "a" };
+    c.push_back(());
+    c.fill("hi");
+    std::println("(c[0].value())$ (c[1].value())$");
+    d := std::vector<std::optional<bool>>{ false };
+    d.push_back(());
+    d.fill(true);
+    std::println("(d[0].value())$ (d[1].value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n"
+                                         "true 7\n"
+                                         "true 7\n"
+                                         "true 7\n"
+                                         "-5 -5\n"
+                                         "3.25 3.25\n"
+                                         "hi hi\n"
+                                         "true true\n"});
+}
+
+// `v.fill(())`：每个元素都是**空箱**。`()` 由元素类型定型（sema 的 elem_value_hint），
+// lowering 得到 0 = 空箱句柄；旧实现会把 i64 的 0 按位写进 4 字节槽——
+// 这里同时覆盖 i64 / f64 / string 三种元素宽度。
+CUPEL_TEST(container, vec_of_optional_fill_empty) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2, 3 };
+    v.fill(());
+    std::println("(v.size())$");
+    for v do (x) {
+        std::println("(x.has_value())$ (x.value_or(-1))$");
+    }
+    b := std::vector<std::optional<f64>>{ 1.5, 2.5 };
+    b.fill(());
+    std::println("(b[0].has_value())$ (b[1].has_value())$ (b[1].value_or(-1.0):.1f)$");
+    c := std::vector<std::optional<std::string>>{ "x", "y" };
+    c.fill(());
+    std::println("(c[0].has_value())$ (c[1].has_value())$ (c[0].value_or("?"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n"
+                                         "false -1\n"
+                                         "false -1\n"
+                                         "false -1\n"
+                                         "false false -1.0\n"
+                                         "false false ?\n"});
+}
+
+// `v.fill(现成 optional)`：每个元素写入的是同一个箱句柄（值相等）。
+// 槽赋值 `v[0] = 99` 换的是**槽里的句柄**、不是箱内载荷，所以其余槽不受影响
+// ——这条同时验证"共享句柄"在现有语义下不可观测（没有 in-place 载荷写入的入口）。
+CUPEL_TEST(container, vec_of_optional_fill_existing_optional) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2, 3 };
+    o: std::optional<i64> = 5;
+    v.fill(o);
+    std::println("(v[0].value())$ (v[1].value())$ (v[2].value())$");
+    v[0] = 99;
+    std::println("(v[0].value())$ (v[1].value())$ (v[2].value())$");
+    e: std::optional<i64> = ();
+    v.fill(e);
+    std::println("(v[0].has_value())$ (v[1].has_value())$ (v[2].has_value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 5 5\n"
+                                         "99 5 5\n"
+                                         "false false false\n"});
+}
+
+// `v.insert(i, 值)`：索引位置插入一个装箱元素（裸值 / `()`），其余元素右移。
+CUPEL_TEST(container, vec_of_optional_insert_value) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2 };
+    v.insert(1, 7);
+    v.insert(0, ());
+    v.insert(4, 9);
+    std::println("(v.size())$");
+    for v do (x) {
+        std::println("(x.has_value())$ (x.value_or(-1))$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5\n"
+                                         "false -1\n"
+                                         "true 1\n"
+                                         "true 7\n"
+                                         "true 2\n"
+                                         "true 9\n"});
+}
+
+// `v.assign(n, 值)`：重设长度为 n 且每个元素都装箱（裸值 / `()`）。
+CUPEL_TEST(container, vec_of_optional_assign_value) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v := std::vector<std::optional<i64>>{ 1, 2, 3, 4 };
+    v.assign(2, 8);
+    std::println("(v.size())$ (v[0].value())$ (v[1].value())$");
+    v.assign(3, ());
+    std::println("(v.size())$ (v[0].has_value())$ (v[2].has_value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 8 8\n"
+                                         "3 false false\n"});
+}
+
+// 保留的边界：optional 的载荷没有 16 字节箱表示（用户值类型）时，
+// fill / insert / assign 仍然在 sema 明确拒绝，而不是把对象地址当箱句柄写进去。
+CUPEL_TEST(container, vec_of_optional_fill_unboxable_payload) {
+    auto r = run_source(R"(
+import std;
+
+Vec2: type = {
+    x: i64 = 0;
+    y: i64 = 0;
+}
+
+main: () -> int = {
+    v := std::vector<std::optional<Vec2>>{};
+    v.fill(Vec2());
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }

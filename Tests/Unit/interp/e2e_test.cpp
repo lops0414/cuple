@@ -259,7 +259,14 @@ main: () -> int = { std::println("(f(10))$"); return 0; }
 
     // 融合应当生效（这个函数体里全是 local.get/local.set/常量/比较对）。
     // 若 `CUPEL_NO_SUPER=1` 在环境里，则按定义只能为 0 —— 那种情况下跳过断言，而不是假装失败。
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读；/WX 预设下需要显式豁免
+#endif
     const char* no_super = std::getenv("CUPEL_NO_SUPER");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     const bool super_off = no_super != nullptr && no_super[0] != 0 && no_super[0] != '0';
     if (!super_off) CUPEL_CHECK(vm->fused_pairs() > 0u);
 

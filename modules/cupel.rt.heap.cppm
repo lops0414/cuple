@@ -43,7 +43,14 @@ inline constexpr std::size_t kDefaultQuarantineBytes = 4 * 1024 * 1024;
 /// 未设置 / 空串 / 非纯数字 → 默认 4 MiB；0 是合法值（等价于立即淘汰，用于复用路径测试）。
 [[nodiscard]] inline auto quarantine_bytes_from_env() noexcept -> std::size_t {
     constexpr std::uint64_t kMiB = 1024ull * 1024ull;
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读环境变量、不写缓冲；/WX 下必须显式豁免（同 driver 的既有写法）
+#endif
     const char* raw = std::getenv("CUPEL_QUARANTINE_MB");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     if (raw == nullptr || *raw == '\0') return kDefaultQuarantineBytes;
     std::uint64_t mb = 0;
     for (const char* p = raw; *p != '\0'; ++p) {

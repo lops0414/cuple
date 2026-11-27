@@ -702,6 +702,11 @@ private:
     }
 
     template <auto F, class Tr, std::size_t... I>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4702)  // `if constexpr` 的两个分支各自 return；某些实例化下另一分支被
+                                // 判为不可达。这是模板实例化的正常产物，不是死代码缺陷。
+#endif
     auto call_impl(std::span<const std::uint64_t> a, std::index_sequence<I...>)
         -> abi::HostResult {
         using Ret = typename Tr::ret;
@@ -713,6 +718,9 @@ private:
             return to_result(F(from_arg<std::tuple_element_t<I, Args>>(a[I])...));
         }
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     template <auto F, class Tr>
     auto call(std::span<const std::uint64_t> a) -> abi::HostResult {
         return call_impl<F, Tr>(a, std::make_index_sequence<std::tuple_size_v<typename Tr::args>>{});

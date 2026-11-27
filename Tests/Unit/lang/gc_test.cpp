@@ -667,7 +667,10 @@ Node: type = {
 main: () -> int = {
     root := Node();
     cur := root;
-    for 0 ..< 300 do (i) {
+    // 300 个节点在 Release 下**短到异步回收来不及完成**（Debug 下能完成），
+    // 于是 "runs > 0" 变成依赖构建类型的脆弱断言。用 20000 个节点让 64 次分配一批的
+    // 压力回收有足够时间落地——实测 Release：压力 26 轮 vs 常规 2 轮，两者差异稳定可辨。
+    for 0 ..< 20000 do (i) {
         n := Node();
         n.id = i;
         cur.next = n;

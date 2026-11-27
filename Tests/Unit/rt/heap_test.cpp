@@ -7,7 +7,14 @@ import cupel.test;
 #include "framework.hpp"
 
 #ifdef _WIN32
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4273)  // 自带声明与 ucrt 的 _putenv 链接属性不一致；这里只做测试用环境变量设置
+#endif
 extern "C" int _putenv(const char*);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #else
 extern "C" int setenv(const char*, const char*, int);
 extern "C" int unsetenv(const char*);
@@ -413,7 +420,14 @@ CUPEL_TEST(heap, slab_quarantine_defaults_match_draft) {
 CUPEL_TEST(heap, slab_quarantine_env_overrides_byte_budget) {
     // §21.3：`CUPEL_QUARANTINE_MB` 可调；非法值回落默认。
     std::string saved;
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读；/WX 预设下必须显式豁免（同 driver/heap 的既有写法）
+#endif
     if (const char* old = std::getenv("CUPEL_QUARANTINE_MB"); old != nullptr) saved = old;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     set_env("CUPEL_QUARANTINE_MB", "1");
     CUPEL_CHECK_EQ(rt::quarantine_bytes_from_env(), std::size_t{1} * 1024 * 1024);

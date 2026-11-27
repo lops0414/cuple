@@ -1102,7 +1102,15 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
                 ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
                 std::format("内部错误：lowering 产物未通过类型栈校验：{}", st->message)});
             // 自检失败时可选地把产物打到 stderr：没有反汇编就只能靠猜（2016 行级别）。
-            if (std::getenv("CUPEL_DUMP_ON_FAIL") != nullptr) {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读 /WX 下需要显式豁免（同本函数上方）
+#endif
+            const bool dump_on_fail = std::getenv("CUPEL_DUMP_ON_FAIL") != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+            if (dump_on_fail) {
                 std::println(std::cerr, "{}", wasm::disassemble(*decoded));
             }
             return r;

@@ -144,7 +144,14 @@ enum class PromptMode : std::uint8_t { automatic, force_on, force_off };
 /// 提示符策略：默认按"stdin 是不是控制台"自动判断；`CUPEL_REPL_PROMPT=1/0` 强制开/关。
 /// 管道 stdin 判定为非交互 → 不打印提示符，`cli_exit_codes.cmake` 的输出比对不受影响。
 [[nodiscard]] auto repl_prompt_mode() -> PromptMode {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读；/WX 预设下需要显式豁免（同仓其它工具的写法）
+#endif
     const char* env = std::getenv("CUPEL_REPL_PROMPT");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     if (env == nullptr) return PromptMode::automatic;
     if (env[0] == '0') return PromptMode::force_off;
     if (env[0] != '\0') return PromptMode::force_on;

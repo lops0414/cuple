@@ -33,7 +33,14 @@ import cupel.abi;
 import cupel.rt;
 
 #if defined(_WIN32)
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4273)  // 自带声明与 ucrt 的 _putenv 链接属性不同；只在这一处声明豁免
+#endif
 extern "C" int _putenv(const char*);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId();
 extern "C" __declspec(dllimport) int __stdcall GetComputerNameA(char*, unsigned long*);
 extern "C" __declspec(dllimport) char* __stdcall GetEnvironmentStringsA();
@@ -43,6 +50,21 @@ extern char** environ;
 #endif
 
 export namespace cupel::interp {
+
+/// `/WX`（ci 预设）下 MSVC 对 `getenv` 报 C4996"不安全"。这些调用**只读**环境变量、不写缓冲，
+/// 所以就地豁免；抽成一处助手是为了**一次豁免、全部使用**，避免 11 处各写 pragma。
+[[nodiscard]] inline auto env_get(const char* name) noexcept -> const char* {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* v = std::getenv(name);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    return v;
+}
+
 
 /// 执行预算：脚本会跑不可信代码，必须能在有限步内被打断（§6.4）。
 struct RunOptions {
@@ -137,8 +159,12 @@ public:
         argv_header_ = 0;
     }
 
+    // 前向声明放在 **private** 区：它们的完整定义在私有区，若这里放 public 会触发
+    // MSVC C4240（"访问由 public 改为 private"是非标准扩展）。/WX 的 ci 预设下这是硬错误。
+private:
     struct FiberState;  // 前向声明：迁移接口在类开头就要用到（完整定义在私有区）
     struct SharedState;  // 前向声明：退役接口（§14 墓地）在类开头就要用到
+public:
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
     /// §7.2/§19.5：本模块里被融合的指令对数（0 = 未融合：无成对可融合序列，
@@ -616,8 +642,11 @@ private:
     [[nodiscard]] auto typed_span(std::uint32_t addr, std::size_t n) -> std::span<const T> {
         if (n == 0) return {};
         const auto bytes = static_cast<std::uint64_t>(n) * sizeof(T);
+        // `in_bounds` 的字节数参数是 u32：超过 4 GiB 的视图本来就不该存在（线性内存 < 4 GiB），
+        // 显式收口而不是让它隐式截断（/WX 下 C4244 是错误）。
+        if (bytes > std::numeric_limits<std::uint32_t>::max()) return {};
         if (addr % alignof(T) != 0) return {};
-        if (!shared_->memory.in_bounds(addr, bytes)) return {};
+        if (!shared_->memory.in_bounds(addr, static_cast<std::uint32_t>(bytes))) return {};
         auto* raw = shared_->memory.bytes().data() + addr;
         const auto* objs = std::start_lifetime_as_array<T>(raw, n);
         return {objs, n};
@@ -627,8 +656,9 @@ private:
     [[nodiscard]] auto typed_span_mut(std::uint32_t addr, std::size_t n) -> std::span<T> {
         if (n == 0) return {};
         const auto bytes = static_cast<std::uint64_t>(n) * sizeof(T);
+        if (bytes > std::numeric_limits<std::uint32_t>::max()) return {};
         if (addr % alignof(T) != 0) return {};
-        if (!shared_->memory.in_bounds(addr, bytes)) return {};
+        if (!shared_->memory.in_bounds(addr, static_cast<std::uint32_t>(bytes))) return {};
         auto* raw = shared_->memory.bytes().data() + addr;
         auto* objs = std::start_lifetime_as_array<T>(raw, n);
         return {objs, n};
@@ -1389,7 +1419,7 @@ private:
     /// 本机是 6P+8E+2LP 异构核，不钉核时 8 个 worker 可能挤在 E/LP-E 上，
     /// 扩展比测出来毫无意义（见 docs/internals/performance.md）；钉核只影响测量，不改语义。
     static void pin_worker(unsigned me) {
-        const char* env = std::getenv("CUPEL_PIN_CPUS");
+        const char* env = env_get("CUPEL_PIN_CPUS");
         if (env == nullptr || env[0] == '0' || env[0] == 0) return;
         const auto ncpu = std::thread::hardware_concurrency();
         if (ncpu == 0) return;
@@ -1483,7 +1513,7 @@ private:
             q.tasks.pop_front();
             q.unlock();
             stolen_.fetch_add(1, std::memory_order_relaxed);
-            if (std::getenv("CUPEL_SCHED_DEBUG") != nullptr) {
+            if (env_get("CUPEL_SCHED_DEBUG") != nullptr) {
                 std::println(std::cerr, "[steal] worker={} victim={}", me, victim);
             }
             return fn;
@@ -1536,6 +1566,7 @@ namespace cupel::interp {
 
 /// 本线程是否正持有输出锁（`out_begin`/`out_end` 事务内）。
 /// 事务内 append 必须直写（调用方已持锁），否则会自旋死锁。
+
 namespace {
 thread_local bool t_out_held = false;
 }
@@ -1547,7 +1578,7 @@ thread_local bool t_out_held = false;
 /// 进程级只读一次（模块初始化时），热路径上只是一次 `const bool` 读。
 namespace {
 const bool kLocalAllocBuf = [] {
-    const char* env = std::getenv("CUPEL_NO_TLAB");
+    const char* env = env_get("CUPEL_NO_TLAB");
     return !(env != nullptr && std::string_view{env} == "1");
 }();
 }  // namespace
@@ -1580,7 +1611,7 @@ auto default_worker_pool() -> WorkerPool& {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-        const char* env = std::getenv("CUPEL_WORKERS");
+        const char* env = env_get("CUPEL_WORKERS");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -2063,7 +2094,7 @@ auto fuse_module(wasm::WasmModule& module) -> std::size_t {
 /// 只读一次环境变量（进程内语义固定），因此开关不会在两次 `Vm::load` 之间漂移。
 [[nodiscard]] auto super_disabled() -> bool {
     static const bool off = [] {
-        const char* env = std::getenv("CUPEL_NO_SUPER");
+        const char* env = env_get("CUPEL_NO_SUPER");
         return env != nullptr && env[0] != '\0' && env[0] != '0';
     }();
     return off;
@@ -2204,9 +2235,9 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
 #pragma warning(push)
 #pragma warning(disable : 4996)  // getenv 只读环境变量，无需 _dupenv_s 分配
 #endif
-    gc_stress_ = std::getenv("CUPEL_GC_STRESS") != nullptr;
+    gc_stress_ = env_get("CUPEL_GC_STRESS") != nullptr;
     // §6.1：线程数上限，默认 256；`CUPEL_MAX_THREADS` 覆盖（0/非法值按默认处理）。
-    if (const char* mt = std::getenv("CUPEL_MAX_THREADS"); mt != nullptr) {
+    if (const char* mt = env_get("CUPEL_MAX_THREADS"); mt != nullptr) {
         try {
             const auto v = std::stoll(mt);
             if (v > 0) shared_->max_threads = v;
@@ -2926,7 +2957,7 @@ auto Vm::handoff_ok_() const -> bool {
     // 通道接收目前还不能挂起等待外部生产者（docs/guide/09 的生产者/消费者示例立刻失败）。
     // 打开方式 `CUPEL_FIBER_HANDOFF=1`；等"main 侧通道可挂起"落地后再默认开启。
     static const bool enabled = [] {
-        const char* env = std::getenv("CUPEL_FIBER_HANDOFF");
+        const char* env = env_get("CUPEL_FIBER_HANDOFF");
         return env != nullptr && env[0] == '1';
     }();
     if (!enabled) return false;
@@ -3255,7 +3286,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     }
     // GOGC 触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
     if (should_start) {
-        static const bool dbg = std::getenv("CUPEL_GC_DBG") != nullptr;
+        static const bool dbg = env_get("CUPEL_GC_DBG") != nullptr;
         // 只有一个执行体在跑、且主执行体阻塞在 join 上（ctx 稳定）时，
         // 直接做完一轮回收，不必停车（没有别的 mutator 需要停）。
         // 主执行体在 join 里不会碰 wasm 状态，扫描它的 ctx 是安全的。
@@ -6139,7 +6170,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-                const char* v = std::getenv(std::string{name}.c_str());
+                const char* v = env_get(std::string{name}.c_str());
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -6816,7 +6847,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-                const char* v = std::getenv(std::string{name}.c_str());
+                const char* v = env_get(std::string{name}.c_str());
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

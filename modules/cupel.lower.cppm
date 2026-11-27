@@ -52,6 +52,20 @@ namespace cupel::lower {
 
 namespace {
 
+/// `/WX`（ci 预设）下 MSVC 会对 `getenv` 报 C4996"不安全"。它在这里只读环境变量、不写缓冲，
+/// 所以就地豁免；抽成助手是为了**一处豁免、三处使用**，不再散落 pragma。
+[[nodiscard]] inline auto env_flag(const char* name) noexcept -> bool {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const bool on = std::getenv(name) != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    return on;
+}
+
 using namespace cupel::syntax;
 // 编译时间预算（§26）的细粒度观测：CUPEL_PROFILE_LOWER=1 时累计每函数的
 // 预扫描（帧槽/scratch/克隆需求）与发射（指令生成）耗时，在 lower() 返回前打到 stderr。
@@ -260,7 +274,7 @@ public:
         }
 
         const auto t_run2 = std::chrono::steady_clock::now();
-        static const bool kLowerProfile = std::getenv("CUPEL_LOWER_PROFILE") != nullptr;
+        static const bool kLowerProfile = env_flag("CUPEL_LOWER_PROFILE");
         if (kLowerProfile) {
             const auto us = [&](auto a, auto b) {
                 return static_cast<double>(
@@ -456,7 +470,7 @@ public:
         result_.wasm = mb_.finish();
         result_.diagnostics = std::move(diags_);
         result_.opt_folds = fold_count_;
-        if (std::getenv("CUPEL_PROFILE_LOWER") != nullptr) {
+        if (env_flag("CUPEL_PROFILE_LOWER")) {
             const auto ms = [](auto a, auto b) {
                 return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                b - a)
@@ -6872,9 +6886,10 @@ private:
                         const auto child = cn.first_child;
                         const auto sref = ast_.type(ast_.node(child).type);
                         if (sref.prim == Prim::float32 || sref.prim == Prim::float64) {
-                            const auto want = sref.prim == Prim::float32 ? ValType::f32
-                                                                        : ValType::f64;
-                            const auto got = lower_expr(child, want);
+                            // 变量名别用 `want`：那会遮蔽同函数的形参（/WX 下 C4457 直接是错误）
+                            const auto fmt_val = sref.prim == Prim::float32 ? ValType::f32
+                                                                           : ValType::f64;
+                            const auto got = lower_expr(child, fmt_val);
                             coerce(*cb_, got, ValType::f64);
                             cb_->i32_const(fixed_digits(ast_.string_at(cn.a)));
                             cb_->call(rt_index(abi::Rt::str_from_f64_prec));
@@ -12457,7 +12472,7 @@ auto lower(Ast& ast, const sema::SemaResult& sema, LowerOptions options,
     g_lower_func_count = 0;
     Lowerer l{ast, sema, options, source};
     auto r = l.run();
-    if (std::getenv("CUPEL_PROFILE_LOWER") != nullptr) {
+    if (env_flag("CUPEL_PROFILE_LOWER")) {
         std::println(std::cerr,
                      "[lower] prescan={:.1f}ms emit={:.1f}ms（共 {} 次函数降级）",
                      static_cast<double>(g_lower_prescan_ns) / 1e6,

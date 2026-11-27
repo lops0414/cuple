@@ -67,7 +67,7 @@
 - [ ] **wast 根因**：validator：`br` 到 block 的多态 end 未把栈顶改写成 block 结果（74 条）
 - [ ] **wast 根因**：validator：多态 `select` 把缺失操作数默认成 i32（88 条）
 - [ ] **wast 根因**：validator：用 loop 的结果元数当**分支**元数（67 条）
-- [ ] **wast 根因**：解释器：`finish_frame` 从 `stack_base` 取结果而不是栈顶 → `(i32.const 0) (return (i32.const 6))` 返回 0（15 条）
+- [x] **wast 根因（已修）**：解释器 `finish_frame` 从 `stack_base` 取结果 → 改为从**栈顶**（FEAT-WAST-002）。规范里 `return`/`br` 不弹栈、多余值随后丢弃，所以结果只看栈顶 arity 个；旧实现在"return 前还留着别的值"时返回**旧值**（`(i32.const 0) (return (i32.const 6))` → 0）。实测 `return` 62→**76** 通过、`if` 138→**139**，20 文件合计 6925→**6940** 通过
 - [ ] **wast 根因**：validator：block/if 的 end 不要求精确栈高、if 无 else 时也接受结果（10 条）
 - [ ] **wast 根因**：validator：`br`/`return` 可越过当前 block 高度取操作数（9 条）
 - [ ] **wast 根因**：validator：global 初值表达式未校验（10 条）

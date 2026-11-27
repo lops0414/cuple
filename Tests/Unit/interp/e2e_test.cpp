@@ -275,3 +275,32 @@ main: () -> int = { std::println("(f(10))$"); return 0; }
     // 语义不变：0 + 2 + 4 + … + 18 = 90
     CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"90"} + static_cast<char>(10));
 }
+
+// FEAT-WAST-002（§16.3 规范一致性）：`finish_frame` 必须从**栈顶**取结果。
+// 规范里 `return`/`br` 不弹栈——多余值随后被丢弃，返回值只看栈顶的 arity 个。
+// 旧实现从 `stack_base` 开始取，于是"return 之前还留着别的值"的函数会返回**旧值**：
+// `(i32.const 0) (return (i32.const 6))` 返回 0。这是 `.wast` 驱动抓到的真实缺陷（return 14 + if 1 条）。
+CUPEL_TEST(e2e, return_takes_result_from_stack_top) {
+    auto c = driver::compile_text(R"SRC(
+import std;
+
+// 单返回：return 之前先压一个 0，真正的结果在它上面。
+early: () -> i64 = {
+    return 6;
+}
+
+main: () -> int = {
+    std::println("(early())$");
+    return 0;
+}
+)SRC",
+                                  "<ret-top>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(static_cast<bool>(vm));
+    if (!vm) return;
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(static_cast<bool>(rc));
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"6"} + static_cast<char>(10));
+}

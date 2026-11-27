@@ -2498,7 +2498,10 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     auto& top = ctx_.frames.back();
     const auto arity = top.fn->type.results.size();
     // F22：wasm multi-value —— 脚本函数可以带多个 result（与宿主导入同机制）。
-    // 结果按声明顺序位于 [stack_base, stack_base+arity)，栈顶是最后一个分量。
+    // **结果在栈顶**：`[stack.size()-arity, stack.size())`，最后一个分量在栈顶。
+    // 旧实现从 `stack_base` 取（"函数体恰好只留结果"时才等价），于是 `(i32.const 0) (return (i32.const 6))`
+    // 这类"return 之前还留着多余值"的函数会返回**旧的栈底值**——`.wast` 驱动抓到 15 条
+    // （return 14 + if 1）。规范里 return/br 不弹栈，多余值随后被丢弃，结果只看栈顶。
     if (arity != 0 && ctx_.stack.size() < top.stack_base + arity) {
         ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
                            std::format("函数返回时操作数栈不足：需要 {} 个返回值，实际 {}",
@@ -2508,9 +2511,10 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     }
     std::array<std::uint64_t, 8> rv{};
     std::array<std::uint8_t, 8> rv_tag{};
+    const auto result_base = ctx_.stack.size() - arity;   // 结果在栈顶，不在栈底
     for (std::size_t i = 0; i < arity && i < rv.size(); ++i) {
-        rv[i] = ctx_.stack[top.stack_base + i];
-        rv_tag[i] = ctx_.stack_tags[top.stack_base + i];
+        rv[i] = ctx_.stack[result_base + i];
+        rv_tag[i] = ctx_.stack_tags[result_base + i];
     }
     // 本帧的 try_table 保护随帧一起消失（正常 return 不触发 handler）
     while (!ctx_.handlers.empty() && ctx_.handlers.back().frame_index + 1 == ctx_.frames.size()) {

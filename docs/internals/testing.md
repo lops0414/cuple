@@ -47,7 +47,13 @@
 
 ```bash
 ./build/tools/cupel-wast.exe --dir=ref/wasm-spec/test/core --files=i32,i64,f32,f64
+./build/tools/cupel-wast.exe --dir=ref/wasm-spec/test/core --all     # 全 97 个文件
 ```
+
+**这条已经进了 `ctest`**（`cupel_wast_core`，1.7 秒）：20 个核心文件必须 **0 失败**，
+判据只看合计行的失败列；语料是 gitignored 的施工参照，所以门禁**只在语料存在时注册**
+（`if(EXISTS ref/wasm-spec/test/core)`）——CI 上没有语料不能因此判红，而本地/带语料的环境
+用它把"0 失败"这件事锁住，避免以后改坏而没人发现。
 
 **当前真实数字**（20 个文件，2026-11-28）：
 

@@ -104,6 +104,17 @@ add_test(NAME cupel_cli_exit_codes
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(cupel_cli_exit_codes PROPERTIES LABELS "ci" TIMEOUT 120)
 
+# §16.3 wasm 规范一致性：20 个核心 .wast 必须 0 失败。
+# 语料 ref/wasm-spec 是 gitignored 的施工参照 → 只在存在时注册（CI 上没有语料，不能因此判红）。
+if(EXISTS ${PROJECT_SOURCE_DIR}/ref/wasm-spec/test/core)
+    add_test(NAME cupel_wast_core
+             COMMAND ${CMAKE_COMMAND}
+                     -DWAST=$<TARGET_FILE:cupel-wast>
+                     -DWAST_DIR=${PROJECT_SOURCE_DIR}/ref/wasm-spec/test/core
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/wast/wast_gate.cmake)
+    set_tests_properties(cupel_wast_core PROPERTIES LABELS "ci" TIMEOUT 900)
+endif()
+
 # §19 基准冒烟：bench/ 下每个脚本都要能编译+跑，输出 steps（完整指标由 tools/bench 报告）
 add_test(NAME cupel_bench_smoke
          COMMAND ${CMAKE_COMMAND}

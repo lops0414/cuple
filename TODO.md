@@ -43,7 +43,7 @@
 - [x] 从全部 return 统一推导返回类型（FEAT-GEN-005：`-> _` 不再按第一个参数猜，数值取最宽、无法统一报错）
 - [x] 泛型约束（concept：定义/注册/求值/类型谓词/组合谓词，FEAT-CONCEPT-000~004）与特化/偏特化（FEAT-SPEC-001/002）
 - [x] 一等函数值：函数类型 `(T) -> R`、函数名作值、间接调用 `call_indirect`（表 1）、存变量后调用（FEAT-FNVAL-000/001/002/003）
-- [ ] 捕获闭包（`(x) -> y + x` 捕获 `y`，需要环境指针）—— 见 `docs/internals/generics-plan.md` §6
+- [x] 捕获闭包（`(x) -> y + x` 捕获 `y`，环境指针）—— 见 `docs/internals/generics-plan.md` §6；已由 FEAT-CLOSURE-001 落地（值语义捕获，见下方 §2.9 清单）
 - [x] 嵌套函数类型返回值 `() -> ((i64) -> i64)`：`parse_type` 把“`(` 后紧跟 `(`”识别为分组函数类型、`type_starts_at` 同步（FEAT-FNVAL-004，2026-11-26）
 - [x] `x is T` 静态类型判断（标量/精确用户类型/接口向上）
 - [x] `is` 的运行时向下判断（对象 vptr vs 目标类型方法表）
@@ -262,7 +262,8 @@
 - [x] `thread` 的 `park()` / `unpark()`（§6.1，FEAT-THR-024）：许可上限 1、可提前给许可；park 用 2ms 轮询 + `gc_poll_stop()` 参与 STW 协议；detach/join 之后 unpark 安全
 - [ ] `thread` 剩余 API（§6.9）：`cancel`（协作式取消点）、`.blocking()` 的 entersyscall；`cancel` 需要先在解释器循环里加取消检查点
 - [x] 宿主 → 脚本回调（无捕获 lambda/函数名；`std::function<void(std::string)>` + 字符串编组）
-- [ ] 带捕获闭包作为一等函数值（回调目前只支持无捕获 lambda/函数名）
+- [x] **带捕获闭包**作为一等函数值（§2.9，FEAT-CLOSURE-001）：值语义捕获（创建时快照）、闭包可存变量/作实参/作返回值、嵌套闭包自动向上传播捕获；**边界**：写捕获拒绝（E_SEMA_0211）、捕获容器/用户类型拒绝（E_SEMA_0210）、作 sort 比较器/宿主回调/thread 入口/cv 谓词/按名字直接调用拒绝（E_SEMA_0212）；**环境记录 v0.1 不回收**（与 expected 箱子同策略，计入 runtime_bytes 第三本账）
+- [ ] 回调仍只支持无捕获 lambda/函数名（带捕获闭包跨宿主边界需环境存活协议，见上一条边界）
 - [x] 宿主对象 handle generation + `__release` thunk（release 后旧句柄失效）
 - [x] 宿主对象在脚本作用域出口自动 `__release`（generation++ / 析构调用）
 - [x] `gc::root<script_ref>` + 宿主 root 集：宿主持有的脚本对象按强根扫描（F8 收口）
@@ -362,14 +363,14 @@
 - [x] **§22.4 `--dump-object-kinds` 验收口径**：已实现（`cupel x.cc2 --dump-object-kinds` 打 `object-kind<TAB>名字<TAB>类别<TAB>字节`）；FEAT-GC-018 用判定语料逐条核对（value/graph/resource）。
 - [x] **§22.3 静态终点**：§22.3.1 的 1/2/4 条已有回归用例（FEAT-GC-019：作用域出口、break/continue、提前 return、move 参数；FEAT-GC-020：成员逆序）。**仍未覆盖**：第 6 条模块级用户类型变量（`g: G = ()` 被 sema 拒绝）。第 3 条 `out` 参数已实现（FEAT-GC-021：用户类型按地址传递，调用方提供存储并负责销毁；标量 out 仍随 v0.2 多值返回交付）。
 
-- [x] **三本账分离**（§22.1）：`GcStats` 增加 `graph_bytes`（用户图类型对象）/ `storage_bytes`（容器与字符串存储）/ `runtime_bytes`（通道缓冲等运行时内部对象），三者互不重叠；FEAT-GC-022 用三个程序分别核对。**仍缺**：闭包环境与 fiber 栈还没计入 `runtime_bytes`（当前只统计通道缓冲），等闭包落地时补。
+- [x] **三本账分离**（§22.1）：`GcStats` 增加 `graph_bytes`（用户图类型对象）/ `storage_bytes`（容器与字符串存储）/ `runtime_bytes`（通道缓冲等运行时内部对象），三者互不重叠；FEAT-GC-022 用三个程序分别核对。**仍缺**：fiber 栈还没计入 `runtime_bytes`；闭包环境已计入（FEAT-CLOSURE-001）。
 
 ## FAIL（违反初稿约束，按规则必须修或由用户豁免）
 
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 协作式；`thread::spawn` 跑在 `CUPEL_WORKERS` 个 worker 上（默认 `hardware_concurrency`），每 worker 本地队列 + work stealing；共享全局/chan/cv/futex/join/atomic 与 STW GC 可用；分配堆已分区（每分区 bump arena + 独立锁，分配热路径无全局锁），join 期间由阻塞方 solo 回收，并发 `println` 已逐行原子。**已启用**：阶段 B 并发标记（根分片 + 跨 Vm 偷取 + 按轮次停车握手 + SATB 接线与批量发布，见 scheduler.md §14）；**并发缺陷已修**（2026-11-27）：worker Vm 运行期不再析构，改为退役到墓地、只在"无 worker / 无 STW / 标记 phase==0"时销毁；ASan 连跑 3 次全绿、`gc.parallel_marking` 在 GC stress 下连跑 6 次全绿。**§6.1 投影已改正**（2026-11-27）：`thread::spawn` = 真 `std::thread`（`join` 走 `std::thread::join`），不再投递 worker 池；`Vm::module_` 改共享指针使 fork O(1)；新增 `CUPEL_MAX_THREADS`（默认 256）与超限 trap。A/B：8 线程原子累加 15.0–16.7s → 10.9–11.5s。**复用已落地**（FEAT-F4-THR-002）：退役 Vm 进自由表复用 → spawn+join **580µs → 140µs/次**（本机裸 std::thread 下限 64µs、初稿预算 20–30µs，仍差约 2–5×，记为已知差距）。**仍缺**：② 运行中执行体迁移/抢占式安全点（F4-b2e）；③ TSan 全绿（仅 Linux CI 可验）；④ §6.10 8 核 ≥6.5× 需同构核环境验收 | 2026-11-26 `run_ns` 口径：并发分配 4 worker **3.21×**（阶段 A ≥2.5× 达标）、8 worker **5.66×**；独立计算 8 worker **2.91×**（本机 6P+8E+2LP 异构核，超过 6 worker 回落 E 核；任务数=worker 数才公平，见 performance.md）。CI 已加 `perf-scaling` job 沉淀同构核数据 | 继续实现 ①②；③④ 需用户确认验收环境或书面豁免 |
-| F22 | §22（v0.21 硬约束） | 已落地：图类型自动判定（SCC）、`@managed` 删除并报错、doccheck 新输出格式、§22.5 图类型含资源字段的编译期错误、§22.4 `--dump-object-kinds` 判定语料、§22.3.1 第 1/2/3/4/6 条销毁时机、§22.1 三本账（graph/storage/runtime）。**未落地**：§22.3.1 第 5 条之外的细节（标量 `out` 需 v0.2 多值返回、`static` 局部线程安全初始化）、闭包环境与 fiber 栈未计入 runtime 账 | 见 TODO「v0.21 §22 实施状态」 | 剩余项与 v0.2 里程碑绑定，补齐前不宣称 §22 完成 |
+| F22 | §22（v0.21 硬约束） | 已落地：图类型自动判定（SCC）、`@managed` 删除并报错、doccheck 新输出格式、§22.5 图类型含资源字段的编译期错误、§22.4 `--dump-object-kinds` 判定语料、§22.3.1 第 1/2/3/4/6 条销毁时机、§22.1 三本账（graph/storage/runtime）。**未落地**：§22.3.1 第 5 条之外的细节（标量 `out` 需 v0.2 多值返回、`static` 局部线程安全初始化）、**闭包环境已计入** runtime 账（FEAT-CLOSURE-001）；fiber 栈仍未计入 | 见 TODO「v0.21 §22 实施状态」 | 剩余项与 v0.2 里程碑绑定，补齐前不宣称 §22 完成 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；fast/full 差分门禁已建立（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；收益上限测算：单遍直发预计 39ms → ~26ms，1MB 可到 100–110ms < 120ms 预算（见 performance.md）| `docs/deviations.md` | **BLOCKED（架构级）**：要把语义检查从「二次遍历 AST」改为「解析时就地检查」，并让 lower 直接消费 token 流；这是 P4 的主体重写，需要独立的一轮完整预算，不适合在零散回合里动 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）

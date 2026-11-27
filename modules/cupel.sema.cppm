@@ -17,6 +17,9 @@ enum class SymKind : std::uint8_t {
     func,     // 用户函数 → index 是函数声明的 NodeId（wasm 索引在 lowering 分配）
     builtin,  // 内建（std::println 等）→ index 是 Builtin 枚举值
     global,   // 模块级变量（v0.1 用 wasm global 承载）
+    /// 闭包捕获（§2.9）：index 是**环境记录内的字节偏移**，类型取自节点。
+    /// v0.1 语义是"创建闭包时按值拷贝"，闭包体里读这份拷贝（只读快照）。
+    capture,
     host,     // 宿主注册的符号（§9）：index 是 SemaResult.host_refs 的下标
     member,   // 成员变量 → index 是类型内的字段序号
     method,   // 成员函数（隐式 this）→ index 是函数声明的 NodeId
@@ -241,6 +244,16 @@ enum class Builtin : std::uint8_t {
     span_data,
 };
 
+/// 一条闭包捕获（§2.9）。v0.1 的捕获是**创建时刻的值拷贝**：lambda 体里读的是
+/// 环境记录里的那份副本，外层变量之后怎么变都与它无关（也写不回去）。
+struct Capture {
+    std::uint32_t name{};              // 诊断用
+    cupel::syntax::TypeId type{};
+    std::uint32_t offset{};            // 相对环境记录起点（记录 + 8）的字节偏移
+    SymKind src_kind{SymKind::local};  // 创建点上该名字的绑定：局部帧槽 / 上级环境
+    std::uint32_t src_slot{};          // local：帧槽号；capture：上级环境的字节偏移
+};
+
 /// 一个被编译函数的元信息（lowering 据此建帧）。
 struct FuncInfo {
     cupel::syntax::NodeId decl{};
@@ -251,6 +264,11 @@ struct FuncInfo {
     std::vector<cupel::wasm::ValType> slot_types{};  // 槽号 → wasm 类型
     std::vector<cupel::syntax::TypeId> slot_ast_types{};
     std::uint32_t owner_type{0xFFFFFFFFu};  // 成员函数：所属类型下标（npos = 自由函数）
+    /// §2.9：这是 lambda 提升出来的合成函数（名字形如 `_lambda_N`）。
+    bool is_lambda{false};
+    /// §2.9 闭包环境：捕获按首次使用时序排列；`env_bytes` 是环境载荷字节数。
+    std::vector<Capture> captures{};
+    std::uint32_t env_bytes{0};
     /// 按值返回用户类型（聚合）时走 sret：wasm MVP 只有一个返回值，聚合按值返回要靠
     /// "调用者提供目的地址"。此时参数列表末尾多一个隐藏的 i32 形参（返回地址），
     /// 函数本身的 wasm 返回值是 void（§15.4 施工差异）。
@@ -440,6 +458,9 @@ public:
             const auto fn = func_order_[fi];
             // 纯虚成员（@interface 的成员）没有函数体，不产生 wasm 函数
             if ((ast_.node(fn).flags & kFlagNoBody) != 0) continue;
+            // §2.9 lambda：由**创建点**内联分析（捕获要把外层作用域带进来）。
+            // 没被任何表达式引用的 lambda 也就没有创建点，自然不必分析。
+            if (is_lambda_decl(fn)) continue;
             analyze_function(fn, owner_type_of(fn));
         }
         return std::move(result_);
@@ -564,6 +585,10 @@ private:
                 if (result_.symbols[arg].kind != SymKind::func) {
                     error_at(ErrCode::sema_type_mismatch, arg,
                              "宿主回调实参必须是已声明的函数（v0.3 只支持无捕获 lambda）");
+                } else if (has_captures(result_.symbols[arg].index)) {
+                    // 回调由宿主侧按"裸函数指针"调用，没有闭包环境可传（§2.9 v0.1 边界）。
+                    error_at(ErrCode::sema_closure_context, arg,
+                             "宿主回调不能是带捕获的闭包（宿主侧调用不经过闭包环境）");
                 }
                 continue;
             }
@@ -1609,11 +1634,165 @@ private:
         }
     }
 
+    // —— 闭包（§2.9）——
+
+    /// 这个声明是不是 lambda 提升出来的合成函数（parser 的命名约定 `_lambda_N`）。
+    [[nodiscard]] auto is_lambda_decl(NodeId decl) const -> bool {
+        if (decl == kNoNode || ast_.node(decl).kind != NodeKind::func_decl) return false;
+        return ast_.name_text(ast_.node(decl).a).starts_with("_lambda_");
+    }
+
+    /// 某个函数目前登记到的捕获表（找不到返回 nullptr）。
+    [[nodiscard]] auto captures_of(NodeId decl) const -> const std::vector<Capture>* {
+        for (const auto& fi : result_.funcs) {
+            if (fi.decl == decl) return &fi.captures;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] auto has_captures(NodeId decl) const -> bool {
+        const auto* c = captures_of(decl);
+        return c != nullptr && !c->empty();
+    }
+
+    /// v0.1 能捕获的值：标量 + 字符串句柄（+ 指针/函数值，都是 4 字节标量语义）。
+    /// 用户类型 / 容器 / 独占句柄 / 宿主资源句柄一律拒绝（E_SEMA_0210）：
+    /// 按值拷贝它们要么双析构、要么共享所有权，都不是"最小可用"的语义。
+    [[nodiscard]] auto capture_supported(TypeId t) const -> bool {
+        switch (ast_.type(t).prim) {
+            case Prim::int8:
+            case Prim::int16:
+            case Prim::int32:
+            case Prim::int64:
+            case Prim::uint8:
+            case Prim::uint16:
+            case Prim::uint32:
+            case Prim::uint64:
+            case Prim::float32:
+            case Prim::float64:
+            case Prim::char8:
+            case Prim::char16:
+            case Prim::bool_:
+            case Prim::string_:
+            case Prim::pointer:
+            case Prim::function_: return true;
+            default: return false;
+        }
+    }
+
+    /// 捕获值在环境记录里的宽度：i64/f64 占 8 字节，其余按 4 字节。
+    [[nodiscard]] auto capture_bytes(TypeId t) const -> std::uint32_t {
+        const auto p = ast_.type(t).prim;
+        return (p == Prim::int64 || p == Prim::uint64 || p == Prim::float64) ? 8u : 4u;
+    }
+
+    /// 外层作用域里是否有这个名字（只看不登记，用于调用点的间接调用判定）。
+    [[nodiscard]] auto peek_outer(std::uint32_t name) const -> bool {
+        if (capture_outer_ == kNoOuter) return false;
+        for (std::size_t lev = capture_outer_ + 1; lev-- > 0;) {
+            const auto& scopes = outer_scopes_[lev].scopes;
+            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+                if (it->names.contains(name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// 给某个函数登记一条捕获（相同来源已有则复用），返回环境内的字节偏移。
+    auto add_capture(FuncInfo& info, std::uint32_t name, const SlotBinding& src)
+        -> std::uint32_t {
+        for (const auto& c : info.captures) {
+            if (c.name == name && c.src_kind == src.kind && c.src_slot == src.slot) {
+                return c.offset;
+            }
+        }
+        const auto sz = capture_bytes(src.type);
+        const auto off = (info.env_bytes + sz - 1) / sz * sz;
+        info.captures.push_back(Capture{name, src.type, off, src.kind, src.slot});
+        info.env_bytes = off + sz;
+        return off;
+    }
+
+    /// §2.9 捕获解析：从最近的**外层 lambda** 逐层往外找 `name`。
+    /// 命中第 k 层时，把 k+1..直接外层 的每一层都补上这条捕获（闭包转换的
+    /// 「捕获向上传播」——否则内层拿不到祖父层的局部），当前 lambda 再从直接外层取。
+    /// 返回 true 时 `out` 是当前 lambda 该拷贝的来源绑定。
+    auto resolve_capture(std::uint32_t name, NodeId use, SlotBinding& out) -> bool {
+        for (std::size_t lev = capture_outer_ + 1; lev-- > 0;) {
+            auto& level = outer_scopes_[lev];
+            std::optional<SlotBinding> hit{};
+            for (auto it = level.scopes.rbegin(); it != level.scopes.rend(); ++it) {
+                const auto f = it->names.find(name);
+                if (f != it->names.end()) {
+                    hit = f->second;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            if (!capture_supported(hit->type)) {
+                error_at(ErrCode::sema_closure_capture_type, use,
+                         std::format("闭包不能捕获 '{}'（{}）：v0.1 只支持标量"
+                                     "与字符串句柄（用户类型/容器未支持）",
+                                     ast_.name_text(name), tname(hit->type)));
+                return false;
+            }
+            SlotBinding src = *hit;
+            // found_level + 1 .. 直接外层：逐层补捕获（最外层的来源是真实局部）。
+            for (std::size_t j = lev + 1; j <= capture_outer_; ++j) {
+                auto& mid = outer_scopes_[j];
+                auto& info = result_.funcs[mid.func_index];
+                const auto off = add_capture(info, name, src);
+                SlotBinding b{off, src.type, false, src.is_const, SymKind::capture};
+                mid.scopes.back().names[name] = b;
+                src = b;
+            }
+            out = src;
+            return true;
+        }
+        return false;
+    }
+
+    /// §2.9：在**创建点**内联分析 lambda 提升出来的合成函数。
+    /// lambda 体里引用的外层局部只在创建点才在作用域里可见（普通逐函数分析时
+    /// 外层的 scopes_ 早已清空），所以这里把外层作用域快照进 `outer_scopes_`，
+    /// lambda 体的名字查找在失败时回退到快照并登记一条捕获。
+    void analyze_lambda_inline(NodeId fn) {
+        if (analyzed_.contains(fn)) return;
+        auto outer = std::move(scopes_);
+        const auto saved_func_index = current_func_index_;
+        outer_scopes_.push_back(OuterLevel{std::move(outer), saved_func_index});
+        const auto prev_outer = capture_outer_;
+        capture_outer_ = outer_scopes_.size() - 1;
+        const auto saved_return = current_return_;
+        const auto saved_type = current_type_;
+        const bool saved_unsafe = in_unsafe_;
+        analyze_function(fn, kNoType);
+        current_return_ = saved_return;
+        current_type_ = saved_type;
+        current_func_index_ = saved_func_index;
+        in_unsafe_ = saved_unsafe;
+        // 先取回外层作用域，再复位 capture_outer_（它指向的就是这一格）。
+        scopes_ = std::move(outer_scopes_.back().scopes);
+        outer_scopes_.pop_back();
+        capture_outer_ = prev_outer;
+    }
+
     void analyze_function(NodeId fn, std::uint32_t owner) {
         // 幂等：泛型实例化会「立即分析」克隆，run() 的循环稍后还会再遇到同一个 clone。
         if (!analyzed_.insert(fn).second) return;
+        // §2.9：只有 lambda 才允许从「创建点的外层作用域」解析捕获。泛型实例化等
+        // 顺带分析出来的函数绝不能继承当前的捕获上下文（否则会把无关的局部
+        // 静默登记成捕获，产物拿到一个没人设置的环境指针）。
+        const auto saved_outer = capture_outer_;
+        struct OuterRestore {
+            Analyzer* self;
+            std::size_t saved;
+            ~OuterRestore() { self->capture_outer_ = saved; }
+        } outer_guard{this, saved_outer};
+        if (!is_lambda_decl(fn)) capture_outer_ = kNoOuter;
         FuncInfo info{};
         info.decl = fn;
+        info.is_lambda = is_lambda_decl(fn);
         info.return_type = ast_.node(fn).b;
         info.owner_type = owner;
         result_.funcs.push_back(std::move(info));
@@ -3118,9 +3297,28 @@ private:
                     return n.type;
                 }
                 if (auto b = lookup(name)) {
-                    result_.symbols[e] = Symbol{SymKind::local, b->slot};
+                    // kind 通常是 local；闭包捕获在 lambda 自己的作用域里也登记成
+                    // SlotBinding（kind = capture，slot = 环境字节偏移），必须原样传递。
+                    result_.symbols[e] = Symbol{b->kind, b->slot};
                     n.type = b->type;
                     return n.type;
+                }
+                // §2.9 闭包捕获：lambda 体里查不到的名字，回落到**创建点**的外层作用域。
+                // 命中即登记一条捕获（值语义：创建时把值拷进环境记录），并在 lambda 的
+                // 作用域里绑定成 capture（index = 环境内字节偏移）。祖父层的变量会先
+                // 在中间各层补上捕获（见 resolve_capture）。
+                if (capture_outer_ != kNoOuter) {
+                    SlotBinding src{};
+                    if (resolve_capture(name, e, src)) {
+                        auto& info = cur_func();
+                        const auto off = add_capture(info, name, src);
+                        scopes_.back().names.emplace(
+                            name, SlotBinding{off, src.type, false, src.is_const,
+                                              SymKind::capture});
+                        result_.symbols[e] = Symbol{SymKind::capture, off};
+                        n.type = src.type;
+                        return n.type;
+                    }
                 }
                 if (globals_by_name_.contains(name)) {
                     const auto gi = globals_by_name_.at(name);
@@ -3152,6 +3350,10 @@ private:
                                              ast_.name_text(name)));
                     }
                     result_.symbols[e] = Symbol{SymKind::func, f->second.front()};
+                    // §2.9：lambda 在**创建点**内联分析（捕获需要外层作用域）。
+                    if (is_lambda_decl(f->second.front())) {
+                        analyze_lambda_inline(f->second.front());
+                    }
                     // 期望类型是函数类型时，函数名就是一个**函数值**（funcref 槽号）：
                     // 类型直接取期望的签名（arity/类型匹配留待 assignable 检查）。
                     if (expected != kInvalidTypeId &&
@@ -3395,6 +3597,16 @@ private:
                     }
                 }
                 const auto lt = analyze_expr(l, kInvalidTypeId);
+                // §2.9：捕获是创建时刻的**只读快照**（v0.1 值语义）。允许写副本只会让
+                // 程序看起来"改了外层变量"而实际没有，这里明确拒绝。
+                if (ast_.node(l).kind == NodeKind::name &&
+                    result_.symbols[l].kind == SymKind::capture) {
+                    error_at(ErrCode::sema_closure_capture_write, l,
+                             std::format("'{}' 是闭包捕获的只读快照：v0.1 在创建闭包时按值"
+                                         "拷贝，不能写回外层变量",
+                                         ast_.name_text(ast_.node(l).a)));
+                    return kInvalidTypeId;
+                }
                 const auto rt = analyze_expr(r, lt);
                 if (ln.kind == NodeKind::name && lt == kInvalidTypeId) {
                     return kInvalidTypeId;
@@ -3444,9 +3656,12 @@ private:
                 // 只对**局部变量**走这条路：类型名/函数名/模板名的构造与调用不能先 analyze_expr，
                 // 否则类型名会被当成「未声明的标识符」报错（构造调用因此回归）。
                 if (ast_.node(cs[0]).kind == NodeKind::name &&
-                    lookup(ast_.node(cs[0]).a).has_value()) {
+                    (lookup(ast_.node(cs[0]).a).has_value() ||
+                     peek_outer(ast_.node(cs[0]).a))) {
                     (void)analyze_expr(cs[0], kInvalidTypeId);
-                    if (result_.symbols[cs[0]].kind == SymKind::local &&
+                    const auto callee_kind = result_.symbols[cs[0]].kind;
+                    // 局部变量或闭包捕获的函数值都走间接调用（lower 走 call_indirect）。
+                    if ((callee_kind == SymKind::local || callee_kind == SymKind::capture) &&
                         ast_.type(ast_.node(cs[0]).type).prim == Prim::function_) {
                         const auto ft = ast_.type(ast_.node(cs[0]).type);
                         const auto sig = ast_.type_args_at(ft.args);
@@ -3580,6 +3795,12 @@ private:
                 }
                 const auto decl = choose_overload(e, f->second, cs);
                 result_.symbols[callee] = Symbol{SymKind::func, decl};
+                // §2.9：带捕获的 lambda 只能作为**函数值**经 call_indirect 调用；
+                // 直接按名字调用没有创建点，也就没有环境记录（v0.1 边界）。
+                if (has_captures(decl)) {
+                    error_at(ErrCode::sema_closure_context, callee,
+                             "带捕获的闭包只能通过函数值间接调用（不能按名字直接调用）");
+                }
                 check_call_args(e, decl, cs, false);
                 const auto ret = ast_.node(decl).b;
                 n.type = ret;
@@ -4702,12 +4923,26 @@ private:
                 }
             }
             for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            // §2.9：cv.wait 的谓词在 lower 里是**直接 call**（重试循环内），没有闭包环境。
+            if (*bi == Builtin::cv_wait && cs.size() > 2) {
+                const auto& ps = result_.symbols[cs[2]];
+                if (ps.kind == SymKind::func && has_captures(ps.index)) {
+                    error_at(ErrCode::sema_closure_context, cs[2],
+                             "cv.wait 的谓词不能是带捕获的闭包（谓词走直接调用，"
+                             "不经过闭包环境；v0.1 边界）");
+                }
+            }
             if (*bi == Builtin::vector_sort && cs.size() > 1) {
                 const auto& asy = result_.symbols[cs[1]];
                 if (asy.kind != SymKind::func) {
                     error_at(ErrCode::sema_type_mismatch, cs[1],
                              "sort 的比较器必须是无捕获 lambda（[](a, b) -> bool = { ... }）"
                              "或函数名");
+                } else if (has_captures(asy.index)) {
+                    // 比较器在 lower 里是**直接 call**（冒泡循环内），没有闭包环境可设。
+                    error_at(ErrCode::sema_closure_context, cs[1],
+                             "sort 的比较器不能是带捕获的闭包（比较器走直接调用，"
+                             "不经过闭包环境；v0.1 边界）");
                 } else {
                     // 找比较器的 FuncInfo：返回类型必须是 bool，参数必须 2 个
                     bool ok = false;
@@ -5112,6 +5347,11 @@ private:
                         if (result_.symbols[fref].kind != SymKind::func) {
                             error_at(ErrCode::sema_type_mismatch, fref,
                                      "thread::spawn 的第一个实参必须是已声明的函数");
+                        } else if (has_captures(result_.symbols[fref].index)) {
+                            // 新执行体按函数索引直接进入，没有创建点的闭包环境。
+                            error_at(ErrCode::sema_closure_context, fref,
+                                     "thread::spawn 的入口不能是带捕获的闭包"
+                                     "（新执行体没有闭包环境；v0.1 边界）");
                         }
                     }
                     for (std::size_t i = 2; i < cs.size(); ++i) {
@@ -5790,6 +6030,17 @@ private:
     std::unordered_set<NodeId> deduced_ret_funcs_{};
     TypeId current_return_{};
     bool in_unsafe_{false};
+    /// §2.9：内联分析 lambda 时外层作用域的快照栈（捕获解析的兜底）。
+    /// 用**下标**而不是指针标记当前层：嵌套 lambda 会让栈重新分配。
+    /// 每层还记住该层自己的 FuncInfo 下标：内层捕获祖父层变量时，要把捕获
+    /// 逐层补进中间各层的环境里。
+    struct OuterLevel {
+        std::vector<Scope> scopes{};
+        std::uint32_t func_index{0};
+    };
+    std::vector<OuterLevel> outer_scopes_{};
+    static constexpr std::size_t kNoOuter = static_cast<std::size_t>(-1);
+    std::size_t capture_outer_{kNoOuter};
 };
 
 }  // namespace

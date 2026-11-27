@@ -72,6 +72,10 @@ enum class ErrCode : u32 {
     sema_void_misuse = 207,          // E_SEMA_0207 void 表达式被当作值使用
     sema_missing_return = 208,       // E_SEMA_0208 非 void 函数缺少返回值
     sema_bad_main = 209,             // E_SEMA_0209 main 签名不符合约定
+    // —— 闭包捕获（§2.9；v0.1 取舍见 docs/deviations.md）——
+    sema_closure_capture_type = 210,  // E_SEMA_0210 捕获值的类型暂不支持（仅标量/字符串句柄）
+    sema_closure_capture_write = 211, // E_SEMA_0211 捕获变量是创建时的只读快照，不能赋值
+    sema_closure_context = 212,       // E_SEMA_0212 捕获闭包不能用于该上下文（直接调用/sort/线程/回调）
 
     // —— 下层/编码（LOW / WASM）——
     low_unsupported = 300,           // E_LOW_0300 该构造在 v0.1 子集中尚未实现
@@ -248,6 +252,9 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::sema_void_misuse: return "E_SEMA_0207";
         case ErrCode::sema_missing_return: return "E_SEMA_0208";
         case ErrCode::sema_bad_main: return "E_SEMA_0209";
+        case ErrCode::sema_closure_capture_type: return "E_SEMA_0210";
+        case ErrCode::sema_closure_capture_write: return "E_SEMA_0211";
+        case ErrCode::sema_closure_context: return "E_SEMA_0212";
         case ErrCode::low_unsupported: return "E_LOW_0300";
         case ErrCode::wasm_magic_mismatch: return "E_WASM_0301";
         case ErrCode::wasm_bad_section: return "E_WASM_0302";
@@ -294,6 +301,10 @@ auto describe(ErrCode c) noexcept -> std::string_view {
         case ErrCode::sema_void_misuse: return "void 表达式不能当作值使用";
         case ErrCode::sema_missing_return: return "非 void 函数缺少返回值";
         case ErrCode::sema_bad_main: return "main 的签名不符合约定";
+        case ErrCode::sema_closure_capture_type:
+            return "闭包只能捕获标量/字符串句柄（用户类型与容器在 v0.1 未支持）";
+        case ErrCode::sema_closure_capture_write: return "闭包捕获的是创建时的值快照，不能赋值";
+        case ErrCode::sema_closure_context: return "带捕获的闭包不能用于该上下文";
         case ErrCode::low_unsupported: return "该语言构造在 v0.1 子集中尚未实现";
         case ErrCode::wasm_magic_mismatch: return "wasm 魔数或版本不符";
         case ErrCode::wasm_bad_section: return "wasm section 顺序或长度非法";

@@ -4152,6 +4152,252 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+
+// —— 闭包（§2.9）：带捕获 lambda 的一等函数值 ——
+//
+// v0.1 取舍（有意为之）：捕获是**创建闭包那一刻的值拷贝**，不是引用捕获。
+// 环境记录放在运行时堆上（`cupel.rt.closure_env_new`，计入 §22.1 第三本账
+// `runtime_bytes`），记录里是「代码入口 + 捕获值」；函数值本身是 32 位 tagged 句柄
+// （bit31 置位 = 闭包记录，否则仍是 funcref 表槽）。调用点先把环境写进模块全局再
+// `call_indirect`，闭包体序言把环境读进局部——签名不变、热路径不装箱。
+
+// 捕获外层局部：`x + n`（n 是 i32，按 i64 提升后相加）。
+CUPEL_TEST(closure, capture_outer_local) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n := 10;
+    f := :(x: i64) -> i64 = { return x + n; };
+    std::println("(f(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15\n"});
+}
+
+// 值语义：闭包持有创建时的快照；外层之后改 n 不会改到闭包里那一份。
+CUPEL_TEST(closure, capture_is_value_snapshot) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n := 10;
+    f := :(x: i64) -> i64 = { return x + n; };
+    n = 100;
+    std::println("(f(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15\n"});
+}
+
+// 同一个 lambda 表达式分别用不同捕获值创建两次：两个环境互不影响
+// （环境在堆上、随创建点各分配一份）。
+CUPEL_TEST(closure, two_instances_have_independent_env) {
+    auto r = run_source(R"(
+import std;
+make_adder: (n: i64) -> ((i64) -> i64) = {
+    return :(x: i64) -> i64 = { return x + n; };
+}
+main: () -> int = {
+    a := make_adder(10);
+    b := make_adder(100);
+    std::println("(a(5))$ (b(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15 105\n"});
+}
+
+// 闭包作为实参传递，并在被调函数里间接调用。
+CUPEL_TEST(closure, capture_passed_as_argument) {
+    auto r = run_source(R"(
+import std;
+apply: (f: (i64) -> i64, x: i64) -> i64 = { return f(x); }
+main: () -> int = {
+    n := 3;
+    addn := :(x: i64) -> i64 = { return x + n; };
+    std::println("(apply(addn, 39))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42\n"});
+}
+
+// 捕获 f64 / bool / string 句柄（后两者都是 4 字节标量语义）。
+CUPEL_TEST(closure, capture_f64_bool_string) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    k := 2.5;
+    ok := true;
+    tag := "n=";
+    scale := :(x: f64) -> f64 = { return x * k; };
+    show := :(x: i64) -> i64 = {
+        if !ok { return 0; }
+        std::print("(tag)$");
+        return x;
+    };
+    std::println("(scale(1.0))$");
+    std::println("(show(7))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2.5\nn=7\n"});
+}
+
+// 嵌套闭包：内层同时捕获外层 lambda 的参数（b）和外层再捕获的变量（a）。
+CUPEL_TEST(closure, nested_capture_of_capture) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a := 100;
+    outer := :(b: i64) -> i64 = {
+        inner := :(c: i64) -> i64 = { return a + b + c; };
+        return inner(10);
+    };
+    std::println("(outer(1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"111\n"});
+}
+
+// 捕获是只读快照：写它没有意义（写的是副本），必须明确报错而不是静默。
+CUPEL_TEST(closure, capture_write_is_rejected) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    n := 1;
+    f := :(x: i64) -> i64 = { n = x; return n; };
+    std::println("(f(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_closure_capture_write));
+}
+
+// 容器 / 用户类型不作为捕获形态：明确报错（稳定码 E_SEMA_0210），不静默降级。
+CUPEL_TEST(closure, capture_container_is_rejected) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    f := :(x: i64) -> i64 = { return x + v.size(); };
+    std::println("(f(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_closure_capture_type));
+}
+
+// 带捕获的闭包不能当 sort 比较器（比较器在 lower 里是直接 call，没有环境可设）。
+CUPEL_TEST(closure, capturing_comparator_is_rejected) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    nums := std::vector<i64>{ 3, 1 };
+    limit := 5;
+    nums.sort([](a: i64, b: i64) -> bool = { return a < b && limit > 0; });
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_closure_context));
+}
+
+// 捕获一个**函数值**：闭包里调用外层捕获到的函数值（4 字节句柄，从环境读出）。
+CUPEL_TEST(closure, capture_function_value) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+main: () -> int = {
+    g := dbl;
+    f := :(x: i64) -> i64 = { return g(x) + 1; };
+    std::println("(f(20))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"41\n"});
+}
+
+// §22.1 三本账：闭包环境记在**第三本账** runtime_bytes（运行时内部对象），
+// 不是用户图对象（graph_bytes），也不是容器存储（storage_bytes）。
+CUPEL_TEST(closure, env_counts_as_runtime_bytes) {
+    auto c = driver::compile_text(R"(
+import std;
+main: () -> int = {
+    n := 10;
+    f := :(x: i64) -> i64 = { return x + n; };
+    std::println("(f(5))$");
+    return 0;
+}
+)",
+                                  "<closure-env>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    const auto st = vm->gc_stats();
+    // 一条 i32 捕获：记录头 8 字节 + 4 字节载荷（i64/f64 载荷则是 8 字节）。
+    CUPEL_CHECK(st.runtime_bytes >= 12u);
+    CUPEL_CHECK_EQ(st.graph_bytes, 0u);
+}
+
+// 同一模块里混用「普通函数值（表槽）」与「闭包记录」：调用点的标签判定两条分支
+// 都要对（非闭包分支多读的 mem[槽号] 必须被 select 丢掉）。
+CUPEL_TEST(closure, mixed_plain_and_closure_values) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+apply: (f: (i64) -> i64, x: i64) -> i64 = { return f(x); }
+main: () -> int = {
+    n := 1;
+    f := :(x: i64) -> i64 = { return x + n; };
+    g := dbl;
+    std::println("(f(1))$ (g(21))$ (apply(f, 9))$ (apply(g, 9))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 42 10 18\n"});
+}
+
+// 无捕获 lambda / 普通函数值保持原路径（表槽 + 精确类型匹配），不回归。
+CUPEL_TEST(closure, plain_function_values_still_work) {
+    auto r = run_source(R"(
+import std;
+dbl: (x: i64) -> i64 = { return x * 2; }
+main: () -> int = {
+    f := :(x: i64) -> i64 = { return x + 1; };
+    g := dbl;
+    std::println("(f(1))$ (g(20))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 40\n"});
+}
 // FEAT-CONCEPT-004：组合类型谓词 `T is i32 || T is f64`。
 CUPEL_TEST(container, concept_combined_predicate) {
     auto r = run_source(R"(

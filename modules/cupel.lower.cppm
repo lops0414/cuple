@@ -153,6 +153,11 @@ public:
     auto run() -> LowerResult {
         const auto t_run0 = std::chrono::steady_clock::now();
         if (opt_.fold_constants) fold_constants(ast_.root());
+        // §2.9：闭包信息要在 prescan 之前定下来（导入/全局都按它决定）。
+        for (const auto& info : sema_.funcs) {
+            func_info_[info.decl] = &info;
+            if (!info.captures.empty()) has_closures_ = true;
+        }
         prescan_imports();
         const auto t_run1 = std::chrono::steady_clock::now();
 
@@ -221,6 +226,16 @@ public:
             obj_area_ = (obj_area_ + 15u) / 16u * 16u;
             data_base_ = static_cast<std::uint32_t>(kDataBase) + obj_area_;
         }
+        if (has_closures_) {
+            // §2.9 闭包环境指针：每次间接调用前由调用点写入，函数体序言读进局部。
+            // 不变式与用户全局一致：0 号全局是帧指针占位；没有用户全局时这里补一个，
+            // 保证闭包环境全局的下标在所有分支上都是「用户全局数 + 1」。
+            if (!has_user_globals) {
+                (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
+            }
+            closure_env_global_ =
+                mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
+        }
 
         const auto t_run2 = std::chrono::steady_clock::now();
         static const bool kLowerProfile = std::getenv("CUPEL_LOWER_PROFILE") != nullptr;
@@ -265,7 +280,7 @@ public:
             pages = std::max(pages, static_cast<std::uint32_t>(
                                         (frame_base_ + frame_bytes + 0xFFFFull) / 0x10000ull));
             // 全局 0 号：帧指针（i32，可变）。函数序言/尾声维护它。
-            if (has_user_globals) {
+            if (has_user_globals || has_closures_) {
                 mb_.set_global_init(0, frame_base_);
             } else {
                 (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
@@ -1036,6 +1051,11 @@ private:
     void prescan_imports() {
         collect_kinds(ast_.root());
         needed_.fill(false);
+        // §2.9 闭包：环境记录来自运行时堆（计入 runtime_bytes 的第三本账）。
+        // 必须在"声明内部函数"之前登记——import 会挤动 funcidx 空间。
+        if (has_closures_) {
+            needed_[static_cast<std::size_t>(abi::Rt::closure_env_new)] = true;
+        }
         // main(args) 需要在函数声明前登记 argv 导入。
         for (const auto& info : sema_.funcs) {
             if (ast_.name_text(ast_.node(info.decl).a) != "main") continue;
@@ -1817,8 +1837,22 @@ private:
                     out.push_back(ValType::i32);  // 对象地址
                     out.push_back(ValType::i32);  // 箱地址
                 }
+            } else if (cn.kind == NodeKind::name) {
+                // §2.9 创建闭包：环境记录地址要先落一格 i32 暂存（要写多次）。
+                const auto s = sema_.symbols[c];
+                if (s.kind == sema::SymKind::func) {
+                    const auto* caps = captures_of(s.index);
+                    if (caps != nullptr && !caps->empty()) out.push_back(ValType::i32);
+                }
             } else if (cn.kind == NodeKind::call) {
                 auto ccs = ast_.children(c);
+                // §2.9 间接调用：搬运闭包环境需要一个 i32 暂存（函数值要读两次）。
+                if (has_closures_ && !ccs.empty() &&
+                    (sema_.symbols[ccs[0]].kind == sema::SymKind::local ||
+                     sema_.symbols[ccs[0]].kind == sema::SymKind::capture) &&
+                    ast_.type(ast_.node(ccs[0]).type).prim == Prim::function_) {
+                    out.push_back(ValType::i32);
+                }
                 // 成员方法调用可能退化成虚派发，需要 1 个 i32 暂存接收者
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::method) {
                     out.push_back(ValType::i32);
@@ -3304,6 +3338,7 @@ private:
         extra_local_types_.clear();
         cur_handle_locals_.clear();
         cur_this_slot_ = kNoSlot;
+        env_local_ = kNoSlot;
 
         // this 槽（隐式接收者，永远是第一个参数）
         for (auto c : ast_.children(info.decl)) {
@@ -3412,6 +3447,12 @@ private:
             }
         }
 
+        // §2.9 带捕获的闭包：环境指针进本帧的一个局部（序言里从模块全局读入）。
+        // 局部声明必须在函数头一次给全，所以要在下面的 locals 数组生成之前分配。
+        if (!info.captures.empty() && closure_env_global_ != kNoSlot) {
+            env_local_ = next_local(base, ValType::i32);
+        }
+
         const auto t_profile1 = std::chrono::steady_clock::now();
         g_lower_prescan_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(t_profile1 - t_profile0)
@@ -3422,7 +3463,11 @@ private:
         }
         for (const auto vt : extra_local_types_) locals.push_back(vt);
 
-        // 序言：保存帧指针、抬升到本帧、算出每个对象槽的地址
+        // 序言：先取闭包环境指针（调用点刚写进模块全局），再保存帧指针、抬升到本帧。
+        if (env_local_ != kNoSlot) {
+            cb.global_get(closure_env_global_);
+            cb.local_set(env_local_);
+        }
         if (frame_size_ > 0) {
             cb.global_get(0);
             cb.local_set(fp_local_);
@@ -4294,6 +4339,12 @@ private:
     [[nodiscard]] auto sret_type_of(NodeId decl) const -> TypeId {
         auto it = sret_funcs_.find(decl);
         return it == sret_funcs_.end() ? kInvalidType : it->second;
+    }
+
+    /// 某个函数登记到的捕获表（§2.9；空/未知返回 nullptr）。
+    [[nodiscard]] auto captures_of(NodeId decl) const -> const std::vector<sema::Capture>* {
+        const auto it = func_info_.find(decl);
+        return it == func_info_.end() ? nullptr : &it->second->captures;
     }
 
     /// 把 `e` 求值出的对象整体搬到调用者给的返回地址（sret，§15.4）。
@@ -5791,7 +5842,8 @@ private:
                             return ValType::f64;
                     }
                 }
-                // 函数名作为值：值是 funcref 表的槽号（i32），调用走 call_indirect。
+                // 函数名作为值：普通函数是 funcref 表的槽号（i32），带捕获的 lambda 是
+                // tagged 闭包记录（记录里放代码入口 + 环境）。调用都走 call_indirect。
                 if (sym.kind == sema::SymKind::func) {
                     const auto it = func_slot_.find(sym.index);
                     if (it == func_slot_.end()) {
@@ -5800,8 +5852,29 @@ private:
                         cb_->i32_const(0);
                         return ValType::i32;
                     }
+                    const auto* caps = captures_of(sym.index);
+                    if (caps != nullptr && !caps->empty()) {
+                        return emit_closure_create(e, it->second,
+                                                   *func_info_.at(sym.index));
+                    }
                     cb_->i32_const(static_cast<std::int32_t>(it->second));
                     return ValType::i32;
+                }
+                // §2.9 捕获读取：环境记录指针 + 固定偏移。环境是创建时的值拷贝，
+                // 外层变量之后怎么变都读不到（v0.1 有意取舍）。
+                if (sym.kind == sema::SymKind::capture) {
+                    if (env_local_ == kNoSlot) {
+                        error(ErrCode::low_unsupported, e,
+                              "内部错误：捕获读取缺少闭包环境局部");
+                        emit_default(want);
+                        return want;
+                    }
+                    const auto r = ast_.type(n.type);
+                    const auto vt = sema::to_valtype(r);
+                    const auto size = (vt == ValType::i64 || vt == ValType::f64) ? 8u : 4u;
+                    cb_->local_get(env_local_);
+                    cb_->load(load_op(size, r.prim), log2_align(size), sym.index);
+                    return vt;
                 }
                 if (sym.kind != sema::SymKind::local) {
                     error(ErrCode::low_unsupported, e, "该标识符不能作为值使用");
@@ -6070,6 +6143,83 @@ private:
                 (void)lower_expr(operand, want);
                 return want;
         }
+    }
+
+    // —— 闭包（§2.9）——
+    /// 函数值 i32 的 bit31 标签：置位表示"这不是 funcref 表槽，而是线性内存里的
+    /// 闭包记录地址"。表槽号总是很小，bit31 永远为 0，两者不会混淆。
+    static constexpr std::uint32_t kClosureTag = 0x8000'0000u;
+    /// 记录头 8 字节：+0 代码入口（funcref 表槽），+4 保留（让捕获值 8 字节对齐）。
+    static constexpr std::uint32_t kClosureHeaderBytes = 8;
+
+    /// 栈顶：函数值 → 布尔（bit31 是否为 1）。**只压一个 i32**，不吞原值。
+    void emit_is_closure_tag() {
+        cb_->i32_const(std::bit_cast<std::int32_t>(kClosureTag));
+        cb_->op(WOp::i32_and);
+        cb_->i32_const(0);
+        cb_->op(WOp::i32_ne);
+    }
+
+    /// 从暂存局部把「闭包环境指针」写进模块全局（非闭包值写 0）。
+    /// 布局：env = tagged ? (记录 + 8) : 0。用 select 而不是 if：两条分支都没有副作用，
+    /// 且非闭包分支多读的 `mem[槽号]` 落在低地址上（表槽号很小，必然在界内）。
+    void emit_closure_env_set(std::uint32_t value_slot) {
+        cb_->local_get(value_slot);
+        cb_->i32_const(std::bit_cast<std::int32_t>(~kClosureTag));  // 0x7FFF'FFFF
+        cb_->op(WOp::i32_and);
+        cb_->i32_const(static_cast<std::int32_t>(kClosureHeaderBytes));
+        cb_->op(WOp::i32_add);
+        cb_->i32_const(0);
+        cb_->local_get(value_slot);
+        emit_is_closure_tag();
+        cb_->select();
+        cb_->global_set(closure_env_global_);
+    }
+
+    /// 创建点的闭包构造：分配记录 `[code][pad][captures...]`，把捕获值按值拷进去，
+    /// 返回 tagged 记录地址。环境是**创建那一刻的快照**（v0.1 有意取舍）。
+    auto emit_closure_create(NodeId e, std::uint32_t code_slot, const sema::FuncInfo& info)
+        -> ValType {
+        const auto tmp = scratch_local(ValType::i32);
+        if (tmp == kNoSlot) {
+            error(ErrCode::low_unsupported, e,
+                  "内部错误：创建闭包需要 1 个临时局部，预扫描没算够");
+            emit_default(ValType::i32);
+            return ValType::i32;
+        }
+        cb_->i32_const(static_cast<std::int32_t>(kClosureHeaderBytes + info.env_bytes));
+        cb_->call(rt_index(abi::Rt::closure_env_new));
+        cb_->local_set(tmp);
+        // +0：代码入口（funcref 表槽）
+        cb_->local_get(tmp);
+        cb_->i32_const(static_cast<std::int32_t>(code_slot));
+        cb_->load(WOp::i32_store, 2, 0);
+        // +8..：捕获值（按值拷贝）
+        for (const auto& c : info.captures) {
+            cb_->local_get(tmp);
+            const auto r = ast_.type(c.type);
+            const auto vt = sema::to_valtype(r);
+            const auto size = (vt == ValType::i64 || vt == ValType::f64) ? 8u : 4u;
+            if (c.src_kind == sema::SymKind::capture) {
+                // 捕获的捕获：从**本函数**的环境里读（同样按值拷进新环境）。
+                if (env_local_ == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：嵌套闭包捕获缺少环境局部");
+                    cb_->i32_const(0);
+                } else {
+                    cb_->local_get(env_local_);
+                    cb_->load(load_op(size, r.prim), log2_align(size), c.src_slot);
+                }
+            } else {
+                cb_->local_get(c.src_slot);
+            }
+            cb_->load(store_op(size, r.prim), log2_align(size),
+                      kClosureHeaderBytes + c.offset);
+        }
+        cb_->local_get(tmp);
+        cb_->i32_const(std::bit_cast<std::int32_t>(kClosureTag));
+        cb_->op(WOp::i32_or);
+        return ValType::i32;
     }
 
     auto lower_binary(NodeId e, ValType want) -> ValType {
@@ -7007,8 +7157,9 @@ private:
             cb_->local_get(o.ptr_slot);
             return ValType::i32;
         }
-        // 函数类型的局部变量：间接调用（`call_indirect` 从栈顶弹 funcref，再弹实参）。
-        if (sym.kind == sema::SymKind::local &&
+        // 函数类型的局部变量 / 闭包捕获的函数值：间接调用
+        // （`call_indirect` 从栈顶弹 funcref，再弹实参）。
+        if ((sym.kind == sema::SymKind::local || sym.kind == sema::SymKind::capture) &&
             ast_.type(ast_.node(callee).type).prim == Prim::function_) {
             const auto fn_type = ast_.node(callee).type;
             const auto sig = ast_.type_args_at(ast_.type(fn_type).args);
@@ -7022,7 +7173,42 @@ private:
                 const auto got = lower_expr(cs[i + 1], want_vt);
                 coerce(*cb_, got, want_vt);
             }
-            cb_->local_get(sym.index);  // funcref 槽号
+            if (sym.kind == sema::SymKind::capture) {
+                // 捕获的函数值：从闭包环境里读出（4 字节句柄/表槽）。
+                if (env_local_ == kNoSlot) {
+                    error(ErrCode::low_unsupported, callee,
+                          "内部错误：捕获函数值的调用缺少闭包环境局部");
+                    cb_->i32_const(0);
+                } else {
+                    cb_->local_get(env_local_);
+                    cb_->load(WOp::i32_load, 2, sym.index);
+                }
+            } else {
+                cb_->local_get(sym.index);
+            }
+            if (has_closures_ && closure_env_global_ != kNoSlot) {
+                // §2.9：调用前把闭包环境写进模块全局——必须在**实参求值之后**、紧贴
+                // call_indirect，中间不能再有调用（实参里的调用可能改这个全局）。
+                const auto tmp = scratch_local(ValType::i32);
+                if (tmp == kNoSlot) {
+                    error(ErrCode::low_unsupported, callee,
+                          "内部错误：间接调用需要 1 个临时局部，预扫描没算够");
+                } else {
+                    cb_->local_set(tmp);
+                    emit_closure_env_set(tmp);
+                    // 表槽号 = tagged ? 记录[0] : 原值。
+                    // select 返回**先压入**的那个操作数（cond 为真时），所以先压记录里的
+                    // 代码入口、再压原值；非闭包分支多读的 mem[槽号] 落在低地址上，无害。
+                    cb_->local_get(tmp);
+                    cb_->i32_const(std::bit_cast<std::int32_t>(~kClosureTag));
+                    cb_->op(WOp::i32_and);
+                    cb_->load(WOp::i32_load, 2, 0);
+                    cb_->local_get(tmp);
+                    cb_->local_get(tmp);
+                    emit_is_closure_tag();
+                    cb_->select();
+                }
+            }
             cb_->call_indirect(funcref_sig_index(fn_type), funcref_table_);
             const auto ret = sig.back();
             return ast_.type(ret).prim == Prim::void_ ? ValType::empty
@@ -10667,6 +10853,17 @@ private:
     std::unordered_map<TypeId, std::uint32_t> tag_index_{};
     std::unordered_map<NodeId, std::uint32_t> temp_of_expr_{};
     std::unordered_set<NodeId> can_throw_{};
+
+    // —— 闭包（§2.9）——
+    /// 模块里有带捕获的 lambda ⇒ 才生成"闭包环境全局"与调用点的 env 搬运指令。
+    /// 没有闭包的程序产物保持逐字节不变（golden / opt 快照不受影响）。
+    bool has_closures_{false};
+    /// 函数声明 → 语义信息（捕获表从这里读）。
+    std::unordered_map<NodeId, const sema::FuncInfo*> func_info_{};
+    /// 当前闭包环境指针的 wasm 全局（kNoSlot = 本模块没有闭包）。
+    std::uint32_t closure_env_global_{kNoSlot};
+    /// 本函数的环境指针局部（函子体的捕获读取走它），kNoSlot = 不是带捕获的闭包。
+    std::uint32_t env_local_{kNoSlot};
 
     std::string string_blob_{};
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};

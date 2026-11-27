@@ -74,6 +74,9 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 | `E_SEMA_0207` | `sema_void_misuse` | `void` 表达式被当值用 | 保留 |
 | `E_SEMA_0208` | `sema_missing_return` | 非 `void` 函数缺返回值 | 块尾既不是值也没有 `return` |
 | `E_SEMA_0209` | `sema_bad_main` | `main` 签名不合约定 | 带参数、返回非 `int`/`void` |
+| `E_SEMA_0210` | `sema_closure_capture_type` | 闭包捕获了不支持的类型 | 捕获用户类型/容器/句柄（v0.1 只支持标量、string、指针、函数值）|
+| `E_SEMA_0211` | `sema_closure_capture_write` | 试图写捕获变量 | 捕获是**创建时的值拷贝**（v0.1 语义），不可写 |
+| `E_SEMA_0212` | `sema_closure_context` | 带捕获闭包用于不支持的上下文 | 作 sort 比较器 / 宿主 callback / `thread::spawn` 入口 / `cv.wait` 谓词 / 按名字直接调用 |
 
 ## 5. 降级 `E_LOW_03xx`
 

@@ -3071,7 +3071,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
-                          abi::Rt::alloc, abi::Rt::str_concat, abi::Rt::str_eq,
+                          abi::Rt::alloc, abi::Rt::closure_env_new, abi::Rt::str_concat, abi::Rt::str_eq,
                           abi::Rt::str_to_i64, abi::Rt::mem_copy, abi::Rt::print_f64_fixed,
                           abi::Rt::str_from_i64, abi::Rt::str_to_f64,
                           abi::Rt::map_new, abi::Rt::map_size, abi::Rt::map_add,
@@ -3537,6 +3537,19 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 // §22.1 第二本账：容器/字符串的原始存储（无对象头，与用户是否用图类型无关）。
                 const auto n = as_u32(pop());
                 shared_->stats_storage_bytes.fetch_add(n, std::memory_order_relaxed);
+                push(host_alloc(n));
+                return std::nullopt;
+            }
+            case abi::Rt::closure_env_new: {
+                // §2.9 闭包：环境记录 `[code_slot][pad][captures...]`。
+                // §22.1 第三本账：闭包环境是**运行时内部对象**（不是用户类型、也不是容器
+                // 存储），计入 runtime_bytes；与 expected 的箱子同策略，v0.1 不回收。
+                const auto n = as_u32(pop());
+                if (n == 0) {
+                    push(0);
+                    return std::nullopt;
+                }
+                shared_->stats_runtime_bytes.fetch_add(n, std::memory_order_relaxed);
                 push(host_alloc(n));
                 return std::nullopt;
             }

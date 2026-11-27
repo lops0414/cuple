@@ -604,6 +604,10 @@ struct SharedState {
         /// 停止世界（b2d3b2b2）：请求、已停车数。
         alignas(64) std::atomic<bool> gc_stop_request{false};
         alignas(64) std::atomic<int> gc_parked{0};
+        /// 阶段 B：STW 轮次号。停车与"为哪一轮停的"必须绑定——全局 gc_parked 计数
+        /// 在两次 STW 交叠时无法区分"这个 Vm 是为本轮停的，还是还停在上一轮"，
+        /// 于是扫描可能落到一个已经在恢复执行的 Vm 上（ASan: container-overflow）。
+        std::atomic<std::uint64_t> gc_stw_seq{0};
         /// F4 可观测性：**阻塞宿主线程**的次数（cv.wait/atomic.wait/futex/定时睡眠）。
         /// 协作式调度的目标是 0；这个计数让「哪些路径真的阻塞了」从推测变成可测数据，
         /// 也让 F4 改造前后可以直接对比（`--stats` 会打印）。
@@ -855,6 +859,12 @@ struct SharedState {
         std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（shared_->gc_mu 保护）
         std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
         std::atomic<std::uint32_t> concurrent_cycles{0};
+        /// 阶段 B：本 Vm 当前"为第几轮 STW"停着（0 = 没停）。停车到齐按它逐 Vm 判定。
+        std::atomic<std::uint64_t> parked_seq{0};
+        /// 阶段 B：本 Vm 正在退出（已解注册、即将销毁）。
+        /// STW 若持有更早的 Vm 快照，里面的指针会悬垂（ASan: unknown-crash 读到已释放内存）。
+        /// 退出时置位，STW 把它当成"已满足停车"且**不扫描**它。
+        std::atomic<bool> leaving{false};
         /// 本 Vm 当前是否阻塞在 `join` 上（停车到齐的计数必须逐个 Vm 判断）。
         /// 放在这里而不是 Vm 里：Vm 要可移动，std::atomic 成员会删掉移动构造。
         std::atomic<bool> in_join{false};
@@ -1902,8 +1912,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             gc_join();
             stw_owner_ = false;
         } else if (t_on_worker && stw_due &&
-                   shared_->workers_active.load(std::memory_order_acquire) > 0 &&
-                   std::getenv("CUPEL_GC_STW_FROM_WORKER") != nullptr) {
+                   shared_->workers_active.load(std::memory_order_acquire) > 0) {
             // 阶段 B：worker 主动发起"停车快照 + 并发标记"——**默认关闭**。
             // 2026-11-27 实测：开启后 ASan 报 `gc_mark_roots_of` 读到正被 mutator
             // 修改的 locals（并发扫描未真正停车的 Vm），debug 构建下还会踩 CRT assert。
@@ -2078,7 +2087,9 @@ void Vm::gc_start_async() {
             // Vm 不在这批里——它自己的根在注册时会补扫（见 register_vm 之后那段）。
             snapshot_valid_ = false;
             for (Vm* v : vms_snapshot_) {
-                if (v != nullptr) gc_mark_roots_of(*v);
+                if (v == nullptr || v->gc_thread_ == nullptr) continue;
+                if (v->gc_thread_->leaving.load(std::memory_order_acquire)) continue;
+                gc_mark_roots_of(*v);
             }
         } else {
             // solo / deferred 路径：此时没有别的 mutator 在跑（workers_active==0 或
@@ -2451,11 +2462,20 @@ auto Vm::futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
 void Vm::gc_poll_stop() {
     if (!shared_->gc_stop_request.load(std::memory_order_acquire)) return;
     if (stw_owner_) return;
+    // 记录"我为第几轮停"：STW 方只认本轮轮次。
+    const auto my_seq = shared_->gc_stw_seq.load(std::memory_order_acquire);
+    gc_thread_->parked_seq.store(my_seq, std::memory_order_release);
     shared_->gc_parked.fetch_add(1, std::memory_order_acq_rel);
-    // 先让计数对 STW 方可见，再通知：STW 方被唤醒后重查 gc_parked。
-    shared_->park_ready.release();
-    gc_park_sem_->acquire();
+    shared_->park_ready.release();  // 叫醒 STW 方的等待循环（只是提示，判定仍看 parked_seq）
+    // 等待本轮结束。**不用**每 Vm 的二进制信号量：上一轮的收尾会遍历 shared_->vms
+    // 逐个 release，把"为下一轮刚停好"的执行体也放走，于是它在被扫描时已经在跑
+    // （ASan: gc_mark_roots_of unknown-crash）。改成按轮次条件自旋，谁也不会被误放。
+    while (shared_->gc_stop_request.load(std::memory_order_acquire) &&
+           shared_->gc_stw_seq.load(std::memory_order_acquire) == my_seq) {
+        std::this_thread::yield();
+    }
     shared_->gc_parked.fetch_sub(1, std::memory_order_acq_rel);
+    gc_thread_->parked_seq.store(0, std::memory_order_release);
 }
 
 void Vm::gc_stw_collect() {
@@ -2469,6 +2489,8 @@ void Vm::gc_stw_collect() {
         return;
     }
     stw_owner_ = true;
+    // 先推进轮次号，再发停车请求：这样被叫停的执行体读到的一定是本轮号。
+    const auto my_seq = shared_->gc_stw_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
     shared_->gc_stop_request.store(true, std::memory_order_release);
     shared_->gc_epoch.fetch_add(1, std::memory_order_release);
     std::size_t expected = 0;
@@ -2488,9 +2510,20 @@ void Vm::gc_stw_collect() {
     bool stopped = false;
     const auto stw_begin = std::chrono::steady_clock::now();
     std::size_t need = expected > 1 ? expected - 1 : 0;
+    const auto parked_for_this_seq = [&] {
+        std::size_t n = 1;  // 自己
+        for (Vm* v : vms_snapshot_) {
+            if (v == nullptr || v == this || v->gc_thread_ == nullptr) continue;
+            if (v->gc_thread_->leaving.load(std::memory_order_acquire)) {
+                ++n;  // 正在退出：不会再改 ctx，视为已满足停车
+                continue;
+            }
+            if (v->gc_thread_->parked_seq.load(std::memory_order_acquire) == my_seq) ++n;
+        }
+        return n;
+    };
     while (true) {
-        if (static_cast<std::size_t>(shared_->gc_parked.load(std::memory_order_acquire)) + 1 >=
-            expected) {
+        if (parked_for_this_seq() >= expected) {
             stopped = true;
             break;
         }
@@ -2522,14 +2555,8 @@ void Vm::gc_stw_collect() {
         shared_->gc_deferred.store(true, std::memory_order_release);
         shared_->gc_epoch.fetch_add(1, std::memory_order_release);
     }
+    // 放开所有停车者：它们按"轮次 + stop_request"自旋，这里清标志即可（不再逐个 release）。
     shared_->gc_stop_request.store(false, std::memory_order_release);
-    {
-        while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
-        for (auto* v : shared_->vms) {
-            if (v != nullptr) v->gc_park_sem_->release();
-        }
-        shared_->vm_lock.clear(std::memory_order_release);
-    }
     stw_owner_ = false;
     shared_->gc_stw_owner.store(false, std::memory_order_release);
 }
@@ -5453,7 +5480,16 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     struct VmScope {
         SharedState* shared;
         Vm* vm;
-        ~VmScope() { shared->unregister_vm(vm); }
+        ~VmScope() {
+            // 先宣告"我要走了"：STW 可能还持有包含本 Vm 的快照，不能让它扫一个正在销毁的对象。
+            if (vm->gc_thread_ != nullptr) {
+                vm->gc_thread_->leaving.store(true, std::memory_order_release);
+            }
+            while (shared->gc_stw_owner.load(std::memory_order_acquire)) {
+                std::this_thread::yield();  // 等本轮快照结束（STW 最多 200ms 超时）
+            }
+            shared->unregister_vm(vm);
+        }
     } vm_scope{shared_.get(), this};
     shared_->register_vm(this);
     if (!ctx_ready) {

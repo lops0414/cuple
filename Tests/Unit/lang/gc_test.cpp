@@ -1081,5 +1081,9 @@ main: () -> int = {
     // 阶段 B 的可证事实：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活
     // （`mark_steals > 0`）。worker 主动发起并发回收目前默认关闭（见 scheduler.md §14：
     // ASan 仍报 container-overflow，说明"被扫描的 Vm 必须真的停住"这条还没封死）。
+    // 阶段 B 的两条机器证据：
+    //   ① `concurrent_starts > 0`：worker 活跃期发起了并发标记（不再只在 join 里补做）；
+    //   ② `mark_steals > 0`：根快照按 Vm 分片后，标记线程从**别的** Vm 队列取到活。
+    CUPEL_CHECK(r.stats.concurrent_starts > 0u);
     CUPEL_CHECK(r.stats.mark_steals > 0u);
 }

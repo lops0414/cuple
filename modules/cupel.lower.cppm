@@ -366,6 +366,29 @@ public:
             result_.has_start = true;
         }
 
+        // 4.5) §9.4 宿主 thunk 异常通道：确保 `std::error` 的 tag 存在并随产物带出下标。
+        //
+        // 只要模块里有宿主**函数**导入，宿主就可能抛 C++ 异常。解释器要把异常变成
+        // 脚本可捕获的 `std::error`，就必须用一个真实的 tag 去 `throw`；而 tag 是按
+        // 源类型在 lowering 里分配的。脚本没写 `catch(e: std::error)` 时（例如只写
+        // `catch(_)`、或根本没写 try）这个 tag 原本不存在，因此这里无条件补一个：
+        //   - 有 `catch(_)` 时，catch_all 能接住任何 tag（宿主异常照常可兜底）；
+        //   - 完全没人捕获时，do_throw 给出"未捕获的异常"诊断（与脚本 throw 一致）。
+        // 代价是一条 tag 段（+ 一个 i32 形参的空结果函数类型），只出现在有宿主导入的
+        // 模块里；纯脚本产物逐字节不变。
+        if (has_host_imports_) (void)tag_for(error_type_id());
+        if (error_tag_index_ != cupel::wasm::WasmModule::kNoErrorTag) {
+            std::vector<std::uint8_t> payload;
+            auto v = error_tag_index_;
+            do {
+                auto b = static_cast<std::uint8_t>(v & 0x7F);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                payload.push_back(b);
+            } while (v != 0);
+            mb_.add_custom_section("cupel.err", std::move(payload));
+        }
+
         // 5) 自定义节：gcmap（合法 custom section，不破坏 wasm 兼容性）
         if (opt_.emit_gcmap) mb_.add_custom_section("cupel.gcmap", build_gc_layout_payload());
 
@@ -1429,6 +1452,7 @@ private:
             host_func_of_ref_[i] = mb_.import_func(abi::HostSchema::import_module(ref.module),
                                                    std::string{abi::link_name_of(*sym)},
                                                    host_func_type(*sym));
+            has_host_imports_ = true;
         }
     }
 
@@ -5900,6 +5924,9 @@ private:
         ft.params.push_back(sema::to_valtype(ast_.type(t)));
         const auto idx = mb_.add_tag(ft);
         tag_index_.emplace(t, idx);
+        // §9.4：记下 `std::error` 的 tag 下标，随模块写进 `cupel.err` 自定义节。
+        // 解释器拿到后就能把宿主 C++ 异常抛成脚本可 `catch(e: std::error)` 的对象。
+        if (t == error_type_id()) error_tag_index_ = idx;
         return idx;
     }
 
@@ -12392,6 +12419,10 @@ void emit_enum_name(TypeId et, NodeId at) {
     std::unordered_map<NodeId, TypeId> sret_funcs_{};
     bool funcs_declared_{false};
     std::unordered_map<TypeId, std::uint32_t> tag_index_{};
+    /// §9.4：模块里是否真的产生了 `cpp.*` 宿主函数导入（宿主异常通道的前提）。
+    bool has_host_imports_{false};
+    /// `std::error` 的 tag 下标（`tag_for` 分配时记录；kNoErrorTag = 模块里没有）。
+    std::uint32_t error_tag_index_{cupel::wasm::WasmModule::kNoErrorTag};
     std::unordered_map<NodeId, std::uint32_t> temp_of_expr_{};
     std::unordered_set<NodeId> can_throw_{};
 

@@ -272,7 +272,7 @@
 - [x] 字符串跨边界（std::string 形参/返回值，§9.5）
 - [x] **span 跨边界**（§9.5，FEAT-SPAN-001/002）：脚本侧 `std::span<T>` 是 12 字节视图头（`v.span()` 不复制元素、`[]`/`at` 越界 trap、可作形参/返回值/结构体字段）；跨边界按初稿映射成 `(ptr,len)` 两个 i64，宿主 `span_function<&f>` 零拷贝重建 `std::span`，可写 span 的回写对脚本立即可见。**边界**：仅标量元素、无 subspan/迭代、调用点未自动展开（需手写 `s.data(), s.len()`）、`const` 只读未强制
 - [ ] 枚举/重载/多返回值跨边界（span 已交付，其余仍缺）
-- [ ] C++ 异常 ↔ `std::expected` 的 thunk 映射
+- [x] **C++ 异常 → 脚本 `std::error` 的 thunk 映射**（§9.4，FEAT-ERR-HOST-001，2026-11-28）：`invoke_host` 的 try 覆盖"实参编码 → thunk 本体 → 结果解码"整段，宿主抛异常时构造 16 字节 error 块（code/category/message）并走既有 catch 展开路径。映射：`system_error`→`io`（code=`error_code().value()`）、`invalid_argument`/`out_of_range`→`bounds`、其余 `std::exception`→`runtime`；**非 `std::exception`（如 `throw 42`）也给固定 message 而不是 trap**。message 按 UTF-8 边界截断到 512 字节。新增自定义节 `cupel.err` 携带 `std::error` tag（否则跨模块 catch 没有匹配键）。**边界**：仓外/手工 wasm 没有该节时退化为 trap；宿主返回 `std::expected` 的 ABI 仍未支持（只能脚本组合 catch+unexpected）
 - [ ] 性能预算（§9.8：inline <10ns / handle <25ns；2026-11-24 实测 inline 241.9ns、handle 307.4ns，见 docs/internals/performance.md，未达标）
 
 ## 8. 错误模型（§10 / §23）

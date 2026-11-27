@@ -360,6 +360,17 @@ private:
     /// 找匹配的 catch 子句；返回 nullptr 表示这个 handler 不接这个 tag。
     [[nodiscard]] auto match_catch(const wasm::CatchTable& table, std::uint32_t tag) const
         -> const wasm::CatchClause*;
+    /// §9.4：把宿主 thunk 抛出的 C++ 异常转成脚本侧 `std::error`（16 字节块，
+    /// 布局与 lowering 的 `kErrorBytes` 一致）并用 `std::error` 的 tag 抛进脚本。
+    ///
+    /// 返回 true 表示“已经处理”：要么交给了某个 catch（`host_raised_` 置真，调用方
+    /// 必须 `continue` 重取帧），要么无人捕获时已写入 `ctx_.trap`；调用方**不得**
+    /// 再用 trap 覆盖。返回 false 只发生在模块里没有 `std::error` tag 时（手工构造、
+    /// 未经 lowering 的模块）——那是唯一退化成 trap 的路径。
+    ///
+    /// `ex == nullptr` 表示非 `std::exception` 派生类型（`catch (...)`）。
+    auto raise_host_exception(std::string_view mod, std::string_view name,
+                              const std::exception* ex) -> bool;
     auto host_print_str(std::uint32_t hdr) -> Status;
     /// 宿主资源表（§8 标准库映射的 v0.1 子集）：句柄 = 表下标 + 1，0 表示无效。
     auto host_file_open(std::uint32_t path_hdr) -> std::uint32_t;
@@ -1125,6 +1136,10 @@ struct SharedState {
     /// 宿主调用边界上置真；紧随其后的那次宿主导入调用进入时消费它并置
     /// `gc_thread_->blocking_active`（只有本线程读写，不需要原子）。
     bool blocking_armed_{false};
+    /// §9.4：本次宿主导入调用已经把异常交给了脚本 catch（`do_throw` 成功）。
+    /// call / call_indirect 看到它必须 `continue` —— 此时 `ctx_.frames` 已经被
+    /// `do_throw` 回退到 catch 所在帧，调用点手里的 `fr` 引用已悬垂。
+    bool host_raised_{false};
     /// 阶段 B：本 Vm 自上次主动发起 STW 以来累计分配的对象字节（节流用；Vn 本地，
     /// 分配热路径上只做一次加法）。分区里的 `alloc_since` 每次清扫都会清零，
     /// 不能用来做"每 4 MiB 才停一次车"的节流判据。
@@ -1541,6 +1556,25 @@ template <class T>
     if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
     if (a == b) return std::signbit(a) ? b : a;
     return a > b ? a : b;
+}
+
+/// §9.4：宿主异常消息的字节上限（`what()` 可能很长，脚本不应当被一条宿主日志撑爆
+/// 线性内存）。截断点落在 UTF-8 字符边界上，并在末尾标注"已截断"，避免脚本侧看到
+/// 半个汉字/半个多字节序列。
+inline constexpr std::size_t kHostErrMaxMessage = 512;
+
+[[nodiscard]] auto clamp_host_message(std::string_view s) -> std::string {
+    if (s.size() <= kHostErrMaxMessage) return std::string{s};
+    std::size_t n = kHostErrMaxMessage;
+    // 切点后第一个字节若是 UTF-8 续字节（10xxxxxx），说明切在了一个字符中间：
+    // 一路回退到该字符的首字节，把它整段排除。
+    while (n > 0 && n < s.size() &&
+           (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    std::string out{s.substr(0, n)};
+    out += "…（消息已截断）";
+    return out;
 }
 
 }  // namespace
@@ -3485,6 +3519,74 @@ auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const a
     return true;
 }
 
+auto Vm::raise_host_exception(std::string_view mod, std::string_view name,
+                              const std::exception* ex) -> bool {
+    // 模块里没有（或带了一个越界的）`std::error` tag ⇒ 没有可匹配的 catch 键，
+    // 只能由调用方报 trap。lowering 会给所有含宿主函数导入的模块补这个 tag，
+    // 所以这条路径只对手工构造 / 未经 lowering 的模块（例如测试里直接拼的 wasm）成立。
+    const auto tag = module_->error_tag;
+    if (tag == wasm::WasmModule::kNoErrorTag || tag >= module_->tags.size()) return false;
+
+    // 分类/码（稳定契约，见 docs/deviations.md 的 §9.4 条目）：
+    //   std::system_error                        → "io"      / error_code().value()
+    //   std::invalid_argument / std::out_of_range → "bounds" / ScriptErrCode::bounds (1)
+    //   其余 std::exception 派生                  → "runtime" / ScriptErrCode::runtime (2)
+    //   非 std::exception 派生（catch(...)）      → "runtime" / ScriptErrCode::runtime，
+    //                                              固定 message（拿不到 what()）
+    auto code = static_cast<std::int64_t>(ScriptErrCode::runtime);
+    auto category = error_category_of(ScriptErrCode::runtime);
+    std::string message{};
+    if (ex == nullptr) {
+        message = std::format(
+            "宿主函数 '{}::{}' 抛出了非 std::exception 派生类型的异常（无法读取 what()）", mod,
+            name);
+    } else {
+        if (const auto* se = dynamic_cast<const std::system_error*>(ex); se != nullptr) {
+            category = error_category_of(ScriptErrCode::io);
+            code = static_cast<std::int64_t>(se->code().value());
+        } else if (dynamic_cast<const std::invalid_argument*>(ex) != nullptr ||
+                   dynamic_cast<const std::out_of_range*>(ex) != nullptr) {
+            category = error_category_of(ScriptErrCode::bounds);
+            code = static_cast<std::int64_t>(ScriptErrCode::bounds);
+        }
+        const auto* what = ex->what();
+        message = clamp_host_message(what != nullptr ? std::string_view{what}
+                                                     : std::string_view{});
+    }
+
+    // 16 字节 error 块，布局与 cupel.lower 的 `kErrorBytes` 完全一致：
+    //   +0  i64 code / +8 i32 category 字符串句柄 / +12 i32 message 字符串句柄。
+    // 走 `alloc_runtime` 同一口径：运行时内部对象 → 第三本账 runtime_bytes；
+    // v0.1 不回收（与脚本 throw 的 error 块、expected 箱同策略）。
+    constexpr std::uint32_t kErrorBytes = 16;
+    constexpr std::uint32_t kCodeOff = 0;
+    constexpr std::uint32_t kCategoryOff = 8;
+    constexpr std::uint32_t kMessageOff = 12;
+    note_runtime_alloc(kErrorBytes);
+    const auto block = host_alloc(kErrorBytes);
+    if (ctx_.trap) return true;  // 堆耗尽：保留分配器写入的诊断
+    const auto cat = alloc_string(category);
+    if (ctx_.trap) return true;
+    const auto msg = alloc_string(message);
+    if (ctx_.trap) return true;
+    store_mem(block, kCodeOff, 8, static_cast<std::uint64_t>(code));
+    store_mem(block, kCategoryOff, 4, cat);
+    store_mem(block, kMessageOff, 4, msg);
+    if (ctx_.trap) return true;
+
+    if (do_throw(tag, block)) {
+        host_raised_ = true;
+        return true;
+    }
+    // 无人捕获：do_throw 已写"未捕获的异常（tag #N）"，这里补上宿主来源与三个字段，
+    // 否则脚本以未捕获异常收场时看不到宿主那句 what()。
+    ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                           std::format("宿主函数 '{}::{}' 抛出的 C++ 异常未被脚本捕获"
+                                       "（category=[{}] code={}）：{}",
+                                       mod, name, category, code, message)};
+    return true;
+}
+
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     // §6.9 entersyscall / leavesyscall（Go 的 runtime.entersyscall/leavesyscall 语义）。
     // `t.blocking()` 申报的是"**紧随其后的那一次**宿主调用是系统调用"：
@@ -3500,11 +3602,17 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     struct SyscallScope {
         Vm* vm{nullptr};
         bool entered{false};
-        ~SyscallScope() {
+        /// 显式退出系统调用窗口（正常返回/异常路径都走它；幂等）。
+        /// 宿主抛异常时**必须**在构造 `std::error` 之前调用：那一步会 `host_alloc`
+        /// 甚至 `memory.grow`，而 blocking 豁免让 STW 不等本线程——边标记边扩容
+        /// 会踩坏标记线程持有的内存视图。
+        void leave() {
             if (vm == nullptr || !entered) return;
+            entered = false;
             vm->gc_thread_->blocking_active.store(false, std::memory_order_release);
             vm->gc_poll_stop();
         }
+        ~SyscallScope() { leave(); }
     };
     const bool syscall_entered = blocking_armed_;
     if (syscall_entered) {
@@ -3538,55 +3646,70 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         // 小实参数走栈上数组，避免每次调用都分配一个 vector。
         const auto& ft = imp.type;
         const auto nargs = ft.params.size();
-        std::array<std::uint64_t, 8> small_args{};
-        std::vector<std::uint64_t> big_args{};
-        std::uint64_t* aptr = small_args.data();
-        if (nargs > small_args.size()) {
-            big_args.resize(nargs);
-            aptr = big_args.data();
-        }
-        for (std::size_t i = nargs; i-- > 0;) aptr[i] = pop();
         abi::HostResult out{};
         try {
+            // §9.4：`try` 覆盖**整段宿主调用** —— 实参编码（大实参数组）、thunk 本体
+            // （含 from_arg/to_result 编组）、结果解码（个数校验 + 压栈）都在里面。
+            // 宿主抛出的 C++ 异常一律在下面转成脚本 `std::error`，绝不穿过解释器边界。
+            // 注意：下面的 `return failure(...)` 是**解释器自己的**诊断（ABI 错位 /
+            // 结果个数不符），不是宿主异常，`catch` 不会改写它们。
+            std::array<std::uint64_t, 8> small_args{};
+            std::vector<std::uint64_t> big_args{};
+            std::uint64_t* aptr = small_args.data();
+            if (nargs > small_args.size()) {
+                big_args.resize(nargs);
+                aptr = big_args.data();
+            }
+            for (std::size_t i = nargs; i-- > 0;) aptr[i] = pop();
             // HostContext 只在 bind_host 时构造一次（6 个 std::function 逐调用构造
             // 是 §9.8 预算里剩余的主要固定成本），这里只切换 TLS 指针。
-            auto* prev = abi::tls_host_ctx;
+            // TLS 用 RAII 恢复：thunk 抛异常时 guard 在展开中析构，指针不会残留。
+            struct TlsGuard {
+                abi::HostContext* prev{};
+                ~TlsGuard() { abi::tls_host_ctx = prev; }
+            } tls_guard{abi::tls_host_ctx};
             abi::tls_host_ctx = &host_ctx_;
-            try {
-                out = host_invoker_(mod, imp.name,
-                                    std::span<const std::uint64_t>{aptr, nargs});
-            } catch (...) {
-                abi::tls_host_ctx = prev;
-                throw;
+            out = host_invoker_(mod, imp.name, std::span<const std::uint64_t>{aptr, nargs});
+            // §9.4 多返回值：结果个数必须与导入签名一致。不一致说明宿主 thunk 与
+            // schema 不是同一份形状（ABI 错位）——明确 trap，不补零、不截断。
+            if (ft.results.size() > abi::kMaxHostResults) {
+                return failure(ErrCode::rt_trap, SourcePos{},
+                               std::format("宿主函数 '{}::{}' 的导入签名要求 {} 个结果，"
+                                           "超过 HostResult 的上限 {}",
+                                           mod, imp.name, ft.results.size(),
+                                           abi::kMaxHostResults));
             }
-            abi::tls_host_ctx = prev;
+            if (static_cast<std::size_t>(out.count) != ft.results.size()) {
+                return failure(ErrCode::rt_trap, SourcePos{},
+                               std::format("宿主函数 '{}::{}' 交了 {} 个结果，导入签名要求 "
+                                           "{} 个（宿主注册项与脚本侧载体不一致）",
+                                           mod, imp.name, out.count, ft.results.size()));
+            }
+            for (std::size_t i = 0; i < ft.results.size(); ++i) push(out.values[i]);
+            return std::nullopt;
         } catch (const std::exception& ex) {
-            abi::tls_host_ctx = nullptr;
+            // §6.9：宿主调用已经结束，先退出 blocking 窗口，再由解释器构造 error 对象。
+            syscall_scope.leave();
+            try {
+                if (raise_host_exception(mod, imp.name, &ex)) return std::nullopt;
+            } catch (...) {
+                // 构造 std::error 时的二次失败（极端 OOM）也不能穿出解释器。
+            }
             return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}::{}' 抛出异常：{}", mod, imp.name,
-                                       ex.what()));
+                           std::format("宿主函数 '{}::{}' 抛出异常：{}（模块没有 std::error "
+                                       "的 tag，无法交给脚本 catch）",
+                                       mod, imp.name, ex.what()));
         } catch (...) {
-            abi::tls_host_ctx = nullptr;
+            syscall_scope.leave();
+            try {
+                if (raise_host_exception(mod, imp.name, nullptr)) return std::nullopt;
+            } catch (...) {
+            }
             return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}::{}' 抛出未知异常", mod, imp.name));
+                           std::format("宿主函数 '{}::{}' 抛出非 std::exception 派生类型的"
+                                       "异常（模块没有 std::error 的 tag，无法交给脚本 catch）",
+                                       mod, imp.name));
         }
-        // §9.4 多返回值：结果个数必须与导入签名一致。不一致说明宿主 thunk 与
-        // schema 不是同一份形状（ABI 错位）——明确 trap，不补零、不截断。
-        if (ft.results.size() > abi::kMaxHostResults) {
-            return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}::{}' 的导入签名要求 {} 个结果，"
-                                       "超过 HostResult 的上限 {}",
-                                       mod, imp.name, ft.results.size(),
-                                       abi::kMaxHostResults));
-        }
-        if (static_cast<std::size_t>(out.count) != ft.results.size()) {
-            return failure(ErrCode::rt_trap, SourcePos{},
-                           std::format("宿主函数 '{}::{}' 交了 {} 个结果，导入签名要求 "
-                                       "{} 个（宿主注册项与脚本侧载体不一致）",
-                                       mod, imp.name, out.count, ft.results.size()));
-        }
-        for (std::size_t i = 0; i < ft.results.size(); ++i) push(out.values[i]);
-        return std::nullopt;
     }
     for (const auto rt : {abi::Rt::once_begin, abi::Rt::once_end, abi::Rt::once_abort,
                           abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
@@ -6960,6 +7083,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     ctx_.handlers.clear();
     ctx_.exns.clear();
     ctx_.trap.reset();
+    // §9.4：上一轮若在宿主异常展开中途收场，标记位不能留给下一次执行。
+    host_raised_ = false;
     stats_ = {};
     gc_tick_ = 0;
     // 上一轮若以 trap 收场，名下未完成的 static 初始化已在收口处回滚；这里再清一次
@@ -7264,6 +7389,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;  // 返回点
                 if (target < imported) {
                     if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    // §9.4：宿主异常已交给脚本 catch —— do_throw 回退了帧/标签/操作数栈，
+                    // `fr` 已悬垂，必须 `continue` 让循环重新取当前帧。
+                    if (host_raised_) {
+                        host_raised_ = false;
+                        continue;
+                    }
+                    if (ctx_.trap) break;  // 无人捕获（诊断已写）或分配失败
                     if (ctx_.yield_requested) {
                         ctx_.yield_requested = false;
                         --fr.pc;
@@ -7344,6 +7476,12 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 ++fr.pc;
                 if (target < imported) {
                     if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    // §9.4：同 call 分支——宿主异常交给脚本 catch 后帧已被回退。
+                    if (host_raised_) {
+                        host_raised_ = false;
+                        continue;
+                    }
+                    if (ctx_.trap) break;
                     if (ctx_.yield_requested) {
                         ctx_.yield_requested = false;
                         --fr.pc;

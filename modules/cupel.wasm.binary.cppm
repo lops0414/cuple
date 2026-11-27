@@ -1342,6 +1342,9 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         }
                         mod.gc_func_locals.push_back(std::move(fl));
                     }
+                } else if (cname == "cupel.err" && sub.ok()) {
+                    // §9.4：`std::error` 的 tag 下标（`throw`/`catch` 的匹配键）。
+                    mod.error_tag = sub.u32();
                 } else if (cname == "cupel.names" && sub.ok()) {
                     const auto n = sub.u32();
                     for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {

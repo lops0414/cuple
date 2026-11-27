@@ -119,6 +119,16 @@ bool g_throw_enabled = true;
 void host_throw() {
     if (g_throw_enabled) throw std::runtime_error("host boom");
 }
+// §9.4 宿主异常 → 脚本 `std::error` 的分类/码映射（见 docs/deviations.md）：
+//   system_error → "io" + error_code().value()；out_of_range/invalid_argument →
+//   "bounds" + 1；其余 std::exception → "runtime" + 2；非 std::exception → "runtime"+2。
+void host_throw_system() {
+    throw std::system_error(std::error_code(42, std::generic_category()), "disk says no");
+}
+void host_throw_out_of_range() { throw std::out_of_range("slot 9"); }
+void host_throw_unmapped() { throw 42; }  // 非 std::exception 派生
+// 超长 what()：验证解释器把消息截断到 512 字节（UTF-8 边界）+ 后缀标注。
+void host_throw_long() { throw std::runtime_error(std::string(600, 'x')); }
 bool host_rooted_live() {
     return g_obj_root && abi::tls_host_ctx != nullptr && abi::tls_host_ctx->is_live &&
            abi::tls_host_ctx->is_live(g_obj_root->handle());
@@ -167,6 +177,10 @@ struct test_host {
         m.function<&host_drop_root>("drop_root");
         m.function<&host_rooted_live>("rooted_live");
         m.function<&host_throw>("throwing");
+        m.function<&host_throw_system>("throwing_io");
+        m.function<&host_throw_out_of_range>("throwing_bounds");
+        m.function<&host_throw_unmapped>("throwing_unmapped");
+        m.function<&host_throw_long>("throwing_long");
         m.constant("MAX_BUFFER", 4096);
         m.constant("EPSILON", 1e-9);
     }
@@ -567,8 +581,10 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"live=true\n"});
 }
-// FEAT-INT-012：宿主函数抛出 C++ 异常 → 脚本侧运行时陷阱（不穿越边界）。
-CUPEL_TEST(interop, host_exception_becomes_trap) {
+// FEAT-INT-012 / §9.4：宿主异常不再是"一抛就 trap"。
+// **未捕获**的宿主异常仍以未捕获异常收场（与脚本 `throw` 无人接住完全一致），
+// 但脚本能 `catch(e: std::error)` 接住它并继续跑 —— 见下面一组用例。
+CUPEL_TEST(interop, host_exception_uncaught_terminates) {
     auto r = run_source(R"(
 import std;
 
@@ -582,6 +598,204 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(!r.ran);
     CUPEL_CHECK(r.output.find("after") == std::string::npos);
+    // 诊断里必须带宿主来源与 what()，而不是只给一句通用"未捕获异常"。
+    CUPEL_CHECK(r.message_contains("host_demo::throwing"));
+    CUPEL_CHECK(r.message_contains("host boom"));
+}
+
+// ① std::runtime_error → category="runtime"、code=ScriptErrCode::runtime(2)、
+//    message=what()；三个访问器都要对，脚本在 catch 之后继续执行。
+CUPEL_TEST(interop, host_exception_runtime_error_is_runtime_category) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    std::println("before");
+    try {
+        host_demo::throwing();
+        std::println("no-throw");
+    }
+    catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+    }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"before\ncode=2 category=[runtime] msg=[host boom]\nafter\n"});
+    CUPEL_CHECK_EQ(r.rc, std::int64_t{0});
+}
+
+// ② std::system_error → category="io"，code=error_code().value()（这里是 42，
+//    不是 ScriptErrCode 的编号），message=what()。
+CUPEL_TEST(interop, host_exception_system_error_is_io_with_numeric_code) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try {
+        host_demo::throwing_io();
+        std::println("no-throw");
+    }
+    catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+    }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    // 注意：`std::system_error(ec, msg)` 的 what() 是 `msg: ec.message()`，后半段
+    // 取决于平台的 generic_category 文本（Windows 上 42 = "illegal byte sequence"），
+    // 所以只断言稳定前缀 + 数值码，不把平台文本钉死。
+    CUPEL_CHECK_EQ(r.output.find("code=42 category=[io] msg=[disk says no"),
+                   std::size_t{0});
+    CUPEL_CHECK(r.output.find("\nafter\n") != std::string::npos);
+}
+
+// ③ std::out_of_range → category="bounds"、code=ScriptErrCode::bounds(1)。
+CUPEL_TEST(interop, host_exception_out_of_range_is_bounds_category) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try { host_demo::throwing_bounds(); }
+    catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$] msg=[(e.message())$]");
+    }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"code=1 category=[bounds] msg=[slot 9]\nafter\n"});
+}
+
+// ④ 不 trap：同一个脚本连续接住三次宿主异常（含跨脚本函数展开：inner 里抛出、
+//    main 里 catch），catch 之后照常跑完并返回 0。
+CUPEL_TEST(interop, host_exception_does_not_trap_and_script_keeps_running) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+inner: () = { host_demo::throwing(); }
+
+main: () -> int = {
+    n: i64 = 0;
+    for 0 ..< 3 do (i) {
+        try { host_demo::throwing(); }
+        catch(e: std::error) { n += 1; }
+    }
+    try { inner(); }
+    catch(e: std::error) { n += 10; }
+    std::println("caught=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output}, std::string{"caught=13\n"});
+    CUPEL_CHECK_EQ(r.rc, std::int64_t{0});
+}
+
+// ④b `catch(_)` 兜底也能接住宿主异常（lowering 为含宿主导入的模块补了
+//     `std::error` 的 tag，catch_all 匹配任意 tag）。
+CUPEL_TEST(interop, host_exception_caught_by_catch_all) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try { host_demo::throwing(); }
+    catch(_) { std::println("fallback"); }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output}, std::string{"fallback\nafter\n"});
+}
+
+// ⑤ 未映射类型（非 std::exception 派生，如 `throw 42`）：不 trap，统一
+//    category="runtime" + ScriptErrCode::runtime(2) + 固定 message（拿不到 what()）。
+CUPEL_TEST(interop, host_exception_unmapped_type_is_runtime) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try { host_demo::throwing_unmapped(); }
+    catch(e: std::error) {
+        std::println("code=(e.code())$ category=[(e.category())$]");
+        std::println("msg=[(e.message())$]");
+    }
+    std::println("after");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"code=2 category=[runtime]\nmsg=[宿主函数 "
+                               "'host_demo::throwing_unmapped' 抛出了非 std::exception "
+                               "派生类型的异常（无法读取 what()）]\nafter\n"});
+}
+
+// ⑤b 超长 what()：消息截断到 512 字节 + UTF-8 安全后缀（"…（消息已截断）" 27 字节），
+//     保证一条宿主日志不会把脚本线性内存撑爆。
+CUPEL_TEST(interop, host_exception_message_is_truncated) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try { host_demo::throwing_long(); }
+    catch(e: std::error) {
+        m := e.message();
+        std::println("len=(m.size())$ code=(e.code())$ category=[(e.category())$]");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    // 512 字节原文 + 24 字节后缀（"…" 3 + "（" 3 + "消息已截断" 5 字 × 3 = 15 + "）" 3）。
+    CUPEL_CHECK_EQ(std::string{r.output}, std::string{"len=536 code=2 category=[runtime]\n"});
+}
+
+// ⑥ std::expected<T, std::error> 的 error 格：catch 到的宿主 error 可以原样
+//    放进 expected（std::unexpected(e)），三个字段在 expected 里保持。
+CUPEL_TEST(interop, host_exception_flows_into_expected_error_slot) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    try {
+        host_demo::throwing();
+    }
+    catch(e: std::error) {
+        r: std::expected<i64, std::error> = std::unexpected(e);
+        err := r.error();
+        std::println("has=(r.has_value())$ code=(err.code())$ category=[(err.category())$] msg=[(err.message())$]");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(std::string{r.output},
+                   std::string{"has=false code=2 category=[runtime] msg=[host boom]\n"});
 }
 // FEAT-GC-STRESS-002：宿主 root 固定对象在 GC stress 下保活，释放后确实死亡。
 CUPEL_TEST(interop, host_root_pin_needed_under_stress) {

@@ -441,6 +441,13 @@ struct WasmModule {
     std::vector<GcFuncLocals> gc_func_locals{};
     /// `cupel.names`：函数索引 → 脚本函数名（panic 回溯符号化用）。
     std::vector<std::string> func_names{};
+    /// `std::error` 的异常 tag 下标（`cupel.err` 自定义节），`kNoErrorTag` = 没有。
+    /// §9.4：宿主 thunk 抛出的 C++ 异常要在解释器里变成脚本可捕获的 `std::error`，
+    /// 而 wasm 的 `throw` 只能按 **tag 下标** 匹配 `catch`。tag 是按源类型在 lowering
+    /// 里分配的，编译产物只剩二进制，所以下标必须随模块一起带过来。
+    /// 没有这个 tag 时宿主异常只能退化成 trap（没有可匹配的 catch 通道）。
+    static constexpr std::uint32_t kNoErrorTag = 0xFFFF'FFFFu;
+    std::uint32_t error_tag{kNoErrorTag};
 
     /// 导入函数的起始索引 = 0，本地函数紧随其后（规范 §3.4 索引空间）。
     [[nodiscard]] auto imported_func_count() const noexcept -> std::uint32_t {

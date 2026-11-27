@@ -77,7 +77,7 @@
 - [x] `std::unique_ptr` / `make_unique`（move-only、虚析构、空句柄幂等）
 - [x] §22.11 容器整体深拷贝：vector 深拷贝 + map/set 声明/赋值克隆
 - [ ] `std::start_lifetime_as` 全对象路径（§4.1/§11 完整落地）。**已完成**（FEAT-RT-SLA-001/002）：①读侧：`typed_span<T>`/`typed_span_mut<T>`（对齐+界内检查 → `start_lifetime_as_array` → 类型化访问），算法读元素走它，交替 A/B **−32%**；②写侧：`fill/reverse/assign/insert/erase/swap` 走类型化视图或 `memcpy`/`memmove`，200k×100 轮 fill+reverse **8.4s → 29ms（≈290×）**。**仍缺**：①GC 载荷字段访问仍是裸字节（异构布局需要按类型的 C++ 镜像，成本远高于收益）；②`rt::Heap::make` 之外没有「分配即建生存期」的统一入口；③对齐不变式未在 UBSan 下验证
-- [ ] Slab/quarantine/poison 分配器与 §4.1 骨架逐项对齐（当前是 bump + 复用）
+- [x] **Slab/quarantine/poison 与 §4.1/§21.3 逐项对齐**（FEAT-RT-HEAP-001，2026-11-28）：quarantine 淘汰改为初稿的"两个预算都超才淘汰（取大者）" + `CUPEL_QUARANTINE_MB` 环境变量；释放后对象体填 `0xFF`（ASan 下先毒化后不写）；**修掉一个真 bug**——跨 slab 查表用 front slab 地址差，导致第二 slab 的对象既不进 quarantine 也不记账（改用 `owner->base_offset`）。11 个新用例做了**变异验证**（回退填充/淘汰判据/跨 slab 偏移 → 6 个用例失败）。**仍存的偏差**已逐条登记 deviations（8 条）：对象头 16B vs 初稿 8B、`rt::ObjectHeader` 2-bit 三态 vs 1-bit 翻转、GC 不用 `rt::Heap`（无 quarantine/poison）、bump-only 无 free-list、句柄换算与块表两套偏移、Heap 无 TLAB、`abi` 注释写 `+4=mark` 但实际写 0
 
 ## 4. GC（§5）
 

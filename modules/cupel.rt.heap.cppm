@@ -33,9 +33,31 @@ inline constexpr std::size_t kDefaultSlabBytes = 64 * 1024;
 /// 非 ASan 构建也保留：红区里写的是魔数，越界写会破坏魔数，回收时比对即可发现。
 inline constexpr std::size_t kRedzoneBytes = 16;
 
-/// quarantine 默认预算（§21.3：256 个对象 / 4 MiB，取大者）。
+/// quarantine 默认预算（§21.3：256 个对象 / 4 MiB，**取大者**）。
+/// 「取大者」的判据是**两个上限都超过**才淘汰：小对象由 4 MiB 兜底（可滞留远多于 256 个），
+/// 大对象由 256 个兜底（可滞留远多于 4 MiB）。任一条未超就继续推迟复用。
 inline constexpr std::size_t kDefaultQuarantineObjects = 256;
 inline constexpr std::size_t kDefaultQuarantineBytes = 4 * 1024 * 1024;
+
+/// `CUPEL_QUARANTINE_MB` 覆盖字节预算（§21.3：可调；asan-strict 预设拉到 64 MiB）。
+/// 未设置 / 空串 / 非纯数字 → 默认 4 MiB；0 是合法值（等价于立即淘汰，用于复用路径测试）。
+[[nodiscard]] inline auto quarantine_bytes_from_env() noexcept -> std::size_t {
+    constexpr std::uint64_t kMiB = 1024ull * 1024ull;
+    const char* raw = std::getenv("CUPEL_QUARANTINE_MB");
+    if (raw == nullptr || *raw == '\0') return kDefaultQuarantineBytes;
+    std::uint64_t mb = 0;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kDefaultQuarantineBytes;  // 非法 → 默认
+        if (mb > (std::numeric_limits<std::uint64_t>::max() - 9ull) / 10ull) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        mb = mb * 10ull + static_cast<std::uint64_t>(*p - '0');
+    }
+    if (mb > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / kMiB)) {
+        return std::numeric_limits<std::size_t>::max();
+    }
+    return static_cast<std::size_t>(mb * kMiB);
+}
 
 /// 堆统计（GC 触发门槛「上次存活 × GOGC」与 STW 报告都读这里，§5.2）。
 struct HeapStats {
@@ -47,7 +69,7 @@ struct HeapStats {
     std::size_t allocations{};          ///< 累计分配次数
     std::size_t deallocations{};        ///< 累计回收次数
     std::size_t lifo_rewinds{};         ///< bump 真正回退过多少次（栈顶块被弹栈的次数）
-    std::size_t reclaimable_bytes{};    ///< 已彻底释放、可被下次分配复用的字节
+    std::size_t reclaimable_bytes{};    ///< 已彻底释放的字节（非栈顶块要等 reset，见 §21.3 的 LIFO 限制）
     std::size_t quarantined_objects{};  ///< 当前 quarantine 内对象数
     std::size_t quarantined_bytes{};    ///< 当前 quarantine 内字节
 };
@@ -64,7 +86,7 @@ class Heap {
 public:
     explicit Heap(std::size_t slab_bytes = kDefaultSlabBytes,
                   std::size_t quarantine_objects = kDefaultQuarantineObjects,
-                  std::size_t quarantine_bytes = kDefaultQuarantineBytes)
+                  std::size_t quarantine_bytes = quarantine_bytes_from_env())
         : slab_bytes_(slab_bytes < 1024 ? 1024 : slab_bytes),
           quarantine_objects_(quarantine_objects),
           quarantine_bytes_(quarantine_bytes) {
@@ -79,7 +101,10 @@ public:
     }
 
     /// 分配 `size` 字节、按 `align` 对齐的对象体存储。
-    /// 返回的指针指向对象体首址；对象头由调用方用 `payload - kHeaderBytes` 定位。
+    /// 返回的指针指向**对象体**首址。本类**不预留 §4.2 的对象头**：对象头由 GC 分配路径
+    /// (`interp::gc_alloc`：`host_alloc(size + abi::kGcHeaderBytes)`、载荷 = 基址 + 16B)
+    /// 在线性内存里预留；这里的前 16B 是**红区**，不是对象头，`rt::header_of()` 不能用于
+    /// `Heap::make` 返回的指针（那会写进红区并触发越界检测）。
     [[nodiscard]] auto allocate(std::size_t size, std::size_t align = alignof(std::max_align_t))
         -> void* {
         if (size == 0) size = 1;
@@ -121,23 +146,32 @@ public:
         return obj;
     }
 
-    /// 回收：先校验红区、盖"已回收"戳，再**立刻**毒化，最后进 quarantine。
+    /// 回收：先校验红区、盖"已回收"戳，再**立刻**毒化对象体；非 ASan 构建额外把对象体
+    /// 填成 `kFreedByteInt`（那里的毒化是空操作，靠确定字节暴露残留引用），最后进 quarantine。
     /// 返回非空表示红区已被破坏（越界写/重复回收被抓到）。
     auto deallocate(void* p, std::size_t size) noexcept -> std::optional<RedzoneViolation> {
         if (p == nullptr) return std::nullopt;
         auto* obj = static_cast<std::byte*>(p);
         if (auto v = check_redzone(obj, size)) return v;
-        if (slab_of_extent(obj) == nullptr) return std::nullopt;  // 不是本堆的指针
+        const auto* owner = slab_of_extent(obj);
+        if (owner == nullptr) return std::nullopt;  // 不是本堆的指针
 
-        // §21.2 规则 3：毒化必须是生命周期终点后的第一个动作
+        // §21.2 规则 3：毒化必须是生命周期终点后的第一个动作。
         mark_freed(obj);
         san::poison(obj, size);
+        // 无 ASan 的构建里 poison 是 no-op：补写"已回收"魔数 0xFF，让残留引用读到确定值，
+        // 而不是上一位租客的脏数据。ASan 构建不写——毒化后再写对象体本身会被判成 UAF。
+        if constexpr (!san::kEnabled) {
+            std::memset(obj, kFreedByteInt, size);
+        }
 
         stats_.deallocations += 1;
         stats_.live_bytes = stats_.live_bytes > size ? stats_.live_bytes - size : 0;
 
+        // 句柄空间偏移 = 所属 slab 的基址 + slab 内偏移；不能用 `obj - slabs_.front().raw`
+        // （多个 slab 是各自 malloc 的，地址差不等于逻辑偏移，跨 slab 对象会查不到块）。
         const auto abs_offset =
-            static_cast<std::uint64_t>(obj - slabs_.front().raw);
+            owner->base_offset + static_cast<std::uint64_t>(obj - owner->raw);
         const auto it = block_index_.find(abs_offset);
         if (it == block_index_.end()) return std::nullopt;  // 未登记块：只毒化，不记账
 
@@ -313,8 +347,10 @@ private:
         quarantine_.push_back(QuarantineEntry{index, size});
         stats_.quarantined_objects += 1;
         stats_.quarantined_bytes += size;
-        while (!quarantine_.empty() && (stats_.quarantined_objects > quarantine_objects_ ||
-                                        stats_.quarantined_bytes > quarantine_bytes_)) {
+        // §21.3「默认 256 个对象 / 4 MiB，取大者」：两个预算**都**超过才淘汰最旧的。
+        // 只超一个说明另一个预算还容得下（小对象靠 4 MiB、大对象靠 256 个封顶）。
+        while (!quarantine_.empty() && stats_.quarantined_objects > quarantine_objects_ &&
+               stats_.quarantined_bytes > quarantine_bytes_) {
             const auto oldest = quarantine_.front();
             quarantine_.pop_front();
             blocks_[oldest.index].state = State::free;

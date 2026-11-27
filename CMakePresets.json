@@ -74,7 +74,8 @@
                 "CUPEL_SANITIZE": "address"
             },
             "environment": {
-                "ASAN_OPTIONS": "abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:quarantine_size_mb=64:max_redzone=2048:exitcode=4"
+                "ASAN_OPTIONS": "abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:quarantine_size_mb=64:max_redzone=2048:exitcode=4",
+                "CUPEL_QUARANTINE_MB": "64"
             }
         },
         {

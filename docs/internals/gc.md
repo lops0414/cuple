@@ -47,7 +47,9 @@ free list 里找第一个 size 足够的块（first-fit）→ 复用
 更新 gc_total_bytes_ / gc_live_bytes_ / gc_alloc_since_
 ```
 
-底层 `host_alloc` 走 `cupel.rt:heap`：64 KiB Slab 分段 + bump 指针 + quarantine + poison。
+**更正（2026-11-28 实测核对）**：GC 的 `host_alloc` **不**走 `cupel.rt:heap`——它直接在解释器维护的线性内存上 bump 分配、用 free-list 立即复用，**没有** quarantine、**没有** per-object poison。
+`cupel.rt:heap`（64 KiB Slab + bump + quarantine + 毒化）目前**只有单测在用**，是 §4.1 骨架的独立实现，
+尚未接进 GC 分配路径。两套分配器的差别（含 UAF 可观测性差异）登记在 `docs/deviations.md`。
 bump **只能回退到"最后一个仍未释放的块"之后**——quarantine（对释放块的可选保留期）与 live 块都会挡住回退，
 所以不存在"`p == bump.top()` 就 rewind"那种会覆盖活对象的捷径。
 

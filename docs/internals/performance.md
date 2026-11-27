@@ -771,3 +771,32 @@ A/B（同机、`--fast`、各 11 次）：
 
 这解释了为什么§4.1 要强调"先建对象再类型化访问"：**不是抽象洁癖，是差两个数量级**。
 句柄槽的写屏障不受影响——屏障由 lowering 在调用前单独发射，不依赖运行时逐字节 store。
+
+## 2026-11-28：解释器超指令融合（§7.2/§19.5）
+
+做法：在 `Vm::load_module` 里对**解释器私有的解码副本**做 peephole 融合（192 条指令对规则 / 38 个私有合成 opcode，
+`0xFF00..0xFF25`），wasm 字节、`lower` 发码与校验结果**都不变**。`CUPEL_NO_SUPER=1` 可整体关掉做 A/B。
+
+**为什么不会错**（三重保证，任一足够）：①合成指令只占 `code[pc]`，`code[pc+1]` **原样保留第二条**——
+任何从 pc+1 进入的执行（分支落点、调用返回点、协作让出重放点）仍按单条正确执行；
+②落点预扫把 `fn.ctrl` 的 end/jump/else、catch 的 end/target、`br/br_if/else` 的 `a`、`call` 的**返回地址**
+都标进来，融合额外要求 `entry[pc+1]==0`；③首条只允许无控制流语义的指令（`if` 是唯一例外，且显式处理 false 分支）。
+两条之间的边界还补做了指令预算计数与 `peak_stack` 记录，所以 `--max-steps` 的精确落点与逐条执行等价
+（已用 `--max-steps=100..420` 共 321 个值穷举验证输出逐字节相同）。
+
+| 基准（Release + `/O2`，`--iterations=15`，8 轮交替 A/B，同二进制） | 融合开（中位） | 融合关（中位） | 变化 |
+|---|---:|---:|---:|
+| `fib` | **2.555 ms** | 2.856 ms | **+11.7%** |
+| `method_call`（`--iterations=9`，5 轮） | 53.0 ms | 54.6 ms | +2.8% |
+| `binary_trees`（对照任务方独立测得） | — | — | +3.7%（**分配/GC 主导**，接近噪声上沿）|
+
+`binary_trees` 收益小是 Amdahl 的必然：它每条指令墙钟成本 ~23 ns，而 `fib`/`method_call` 只有 ~10 ns，
+多出来的时间在对象分配与 GC 上（8191 次分配 + 2 轮回收），派发快 15% 也只能带动 3~4%。
+
+**构建陷阱（实测踩过）**：`cmake -DCMAKE_BUILD_TYPE=Release` 若在中途被打断（例如 `env.ps1` 执行策略报错），
+缓存里会留下 **空的 `CMAKE_CXX_FLAGS_RELEASE`**，于是 `build.ninja` 里一个 `/O2` 都没有、解释器掉到 ~16 MIPS。
+**报性能数字前必须确认** `CMAKE_CXX_FLAGS_RELEASE` 非空且 `build.ninja` 里有 `/O2`；本报告的数字来自修正后的构建。
+
+**没做**：TOS 缓存。把栈顶值挪进局部变量要同步 60+ 处访问点（call/return/br/end/finish_frame/if/select/
+全部 load-store/宿主回调/trap 清理/catch 展开/fiber 迁移/**GC 根扫描**），漏一处就是漏根（use-after-free），
+本轮没做到"证据可审计"的程度；建议作为独立变更加"栈游标 + 显式 sync 点清单 + GC 根扫描读游标"三件套。

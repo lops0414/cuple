@@ -234,3 +234,37 @@ CUPEL_TEST(e2e, sema_error_is_reported_not_crashed) {
     }
     CUPEL_CHECK(found);
 }
+
+// FEAT-PERF-001（§7.2/§19.5）：超指令融合是"解释器内部 peephole"——不改 wasm 字节、不改校验结果，
+// 所以它的正确性由**整个套件**兜底；但"到底有没有生效"必须可观测，否则只能靠跑基准猜。
+// 这条用例直接看 `Vm::fused_pairs()`：同构的取局部变量 + 运算必然产生可融合对。
+CUPEL_TEST(e2e, superinstruction_fusion_is_observable_and_semantics_preserving) {
+    auto c = driver::compile_text(R"SRC(
+import std;
+f: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    i: i64 = 0;
+    while i < n { acc = acc + i * 2; i = i + 1; }
+    return acc;
+}
+main: () -> int = { std::println("(f(10))$"); return 0; }
+)SRC",
+                                   "<fusion>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(static_cast<bool>(vm));
+    if (!vm) return;
+
+    // 融合应当生效（这个函数体里全是 local.get/local.set/常量/比较对）。
+    // 若 `CUPEL_NO_SUPER=1` 在环境里，则按定义只能为 0 —— 那种情况下跳过断言，而不是假装失败。
+    const char* no_super = std::getenv("CUPEL_NO_SUPER");
+    const bool super_off = no_super != nullptr && no_super[0] != 0 && no_super[0] != '0';
+    if (!super_off) CUPEL_CHECK(vm->fused_pairs() > 0u);
+
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(static_cast<bool>(rc));
+    // 语义不变：0 + 2 + 4 + … + 18 = 90
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"90"} + static_cast<char>(10));
+}

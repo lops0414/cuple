@@ -141,6 +141,10 @@ public:
     struct SharedState;  // 前向声明：退役接口（§14 墓地）在类开头就要用到
 
     [[nodiscard]] auto run_stats() const noexcept -> const RunStats& { return stats_; }
+    /// §7.2/§19.5：本模块里被融合的指令对数（0 = 未融合：无成对可融合序列，
+    /// 或 `CUPEL_NO_SUPER=1` 关掉了）。给测试与诊断一个**可观测**的证据，
+    /// 否则“融合到底生效没有”只能靠跑基准猜。
+    [[nodiscard]] auto fused_pairs() const noexcept -> std::size_t { return fused_pairs_; }
     /// F4 可观测性：本次执行**阻塞宿主线程**的次数（协作式调度下目标为 0）。
     [[nodiscard]] auto blocked_host_waits() const noexcept -> std::uint64_t {
         return shared_ ? shared_->blocked_host_waits.load(std::memory_order_relaxed) : 0;
@@ -675,6 +679,8 @@ private:
     /// 解释器只负责"先 in_bounds 再读写"，不再自己索引 vector。
     std::vector<std::uint64_t> globals_{};
     RunStats stats_{};
+    /// §7.2：加载期融合了多少条指令对（0 = 未融合）。只增不减，跨 fork 复制。
+    std::size_t fused_pairs_{};
 
     // —— 执行期状态（run 开始时清空）——
     std::vector<std::unique_ptr<std::fstream>> files_{};
@@ -1577,6 +1583,373 @@ inline constexpr std::size_t kHostErrMaxMessage = 512;
     return out;
 }
 
+// —— 纯运算助手：单条指令路径与超指令路径**共用同一实现**，避免两份代码漂移 ——
+// 只覆盖不 trap 的运算（div/rem 单独走 trap 路径，不在此列）。
+[[nodiscard]] constexpr auto binop_i32(wasm::Op op, std::uint32_t a, std::uint32_t b) noexcept
+    -> std::uint32_t {
+    switch (op) {
+        case wasm::Op::i32_add: return a + b;
+        case wasm::Op::i32_sub: return a - b;
+        case wasm::Op::i32_mul: return a * b;
+        case wasm::Op::i32_and: return a & b;
+        case wasm::Op::i32_or: return a | b;
+        case wasm::Op::i32_xor: return a ^ b;
+        case wasm::Op::i32_shl: return a << (b & 31u);
+        case wasm::Op::i32_shr_s:
+            return static_cast<std::uint32_t>(static_cast<std::int32_t>(a) >> static_cast<int>(b & 31u));
+        case wasm::Op::i32_shr_u: return a >> (b & 31u);
+        case wasm::Op::i32_rotl: return std::rotl(a, static_cast<int>(b & 31u));
+        case wasm::Op::i32_rotr: return std::rotr(a, static_cast<int>(b & 31u));
+        default: return 0;
+    }
+}
+[[nodiscard]] constexpr auto binop_i64(wasm::Op op, std::uint64_t a, std::uint64_t b) noexcept
+    -> std::uint64_t {
+    switch (op) {
+        case wasm::Op::i64_add: return a + b;
+        case wasm::Op::i64_sub: return a - b;
+        case wasm::Op::i64_mul: return a * b;
+        case wasm::Op::i64_and: return a & b;
+        case wasm::Op::i64_or: return a | b;
+        case wasm::Op::i64_xor: return a ^ b;
+        case wasm::Op::i64_shl: return a << (b & 63u);
+        case wasm::Op::i64_shr_s:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(a) >> static_cast<int>(b & 63u));
+        case wasm::Op::i64_shr_u: return a >> (b & 63u);
+        case wasm::Op::i64_rotl: return std::rotl(a, static_cast<int>(b & 63u));
+        case wasm::Op::i64_rotr: return std::rotr(a, static_cast<int>(b & 63u));
+        default: return 0;
+    }
+}
+[[nodiscard]] constexpr auto cmp_i32(wasm::Op op, std::uint32_t a, std::uint32_t b) noexcept
+    -> bool {
+    const auto sa = static_cast<std::int32_t>(a);
+    const auto sb = static_cast<std::int32_t>(b);
+    switch (op) {
+        case wasm::Op::i32_eq: return a == b;
+        case wasm::Op::i32_ne: return a != b;
+        case wasm::Op::i32_lt_s: return sa < sb;
+        case wasm::Op::i32_lt_u: return a < b;
+        case wasm::Op::i32_gt_s: return sa > sb;
+        case wasm::Op::i32_gt_u: return a > b;
+        case wasm::Op::i32_le_s: return sa <= sb;
+        case wasm::Op::i32_le_u: return a <= b;
+        case wasm::Op::i32_ge_s: return sa >= sb;
+        case wasm::Op::i32_ge_u: return a >= b;
+        default: return false;
+    }
+}
+[[nodiscard]] constexpr auto cmp_i64(wasm::Op op, std::uint64_t a, std::uint64_t b) noexcept
+    -> bool {
+    const auto sa = static_cast<std::int64_t>(a);
+    const auto sb = static_cast<std::int64_t>(b);
+    switch (op) {
+        case wasm::Op::i64_eq: return a == b;
+        case wasm::Op::i64_ne: return a != b;
+        case wasm::Op::i64_lt_s: return sa < sb;
+        case wasm::Op::i64_lt_u: return a < b;
+        case wasm::Op::i64_gt_s: return sa > sb;
+        case wasm::Op::i64_gt_u: return a > b;
+        case wasm::Op::i64_le_s: return sa <= sb;
+        case wasm::Op::i64_le_u: return a <= b;
+        case wasm::Op::i64_ge_s: return sa >= sb;
+        case wasm::Op::i64_ge_u: return a >= b;
+        default: return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §19.5 超指令融合（解释器内部 peephole）
+// ---------------------------------------------------------------------------
+// 目标：把**解码后**的高频指令对合成一条"合成指令"，让两条指令共享一次主循环
+// 迭代（少一次派发、少一次循环头部的 GC 纪元/预算/边界检查）。wasm 字节、`lower`
+// 发码、`validate` 结果都不变——融合只发生在 `Vm::load_module` 拿到的解释器私有副本上。
+//
+// 安全性（三重保证，任一成立即足以保证语义不变）：
+//  1) **槽位保留**：合成指令占据 `code[pc]`，而 `code[pc+1]` 保留原始指令。合成执行时
+//     两条都做掉后 `fr.pc += 2`；而任何**从 pc+1 进入**的执行（分支落点、调用返回点、
+//     让出重放点）仍会按原样单条执行第二条指令，语义与未融合完全一致。
+//  2) **落点预扫**：`collect_entries` 保守地把所有可能的 pc 落点标出来（结构化控制、
+//     跳转、调用返回点、catch 落点……），融合规则额外要求 `entry[pc+1] == 0`。
+//     现实中每个非控制指令的前驱若不是控制指令就不会是落点，所以这一条几乎不损收益，
+//     但它把"从中间进入"的可能性在加载期就排除掉，便于审计。
+//  3) **首条必须是白名单**：`kFuseRules` 的 first 只列无控制流语义的指令；控制/调用/
+//     异常类指令永远不做 first（它们的前驱关系涉及帧与标签栈，融合收益小、风险大）。
+//
+// 不作为的方向（TOS 缓存）：栈顶值放进局部变量需要同步 `call`/`local.set`/`br`/trap/
+// catch/fiber 换出/GC 根扫描等 60+ 处访问点，任一处漏同步就是内存错误；本轮不做，
+// 理由见交付报告。
+
+/// 融合时立即数的打包方式。`Instr` 只有 a/b 两个 u32 槽，两条指令的立即数必须塞进去。
+enum class FusePack : std::uint8_t {
+    a1_b2,   ///< a = first.a,        b = second.a
+    a1_op2,  ///< a = first.a,        b = static_cast<u32>(second.op)
+    a2_op1,  ///< a = second.a,       b = static_cast<u32>(first.op)
+    /// br_if 需要三个值（落点 / 标签深度 / 比较 opcode），只能把后两个挤进一个 u32：
+    /// a = second.a（落点 pc）, b = (second.b << 16) | static_cast<u32>(first.op)。
+    a2_brif,
+    a1,      ///< a = first.a,        b = 0
+    a2,      ///< a = second.a,       b = 0
+};
+
+struct FuseRule {
+    wasm::Op first{};
+    wasm::Op second{};
+    wasm::Op fused{};
+    FusePack pack{FusePack::a1_b2};
+    /// 第一条指令是否**增加**操作数栈深度（决定是否需要在中途补记 peak/上限）。
+    bool first_pushes{};
+};
+
+/// 只列"不产生 trap、不碰控制流"的二元运算：div/rem 会 trap（属于异常路径，不融合）。
+/// 规则表里直接用这些 opcode 列表构造，保证 first/second 的白名单是封闭的。
+
+/// 融合规则表。顺序无关（每条规则的首/次指令组合互不重叠），查表是线性扫描，
+/// 只在加载期跑一次。
+[[nodiscard]] auto fuse_rules() -> const std::vector<FuseRule>& {
+    static const std::vector<FuseRule> rules = [] {
+        std::vector<FuseRule> r{};
+        const auto add = [&](wasm::Op a, wasm::Op b, wasm::Op f, FusePack p, bool push) {
+            r.push_back(FuseRule{a, b, f, p, push});
+        };
+        // local.get + X（最高频的一类：取局部变量后立刻用掉）
+        add(wasm::Op::local_get, wasm::Op::local_get, wasm::Op::fused_get_get, FusePack::a1_b2,
+            true);
+        add(wasm::Op::local_get, wasm::Op::i32_const, wasm::Op::fused_get_i32const,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_get, wasm::Op::i64_const, wasm::Op::fused_get_i64const,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_get, wasm::Op::i32_load, wasm::Op::fused_get_i32load,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_get, wasm::Op::i64_load, wasm::Op::fused_get_i64load,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_get, wasm::Op::local_set, wasm::Op::fused_get_set, FusePack::a1_b2,
+            true);
+        for (const auto op : {wasm::Op::i32_add, wasm::Op::i32_sub, wasm::Op::i32_mul,
+                              wasm::Op::i32_and, wasm::Op::i32_or, wasm::Op::i32_xor,
+                              wasm::Op::i32_shl, wasm::Op::i32_shr_s, wasm::Op::i32_shr_u,
+                              wasm::Op::i32_rotl, wasm::Op::i32_rotr}) {
+            add(wasm::Op::local_get, op, wasm::Op::fused_get_i32bin, FusePack::a1_op2, true);
+        }
+        for (const auto op : {wasm::Op::i64_add, wasm::Op::i64_sub, wasm::Op::i64_mul,
+                              wasm::Op::i64_and, wasm::Op::i64_or, wasm::Op::i64_xor,
+                              wasm::Op::i64_shl, wasm::Op::i64_shr_s, wasm::Op::i64_shr_u,
+                              wasm::Op::i64_rotl, wasm::Op::i64_rotr}) {
+            add(wasm::Op::local_get, op, wasm::Op::fused_get_i64bin, FusePack::a1_op2, true);
+        }
+        for (const auto op : {wasm::Op::i32_eq, wasm::Op::i32_ne, wasm::Op::i32_lt_s,
+                              wasm::Op::i32_lt_u, wasm::Op::i32_gt_s, wasm::Op::i32_gt_u,
+                              wasm::Op::i32_le_s, wasm::Op::i32_le_u, wasm::Op::i32_ge_s,
+                              wasm::Op::i32_ge_u}) {
+            add(wasm::Op::local_get, op, wasm::Op::fused_get_i32cmp, FusePack::a1_op2, true);
+        }
+        for (const auto op : {wasm::Op::i64_eq, wasm::Op::i64_ne, wasm::Op::i64_lt_s,
+                              wasm::Op::i64_lt_u, wasm::Op::i64_gt_s, wasm::Op::i64_gt_u,
+                              wasm::Op::i64_le_s, wasm::Op::i64_le_u, wasm::Op::i64_ge_s,
+                              wasm::Op::i64_ge_u}) {
+            add(wasm::Op::local_get, op, wasm::Op::fused_get_i64cmp, FusePack::a1_op2, true);
+        }
+        // local.set + local.get / i32.const + X / X + local.set
+        add(wasm::Op::local_set, wasm::Op::local_get, wasm::Op::fused_set_get, FusePack::a1_b2,
+            false);
+        for (const auto op : {wasm::Op::i32_add, wasm::Op::i32_sub, wasm::Op::i32_mul,
+                              wasm::Op::i32_and, wasm::Op::i32_or, wasm::Op::i32_xor,
+                              wasm::Op::i32_shl, wasm::Op::i32_shr_s, wasm::Op::i32_shr_u,
+                              wasm::Op::i32_rotl, wasm::Op::i32_rotr}) {
+            add(wasm::Op::i32_const, op, wasm::Op::fused_i32const_bin, FusePack::a1_op2, true);
+            add(op, wasm::Op::local_set, wasm::Op::fused_i32bin_set, FusePack::a2_op1, false);
+            add(op, wasm::Op::i32_store, wasm::Op::fused_i32bin_store, FusePack::a2_op1, false);
+        }
+        for (const auto op : {wasm::Op::i64_add, wasm::Op::i64_sub, wasm::Op::i64_mul,
+                              wasm::Op::i64_and, wasm::Op::i64_or, wasm::Op::i64_xor,
+                              wasm::Op::i64_shl, wasm::Op::i64_shr_s, wasm::Op::i64_shr_u,
+                              wasm::Op::i64_rotl, wasm::Op::i64_rotr}) {
+            add(wasm::Op::i64_const, op, wasm::Op::fused_i64const_bin, FusePack::a1_op2, true);
+            add(op, wasm::Op::local_set, wasm::Op::fused_i64bin_set, FusePack::a2_op1, false);
+            add(op, wasm::Op::i64_store, wasm::Op::fused_i64bin_store, FusePack::a2_op1, false);
+        }
+        for (const auto op : {wasm::Op::i32_eq, wasm::Op::i32_ne, wasm::Op::i32_lt_s,
+                              wasm::Op::i32_lt_u, wasm::Op::i32_gt_s, wasm::Op::i32_gt_u,
+                              wasm::Op::i32_le_s, wasm::Op::i32_le_u, wasm::Op::i32_ge_s,
+                              wasm::Op::i32_ge_u}) {
+            add(wasm::Op::i32_const, op, wasm::Op::fused_i32const_cmp, FusePack::a1_op2, true);
+        }
+        for (const auto op : {wasm::Op::i64_eq, wasm::Op::i64_ne, wasm::Op::i64_lt_s,
+                              wasm::Op::i64_lt_u, wasm::Op::i64_gt_s, wasm::Op::i64_gt_u,
+                              wasm::Op::i64_le_s, wasm::Op::i64_le_u, wasm::Op::i64_ge_s,
+                              wasm::Op::i64_ge_u}) {
+            add(wasm::Op::i64_const, op, wasm::Op::fused_i64const_cmp, FusePack::a1_op2, true);
+        }
+        // 载入/存储的组合
+        add(wasm::Op::i32_load, wasm::Op::drop, wasm::Op::fused_i32load_drop, FusePack::a1, true);
+        add(wasm::Op::i64_load, wasm::Op::drop, wasm::Op::fused_i64load_drop, FusePack::a1, true);
+        add(wasm::Op::local_tee, wasm::Op::drop, wasm::Op::fused_tee_drop, FusePack::a1, false);
+        add(wasm::Op::i32_store, wasm::Op::local_get, wasm::Op::fused_i32store_get,
+            FusePack::a1_b2, false);
+        add(wasm::Op::i64_store, wasm::Op::local_get, wasm::Op::fused_i64store_get,
+            FusePack::a1_b2, false);
+        add(wasm::Op::i64_load, wasm::Op::i64_const, wasm::Op::fused_i64load_i64const,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i32_const, wasm::Op::local_set, wasm::Op::fused_i32const_set,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i32_const, wasm::Op::i32_const, wasm::Op::fused_i32const_i32const,
+            FusePack::a1_b2, true);
+        add(wasm::Op::drop, wasm::Op::local_get, wasm::Op::fused_drop_get, FusePack::a2, false);
+        add(wasm::Op::local_get, wasm::Op::i32_store, wasm::Op::fused_get_i32store,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_get, wasm::Op::i64_store, wasm::Op::fused_get_i64store,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i32_const, wasm::Op::i32_store, wasm::Op::fused_i32const_store,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i64_const, wasm::Op::i64_store, wasm::Op::fused_i64const_store,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i32_load, wasm::Op::local_set, wasm::Op::fused_i32load_set,
+            FusePack::a1_b2, true);
+        add(wasm::Op::i64_load, wasm::Op::local_set, wasm::Op::fused_i64load_set,
+            FusePack::a1_b2, true);
+        add(wasm::Op::local_set, wasm::Op::local_set, wasm::Op::fused_set_set,
+            FusePack::a1_b2, false);
+        // 条件分支 + 取数：走 false 分支时第二条根本不执行（见 handler 里的取消计数）。
+        add(wasm::Op::if_, wasm::Op::local_get, wasm::Op::fused_if_get, FusePack::a1_b2, false);
+        // 比较 + 分支（比较结果只用来分支，是最典型的 cb 形态）
+        const auto add_cmp_branch = [&](wasm::Op cmp) {
+            add(cmp, wasm::Op::if_, wasm::Op::fused_cmp_if, FusePack::a2_op1, false);
+            add(cmp, wasm::Op::br_if, wasm::Op::fused_cmp_br_if, FusePack::a2_brif, false);
+        };
+        for (const auto op : {wasm::Op::i32_eq, wasm::Op::i32_ne, wasm::Op::i32_lt_s,
+                              wasm::Op::i32_lt_u, wasm::Op::i32_gt_s, wasm::Op::i32_gt_u,
+                              wasm::Op::i32_le_s, wasm::Op::i32_le_u, wasm::Op::i32_ge_s,
+                              wasm::Op::i32_ge_u, wasm::Op::i64_eq, wasm::Op::i64_ne,
+                              wasm::Op::i64_lt_s, wasm::Op::i64_lt_u, wasm::Op::i64_gt_s,
+                              wasm::Op::i64_gt_u, wasm::Op::i64_le_s, wasm::Op::i64_le_u,
+                              wasm::Op::i64_ge_s, wasm::Op::i64_ge_u, wasm::Op::i32_eqz,
+                              wasm::Op::i64_eqz}) {
+            add_cmp_branch(op);
+        }
+        return r;
+    }();
+    return rules;
+}
+
+/// `fused_cmp_br_if` 的 b 槽打包：(标签深度 << 16) | 比较 opcode。
+[[nodiscard]] constexpr auto pack_cmp_br_if(std::uint32_t depth, std::uint32_t op) noexcept
+    -> std::uint32_t {
+    return (depth << 16) | (op & 0xFFFFu);
+}
+
+/// 保守预扫：标出所有"可能从别处跳进来"的 pc。over-approximate 只损失融合机会，不影响正确性。
+[[nodiscard]] auto collect_entries(const wasm::Func& fn) -> std::vector<std::uint8_t> {
+    auto entry = std::vector<std::uint8_t>(fn.code.size(), 0);
+    if (entry.empty()) return entry;
+    entry[0] = 1;
+    const auto mark = [&](std::uint32_t pc) {
+        if (pc < entry.size()) entry[pc] = 1;
+    };
+    // 结构化控制：块尾、else、以及分支落点
+    for (const auto& ci : fn.ctrl) {
+        mark(ci.end_pc);
+        mark(ci.end_pc + 1);
+        mark(ci.jump_pc);
+        mark(ci.jump_pc + 1);
+        if (ci.else_pc != 0) {
+            mark(ci.else_pc);
+            mark(ci.else_pc + 1);
+        }
+    }
+    // 异常：catch 后的落点
+    for (const auto& table : fn.catches) {
+        mark(table.end_pc);
+        mark(table.end_pc + 1);
+        for (const auto& clause : table.clauses) {
+            mark(clause.target_pc);
+            mark(clause.target_pc + 1);
+        }
+    }
+    for (std::size_t i = 0; i < fn.code.size(); ++i) {
+        const auto& in = fn.code[i];
+        switch (in.op) {
+            case wasm::Op::br:
+            case wasm::Op::br_if: mark(in.a); break;
+            case wasm::Op::else_: mark(in.a); break;
+            // 调用之后的指令是**返回地址**，也是最典型的"从别处落进来"。
+            case wasm::Op::call:
+            case wasm::Op::call_indirect: mark(static_cast<std::uint32_t>(i) + 1); break;
+            default: break;
+        }
+        // 其余控制流指令之后再无落点：块/循环/if/else/end 的落点已由 `fn.ctrl`
+        // （end_pc / jump_pc / else_pc）覆盖，br/return/throw 根本不落到下一条。
+    }
+    return entry;
+}
+
+/// 把一条函数体的指令数组就地融合。返回被融合的指令对数（统计/报告用）。
+auto fuse_function(wasm::Func& fn) -> std::size_t {
+    if (fn.code.size() < 2) return 0;
+    const auto entry = collect_entries(fn);
+    const auto& rules = fuse_rules();
+    std::size_t fused = 0;
+    for (std::size_t pc = 0; pc + 1 < fn.code.size(); ++pc) {
+        // 规则 2：第二条不能是可从别处进入的落点（槽位保留已能兜住，这条是审计用）
+        if (entry[pc + 1] != 0) continue;
+        const auto& first = fn.code[pc];
+        const auto& second = fn.code[pc + 1];
+        for (const auto& rule : rules) {
+            if (rule.first != first.op || rule.second != second.op) continue;
+            wasm::Instr merged{};
+            merged.op = rule.fused;
+            switch (rule.pack) {
+                case FusePack::a1_b2:
+                    merged.a = first.a;
+                    merged.b = second.a;
+                    break;
+                case FusePack::a1_op2:
+                    merged.a = first.a;
+                    merged.b = static_cast<std::uint32_t>(second.op);
+                    break;
+                case FusePack::a2_op1:
+                    merged.a = second.a;
+                    merged.b = static_cast<std::uint32_t>(first.op);
+                    break;
+                case FusePack::a2_brif:
+                    merged.a = second.a;
+                    merged.b = pack_cmp_br_if(second.b, static_cast<std::uint32_t>(first.op));
+                    break;
+                case FusePack::a1:
+                    merged.a = first.a;
+                    merged.b = 0;
+                    break;
+                case FusePack::a2:
+                    merged.a = second.a;
+                    merged.b = 0;
+                    break;
+            }
+            // 第二条指令**原样保留**在 pc+1：任何从 pc+1 进入的执行仍然单条正确。
+            fn.code[pc] = merged;
+            ++fused;
+            ++pc;  // 跳过已融合的第二条（它保留为回退槽位）
+            break;
+        }
+    }
+    return fused;
+}
+
+/// 对整份模块做融合。返回融合条数。
+auto fuse_module(wasm::WasmModule& module) -> std::size_t {
+    std::size_t total = 0;
+    for (auto& fn : module.funcs) total += fuse_function(fn);
+    return total;
+}
+
+/// §19.5 超指令融合的逃生门：`CUPEL_NO_SUPER=1` 时完全关闭融合（A/B 对照与故障排查用）。
+/// 只读一次环境变量（进程内语义固定），因此开关不会在两次 `Vm::load` 之间漂移。
+[[nodiscard]] auto super_disabled() -> bool {
+    static const bool off = [] {
+        const char* env = std::getenv("CUPEL_NO_SUPER");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return off;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1592,7 +1965,13 @@ auto Vm::load(std::vector<std::byte> bytes) -> Result<Vm> {
 auto Vm::load_module(wasm::WasmModule module) -> Result<Vm> {
     if (auto st = wasm::validate(module)) return std::unexpected(*st);
 
+    // §19.5：超指令融合。**只改这份解释器私有的解码副本**——wasm 字节、`lower` 发码、
+    // 校验结果都不受影响；模块一旦封成 `shared_ptr<const>`，运行期再无写入。
+    // `CUPEL_NO_SUPER=1` 可整体关掉（A/B 对照 + 逃生门）。
+    const std::size_t fused = super_disabled() ? 0 : fuse_module(module);
+
     Vm vm;
+    vm.fused_pairs_ = fused;
     vm.module_ = std::make_shared<const wasm::WasmModule>(std::move(module));
     if (auto st = vm.instantiate()) return std::unexpected(*st);
     return vm;
@@ -7253,12 +7632,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         const auto pop_f64 = [this] { return f64_of_bits(pop()); };
 
         // 执行 br：按标签深度恢复栈并跳到预解析落点。
-        const auto do_br = [&] {
-            if (ins.b >= ctx_.ctrls.size() - fr.ctrl_base) {
-                trap_now(ErrCode::rt_trap, std::format("br 标签深度 {} 越界", ins.b));
+        // 参数化是为了让超指令（cmp+br_if）复用同一段语义，避免两份实现漂移。
+        const auto do_br_to = [&](std::uint32_t depth, std::uint32_t target) {
+            if (depth >= ctx_.ctrls.size() - fr.ctrl_base) {
+                trap_now(ErrCode::rt_trap, std::format("br 标签深度 {} 越界", depth));
                 return;
             }
-            const auto idx = ctx_.ctrls.size() - 1 - ins.b;
+            const auto idx = ctx_.ctrls.size() - 1 - depth;
             const auto height = ctx_.ctrls[idx].height;
             const auto arity = ctx_.ctrls[idx].info->arity;
             const auto is_loop = ctx_.ctrls[idx].info->kind == wasm::CtrlInfo::Kind::loop;
@@ -7279,7 +7659,54 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
 
             ctx_.ctrls.resize(is_loop ? static_cast<std::size_t>(idx) + 1
                                   : static_cast<std::size_t>(idx));
-            fr.pc = ins.a;
+            fr.pc = target;
+        };
+        const auto do_br = [&] { do_br_to(ins.b, ins.a); };
+
+        // —— 超指令的公共收尾（§19.5）——
+        // 逐条执行时，两条指令之间还会经过"主循环尾部 + 循环头部"这两处检查；融合后
+        // 必须在两条之间原样重放它们，才能保证可观测行为（trap、预算、peak_stack）不变：
+        //  * mid_pair()  = 循环尾部的 max_stack_values + stats_.peak_stack
+        //  * next_step() = 循环头部的指令预算（计第二条指令；超预算则第二条不执行）
+        const auto mid_pair = [&]() -> bool {
+            if (ctx_.stack.size() > opt.max_stack_values) {
+                trap_now(ErrCode::rt_stack_overflow,
+                         std::format("操作数栈超过上限 {} 个值", opt.max_stack_values));
+                return false;
+            }
+            stats_.peak_stack =
+                std::max(stats_.peak_stack, static_cast<std::uint32_t>(ctx_.stack.size()));
+            return true;
+        };
+        // 超指令里第一条的值被第二条直接消费掉时（例如 get+cmp），栈上其实没有那一次
+        // push；用"若逐条执行此刻应有的深度"喂给同一套检查，行为才完全一致。
+        const auto mid_pair_at = [&](std::size_t height_after_first) -> bool {
+            if (height_after_first > opt.max_stack_values) {
+                trap_now(ErrCode::rt_stack_overflow,
+                         std::format("操作数栈超过上限 {} 个值", opt.max_stack_values));
+                return false;
+            }
+            stats_.peak_stack = std::max(stats_.peak_stack,
+                                         static_cast<std::uint32_t>(height_after_first));
+            return true;
+        };
+        const auto next_step = [&]() -> bool {
+            if (++stats_.steps > opt.max_steps) {
+                trap_now(ErrCode::rt_trap,
+                         std::format("指令预算耗尽（上限 {} 步）", opt.max_steps));
+                return false;
+            }
+            return true;
+        };
+        // 局部变量槽定位（保留与单条 local.get/local.set 相同的越界 trap）。
+        constexpr auto no_slot = 0xFFFF'FFFFu;
+        const auto slot_of = [&](std::uint32_t a) -> std::uint32_t {
+            const auto idx = fr.local_base + a;
+            if (idx >= ctx_.locals.size()) {
+                trap_now(ErrCode::rt_trap, std::format("局部变量索引 {} 越界", a));
+                return no_slot;
+            }
+            return idx;
         };
 
         switch (ins.op) {
@@ -7924,6 +8351,460 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 (void)pop();
                 ++fr.pc;
                 break;
+
+            // =================================================================
+            // 超指令（§19.5）：由 `fuse_module` 在加载期生成，执行两条指令后 pc += 2。
+            // 每个 case 的固定结构：第一条 → 补做两条之间的边界检查（mid_pair/next_step）
+            // → 第二条。trap 时立即 break（pc 不再前进），与逐条执行完全一致。
+            // =================================================================
+            case wasm::Op::fused_get_get: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                push(ctx_.locals[s1], ctx_.local_tags[s1] != 0);
+                if (!mid_pair() || !next_step()) break;
+                const auto s2 = slot_of(ins.b);
+                if (s2 == no_slot) break;
+                push(ctx_.locals[s2], ctx_.local_tags[s2] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i32const: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                push(ctx_.locals[s1], ctx_.local_tags[s1] != 0);
+                if (!mid_pair() || !next_step()) break;
+                push(zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.b))));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i64const: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                push(ctx_.locals[s1], ctx_.local_tags[s1] != 0);
+                if (!mid_pair() || !next_step()) break;
+                push(static_cast<std::uint64_t>(consts.get_i64(ins.b)));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i32load: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(ctx_.locals[s1]);
+                const auto v = load_mem(addr, ins.b, 4);
+                if (!ctx_.trap) push(zero_extend(static_cast<std::uint32_t>(v)));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i64load: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(ctx_.locals[s1]);
+                const auto v = load_mem(addr, ins.b, 8);
+                if (!ctx_.trap) push(v);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i32bin: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto rhs = as_u32(ctx_.locals[s1]);
+                const auto lhs = as_u32(pop());
+                push(zero_extend(binop_i32(static_cast<wasm::Op>(ins.b), lhs, rhs)));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i64bin: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto rhs = ctx_.locals[s1];
+                const auto lhs = pop();
+                push(binop_i64(static_cast<wasm::Op>(ins.b), lhs, rhs));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i32cmp: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto rhs = as_u32(ctx_.locals[s1]);
+                const auto lhs = as_u32(pop());
+                push(cmp_i32(static_cast<wasm::Op>(ins.b), lhs, rhs) ? 1u : 0u);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i64cmp: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto rhs = ctx_.locals[s1];
+                const auto lhs = pop();
+                push(cmp_i64(static_cast<wasm::Op>(ins.b), lhs, rhs) ? 1u : 0u);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_set: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                const auto v = ctx_.locals[s1];
+                const auto tag = ctx_.local_tags[s1];
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto s2 = slot_of(ins.b);
+                if (s2 == no_slot) break;
+                ctx_.locals[s2] = v;
+                ctx_.local_tags[s2] = tag;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_set_get: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                const auto tag = ctx_.stack_tags.back();
+                const auto v = pop();
+                ctx_.locals[s1] = v;
+                ctx_.local_tags[s1] = tag;
+                if (!next_step()) break;
+                const auto s2 = slot_of(ins.b);
+                if (s2 == no_slot) break;
+                push(ctx_.locals[s2], ctx_.local_tags[s2] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32const_bin: {
+                const auto rhs = static_cast<std::uint32_t>(consts.get_i32(ins.a));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto lhs = as_u32(pop());
+                push(zero_extend(binop_i32(static_cast<wasm::Op>(ins.b), lhs, rhs)));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64const_bin: {
+                const auto rhs = static_cast<std::uint64_t>(consts.get_i64(ins.a));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto lhs = pop();
+                push(binop_i64(static_cast<wasm::Op>(ins.b), lhs, rhs));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32const_cmp: {
+                const auto rhs = static_cast<std::uint32_t>(consts.get_i32(ins.a));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto lhs = as_u32(pop());
+                push(cmp_i32(static_cast<wasm::Op>(ins.b), lhs, rhs) ? 1u : 0u);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64const_cmp: {
+                const auto rhs = static_cast<std::uint64_t>(consts.get_i64(ins.a));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto lhs = pop();
+                push(cmp_i64(static_cast<wasm::Op>(ins.b), lhs, rhs) ? 1u : 0u);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32bin_set: {
+                const auto b = as_u32(pop());
+                const auto a = as_u32(pop());
+                const auto r = binop_i32(static_cast<wasm::Op>(ins.b), a, b);
+                if (!next_step()) break;
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                ctx_.locals[s] = zero_extend(r);
+                ctx_.local_tags[s] = 0;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64bin_set: {
+                const auto b = pop();
+                const auto a = pop();
+                const auto r = binop_i64(static_cast<wasm::Op>(ins.b), a, b);
+                if (!next_step()) break;
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                ctx_.locals[s] = r;
+                ctx_.local_tags[s] = 0;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32bin_store: {
+                const auto b = as_u32(pop());
+                const auto a = as_u32(pop());
+                const auto r = binop_i32(static_cast<wasm::Op>(ins.b), a, b);
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.a, 4, zero_extend(r));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64bin_store: {
+                const auto b = pop();
+                const auto a = pop();
+                const auto r = binop_i64(static_cast<wasm::Op>(ins.b), a, b);
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.a, 8, r);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32load_drop: {
+                const auto addr = as_u32(pop());
+                (void)load_mem(addr, ins.a, 4);
+                if (ctx_.trap) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64load_drop: {
+                const auto addr = as_u32(pop());
+                (void)load_mem(addr, ins.a, 8);
+                if (ctx_.trap) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_tee_drop: {
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                const auto tag = ctx_.stack_tags.back();
+                const auto v = pop();
+                ctx_.locals[s] = v;
+                ctx_.local_tags[s] = tag;
+                if (!next_step()) break;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32store_get: {
+                const auto v = pop();
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.a, 4, v);
+                if (ctx_.trap) break;
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                push(ctx_.locals[s], ctx_.local_tags[s] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64store_get: {
+                const auto v = pop();
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.a, 8, v);
+                if (ctx_.trap) break;
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                push(ctx_.locals[s], ctx_.local_tags[s] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64load_i64const: {
+                const auto addr = as_u32(pop());
+                const auto v = load_mem(addr, ins.a, 8);
+                if (ctx_.trap) break;
+                push(v);
+                if (!mid_pair() || !next_step()) break;
+                push(static_cast<std::uint64_t>(consts.get_i64(ins.b)));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32const_set: {
+                const auto v = zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.a)));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                ctx_.locals[s] = v;
+                ctx_.local_tags[s] = 0;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32const_i32const: {
+                push(zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.a))));
+                if (!mid_pair() || !next_step()) break;
+                push(zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.b))));
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_drop_get: {
+                (void)pop();
+                if (!next_step()) break;
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                push(ctx_.locals[s], ctx_.local_tags[s] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i32store: {
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                const auto v = ctx_.locals[s];
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.b, 4, v);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_get_i64store: {
+                const auto s = slot_of(ins.a);
+                if (s == no_slot) break;
+                const auto v = ctx_.locals[s];
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.b, 8, v);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32const_store: {
+                const auto v = zero_extend(static_cast<std::uint32_t>(consts.get_i32(ins.a)));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.b, 4, v);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64const_store: {
+                const auto v = static_cast<std::uint64_t>(consts.get_i64(ins.a));
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto addr = as_u32(pop());
+                store_mem(addr, ins.b, 8, v);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i32load_set: {
+                const auto addr = as_u32(pop());
+                const auto v = load_mem(addr, ins.a, 4);
+                if (ctx_.trap) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                ctx_.locals[s] = zero_extend(static_cast<std::uint32_t>(v));
+                ctx_.local_tags[s] = 0;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_i64load_set: {
+                const auto addr = as_u32(pop());
+                const auto v = load_mem(addr, ins.a, 8);
+                if (ctx_.trap) break;
+                if (!mid_pair_at(ctx_.stack.size() + 1)) break;
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                ctx_.locals[s] = v;
+                ctx_.local_tags[s] = 0;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_set_set: {
+                const auto s1 = slot_of(ins.a);
+                if (s1 == no_slot) break;
+                const auto tag1 = ctx_.stack_tags.back();
+                const auto v1 = pop();
+                ctx_.locals[s1] = v1;
+                ctx_.local_tags[s1] = tag1;
+                if (!next_step()) break;
+                const auto s2 = slot_of(ins.b);
+                if (s2 == no_slot) break;
+                const auto tag2 = ctx_.stack_tags.back();
+                const auto v2 = pop();
+                ctx_.locals[s2] = v2;
+                ctx_.local_tags[s2] = tag2;
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_cmp_if: {
+                const auto cmp_op = static_cast<wasm::Op>(ins.b);
+                bool cond = false;
+                if (cmp_op == wasm::Op::i32_eqz || cmp_op == wasm::Op::i64_eqz) {
+                    cond = cmp_op == wasm::Op::i32_eqz ? as_u32(pop()) == 0 : pop() == 0;
+                } else if (static_cast<std::uint16_t>(cmp_op) >=
+                               static_cast<std::uint16_t>(wasm::Op::i32_eq) &&
+                           static_cast<std::uint16_t>(cmp_op) <=
+                               static_cast<std::uint16_t>(wasm::Op::i32_ge_u)) {
+                    const auto b = as_u32(pop());
+                    const auto a = as_u32(pop());
+                    cond = cmp_i32(cmp_op, a, b);
+                } else {
+                    const auto b = pop();
+                    const auto a = pop();
+                    cond = cmp_i64(cmp_op, a, b);
+                }
+                if (!next_step()) break;
+                const auto& ci = fr.fn->ctrl[ins.a];
+                ctx_.ctrls.push_back(
+                    CtrlFrame{&ci, static_cast<std::uint32_t>(ctx_.stack.size())});
+                if (cond) {
+                    fr.pc += 2;
+                } else {
+                    fr.pc = ci.else_pc != 0 ? ci.else_pc + 1 : ci.end_pc;
+                }
+                break;
+            }
+            case wasm::Op::fused_if_get: {
+                // 注意：`if` 走 false 分支时**第二条不执行**——此时不能给第二条计预算步数，
+                // pc 直接落到 if 自己的落点（else_pc+1 或 end_pc）。
+                const auto cond = as_u32(pop());
+                const auto& ci = fr.fn->ctrl[ins.a];
+                ctx_.ctrls.push_back(
+                    CtrlFrame{&ci, static_cast<std::uint32_t>(ctx_.stack.size())});
+                if (cond == 0) {
+                    fr.pc = ci.else_pc != 0 ? ci.else_pc + 1 : ci.end_pc;
+                    break;
+                }
+                if (!next_step()) break;
+                const auto s = slot_of(ins.b);
+                if (s == no_slot) break;
+                push(ctx_.locals[s], ctx_.local_tags[s] != 0);
+                fr.pc += 2;
+                break;
+            }
+            case wasm::Op::fused_cmp_br_if: {
+                const auto cmp_op = static_cast<wasm::Op>(ins.b & 0xFFFFu);
+                const auto depth = ins.b >> 16;
+                bool cond = false;
+                if (cmp_op == wasm::Op::i32_eqz || cmp_op == wasm::Op::i64_eqz) {
+                    cond = cmp_op == wasm::Op::i32_eqz ? as_u32(pop()) == 0 : pop() == 0;
+                } else if (static_cast<std::uint16_t>(cmp_op) >=
+                               static_cast<std::uint16_t>(wasm::Op::i32_eq) &&
+                           static_cast<std::uint16_t>(cmp_op) <=
+                               static_cast<std::uint16_t>(wasm::Op::i32_ge_u)) {
+                    const auto b = as_u32(pop());
+                    const auto a = as_u32(pop());
+                    cond = cmp_i32(cmp_op, a, b);
+                } else {
+                    const auto b = pop();
+                    const auto a = pop();
+                    cond = cmp_i64(cmp_op, a, b);
+                }
+                if (!next_step()) break;
+                if (cond) {
+                    do_br_to(depth, ins.a);
+                } else {
+                    fr.pc += 2;
+                }
+                break;
+            }
 
             // —— i32 比较 ——
             case wasm::Op::i32_eqz:

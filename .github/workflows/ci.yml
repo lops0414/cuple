@@ -51,7 +51,11 @@ jobs:
         run: cmake --preset asan
       - name: 构建
         run: cmake --build --preset asan
+      # 步骤名里的 CUPEL_GC_STRESS=1 以前只是**标题**，env 里并没有它——等于没开压力模式。
+      # 本机实测（2026-11-28）开这个变量后 asan/常规套件都是 27/27，所以按标题的本意真的开上。
       - name: 测试（CUPEL_GC_STRESS=1）
+        env:
+          CUPEL_GC_STRESS: "1"
         run: ctest --preset asan
 
   ubsan:

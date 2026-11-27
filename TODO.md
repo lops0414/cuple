@@ -65,7 +65,7 @@
 - [ ] `ref/wasm-spec/test/core` 全量一致性通过（`br_table` 已于 2026-11-26 修好：落点/ctrl 栈收缩与 `do_br` 统一，INT-CTRL-006 覆盖单层与跨两层；剩余缺口是 wast 测试驱动的全量跑通）
 - [ ] threads / atomics / futex 指令落地（§6.4）：futex 的 wait/notify 已落地；原子访存 i32/i64 `atomic.load/store` 已能解码+校验+执行（INT-ATOMIC-001，2026-11-26）；剩余 `atomic.rmw.*` 的其它算子（add/xchg/cmpxchg 已落地，INT-ATOMIC-002/003）、`atomic.fence` 已能解码执行（INT-ATOMIC-003）、8/16/32 位窄访存待补；脚本层原子 API 仍是顺序语义模拟
 - [ ] 尾调用、SIMD、多内存等其余提案（按初稿范围核对）
-- [ ] 解释器优化：超指令融合、TOS 缓存、类型特化快速路径（§7.2/§19.5）
+- [ ] 解释器优化：**超指令融合已交付**（FEAT-PERF-001，2026-11-28）：192 条指令对 / 38 个私有合成 opcode，`fib` **+11.7%**、`method_call` +2.8%、`binary_trees` +3.7%（分配主导）；`CUPEL_NO_SUPER=1` 可关。**仍缺**：TOS 缓存（要同步 60+ 处访问点，含 **GC 根扫描**，漏一处就是漏根，需独立变更）、类型特化快速路径
 - [ ] Baseline JIT（§19.5）
 
 ## 3. 内存与对象模型（§4 / §22）

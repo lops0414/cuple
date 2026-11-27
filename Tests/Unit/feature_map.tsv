@@ -586,4 +586,5 @@ FEAT-SEMA-017	§22.3.1	static 初值失败回滚（`once_abort` 1→0 CAS + 唤�
 FEAT-FUNC-012	§22.3.1	标量 `inout` 参数：一个普通 wasm 形参（读入）+ 一个额外 result（写回），结果序 `[返回?, out1..outM, inout1..inoutN]`；用户类型/容器仍走地址通路	done	Tests/Unit/lang/func_test.cpp	25
 FEAT-LAMBDA-002	§2.8	泛型 lambda：形参 `_`/返回 `-> _` 按调用点单态化（含捕获组合）、泛型函数返回用 T 的闭包；`_lambda_N` 引用先解析到当前函数自己的子声明	done	Tests/Unit/lang/func_test.cpp	14
 FEAT-ERR-HOST-001	§9.4	宿主 C++ 异常 → 脚本 `std::error`：`system_error`→`io`（code=error_code）、`invalid_argument`/`out_of_range`→`bounds`、其余 `std::exception`→`runtime`；非 `std::exception` 也给固定 message 而非 trap；`cupel.err` 自定义节携带 `std::error` tag	done	Tests/Unit/lang/interop_test.cpp	8
+FEAT-PERF-001	§7.2	解释器超指令融合（解释器内部 peephole）：192 条指令对规则 / 38 个私有合成 opcode，在 `load_module` 里就地改写解码副本（字节与校验结果不变），`CUPEL_NO_SUPER=1` 可关掉做 A/B	done	Tests/Unit/interp/e2e_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

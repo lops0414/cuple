@@ -231,6 +231,51 @@ enum class Op : std::uint16_t {
     i64_atomic_rmw_xchg = 0xFE42,
     i32_atomic_rmw_cmpxchg = 0xFE48,
     i64_atomic_rmw_cmpxchg = 0xFE49,
+
+    // —— 解释器内部"超指令"（§19.5 解释器 peephole 融合）——
+    // **只存在于 `interp` 解码后的解释器副本里**：加载期把相邻两条指令合成一条，
+    // 绝不写回 wasm 字节，也不会出现在 `decode`/`validate`/反汇编/产物中。
+    // 取值放在 0xFF00 段，与本模块所有真实 opcode（≤ 0xFE49）不相交；`is_valid_opcode`
+    // 与 `op_name` 都不认识它们，因此任何把它们当真实指令的代码路径都会立刻失败，
+    // 而不是静默产出错误结果。
+    fused_get_get = 0xFF00,           // a = local1, b = local2
+    fused_get_i32const = 0xFF01,      // a = local,  b = 常量池下标
+    fused_get_i64const = 0xFF02,      // a = local,  b = 常量池下标
+    fused_get_i32load = 0xFF03,       // a = local,  b = 访存偏移
+    fused_get_i64load = 0xFF04,       // a = local,  b = 访存偏移
+    fused_get_i32bin = 0xFF05,        // a = local,  b = 二元运算 opcode
+    fused_get_i64bin = 0xFF06,        // a = local,  b = 二元运算 opcode
+    fused_get_i32cmp = 0xFF07,        // a = local,  b = 比较 opcode
+    fused_get_i64cmp = 0xFF08,        // a = local,  b = 比较 opcode
+    fused_get_set = 0xFF09,           // a = get 的 local, b = set 的 local
+    fused_set_get = 0xFF0A,           // a = set 的 local, b = get 的 local
+    fused_i32const_bin = 0xFF0B,      // a = 常量池下标, b = 二元运算 opcode
+    fused_i64const_bin = 0xFF0C,      // a = 常量池下标, b = 二元运算 opcode
+    fused_i32const_cmp = 0xFF0D,      // a = 常量池下标, b = 比较 opcode
+    fused_i64const_cmp = 0xFF0E,      // a = 常量池下标, b = 比较 opcode
+    fused_i32bin_set = 0xFF0F,        // a = local,  b = 二元运算 opcode
+    fused_i64bin_set = 0xFF10,        // a = local,  b = 二元运算 opcode
+    fused_i32bin_store = 0xFF11,      // a = 访存偏移, b = 二元运算 opcode
+    fused_i64bin_store = 0xFF12,      // a = 访存偏移, b = 二元运算 opcode
+    fused_i32load_drop = 0xFF13,      // a = 访存偏移
+    fused_i64load_drop = 0xFF14,      // a = 访存偏移
+    fused_tee_drop = 0xFF15,          // a = local
+    fused_i32store_get = 0xFF16,      // a = 访存偏移, b = local
+    fused_i64store_get = 0xFF17,      // a = 访存偏移, b = local
+    fused_i64load_i64const = 0xFF18,  // a = 访存偏移, b = 常量池下标
+    fused_i32const_set = 0xFF19,      // a = 常量池下标, b = local
+    fused_i32const_i32const = 0xFF1A, // a = 常量池下标, b = 常量池下标
+    fused_cmp_if = 0xFF1B,            // a = if 的 ctrl 下标, b = 比较 opcode
+    fused_cmp_br_if = 0xFF1C,         // a = 落点 pc, b = (标签深度 << 16) | 比较 opcode
+    fused_drop_get = 0xFF1D,          // a = 后续 local.get 的 local
+    fused_get_i32store = 0xFF1E,      // a = local, b = 访存偏移
+    fused_get_i64store = 0xFF1F,      // a = local, b = 访存偏移
+    fused_i32const_store = 0xFF20,    // a = 常量池下标, b = 访存偏移
+    fused_i64const_store = 0xFF21,    // a = 常量池下标, b = 访存偏移
+    fused_i32load_set = 0xFF22,       // a = 访存偏移, b = local
+    fused_i64load_set = 0xFF23,       // a = 访存偏移, b = local
+    fused_set_set = 0xFF24,           // a = 第一条的 local, b = 第二条的 local
+    fused_if_get = 0xFF25,            // a = if 的 ctrl 下标, b = local.get 的 local
 };
 
 /// 指令名（wat 反汇编与诊断共用）。

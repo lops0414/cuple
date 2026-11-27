@@ -1817,3 +1817,130 @@ main: () -> int = {
     // Σ(i + i+1) for i∈[0,20000) = 20000×20000 = 4e8 → mod 1000 = 0
     CUPEL_CHECK_EQ(r.output, std::string{"acc=0"} + static_cast<char>(10));
 }
+
+// FEAT-GC-PART-001（§6.10）：**分区数不足时，0 号分区也必须是正常分区**。
+// 旧实现里 0 号是"兜底"分区：并发分配线程数超过分区数时，多出来的线程回落到 0 号，
+// 而 0 号分区的页属主被发布成 `page_owner == 0`，标记路径把 0 读作"非托管页"→整片跳过。
+// 于是"分区缓冲里的对象一定能被清扫看见"这条保证在这些线程上失效：**存活对象被误回收**
+// （`CUPEL_MAX_THREADS=256` 且分区只有 65 个时可达）。
+//
+// 复现方式：`CUPEL_GC_PARTITIONS=4` 把分区数压到 4（主执行体 + 8 个线程 = 9 个分配者），
+// 不真开 65 个 OS 线程就能走同一条"线程数 > 分区数"的路径（默认 257 个分区覆盖
+// `CUPEL_MAX_THREADS` 的 256 + 主执行体）。8 个线程各分配一个 Keep 并停在原地，
+// 主执行体用 `runtime.debug_gc()` 发起停止世界回收（停车拍根快照 → 标记 → 清扫）；
+// 每个线程随后只看**自己那个对象**是否被终结（`gone` 位图里的自己那一位），
+// 因此"别人的对象后来才死"不会造成误报。
+CUPEL_TEST(gc, partition_overflow_keeps_live_objects_marked) {
+    // 把分区数临时压到 4；用例结束后恢复（分区数在 SharedState 构造时读取）。
+    struct PartitionsEnv {
+        bool had{false};
+        std::string prev{};
+        PartitionsEnv() {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+            if (const char* p = std::getenv("CUPEL_GC_PARTITIONS"); p != nullptr) {
+                prev = p;
+                had = true;
+            }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+#ifdef _WIN32
+            (void)::_putenv("CUPEL_GC_PARTITIONS=4");
+#else
+            (void)setenv("CUPEL_GC_PARTITIONS", "4", 1);
+#endif
+        }
+        ~PartitionsEnv() {
+#ifdef _WIN32
+            (void)::_putenv(had ? ("CUPEL_GC_PARTITIONS=" + prev).c_str()
+                                : "CUPEL_GC_PARTITIONS=");
+#else
+            if (had) {
+                (void)setenv("CUPEL_GC_PARTITIONS", prev.c_str(), 1);
+            } else {
+                (void)unsetenv("CUPEL_GC_PARTITIONS");
+            }
+#endif
+        }
+        PartitionsEnv(const PartitionsEnv&) = delete;
+        auto operator=(const PartitionsEnv&) -> PartitionsEnv& = delete;
+    } env_guard;
+    (void)env_guard;
+
+    auto r = run_source(R"(
+import std;
+
+// 每个 Keep 被终结时，把自己那一位记进位图：线程随后只查自己那一位。
+shared gone: std::atomic<i64> = 0;
+shared ready: std::atomic<i64> = 0;
+shared go: std::atomic<i64> = 0;
+
+Keep: type = {
+    next: std::optional<Keep> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
+    id: i64 = 0;
+    operator=: (out this, i: i64) = { id = i; }
+    operator=: (move this) = {
+        bit: i64 = 1;
+        gone.fetch_or(bit << id);
+    }
+}
+
+work: (tid: i64) = {
+    n := Keep(tid);                     // 本线程分区里的存活对象
+    ready.fetch_add(1);
+    spin: i64 = 0;
+    while go.load() == 0 { spin += 1; } // 停在安全点上，主执行体在此拍根快照
+    tail: i64 = 0;
+    while tail < 100000 { tail += 1; }  // 留给 finalizer 一点时间（若 n 已被误回收）
+    bit: i64 = 1;
+    mask: i64 = bit << tid;
+    mine: i64 = gone.load() & mask;     // 非 0 ⇒ 我这个对象被当垃圾回收了
+    std::println("keep tid=(tid)$ id=(n.id)$ gone=(mine)$");
+}
+
+main: () -> int = {
+    t0 := thread::spawn(work, 0);
+    t1 := thread::spawn(work, 1);
+    t2 := thread::spawn(work, 2);
+    t3 := thread::spawn(work, 3);
+    t4 := thread::spawn(work, 4);
+    t5 := thread::spawn(work, 5);
+    t6 := thread::spawn(work, 6);
+    t7 := thread::spawn(work, 7);
+    wait: i64 = 0;
+    while ready.load() < 8 { wait += 1; }   // 等 8 个对象都分配完再拍快照
+    runtime.debug_gc();                      // 线程仍在跑 → 停止世界回收
+    go.store(1);
+    t0.join(); t1.join(); t2.join(); t3.join();
+    t4.join(); t5.join(); t6.join(); t7.join();
+    runtime.debug_gc();                      // 收尾：这些 Keep 现在才真正不可达
+    after: i64 = 0;
+    while after < 100000 { after += 1; }     // 让 8 个 finalizer 都跑完
+    std::println("final gone=(gone.load())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    if (!r.ran) {
+        for (const auto& d : r.diagnostics) std::println(std::cerr, "DIAG {}", d.message);
+        return;
+    }
+    // ① 停止世界回收**确实**发生过（否则本用例证明不了任何事）。
+    CUPEL_CHECK(r.stats.runs > 0u);
+    CUPEL_CHECK(r.stats.stw_runs > 0u);
+    // ② 每个线程自己的对象都没被回收，载荷也没被复用改坏。
+    bool all_alive = true;
+    for (int i = 0; i < 8; ++i) {
+        const auto want = std::format("keep tid={} id={} gone=0", i, i);
+        if (r.output.find(want) == std::string::npos) all_alive = false;
+    }
+    if (!all_alive) std::println("实际输出:\n{}", r.output);
+    CUPEL_CHECK(all_alive);
+    // ③ 线程结束、这些对象真正不可达之后，8 个 finalizer 必须全部跑到（不泄漏）。
+    CUPEL_CHECK(r.output.find("final gone=255") != std::string::npos);
+}

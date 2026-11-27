@@ -590,4 +590,5 @@ FEAT-PERF-001	§7.2	解释器超指令融合（解释器内部 peephole）：192
 FEAT-RT-HEAP-001	§4.1	`rt::Heap` 与 §4.1/§4.2/§21.3 对齐：quarantine 淘汰改为"两个预算都超才淘汰"（取大者）+ `CUPEL_QUARANTINE_MB`；释放后对象体填 `0xFF`；跨 slab 查表改用 `base_offset`（修掉第二 slab 对象既不进 quarantine 也不记账的 bug）	done	Tests/Unit/rt/heap_test.cpp	11
 FEAT-GC-033	§6.10	per-partition 分配缓冲（16 KiB arena，零共享锁）内部两处 O(n) 热点：自由表改 FIFO 环形游标（O(1) 取/放）、分区 handle 索引改开放寻址；`CUPEL_NO_TLAB=1` 可退化成全局单锁做 A/B；`gc_collect` 语义收紧（先 join 在飞轮次再重起一轮）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-WAST-001	§16.3	`cupel-wast`：wasm 规范 `.wast` 子集驱动（`assert_return`/`assert_trap`/`assert_invalid`，含 hex float 与 nan 期望）；20 个 core 文件实测 6925 通过 / 462 失败 / 333 跳过，失败已归 10 个根因	done	Tests/Unit/rt/wast_test.cpp	3
+FEAT-GC-034	§6.10	GC 分区回落隐患修复：`page_owner` 每页存「分区 id + 1」（0 只表示非托管页）、三处消费点统一走 `part_of_handle()`、分区数 65→257、`part()` 改轮转取模（不存在回落到特殊分区）、`CUPEL_GC_PARTITIONS` 可下调做确定性复现	done	Tests/Unit/lang/gc_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

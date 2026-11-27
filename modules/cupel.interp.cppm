@@ -765,9 +765,9 @@ public:
             shared_->gc_roots.erase(h);
         };
         host_ctx_.is_live = [this](std::uint32_t h) {
-            const auto pid = shared_->page_owner_of(h);
-            if (pid == 0) return false;
-            auto& p = *shared_->gc_parts[pid];
+            auto* pp = shared_->part_of_handle(h);
+            if (pp == nullptr) return false;
+            auto& p = *pp;
             std::lock_guard lk(p.mu);
             std::uint32_t slot = 0;
             return p.index.find(h, slot) && !p.objects[slot].freed;
@@ -964,6 +964,8 @@ struct SharedState {
         std::recursive_mutex gc_mu{};
         /// 分区堆（§14 阶段 A）：每个执行线程一个分区。对象表/索引/自由表都是
         /// **分区私有**的，分配只取本分区锁（无争用），绝不出现保护所有分区的全局锁。
+        /// §6.10：分区数不足时多线程**共享**分区（分区锁串行化，语义安全）；
+        /// **0 号分区是正常分区**，不再是"兜底特例"（见 `publish_pages` 的 id+1 编码）。
         /// 锁序固定：分区锁 → `gc_mu`（`gc_mu` 只保护 finalizer/灰色队列/根集）。
         struct GcPartition {
             /// handle（载荷偏移）→ `objects` 下标。**开放寻址 + 线性探测**，刻意不用
@@ -1079,41 +1081,100 @@ struct SharedState {
             }
             std::uint32_t arena_cur{};
             std::uint32_t arena_end{};
-            std::uint8_t id{};
+            /// 分区下标（= 在 `gc_parts` 里的位置）。**不是**页属主的编码值：
+            /// `publish_pages` 存的是 `id + 1`，因为 0 要留给"非托管页"。
+            std::uint32_t id{};
             std::uint64_t total_bytes{};
             std::uint64_t live_bytes{};
             std::uint64_t alloc_since{};
         };
-        static constexpr std::uint32_t kGcPartitionCount = 65;  // 0 = 兜底共享分区
+        /// §6.1：线程数上限的默认值（`CUPEL_MAX_THREADS` 可覆盖）。
+        static constexpr std::int64_t kDefaultMaxThreads = 256;
+        /// §6.10：分区数上限 = 线程上限 + 主执行体 = 257。分区**不再有 0 号兜底特例**：
+        /// 0 号与其它分区完全等价（页属主编码 id+1），因此"线程数 > 分区数"只会让
+        /// 多个线程**共享**分区（分区锁串行化），不会再把对象放进一个
+        /// "标记阶段被整体忽略"的分区。
+        static constexpr std::uint32_t kGcPartitionMax =
+            static_cast<std::uint32_t>(kDefaultMaxThreads) + 1;
+        static_assert(kGcPartitionMax > static_cast<std::uint32_t>(kDefaultMaxThreads),
+                      "§6.10：分区数必须 > 线程上限（否则只能靠共享分区，失去无争用分配）");
+        static_assert(kGcPartitionMax + 1u <= 0xFFFFu,
+                      "页属主表用 uint16 存 id+1，分区数必须留出可编码余量");
         static constexpr std::uint32_t kGcPageShift = 14;       // 16 KiB 页属主粒度
         static constexpr std::uint32_t kGcPageCount = 1u << (32u - kGcPageShift);
-        std::array<std::unique_ptr<GcPartition>, kGcPartitionCount> gc_parts{};
-        std::atomic<std::uint32_t> gc_next_part{1};
-        /// handle（线性内存偏移）→ 分区 id：分配时 release 发布，标记时 acquire 读。
-        std::vector<std::uint8_t> page_owner{};
+        /// 实际分区数（构造时定；`CUPEL_GC_PARTITIONS` 只能**下调**，测试用）。
+        std::uint32_t gc_partition_count{kGcPartitionMax};
+        /// 分区数组：**一次分配、就地构造**。`GcPartition` 含 `recursive_mutex`
+        /// （不可移动），所以不能用 `std::vector<GcPartition>`；`unique_ptr<T[]>` 只
+        /// 付一次分配器调用，`std::array<unique_ptr<...>>` 则是每个元素一次 malloc。
+        std::unique_ptr<GcPartition[]> gc_parts{};
+        /// 轮转取模的起点（0 号分区也是正常分区，所以从 0 开始）。
+        std::atomic<std::uint32_t> gc_next_part{0};
+        /// handle（线性内存偏移）→ 分区 id **+1**：分配时 release 发布，标记时 acquire 读。
+        /// 0 = 该页**从未**由 GC 分区分配（非托管页）。0 号分区编码成 1，于是
+        /// "分区 0"与"非托管"不再混淆——这正是 §6.10 65+ 线程隐患的根因。
+        std::vector<std::uint16_t> page_owner{};
         /// 进程内唯一实例号：`part()` 的线程局部缓存用它做身份校验。
         /// 不能用 `this` 指针——SharedState 释放后地址会被下一个实例复用（ABA），
         /// 缓存会命中**已释放**的旧分区（2026-11-26 实测：整份 lang 套件跑完即随机崩溃）。
         static inline std::atomic<std::uint64_t> s_next_instance{1};
         std::uint64_t instance_id{s_next_instance.fetch_add(1, std::memory_order_relaxed)};
         SharedState() {
-            for (std::uint32_t i = 0; i < kGcPartitionCount; ++i) {
-                gc_parts[i] = std::make_unique<GcPartition>();
-                gc_parts[i]->id = static_cast<std::uint8_t>(i);
+            gc_partition_count = partitions_from_env();
+            gc_parts = std::make_unique<GcPartition[]>(gc_partition_count);
+            for (std::uint32_t i = 0; i < gc_partition_count; ++i) {
+                gc_parts[i].id = i;
             }
             page_owner.assign(kGcPageCount, 0);
         }
-        [[nodiscard]] auto page_owner_of(std::uint32_t handle) -> std::uint8_t {
+        /// §6.10：分区数 = 线程上限 + 主执行体（257）。`CUPEL_GC_PARTITIONS` 只允许
+        /// **下调**，让"线程多于分区"能在 8 个线程、上限 4 下确定性复现（测试用）；
+        /// 下调后线程按 `i % N` 共享分区——安全但有争用，生产别低于并发线程数。
+        [[nodiscard]] static auto partitions_from_env() -> std::uint32_t {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读环境变量，无需 _dupenv_s 分配
+#endif
+            std::uint32_t n = kGcPartitionMax;
+            if (const char* env = std::getenv("CUPEL_GC_PARTITIONS"); env != nullptr) {
+                try {
+                    const auto v = std::stoll(env);
+                    if (v >= 1) {
+                        n = static_cast<std::uint32_t>(std::min<std::int64_t>(
+                            v, static_cast<std::int64_t>(kGcPartitionMax)));
+                    }
+                } catch (...) {
+                    // 非法值按默认处理，不改变语义
+                }
+            }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+            return n;
+        }
+        /// 页属主的原始编码（id+1；0 = 非托管）。
+        [[nodiscard]] auto page_owner_of(std::uint32_t handle) -> std::uint16_t {
             const auto idx = handle >> kGcPageShift;
             if (idx >= page_owner.size()) return 0;
-            return std::atomic_ref<std::uint8_t>(page_owner[idx]).load(std::memory_order_acquire);
+            return std::atomic_ref<std::uint16_t>(page_owner[idx]).load(std::memory_order_acquire);
         }
-        void publish_pages(std::uint32_t begin, std::uint32_t end, std::uint8_t id) {
+        /// handle 所属的分区；`nullptr` = 非托管页（从未由 GC 分区分配）。
+        /// 所有"这对象归哪个分区"的判定都走这里，避免各处自己解释 0 的含义。
+        [[nodiscard]] auto part_of_handle(std::uint32_t handle) -> GcPartition* {
+            const auto tag = page_owner_of(handle);
+            if (tag == 0) return nullptr;
+            const auto id = static_cast<std::uint32_t>(tag - 1);
+            if (id >= gc_partition_count) return nullptr;  // 防御：不属于本实例的页
+            return &gc_parts[id];
+        }
+        void publish_pages(std::uint32_t begin, std::uint32_t end, std::uint32_t id) {
             if (end <= begin) return;
             const auto first = begin >> kGcPageShift;
             const auto last = (end - 1) >> kGcPageShift;
+            // id+1：0 号分区发布成 1，`0` 于是只表示"非托管页"（§6.10）。
+            const auto tag = static_cast<std::uint16_t>(id + 1);
             for (auto pg = first; pg <= last && pg < page_owner.size(); ++pg) {
-                std::atomic_ref<std::uint8_t>(page_owner[pg]).store(id, std::memory_order_release);
+                std::atomic_ref<std::uint16_t>(page_owner[pg]).store(tag, std::memory_order_release);
             }
         }
         std::vector<FinalizerJob> gc_jobs{};
@@ -1156,7 +1217,7 @@ struct SharedState {
         std::atomic<std::int64_t> detached_running{0};
         /// §6.1：当前存活线程数（默认上限 256，`CUPEL_MAX_THREADS` 可覆盖）。
         std::atomic<std::int64_t> live_threads{0};
-        std::int64_t max_threads{256};
+        std::int64_t max_threads{kDefaultMaxThreads};
         /// §14：退役的 worker Vm。GC 快照/根扫描持有裸 `Vm*`，若 worker Vm 在运行期销毁，
         /// 扫描侧就会读到已释放内存（ASan 实测 heap-use-after-free：`gc_start_async`
         /// 遍历快照读 `v->gc_thread_`）。所以 worker Vm 在任务结束时**不销毁**，
@@ -1199,8 +1260,10 @@ struct SharedState {
 #pragma warning(pop)
 #endif
     std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
-    /// 本执行线程的 GC 分区：分配只碰它（无全局锁）。线程 ↔ 分区按需分配一次，
-    /// 超出上限时退化到分区 0（正确但串行，属兜底路径）。
+    /// 本执行线程的 GC 分区：分配只碰它（无全局锁）。线程 ↔ 分区按需绑定一次，
+    /// 下标 = **轮转取模**：分区数不足时多个线程共享一个分区（由分区锁串行化，
+    /// 语义安全）；0 号分区与其它分区等价，因此**没有**"超限回落到特殊分区"的路径
+    /// —— 那条路径曾把对象放进 `page_owner == 0` 的页，标记阶段整片忽略（§6.10）。
     [[nodiscard]] auto part() -> SharedState::GcPartition& {
         struct Cache {
             std::uint64_t id{};
@@ -1209,8 +1272,9 @@ struct SharedState {
         static thread_local Cache cache{};
         if (cache.id != shared_->instance_id) {
             cache.id = shared_->instance_id;
-            const auto i = shared_->gc_next_part.fetch_add(1, std::memory_order_relaxed);
-            cache.part = shared_->gc_parts[i < SharedState::kGcPartitionCount ? i : 0].get();
+            const auto i = shared_->gc_next_part.fetch_add(1, std::memory_order_relaxed) %
+                           shared_->gc_partition_count;
+            cache.part = &shared_->gc_parts[i];
         }
         return *cache.part;
     }
@@ -3475,8 +3539,8 @@ void Vm::gc_start_async() {
     }
     {
         // `alloc_since` 仍是每分区 O(1) 的节流计数，与标记位无关，照旧清零。
-        for (auto& up : shared_->gc_parts) {
-            auto& p = *up;
+        for (std::uint32_t i = 0; i < shared_->gc_partition_count; ++i) {
+            auto& p = shared_->gc_parts[i];
             std::lock_guard plk(p.mu);
             p.alloc_since = 0;
         }
@@ -3542,8 +3606,8 @@ void Vm::gc_collect() {
 auto Vm::gc_stats() -> GcStats {
     std::uint64_t total = 0;
     std::uint64_t live = 0;
-    for (auto& up : shared_->gc_parts) {
-        auto& p = *up;
+    for (std::uint32_t i = 0; i < shared_->gc_partition_count; ++i) {
+        auto& p = shared_->gc_parts[i];
         std::lock_guard plk(p.mu);
         total += p.total_bytes;
         live += p.live_bytes;
@@ -3604,9 +3668,9 @@ void Vm::gc_trace_vector(std::uint32_t hdr, std::uint32_t depth,
 
 void Vm::gc_mark_handle(std::uint32_t h) {
     auto& ts = *gc_thread_;
-    const auto pid = shared_->page_owner_of(h);
-    if (pid == 0) return;
-    auto& part = *shared_->gc_parts[pid];
+    auto* pp = shared_->part_of_handle(h);
+    if (pp == nullptr) return;
+    auto& part = *pp;
     std::vector<std::uint32_t> children{};
     std::lock_guard lk(part.mu);
     std::uint32_t slot = 0;
@@ -3727,8 +3791,8 @@ void Vm::gc_mark_worker() {
         if (sweep_now) {
             // 标记结束：逐分区清扫（分区锁 → gc_mu 的锁序；每个分区独立，互不嵌套）。
             ts.phase.store(2, std::memory_order_release);
-            for (auto& up : shared_->gc_parts) {
-                auto& p = *up;
+            for (std::uint32_t pi = 0; pi < shared_->gc_partition_count; ++pi) {
+                auto& p = shared_->gc_parts[pi];
                 std::lock_guard plk(p.mu);
                 const bool sweep_color =
                     (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
@@ -3759,7 +3823,9 @@ void Vm::gc_mark_worker() {
             shared_->gc_runs.fetch_add(1, std::memory_order_relaxed);
             // GOGC（§5.2）：下一轮的分配目标 = 本轮存活 × (100+GOGC)/100，下限 64 KiB。
             std::uint64_t live = 0;
-            for (auto& up : shared_->gc_parts) live += up->live_bytes;
+            for (std::uint32_t pi = 0; pi < shared_->gc_partition_count; ++pi) {
+                live += shared_->gc_parts[pi].live_bytes;
+            }
             auto goal = live + live * ts.gogc_percent / 100;
             if (goal < 64u * 1024u) goal = 64u * 1024u;
             ts.goal_bytes = goal;
@@ -3817,9 +3883,9 @@ auto Vm::vector_clone_into(std::uint32_t dst, std::uint32_t src, std::uint32_t e
 }
 
 void Vm::gc_release_block(std::uint32_t offset) {
-    const auto pid = shared_->page_owner_of(offset);
-    if (pid == 0) return;
-    auto& p = *shared_->gc_parts[pid];
+    auto* pp = shared_->part_of_handle(offset);
+    if (pp == nullptr) return;
+    auto& p = *pp;
     std::lock_guard lk(p.mu);
     std::uint32_t slot = 0;
     if (!p.index.find(offset, slot)) return;
@@ -4348,18 +4414,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::gc_live_bytes: {
                 std::uint64_t sum = 0;
-                for (auto& up : shared_->gc_parts) {
-                    std::lock_guard plk(up->mu);
-                    sum += up->live_bytes;
+                for (std::uint32_t i = 0; i < shared_->gc_partition_count; ++i) {
+                    auto& p = shared_->gc_parts[i];
+                    std::lock_guard plk(p.mu);
+                    sum += p.live_bytes;
                 }
                 push(sum);
                 return std::nullopt;
             }
             case abi::Rt::gc_total_bytes: {
                 std::uint64_t sum = 0;
-                for (auto& up : shared_->gc_parts) {
-                    std::lock_guard plk(up->mu);
-                    sum += up->total_bytes;
+                for (std::uint32_t i = 0; i < shared_->gc_partition_count; ++i) {
+                    auto& p = shared_->gc_parts[i];
+                    std::lock_guard plk(p.mu);
+                    sum += p.total_bytes;
                 }
                 push(sum);
                 return std::nullopt;

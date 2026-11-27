@@ -438,6 +438,9 @@ struct SemaResult {
 /// （i8..u64 / bool / char8 / char16 / f32 / f64 / std::string / 指针）。
 [[nodiscard]] auto is_optional_payload(const cupel::syntax::TypeRef& t) noexcept -> bool;
 [[nodiscard]] auto to_valtype(const cupel::syntax::TypeRef& t) noexcept -> cupel::wasm::ValType;
+/// 类型 id 的可读名字（诊断、REPL `:type` 共用）。非法/未定型 id 返回 "<invalid>"。
+[[nodiscard]] auto type_name(const cupel::syntax::Ast& ast, cupel::syntax::TypeId id)
+    -> std::string;
 
 }  // namespace cupel::sema
 
@@ -471,6 +474,105 @@ auto is_integer(const TypeRef& t) noexcept -> bool {
 
 auto is_float(const TypeRef& t) noexcept -> bool {
     return t.prim == Prim::float32 || t.prim == Prim::float64;
+}
+
+auto type_name(const Ast& ast, TypeId id) -> std::string {
+    if (id == kInvalidType || id >= ast.type_count()) return "<invalid>";
+    const auto t = ast.type(id);
+    switch (t.prim) {
+        case Prim::void_: return "void";
+        case Prim::bool_: return "bool";
+        case Prim::int8: return "int8";
+        case Prim::int16: return "int16";
+        case Prim::int32: return "int32";
+        case Prim::int64: return "int64";
+        case Prim::uint8: return "uint8";
+        case Prim::uint16: return "uint16";
+        case Prim::uint32: return "uint32";
+        case Prim::uint64: return "uint64";
+        case Prim::float32: return "float32";
+        case Prim::float64: return "float64";
+        case Prim::char8: return "char8";
+        case Prim::char16: return "char16";
+        case Prim::string_: return "string";
+        case Prim::pointer: return "*" + type_name(ast, t.pointee);
+        case Prim::type_: return "type";
+        case Prim::user: return std::string{ast.name_text(t.pointee)};
+        case Prim::enum_: return std::string{ast.name_text(t.pointee)};
+        case Prim::file_: return "std::fs::File";
+        case Prim::mutex_: return "std::mutex";
+        case Prim::lock_: return "std::unique_lock";
+        case Prim::unexpected_: return "std::unexpected";
+        case Prim::error_: return "std::error";
+        case Prim::condvar_: return "std::condition_variable";
+        case Prim::thread_: return "thread";
+        case Prim::host_object_: return std::string{ast.name_text(t.pointee)};
+        case Prim::expected_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 2) return "std::expected<?, ?>";
+            return std::format("std::expected<{}, {}>", type_name(ast, args[0]),
+                               type_name(ast, args[1]));
+        }
+        case Prim::vector_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::vector<?>";
+            return std::format("std::vector<{}>", type_name(ast, args[0]));
+        }
+        case Prim::span_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::span<?>";
+            return std::format("std::span<{}>", type_name(ast, args[0]));
+        }
+        case Prim::unique_ptr_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::unique_ptr<?>";
+            return std::format("std::unique_ptr<{}>", type_name(ast, args[0]));
+        }
+        case Prim::atomic_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::atomic<?>";
+            return std::format("std::atomic<{}>", type_name(ast, args[0]));
+        }
+        case Prim::chan_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "chan<?>";
+            return std::format("chan<{}>", type_name(ast, args[0]));
+        }
+        case Prim::optional_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::optional<?>";
+            return std::format("std::optional<{}>", type_name(ast, args[0]));
+        }
+        case Prim::pair_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 2) return "std::pair<?>";
+            return std::format("std::pair<{}, {}>", type_name(ast, args[0]),
+                               type_name(ast, args[1]));
+        }
+        case Prim::map_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 2) return "std::map<?>";
+            return std::format("std::map<{}, {}>", type_name(ast, args[0]),
+                               type_name(ast, args[1]));
+        }
+        case Prim::set_: {
+            const auto args = ast.type_args_at(t.args);
+            if (args.size() != 1) return "std::set<?>";
+            return std::format("std::set<{}>", type_name(ast, args[0]));
+        }
+        case Prim::multi_: {
+            const auto args = ast.type_args_at(t.args);
+            std::string s{"("};
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                if (i != 0) s += ", ";
+                s += type_name(ast, args[i]);
+            }
+            s += ')';
+            return s;
+        }
+        case Prim::invalid: break;
+    }
+    return "<invalid>";
 }
 
 /// §22.3.1 第 5 条：可以按"多值返回"写回的标量 `out` 形参类型。
@@ -927,98 +1029,7 @@ private:
     }
 
     [[nodiscard]] auto tname(TypeId id) -> std::string {
-        auto t = ast_.type(id);
-        switch (t.prim) {
-            case Prim::void_: return "void";
-            case Prim::bool_: return "bool";
-            case Prim::int8: return "int8";
-            case Prim::int16: return "int16";
-            case Prim::int32: return "int32";
-            case Prim::int64: return "int64";
-            case Prim::uint8: return "uint8";
-            case Prim::uint16: return "uint16";
-            case Prim::uint32: return "uint32";
-            case Prim::uint64: return "uint64";
-            case Prim::float32: return "float32";
-            case Prim::float64: return "float64";
-            case Prim::char8: return "char8";
-            case Prim::char16: return "char16";
-            case Prim::string_: return "string";
-            case Prim::pointer: return "*" + tname(t.pointee);
-            case Prim::type_: return "type";
-            case Prim::user: return std::string{ast_.name_text(t.pointee)};
-            case Prim::enum_: return std::string{ast_.name_text(t.pointee)};
-            case Prim::file_: return "std::fs::File";
-            case Prim::mutex_: return "std::mutex";
-            case Prim::lock_: return "std::unique_lock";
-            case Prim::expected_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 2) return "std::expected<?, ?>";
-                return std::format("std::expected<{}, {}>", tname(args[0]), tname(args[1]));
-            }
-            case Prim::unexpected_: return "std::unexpected";
-            case Prim::vector_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::vector<?>";
-                return std::format("std::vector<{}>", tname(args[0]));
-            }
-            case Prim::span_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::span<?>";
-                return std::format("std::span<{}>", tname(args[0]));
-            }
-            case Prim::unique_ptr_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::unique_ptr<?>";
-                return std::format("std::unique_ptr<{}>", tname(args[0]));
-            }
-            case Prim::atomic_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::atomic<?>";
-                return std::format("std::atomic<{}>", tname(args[0]));
-            }
-            case Prim::condvar_: return "std::condition_variable";
-            case Prim::thread_: return "thread";
-            case Prim::chan_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "chan<?>";
-                return std::format("chan<{}>", tname(args[0]));
-            }
-            case Prim::host_object_: return std::string{ast_.name_text(t.pointee)};
-            case Prim::optional_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::optional<?>";
-                return std::format("std::optional<{}>", tname(args[0]));
-            }
-            case Prim::pair_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 2) return "std::pair<?>";
-                return std::format("std::pair<{}, {}>", tname(args[0]), tname(args[1]));
-            }
-            case Prim::map_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 2) return "std::map<?>";
-                return std::format("std::map<{}, {}>", tname(args[0]), tname(args[1]));
-            }
-            case Prim::set_: {
-                const auto args = ast_.type_args_at(t.args);
-                if (args.size() != 1) return "std::set<?>";
-                return std::format("std::set<{}>", tname(args[0]));
-            }
-            case Prim::invalid: break;
-            case Prim::multi_: {
-                const auto args = ast_.type_args_at(t.args);
-                std::string s{"("};
-                for (std::size_t i = 0; i < args.size(); ++i) {
-                    if (i != 0) s += ", ";
-                    s += tname(args[i]);
-                }
-                s += ')';
-                return s;
-            }
-            case Prim::error_: return "std::error";
-        }
-        return "<invalid>";
+        return cupel::sema::type_name(ast_, id);
     }
 
     /// 数值提升：同族取宽者；int 与 float 混合时提升到 float（与 C++ 算术转换一致）。

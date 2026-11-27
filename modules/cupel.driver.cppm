@@ -77,6 +77,14 @@ inline constexpr std::uint32_t kReplIndent = 4;
 /// 完整会话源码：`:list` 打印它、`:save` 写入它、回放也用它；可直接 `cupel <file.cc2>` 跑。
 [[nodiscard]] auto repl_source(const std::vector<std::string>& transcript) -> std::string;
 
+/// 在会话头部之后追加一条（可能多行的）语句并收尾，供每次回放使用。
+[[nodiscard]] auto repl_program(const std::vector<std::string>& transcript, std::string_view stmt)
+    -> std::string;
+
+/// 新语句在 `repl_program()` 产物里的 1-based 行号（诊断折行用）。
+[[nodiscard]] auto repl_statement_line(const std::vector<std::string>& transcript)
+    -> std::uint32_t;
+
 /// 粗判 `name := ...` / `name: T = ...`（这类行按语句执行，不做表达式回显）。
 [[nodiscard]] auto repl_looks_like_binding(std::string_view line) -> bool;
 
@@ -85,6 +93,58 @@ inline constexpr std::uint32_t kReplIndent = 4;
 
 /// 交互输入允许省略 `;`：补上再进回放（块语句以 `}` 结尾则不补）。
 [[nodiscard]] auto repl_terminate_statement(std::string_view s) -> std::string;
+
+// —— REPL 多行续行（§24.4）——
+// 判定只看**文本**：括号/花括号未闭合，或行尾是 `{` / `(` / `,` / `->`。
+// 空行由调用方当作"结束续行"（再走 `repl_terminate_statement`），不在这里表达。
+[[nodiscard]] auto repl_needs_continuation(std::string_view pending) -> bool;
+
+// —— REPL `:` 命令（§24.6）——
+// 命令解析是纯文本逻辑；执行（打印/编译/清状态）留在 tools。
+enum class ReplCommandKind : std::uint8_t {
+    none,     ///< 不是 `:` 命令（普通代码输入）
+    quit,     ///< `:quit` / `:q`
+    help,     ///< `:help`
+    list,     ///< `:list`
+    save,     ///< `:save <path>`
+    reset,    ///< `:reset`
+    history,  ///< `:history`
+    type,     ///< `:type <expr>`
+    wat,      ///< `:wat`
+    unknown,  ///< 未知命令（arg 保留原样，供报错）
+};
+
+struct ReplCommand {
+    ReplCommandKind kind{ReplCommandKind::none};
+    std::string arg{};  ///< save: 路径；type: 表达式；unknown: 原样命令文本
+};
+
+/// 解析一行 REPL 输入。没有 `:` 前缀返回 kind = none。
+[[nodiscard]] auto repl_parse_command(std::string_view line) -> ReplCommand;
+
+/// `:history` 的文本：每条输入一个序号，多行输入后续行缩进对齐；空历史给一行提示。
+[[nodiscard]] auto repl_format_history(const std::vector<std::string>& history) -> std::string;
+
+// —— REPL `:type`（§24.5）——
+/// 只走前端（词法/语法/语义）求表达式的静态类型：**不执行**、也不降级。
+/// 类型取自编译器给探针声明填的 TypeId，名字由 `sema::type_name` 统一格式化。
+struct ReplTypeQuery {
+    bool determined{false};
+    std::string type{};
+    std::vector<Diagnostic> diagnostics{};
+};
+
+[[nodiscard]] auto repl_type_of_expression(std::string_view expression,
+                                           const std::vector<std::string>& transcript,
+                                           std::uint32_t max_depth = 65536) -> ReplTypeQuery;
+
+/// `:wat` 的文本：最近一次成功编译的产物（字节数 + wat 反汇编）。
+[[nodiscard]] auto repl_wat_digest(const std::vector<std::byte>& wasm) -> std::string;
+
+/// 把回放程序里的诊断位置折回用户输入的文本：行号折到 1..input_lines，
+/// 列号减掉 `kReplIndent`（`repl_program` 给每条语句加的缩进）。
+[[nodiscard]] auto repl_remap_diagnostics(std::vector<Diagnostic> diags, std::uint32_t stmt_line,
+                                          std::uint32_t input_lines) -> std::vector<Diagnostic>;
 
 /// 从文件走完整流水线（读失败时在 diagnostics 里给出一条 rt 级诊断）。
 [[nodiscard]] auto compile_file(const std::string& path, CompileOptions opt = {})
@@ -118,23 +178,67 @@ auto read_file(const std::string& path) -> std::optional<std::string> {
     return text;
 }
 
+namespace {
+
+/// 按 `kReplIndent` 缩进追加一段（可能多行的）文本；内部换行后同样缩进。
+void repl_append_indented(std::string& out, std::string_view text) {
+    out.append(kReplIndent, ' ');
+    for (const char ch : text) {
+        out += ch;
+        if (ch == '\n') out.append(kReplIndent, ' ');
+    }
+}
+
+/// 深度优先找第一条指定名字的局部声明（`:type` 探针用）。
+[[nodiscard]] auto repl_find_decl(const syntax::Ast& ast, std::string_view name)
+    -> syntax::NodeId {
+    std::vector<syntax::NodeId> stack{};
+    stack.push_back(ast.root());
+    while (!stack.empty()) {
+        const auto id = stack.back();
+        stack.pop_back();
+        const auto& n = ast.node(id);
+        if (n.kind == syntax::NodeKind::decl && ast.name_text(n.a) == name) return id;
+        for (auto c = n.first_child; c != syntax::kNoNode; c = ast.node(c).next_sibling) {
+            stack.push_back(c);
+        }
+    }
+    return syntax::kNoNode;
+}
+
+}  // namespace
+
 auto repl_source_header(const std::vector<std::string>& transcript) -> std::string {
     std::string src{"import std;" + std::string(1, static_cast<char>(10)) +
                     "main: () -> int = {" + static_cast<char>(10)};
     for (const auto& stmt : transcript) {
-        src.append(kReplIndent, ' ');
-        for (const char ch : stmt) {
-            src += ch;
-            if (ch == static_cast<char>(10)) src.append(kReplIndent, ' ');  // 多行续行缩进
-        }
+        repl_append_indented(src, stmt);
         src += static_cast<char>(10);
     }
     return src;
 }
 
 auto repl_source(const std::vector<std::string>& transcript) -> std::string {
-    return repl_source_header(transcript) + "    return 0;" +
-           std::string(1, static_cast<char>(10)) + "}" + static_cast<char>(10);
+    return repl_program(transcript, {});
+}
+
+auto repl_program(const std::vector<std::string>& transcript, std::string_view stmt)
+    -> std::string {
+    std::string src = repl_source_header(transcript);
+    if (!stmt.empty()) {
+        repl_append_indented(src, stmt);
+        src += static_cast<char>(10);
+    }
+    src += "    return 0;";
+    src += static_cast<char>(10);
+    src += "}";
+    src += static_cast<char>(10);
+    return src;
+}
+
+auto repl_statement_line(const std::vector<std::string>& transcript) -> std::uint32_t {
+    const auto header = repl_source_header(transcript);
+    return static_cast<std::uint32_t>(1 + std::count(header.begin(), header.end(), '\n'));
 }
 
 auto repl_looks_like_binding(std::string_view line) -> bool {
@@ -167,6 +271,219 @@ auto repl_terminate_statement(std::string_view s) -> std::string {
     while (!s.empty() && (s.back() == ' ' || s.back() == '	')) s.remove_suffix(1);
     if (s.empty() || s.back() == ';' || s.back() == '}') return std::string{s};
     return std::string{s} + ';';
+}
+
+auto repl_needs_continuation(std::string_view pending) -> bool {
+    constexpr auto npos = std::string_view::npos;
+    const auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+
+    std::vector<char> brackets{};
+    std::size_t last_sig = npos;
+    std::size_t i = 0;
+    while (i < pending.size()) {
+        const char c = pending[i];
+
+        // 行注释：不参与括号配对，也不算"行尾有效字符"。
+        if (c == '/' && i + 1 < pending.size() && pending[i + 1] == '/') {
+            i += 2;
+            while (i < pending.size() && pending[i] != '\n') ++i;
+            continue;
+        }
+        // 块注释：未闭合就当输入还没写完（否则一定编译不过）。
+        if (c == '/' && i + 1 < pending.size() && pending[i + 1] == '*') {
+            const auto close = pending.find("*/", i + 2);
+            if (close == npos) return true;
+            i = close + 2;
+            continue;
+        }
+        // C++ 风格 raw string：R"delim( ... )delim"。
+        if (c == 'R' && i + 1 < pending.size() && pending[i + 1] == '"') {
+            const auto paren = pending.find('(', i + 2);
+            if (paren == npos) return true;
+            const std::string closing =
+                ")" + std::string{pending.substr(i + 2, paren - (i + 2))} + "\"";
+            const auto close = pending.find(closing, paren + 1);
+            if (close == npos) return true;
+            last_sig = close + closing.size() - 1;
+            i = close + closing.size();
+            continue;
+        }
+        // 普通字符串：内部括号不配对；转义引号跳过。字符串不能裸换行。
+        if (c == '"') {
+            ++i;
+            bool closed = false;
+            while (i < pending.size()) {
+                if (pending[i] == '\\' && i + 1 < pending.size()) {
+                    i += 2;
+                    continue;
+                }
+                if (pending[i] == '"') {
+                    closed = true;
+                    ++i;
+                    break;
+                }
+                if (pending[i] == '\n') break;
+                ++i;
+            }
+            if (closed) last_sig = i - 1;
+            continue;
+        }
+        if (c == '(' || c == '{' || c == '[') {
+            brackets.push_back(c);
+            last_sig = i++;
+            continue;
+        }
+        if (c == ')' || c == '}' || c == ']') {
+            const char want = c == ')' ? '(' : (c == '}' ? '{' : '[');
+            if (!brackets.empty() && brackets.back() == want) brackets.pop_back();
+            last_sig = i++;
+            continue;
+        }
+        if (!is_space(c)) last_sig = i;
+        ++i;
+    }
+
+    if (!brackets.empty()) return true;
+    if (last_sig == npos) return false;
+    const char last = pending[last_sig];
+    if (last == ',' || last == '{' || last == '(') return true;
+    return last == '>' && last_sig >= 1 && pending[last_sig - 1] == '-';
+}
+
+auto repl_parse_command(std::string_view line) -> ReplCommand {
+    ReplCommand cmd{};
+    std::size_t begin = 0;
+    while (begin < line.size() && (line[begin] == ' ' || line[begin] == '\t')) ++begin;
+    if (begin >= line.size() || line[begin] != ':') return cmd;  // kind = none
+
+    const auto rest = line.substr(begin);
+    const auto name_end = rest.find_first_of(" \t");
+    const auto name = rest.substr(0, name_end);
+    std::string_view arg{};
+    if (name_end != std::string_view::npos) {
+        const auto arg_begin = rest.find_first_not_of(" \t", name_end);
+        if (arg_begin != std::string_view::npos) {
+            const auto arg_end = rest.find_last_not_of(" \t");
+            arg = rest.substr(arg_begin, arg_end - arg_begin + 1);
+        }
+    }
+
+    if (name == ":quit" || name == ":q") cmd.kind = ReplCommandKind::quit;
+    else if (name == ":help") cmd.kind = ReplCommandKind::help;
+    else if (name == ":list") cmd.kind = ReplCommandKind::list;
+    else if (name == ":save") cmd.kind = ReplCommandKind::save;
+    else if (name == ":reset") cmd.kind = ReplCommandKind::reset;
+    else if (name == ":history") cmd.kind = ReplCommandKind::history;
+    else if (name == ":type") cmd.kind = ReplCommandKind::type;
+    else if (name == ":wat") cmd.kind = ReplCommandKind::wat;
+    else {
+        cmd.kind = ReplCommandKind::unknown;
+        const auto end = rest.find_last_not_of(" \t");
+        cmd.arg = std::string{rest.substr(0, end + 1)};
+        return cmd;
+    }
+    cmd.arg = std::string{arg};
+    return cmd;
+}
+
+auto repl_format_history(const std::vector<std::string>& history) -> std::string {
+    if (history.empty()) return "(本会话还没有输入)\n";
+    constexpr std::size_t kNumberWidth = 4;
+    constexpr std::size_t kGap = 2;
+    const std::string continuation_indent(kNumberWidth + kGap, ' ');
+    std::string out{};
+    for (std::size_t i = 0; i < history.size(); ++i) {
+        const auto number = std::to_string(i + 1);
+        if (number.size() < kNumberWidth) out.append(kNumberWidth - number.size(), ' ');
+        out += number;
+        out.append(kGap, ' ');
+        for (const char ch : history[i]) {
+            out += ch;
+            if (ch == '\n') out += continuation_indent;  // 多行输入与文本列对齐
+        }
+        out += '\n';
+    }
+    return out;
+}
+
+auto repl_type_of_expression(std::string_view expression,
+                             const std::vector<std::string>& transcript,
+                             std::uint32_t max_depth) -> ReplTypeQuery {
+    ReplTypeQuery query{};
+    constexpr std::string_view kProbe = "__cupel_repl_type_probe";
+
+    // 探针写成"给一个内部变量推导类型"：sema 会把推导结果写回 decl 节点的 type。
+    // 表达式独立成行，行尾的 `// 注释` 不会吃掉收尾括号。
+    std::string src = repl_source_header(transcript);
+    src += "    ";
+    src += kProbe;
+    src += " := (\n";
+    src += expression;
+    src += "\n    );\n    return 0;\n}\n";
+
+    auto source = std::make_shared<SourceFile>(std::move(src), "<repl:type>");
+    syntax::ParseOptions popt{};
+    popt.max_depth = max_depth;
+    auto tokens = syntax::tokenize(source);
+    auto parsed = syntax::parse_tokens(std::move(tokens), popt);
+    if (!parsed.ast) {
+        query.diagnostics = std::move(parsed.diagnostics);
+        if (query.diagnostics.empty()) {
+            query.diagnostics.push_back(Diagnostic{ErrCode::syn_unexpected_eof, SourcePos{},
+                                                   Span{0, 0}, "解析器未产出 AST"});
+        }
+        return query;
+    }
+    query.diagnostics = std::move(parsed.diagnostics);
+    if (!query.diagnostics.empty()) return query;
+
+    auto analyzed = sema::analyze(*parsed.ast, source.get(), nullptr);
+    query.diagnostics = std::move(analyzed.diagnostics);
+    if (!query.diagnostics.empty()) {
+        // 探针声明自己的"缺少类型"诊断是包装产物，不是用户表达式的错；其余诊断照报。
+        // 但**只要 sema 报过错就不再读探针类型**：decl 分析失败后会回填 int32 兜底，
+        // 读它等于编造类型。
+        const auto probe_line = repl_statement_line(transcript);
+        std::erase_if(query.diagnostics, [&](const Diagnostic& d) {
+            return d.pos.line == probe_line && d.message.find(kProbe) != std::string::npos;
+        });
+        return query;
+    }
+
+    const auto decl = repl_find_decl(*parsed.ast, kProbe);
+    if (decl == syntax::kNoNode) return query;
+    const auto type_id = parsed.ast->node(decl).type;
+    if (type_id == syntax::kInvalidType) return query;
+    query.type = sema::type_name(*parsed.ast, type_id);
+    query.determined = !query.type.empty() && query.type != "<invalid>";
+    return query;
+}
+
+auto repl_wat_digest(const std::vector<std::byte>& wasm) -> std::string {
+    std::string out = std::format("; 最近一次成功编译：{} 字节 wasm\n", wasm.size());
+    auto decoded = wasm::decode(wasm);
+    if (!decoded) {
+        out += std::format("; 反汇编失败：{}\n", decoded.error().message);
+        return out;
+    }
+    out += wasm::disassemble(*decoded);
+    if (out.empty() || out.back() != '\n') out += '\n';
+    return out;
+}
+
+auto repl_remap_diagnostics(std::vector<Diagnostic> diags, std::uint32_t stmt_line,
+                            std::uint32_t input_lines) -> std::vector<Diagnostic> {
+    if (input_lines == 0) input_lines = 1;
+    for (auto& d : diags) {
+        if (d.pos.line < stmt_line) continue;
+        const auto offset = d.pos.line - stmt_line;
+        if (offset >= input_lines) continue;
+        d.pos.line = offset + 1;
+        d.pos.col = d.pos.col > kReplIndent ? d.pos.col - kReplIndent : 1;
+    }
+    return diags;
 }
 
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {

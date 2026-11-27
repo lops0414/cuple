@@ -197,3 +197,149 @@ CUPEL_TEST(repl, statement_termination) {
     CUPEL_CHECK_EQ(driver::repl_terminate_statement("x := 3;"), std::string{"x := 3;"});
     CUPEL_CHECK_EQ(driver::repl_strip_statement_end("x + 1;"), std::string_view{"x + 1"});
 }
+
+// —— §24.4–24.6 REPL 剩余能力：续行 / `:` 命令 / `:type` / `:wat` ——
+// 纯逻辑全部在 cupel.driver；tools 只保留 IO。用例放在既有 driver 测试文件里，
+// 是因为 feature_map.tsv 的"每个测试文件必须登记"约束（本任务不允许改表）。
+CUPEL_TEST(driver, repl_continuation_rules) {
+    // 括号/花括号未闭合 → 续行
+    CUPEL_CHECK(driver::repl_needs_continuation("if true {"));
+    CUPEL_CHECK(driver::repl_needs_continuation("if true {\n    x := 1;"));
+    CUPEL_CHECK(driver::repl_needs_continuation("std::vector<i64>{1, 2,"));
+    CUPEL_CHECK(driver::repl_needs_continuation("f(1, 2"));
+    // 行尾是 `,` / `->` → 续行
+    CUPEL_CHECK(driver::repl_needs_continuation("x := (1, 2),"));
+    CUPEL_CHECK(driver::repl_needs_continuation("f: () ->"));
+    // 补全后不再续行
+    CUPEL_CHECK(!driver::repl_needs_continuation("if true {\n    x := 1;\n}"));
+    CUPEL_CHECK(!driver::repl_needs_continuation("x := 40 + 2"));
+    CUPEL_CHECK(!driver::repl_needs_continuation("x := 40 + 2;"));
+    CUPEL_CHECK(!driver::repl_needs_continuation("f(1, 2)"));
+    // 字符串/注释里的括号不算结构；行尾的 `+` 也不触发续行（规则只认固定几种）
+    CUPEL_CHECK(!driver::repl_needs_continuation("std::println(\"(\")"));
+    CUPEL_CHECK(!driver::repl_needs_continuation("x := 1; // 注释里的 ("));
+    CUPEL_CHECK(!driver::repl_needs_continuation("\"a\\\"(\""));
+    CUPEL_CHECK(!driver::repl_needs_continuation("x +"));
+    // 块注释未闭合按续行处理
+    CUPEL_CHECK(driver::repl_needs_continuation("/* 未闭合"));
+}
+
+CUPEL_TEST(driver, repl_command_parsing) {
+    using driver::ReplCommandKind;
+    const auto kind = [](std::string_view text) {
+        return driver::repl_parse_command(text).kind;
+    };
+    const auto arg = [](std::string_view text) {
+        return driver::repl_parse_command(text).arg;
+    };
+    CUPEL_CHECK(kind("x := 3") == ReplCommandKind::none);
+    CUPEL_CHECK(kind("  :help") == ReplCommandKind::help);
+    CUPEL_CHECK(kind(":quit") == ReplCommandKind::quit);
+    CUPEL_CHECK(kind(":q") == ReplCommandKind::quit);
+    CUPEL_CHECK(kind(":list") == ReplCommandKind::list);
+    CUPEL_CHECK(kind(":save") == ReplCommandKind::save);
+    CUPEL_CHECK(kind(":reset") == ReplCommandKind::reset);
+    CUPEL_CHECK(kind(":history") == ReplCommandKind::history);
+    CUPEL_CHECK(kind(":type") == ReplCommandKind::type);
+    CUPEL_CHECK(kind(":wat") == ReplCommandKind::wat);
+    CUPEL_CHECK(kind(":savex") == ReplCommandKind::unknown);
+    CUPEL_CHECK_EQ(arg(":type 1 + 2"), std::string{"1 + 2"});
+    CUPEL_CHECK_EQ(arg(":type"), std::string{});
+    CUPEL_CHECK_EQ(arg(":type    "), std::string{});
+    CUPEL_CHECK_EQ(arg(":save  out.cc2  "), std::string{"out.cc2"});
+    CUPEL_CHECK_EQ(arg(":save"), std::string{});
+    CUPEL_CHECK_EQ(arg(":savex"), std::string{":savex"});
+    CUPEL_CHECK_EQ(arg(":"), std::string{":"});
+}
+
+CUPEL_TEST(driver, repl_history_format) {
+    CUPEL_CHECK_EQ(driver::repl_format_history({}), std::string{"(本会话还没有输入)\n"});
+    const auto text =
+        driver::repl_format_history({"x := 3", "if true {\n    y := 1;\n}", ":history"});
+    CUPEL_CHECK(text.starts_with("   1  x := 3\n   2  if true {\n"));
+    // 续行与文本列（4 位序号 + 2 空格）对齐。
+    CUPEL_CHECK(text.find("\n          y := 1;\n      }\n") != std::string::npos);
+    CUPEL_CHECK(text.ends_with("   3  :history\n"));
+}
+
+CUPEL_TEST(driver, repl_program_places_multiline_statement) {
+    const std::vector<std::string> transcript{"x := 3;"};
+    CUPEL_CHECK_EQ(driver::repl_statement_line(transcript), 4u);
+    const std::string stmt = "if true {\n    std::println(\"multi ok\");\n}";
+    const auto program = driver::repl_program(transcript, stmt);
+    // 续行内部也带 kReplIndent，诊断列号才有一致的折回基准。
+    CUPEL_CHECK(program.find("    if true {\n        std::println(\"multi ok\");\n    }\n") !=
+                std::string::npos);
+    // 这份多行语句能真的被回放执行。
+    auto r = driver::compile_text(program, "repl_multi.cc2");
+    CUPEL_CHECK(r.ok());
+    auto vm = interp::Vm::load(r.wasm);
+    CUPEL_CHECK(vm.has_value());
+    if (!vm.has_value()) return;
+    const auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"multi ok\n"});
+}
+
+CUPEL_TEST(driver, repl_type_query) {
+    {
+        const auto q = driver::repl_type_of_expression("1 + 2", {});
+        CUPEL_CHECK(q.determined);
+        CUPEL_CHECK_EQ(q.type, std::string{"int32"});
+    }
+    {
+        const std::vector<std::string> transcript{"x := 3;"};
+        const auto q = driver::repl_type_of_expression("x + 1", transcript);
+        CUPEL_CHECK(q.determined);
+        CUPEL_CHECK_EQ(q.type, std::string{"int32"});
+    }
+    {
+        const auto q = driver::repl_type_of_expression("\"hi\"", {});
+        CUPEL_CHECK(q.determined);
+        CUPEL_CHECK_EQ(q.type, std::string{"string"});
+    }
+    {
+        const std::vector<std::string> transcript{"xs := std::vector<i64>{1, 2};"};
+        const auto q = driver::repl_type_of_expression("xs", transcript);
+        CUPEL_CHECK(q.determined);
+        CUPEL_CHECK_EQ(q.type, std::string{"std::vector<int64>"});
+    }
+    {
+        // 未知名字：必须报"无法确定 + 诊断"，绝不能编造一个类型。
+        const auto q = driver::repl_type_of_expression("nope + 1", {});
+        CUPEL_CHECK(!q.determined);
+        CUPEL_CHECK(!q.diagnostics.empty());
+        // 探针包装自己的"缺少类型"诊断不能冒充用户表达式的错误。
+        for (const auto& d : q.diagnostics) {
+            CUPEL_CHECK(d.message.find("__cupel_repl_type_probe") == std::string::npos);
+        }
+    }
+    {
+        // void 表达式没有可落变量的类型：只允许"无法确定"，不许回填 int32。
+        const auto q = driver::repl_type_of_expression("std::println(\"x\")", {});
+        CUPEL_CHECK(!q.determined);
+        CUPEL_CHECK(q.type.empty());
+    }
+}
+
+CUPEL_TEST(driver, repl_wat_digest) {
+    const auto r = driver::compile_text(
+        std::string{"import std;\nmain: () -> int = { return 0; }\n"}, "wat.cc2");
+    CUPEL_CHECK(r.ok());
+    const auto digest = driver::repl_wat_digest(r.wasm);
+    CUPEL_CHECK(digest.starts_with("; 最近一次成功编译："));
+    CUPEL_CHECK(digest.find(" 字节 wasm\n") != std::string::npos);
+    CUPEL_CHECK(digest.find("(module") != std::string::npos);
+    CUPEL_CHECK(!digest.empty() && digest.back() == '\n');
+}
+
+CUPEL_TEST(driver, repl_diagnostic_remap) {
+    std::vector<Diagnostic> diags{
+        Diagnostic{ErrCode::syn_expected_token, SourcePos{5, 9, 0}, Span{0, 0}, "新输入里的错误"},
+        Diagnostic{ErrCode::syn_expected_token, SourcePos{99, 9, 0}, Span{0, 0}, "越界位置"},
+    };
+    const auto out = driver::repl_remap_diagnostics(std::move(diags), 4, 3);
+    CUPEL_CHECK_EQ(out[0].pos.line, 2u);  // 5 - 4 + 1
+    CUPEL_CHECK_EQ(out[0].pos.col, 5u);   // 9 - kReplIndent
+    CUPEL_CHECK_EQ(out[1].pos.line, 99u); // 不属于本次输入，原样保留
+}

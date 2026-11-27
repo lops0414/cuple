@@ -69,6 +69,8 @@ struct ReplRun {
     std::string output{};
     std::vector<cupel::Diagnostic> diagnostics{};
     std::string runtime_error{};
+    /// 编译成功时的产物：`:wat` 打印最近一次成功编译的 WAT。
+    std::vector<std::byte> wasm{};
 };
 
 [[nodiscard]] auto repl_run_program(const std::string& program,
@@ -79,6 +81,7 @@ struct ReplRun {
     r.diagnostics = std::move(c.diagnostics);
     if (!compiled) return r;
     r.compiled = true;
+    r.wasm = c.wasm;  // 留一份给 :wat（下面 std::move 之后就拿不到了）
     auto vm = cupel::interp::Vm::load(std::move(c.wasm));
     if (!vm) {
         r.runtime_error = vm.error().message;
@@ -106,37 +109,34 @@ void repl_emit_delta(const std::string& previous, const std::string& current) {
     std::cout.flush();
 }
 
-/// 诊断的行列是"回放后整段程序"的；把落在新语句里的位置折回用户刚敲的那一行（§24.8）。
+/// 诊断的行列是"回放后整段程序"的；把落在新输入里的位置折回用户刚敲的那几行（§24.8）。
 void repl_print_compile_errors(const std::vector<cupel::Diagnostic>& diags, std::string_view input,
                                std::uint32_t stmt_line) {
-    std::vector<cupel::Diagnostic> shown = diags;
-    for (auto& d : shown) {
-        if (d.pos.line != stmt_line) continue;
-        d.pos.line = 1;
-        d.pos.col = d.pos.col > cupel::driver::kReplIndent ? d.pos.col - cupel::driver::kReplIndent : 1;
-    }
+    const auto input_lines =
+        static_cast<std::uint32_t>(1 + std::count(input.begin(), input.end(), '\n'));
+    auto shown = cupel::driver::repl_remap_diagnostics(diags, stmt_line, input_lines);
     const cupel::SourceFile src{std::string{input} + "\n", "<repl>"};
     cupel::driver::print_diagnostics(shown, src);
 }
 
-/// 求值一行并（成功时）把它提交进会话。失败只报诊断，绝不终止会话。
+/// 求值一段输入（单行或多行）并（成功时）把它提交进会话。失败只报诊断，绝不终止会话。
 void repl_eval_line(std::vector<std::string>& transcript, std::string& last_output,
-                    const std::string& line, const cupel::interp::RunOptions& run) {
-    const auto header = cupel::driver::repl_source_header(transcript);
-    const auto stmt_line = static_cast<std::uint32_t>(
-        1 + std::count(header.begin(), header.end(), '\n'));  // 新语句在生成程序里的行号
-    const auto program_of = [&header](const std::string& stmt) {
-        return header + "    " + stmt + "\n    return 0;\n}\n";
+                    std::vector<std::byte>& last_wasm, const std::string& input,
+                    const cupel::interp::RunOptions& run) {
+    const auto stmt_line = cupel::driver::repl_statement_line(transcript);
+    const auto program_of = [&transcript](const std::string& stmt) {
+        return cupel::driver::repl_program(transcript, stmt);
     };
 
     // 1) 先按"表达式回显"试：`x + 1` 在 REPL 里应当打印 4。
     //    把它写成跨行调用，行尾的 `// 注释` 才不会把 `)` 一起吃掉。
-    if (!cupel::driver::repl_looks_like_binding(line)) {
-        const auto expr = cupel::driver::repl_strip_statement_end(line);
+    if (!cupel::driver::repl_looks_like_binding(input)) {
+        const auto expr = cupel::driver::repl_strip_statement_end(input);
         if (!expr.empty()) {
             const std::string echo = "std::println(\"{}\", " + std::string{expr} + "\n);";
             auto a = repl_run_program(program_of(echo), run);
             if (a.compiled) {
+                last_wasm = a.wasm;
                 if (a.ran) {
                     repl_emit_delta(last_output, a.output);
                     transcript.push_back(echo);
@@ -152,12 +152,13 @@ void repl_eval_line(std::vector<std::string>& transcript, std::string& last_outp
     }
 
     // 2) 按语句执行：声明、赋值、控制流、打印调用等（交互输入可省略结尾的 `;`）。
-    const std::string stmt = cupel::driver::repl_terminate_statement(line);
+    const std::string stmt = cupel::driver::repl_terminate_statement(input);
     auto a = repl_run_program(program_of(stmt), run);
     if (!a.compiled) {
-        repl_print_compile_errors(a.diagnostics, line, stmt_line);
+        repl_print_compile_errors(a.diagnostics, input, stmt_line);
         return;
     }
+    last_wasm = a.wasm;
     if (!a.ran) {
         repl_emit_delta(last_output, a.output);
         std::println(std::cerr, "cupel: REPL 运行失败：{}", a.runtime_error);
@@ -172,6 +173,10 @@ void repl_print_help() {
     std::println(":quit, :q     退出会话（同 Ctrl-D）");
     std::println(":list         打印当前会话源码（可直接当 .cc2 保存）");
     std::println(":save <path>  把会话源码写成可运行的 .cc2 文件");
+    std::println(":type <expr>  打印表达式的静态类型（只编译、不执行）");
+    std::println(":wat          打印最近一次成功编译的 WAT 摘要");
+    std::println(":history      打印本会话输入历史（带序号）");
+    std::println(":reset        清空 transcript、输入历史与最近一次产物");
     std::println(":help         打印本帮助");
     std::cout.flush();
 }
@@ -186,16 +191,40 @@ void repl_print_help() {
 
 auto run_repl(const cupel::interp::RunOptions& run) -> int {
     std::vector<std::string> transcript{};
+    std::vector<std::string> history{};
+    std::string pending{};  ///< 续行累积（非空 = 正在续行）
     std::string last_output{};
+    std::vector<std::byte> last_wasm{};
     const bool interactive = repl_wants_prompt();
     std::string line{};
     while (true) {
         if (interactive) {
-            std::print("cupel> ");
+            // 续行时提示符变化（§24.4）：一眼看出上一行还没结束。
+            std::print("{}", pending.empty() ? "cupel> " : "... ");
             std::cout.flush();
         }
         if (!std::getline(std::cin, line)) break;
         if (!line.empty() && line.back() == '\r') line.pop_back();  // 防御 CRLF 输入
+
+        if (!pending.empty()) {
+            // —— 续行状态 ——
+            const auto first = line.find_first_not_of(" \t");
+            if (first == std::string::npos) {
+                // 空行结束续行：按当前 repl_terminate_statement 规则收尾。
+                history.push_back(pending);
+                repl_eval_line(transcript, last_output, last_wasm, pending, run);
+                pending.clear();
+                continue;
+            }
+            pending += '\n';
+            pending += line;
+            if (!cupel::driver::repl_needs_continuation(pending)) {
+                history.push_back(pending);
+                repl_eval_line(transcript, last_output, last_wasm, pending, run);
+                pending.clear();
+            }
+            continue;
+        }
 
         const std::string_view whole{line};
         const auto first = whole.find_first_not_of(" \t");
@@ -203,41 +232,91 @@ auto run_repl(const cupel::interp::RunOptions& run) -> int {
         const auto body = whole.substr(first);
 
         if (body.front() == ':') {  // REPL 命令不占用语言语法（§24.6）
-            if (body == ":quit" || body == ":q") break;
-            if (body == ":list") {
-                std::print("{}", cupel::driver::repl_source(transcript));
-                std::cout.flush();
-                continue;
+            const auto cmd = cupel::driver::repl_parse_command(body);
+            // `:history` 先打印再登记自己：输出是"此前的输入"，:reset 后能看见空历史提示。
+            if (cmd.kind != cupel::driver::ReplCommandKind::history) {
+                history.push_back(std::string{body});
             }
-            if (body == ":help") {
-                repl_print_help();
-                continue;
-            }
-            if (body.starts_with(":save") &&
-                (body.size() == 5 || body[5] == ' ' || body[5] == '\t')) {
-                const auto arg = body.substr(5);
-                const auto b = arg.find_first_not_of(" \t");
-                if (b == std::string_view::npos) {
-                    std::println(std::cerr, "cupel: 用法：:save <path>");
-                    continue;
+            switch (cmd.kind) {
+                case cupel::driver::ReplCommandKind::none: break;  // 不会发生（上面已判 `:`）
+                case cupel::driver::ReplCommandKind::quit: return 0;
+                case cupel::driver::ReplCommandKind::help: repl_print_help(); break;
+                case cupel::driver::ReplCommandKind::list:
+                    std::print("{}", cupel::driver::repl_source(transcript));
+                    std::cout.flush();
+                    break;
+                case cupel::driver::ReplCommandKind::save: {
+                    if (cmd.arg.empty()) {
+                        std::println(std::cerr, "cupel: 用法：:save <path>");
+                        break;
+                    }
+                    std::ofstream out{cmd.arg, std::ios::binary};
+                    out << cupel::driver::repl_source(transcript);
+                    out.close();
+                    if (!out) {
+                        std::println(std::cerr, "cupel: 无法写入 '{}'", cmd.arg);
+                        break;
+                    }
+                    std::println(std::cerr, "cupel: 会话源码已写入 {}（{} 条语句）", cmd.arg,
+                                 transcript.size());
+                    break;
                 }
-                const auto e = arg.find_last_not_of(" \t");
-                const std::string path{arg.substr(b, e - b + 1)};
-                std::ofstream out{path, std::ios::binary};
-                out << cupel::driver::repl_source(transcript);
-                out.close();
-                if (!out) {
-                    std::println(std::cerr, "cupel: 无法写入 '{}'", path);
-                    continue;
+                case cupel::driver::ReplCommandKind::reset:
+                    transcript.clear();
+                    history.clear();
+                    pending.clear();
+                    last_output.clear();
+                    last_wasm.clear();
+                    std::println(std::cerr, "cupel: 会话已重置（transcript / 历史 / 最近产物）");
+                    break;
+                case cupel::driver::ReplCommandKind::history:
+                    std::print("{}", cupel::driver::repl_format_history(history));
+                    std::cout.flush();
+                    history.push_back(std::string{body});
+                    break;
+                case cupel::driver::ReplCommandKind::type: {
+                    if (cmd.arg.empty()) {
+                        std::println(std::cerr, "cupel: 用法：:type <expr>");
+                        break;
+                    }
+                    const auto query = cupel::driver::repl_type_of_expression(cmd.arg, transcript);
+                    if (query.determined) {
+                        std::println("{}: {}", cmd.arg, query.type);
+                        std::cout.flush();
+                    } else if (!query.diagnostics.empty()) {
+                        for (const auto& d : query.diagnostics) {
+                            std::println(std::cerr,
+                                         "cupel: :type 无法在不执行的情况下确定 '{}' 的类型：{} {}",
+                                         cmd.arg, cupel::to_code_string(d.code), d.message);
+                        }
+                    } else {
+                        std::println(std::cerr, "cupel: 无法在不执行的情况下确定 '{}' 的类型",
+                                     cmd.arg);
+                    }
+                    break;
                 }
-                std::println(std::cerr, "cupel: 会话源码已写入 {}（{} 条语句）", path,
-                             transcript.size());
-                continue;
+                case cupel::driver::ReplCommandKind::wat:
+                    if (last_wasm.empty()) {
+                        std::println(std::cerr, "cupel: 还没有成功编译过输入（:wat 无内容）");
+                        break;
+                    }
+                    std::print("{}", cupel::driver::repl_wat_digest(last_wasm));
+                    std::cout.flush();
+                    break;
+                case cupel::driver::ReplCommandKind::unknown:
+                    std::println(std::cerr, "cupel: 未知 REPL 命令 '{}'（:help 查看命令）", cmd.arg);
+                    break;
             }
-            std::println(std::cerr, "cupel: 未知 REPL 命令 '{}'（:help 查看命令）", body);
             continue;
         }
-        repl_eval_line(transcript, last_output, std::string{body}, run);
+
+        // 单行且需要续行：先攒着，直到括号闭合或空行收尾。
+        if (cupel::driver::repl_needs_continuation(body)) {
+            pending = std::string{body};
+            continue;
+        }
+        history.push_back(std::string{body});
+        repl_eval_line(transcript, last_output, last_wasm, std::string{body}, run);
     }
     return 0;
 }

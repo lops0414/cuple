@@ -341,8 +341,9 @@
 
 ## 12. 性能与内存正确性（§19 / §21）
 
-- [ ] Wren 对齐硬指标（§19.3 门禁表）
+- [ ] Wren 对齐硬指标（§19.3 门禁表）——**仍需同机同负载的对手实现实测**；本地基准（含 deltablue-lite）与 CI 报告任务已就绪（见 performance.md）
 - [x] `cupel-bench` 输出 RSS（`rss_kb`，Windows WorkingSet / Linux ru_maxrss）
+- [x] **CI 基准报告任务**（2026-11-27）：`.github/workflows/ci.yml` 的 `bench-report` 每次 CI 跑`fib`/`method_call`/`binary_trees`/`gc_stress`/`deltablue`，把执行时长/指令数/GC 轮数/RSS 打成表；**不进硬门禁**（runner 与本地 CPU 不同，硬阈值会误报），只保证"数字不会悄悄失效"
 - [x] `gc_stress` / `binary_trees` 的 RSS 与 GC 占比报告（`docs/internals/performance.md`）
 - [x] ASan 日常 CI 零缺陷（主/ci/asan/O1/O2）
 - [ ] UBSan 日常 CI 零缺陷

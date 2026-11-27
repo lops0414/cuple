@@ -94,6 +94,33 @@ jobs:
       - name: 测试
         run: ctest --preset coverage
 
+  bench-report:
+    # §19.6：基准不进硬门禁，但必须每次 CI 都跑一遍并沉淀数据——否则"上次测得的数字"会悄悄失效。
+    # 判据只看"能不能跑完"，不看绝对数字（runner 的 CPU 与本地不同，硬阈值会误报）。
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset bench）
+        run: cmake --preset bench
+      - name: 构建基准工具
+        run: cmake --build --preset bench --target cupel-bench cupel
+      - name: 基准报告（非门禁，只沉淀数字）
+        run: |
+          set -e
+          bench=./build/bench/tools/cupel-bench
+          echo "| 基准 | 执行 | 指令数 | GC | RSS |"
+          echo "|---|---:|---:|---|---:|"
+          for f in fib method_call binary_trees gc_stress deltablue; do
+            $bench "bench/$f.cc2" --iterations=5 > /tmp/cupel-bench-$f.txt
+            run=$(grep "执行中位数" /tmp/cupel-bench-$f.txt | awk '{print $2" "$3}')
+            steps=$(grep "指令数" /tmp/cupel-bench-$f.txt | awk '{print $2}')
+            gc=$(grep "GC 总量" /tmp/cupel-bench-$f.txt | awk -F"（" '{print $2}' | tr -d "）")
+            rss=$(grep "RSS" /tmp/cupel-bench-$f.txt | awk '{print $2" "$3}')
+            echo "| $f | $run | $steps | $gc | $rss |"
+          done
+
   perf-scaling:
     # §6.10 扩展比：在 CI runner 上跑 bench 预设（Release、无插桩），**直接算加速比**。
     # 不作为硬门禁（runner 的核数/核类型不同，硬阈值会误报），只把可信数据沉淀到日志。

@@ -41,7 +41,7 @@
 | **10** | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册函数与常量、`register_into`、标量封送、`E_LINK_0500`、v1 边界 | **§9** | ✅ 已交付（v0.4，标量路径）|
 | **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **一条析构函数、两个终点**：值/资源/图类型（编译器自动判定）、销毁时机与顺序、资源边界、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
 | **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | ✅ 已交付（v0.2）|
-| **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | CLI 五个选项、`stdout`/`stderr` 分工、四条退出码、`--stats` 口径、REPL 未交付的现状 | **§24** | ✅ 已交付（v0.1 CLI；REPL 待 v0.2，见 4.7）|
+| **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | CLI 选项、`stdout`/`stderr` 分工、四条退出码、`--stats` 口径、REPL 会话与边界 | **§24** | ✅ 已交付（v0.1 CLI；REPL 为回放式最小版，见 4.7）|
 | 14 | [14-embedding.md](guide/14-embedding.md) | `cupel::VM` 门面四步、三种调用、诊断与错误码归属、每 VM 一份注册表、每次执行全新内存 | §9.5 §6.6 | ✅ 已交付（v0.4，标量路径）|
 | 15 | [15-bytecode-and-wasm.md](guide/15-bytecode-and-wasm.md) | 产出 `.wasm`、节的顺序、导入表、线性内存布局、wasm EH、没有 table、wasm32 边界 | §3 §7 | ✅ 已交付（v0.4）|
 | 16 | [16-performance-tuning.md](guide/16-performance-tuning.md) | `bench` 预设、三个可测数（指令数/时间/模块大小）、写法建议（附本机实测）、与 Wren 的对比口径 | **§19** | ✅ 已交付（v0.4）|

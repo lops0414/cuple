@@ -19,6 +19,19 @@
 
 **FAIL 区仍是 3 条：F4（真 M:N 调度器）、F5（快速路径）、F22（§22 剩余项）**。见 `TODO.md` 的 FAIL 表。
 
+## 2026-11-27 第二批交付（并行施工）
+
+| 项 | 内容 | 证据 |
+|---|---|---|
+| thread API | `detach`/`joinable`/`id`/`name`/`set_name`/`thread::list()`/`park`/`unpark`；重复 join trap `E_RT_0407` | FEAT-THR-020/021/022/023/024 |
+| `thread::spawn` 语义 | 按 §6.1 改回**真 `std::thread` 投影**（不再投递 worker 池）+ `CUPEL_MAX_THREADS`；spawn+join 580µs→140µs/次（Vm 自由表复用） | FEAT-F4-THR-001/002 |
+| GC 染色反转 | §4.2/§5.1 硬约束：1 bit 标记 × 堆级 `color` 翻转，每轮 O(1)，清扫不清位 | FEAT-GC-029 |
+| 闭包 | 带捕获 lambda（值语义）+ 嵌套捕获传播；三条稳定错误码 | FEAT-CLOSURE-001 |
+| span | `std::span<T>` 12 字节视图 + 跨边界 `(ptr,len)` 映射 | FEAT-SPAN-001/002 |
+| REPL | 回放式持久会话（绑定跨行存活、`:list`/`:save`）、无参数默认进 REPL | FEAT-F9-REPL-001 |
+
+门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 559 特性 / 831 用例。
+
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 
 ### GC / 调度器（P2–P3）

@@ -204,9 +204,22 @@ public:
             for (const auto& g : sema_.globals) {
                 const auto vt = sema::to_valtype(ast_.type(g.type));
                 auto bits = g.init_bits;
+                if (ast_.type(g.type).prim == Prim::user && !is_managed(g.type)) {
+                    // §22.3.1 第 6 条：用户类型全局 = 静态槽，全局里存它的地址。
+                    // 每个 Vm 有自己的线性内存 ⇒ 天然是"每线程一份"。
+                    const auto* gti = type_info(g.type);
+                    const auto sz = gti != nullptr ? gti->size : 8u;
+                    const auto al = gti != nullptr ? gti->align : 8u;
+                    const auto a = static_cast<std::uint32_t>((obj_area_ + al - 1) / al * al);
+                    global_obj_addr_.push_back(static_cast<std::uint32_t>(kDataBase) + a);
+                    obj_area_ = a + sz;
+                    bits = global_obj_addr_.back();
+                }
                 if (vt == cupel::wasm::ValType::i32) bits &= 0xFFFF'FFFFull;
                 user_globals_.push_back(mb_.add_global(cupel::wasm::Global{vt, true, bits}));
             }
+            obj_area_ = (obj_area_ + 15u) / 16u * 16u;
+            data_base_ = static_cast<std::uint32_t>(kDataBase) + obj_area_;
         }
 
         const auto t_run2 = std::chrono::steady_clock::now();
@@ -218,9 +231,9 @@ public:
         if (!vt_blob_.empty() || !string_blob_.empty()) {
             std::vector<std::uint8_t> bytes{vt_blob_};
             bytes.insert(bytes.end(), string_blob_.begin(), string_blob_.end());
-            (void)mb_.add_data(kDataBase, std::move(bytes));
+            (void)mb_.add_data(data_base_, std::move(bytes));
         }
-        const std::uint64_t need = static_cast<std::uint64_t>(kDataBase) + vt_blob_.size() +
+        const std::uint64_t need = static_cast<std::uint64_t>(data_base_) + vt_blob_.size() +
                                    string_blob_.size();
         auto pages = static_cast<std::uint32_t>((need + 0xFFFFu) / 0x10000u);
         if (pages == 0) pages = 1;
@@ -242,25 +255,52 @@ public:
         }
         mb_.set_memory(pages, pages + 16);
 
-        // 4) 导出 main（_start 是脚本入口；同时保留 main 便于宿主按名调用）
+        // 4) 导出 main。`_start` 包装器负责两件事：
+        //    ① main(args) 时把 argv_vector 的 12 字节头作为实参；
+        //    ② §22.3.1 第 6 条：程序退出时按**逆序**销毁模块级用户类型变量
+        //       （对象全局的静态槽在 kDataBase..data_base_ 区，析构走用户 operator=(move this)）。
         if (auto it = main_index(); it) {
             auto start_index = *it;
-            // main(args)：生成 `_start` 包装器，把 argv_vector 的 12 字节头作为实参。
+            bool main_takes_args = false;
             for (const auto& info : sema_.funcs) {
                 if (ast_.name_text(ast_.node(info.decl).a) != "main") continue;
-                if (info.param_count == 0) continue;
-                const auto mit = func_types_.find(info.decl);
-                if (mit == func_types_.end()) break;
-                const auto& mft = mit->second;
-                const auto idx = mb_.declare_func(
-                    cupel::wasm::FuncType{{}, mft.results});
+                main_takes_args = info.param_count != 0;
+                break;
+            }
+            std::uint32_t exit_index = kNoImport;
+            if (!global_obj_addr_.empty()) {
+                const auto idx = mb_.declare_func(cupel::wasm::FuncType{{}, {}});
+                CodeBuilder ecb{};
+                auto* saved_cb = cb_;
+                cb_ = &ecb;
+                for (std::size_t i = global_obj_addr_.size(); i-- > 0;) {
+                    const auto addr = global_obj_addr_[i];
+                    emit_destroy_value(sema_.globals[i].type,
+                                       [&] { cb_->i32_const(static_cast<std::int32_t>(addr)); });
+                }
+                cb_ = saved_cb;
+                ecb.end();
+                mb_.define_func(idx, {}, std::move(ecb).take());
+                exit_index = idx;
+            }
+            if (main_takes_args || exit_index != kNoImport) {
+                const auto idx = mb_.declare_func(cupel::wasm::FuncType{{}, {}});
                 CodeBuilder wcb{};
-                wcb.call(rt_index(abi::Rt::argv_vector));
+                if (main_takes_args) wcb.call(rt_index(abi::Rt::argv_vector));
                 wcb.call(*it);
+                // main 的返回值丢弃：`_start` 无返回值（与 C 的 main 对齐）。
+                for (const auto& info : sema_.funcs) {
+                    if (ast_.name_text(ast_.node(info.decl).a) != "main") continue;
+                    if (const auto mit = func_types_.find(info.decl);
+                        mit != func_types_.end() && !mit->second.results.empty()) {
+                        wcb.op(cupel::wasm::Op::drop);
+                    }
+                    break;
+                }
+                if (exit_index != kNoImport) wcb.call(exit_index);
                 wcb.end();
                 mb_.define_func(idx, {}, std::move(wcb).take());
                 start_index = idx;
-                break;
             }
             mb_.add_export("_start", cupel::wasm::ExternKind::func, start_index);
             mb_.add_export("main", cupel::wasm::ExternKind::func, *it);
@@ -347,6 +387,13 @@ public:
 
 private:
     static constexpr std::uint32_t kDataBase = 1024;
+
+    /// 数据段起点。§22.3.1 第 6 条：模块级**用户类型**变量（对象）需要一个静态槽，
+    /// 它排在 kDataBase 之后、方法表/字符串池之前；因此数据段整体后移 obj_area_ 字节。
+    /// wasm 内存是零初始化的，对象槽的"默认初值"就是全零，不需要 data 段内容。
+    std::uint32_t data_base_{kDataBase};
+    std::uint32_t obj_area_{0};                    ///< 对象全局区字节数
+    std::vector<std::uint32_t> global_obj_addr_{};  ///< 每个对象全局的静态地址
     /// std::vector<T> 的帧内布局：{ptr:i32@0, len:i32@4, cap:i32@8}
     static constexpr std::uint32_t kVectorBytes = 12;
     static constexpr std::uint32_t kVecPtrOff = 0;
@@ -1576,7 +1623,7 @@ private:
         if (auto it = string_offsets_.find(std::string{s}); it != string_offsets_.end()) {
             return it->second;
         }
-        const auto offset = static_cast<std::uint32_t>(kDataBase + vt_blob_.size() +
+        const auto offset = static_cast<std::uint32_t>(data_base_ + vt_blob_.size() +
                                                       string_blob_.size());
         const auto len = static_cast<std::uint32_t>(s.size());
         string_blob_.push_back(static_cast<char>(len & 0xFF));
@@ -3985,7 +4032,7 @@ private:
         }
         if (entries.empty()) return;  // table 0（vtable）
         for (const auto& e : entries) {
-            vtable_addr_[e.type_index] = kDataBase + static_cast<std::uint32_t>(vt_blob_.size());
+            vtable_addr_[e.type_index] = data_base_ + static_cast<std::uint32_t>(vt_blob_.size());
             for (std::size_t k = 0; k < sema_.types[e.type_index].vtable.size(); ++k) {
                 push_le32(vt_blob_, e.slot_base + static_cast<std::uint32_t>(k));
             }

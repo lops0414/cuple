@@ -1361,10 +1361,12 @@ private:
                         // 宿主资源句柄的初值只有"空"一种；`std::atomic<i64> = ();` 是 0。
                         const auto pc = declared == kInvalidTypeId ? Prim::invalid
                                                                    : ast_.type(declared).prim;
+                        // §22.3.1 第 6 条：用户类型全局变量的 `()` 是"默认初始化"，
+                        // 对象本体放在静态槽里（零初始化），析构在入口函数退出时执行。
                         if (pc != Prim::mutex_ && pc != Prim::condvar_ && pc != Prim::lock_ &&
-                            pc != Prim::atomic_) {
+                            pc != Prim::atomic_ && pc != Prim::user) {
                             error_at(ErrCode::sema_type_mismatch, init,
-                                     "模块级变量的 `()` 初值只用于资源句柄与 atomic");
+                                     "模块级变量的 `()` 初值只用于资源句柄、atomic 与用户类型");
                             ok = false;
                         }
                         break;

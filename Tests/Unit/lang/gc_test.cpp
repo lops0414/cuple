@@ -1006,3 +1006,35 @@ main: () -> int = {
     CUPEL_CHECK_EQ(runtime_only.stats.graph_bytes, 0u);
     CUPEL_CHECK(runtime_only.stats.runtime_bytes > 0u);
 }
+
+// FEAT-GC-023（§22.3.1 第 6 条）：模块级**用户类型**变量。对象本体在静态槽里
+// （每个 Vm 一份线性内存 ⇒ 天然线程局部），退出时按**逆序**执行用户析构。
+CUPEL_TEST(gc, module_level_objects_destroy_in_reverse_at_exit) {
+    auto r = run_source(R"(
+import std;
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+    operator=: (move this) = { std::println("dtor (n)$"); }
+}
+a: G = ();
+b: G = ();
+main: () -> int = {
+    a = G(1);
+    b = G(2);
+    std::println("body b=(b.n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    // 主体输出在前，随后 b、a 逆序析构（临时 moved-from 对象打印 0）。
+    CUPEL_CHECK(r.output.find(std::string{"body b=2"} + nl) == 0u);
+    const auto pos_b = r.output.find(std::string{"dtor 2"} + nl);
+    const auto pos_a = r.output.find(std::string{"dtor 1"} + nl);
+    CUPEL_CHECK(pos_b != std::string::npos);
+    CUPEL_CHECK(pos_a != std::string::npos);
+    CUPEL_CHECK(pos_b < pos_a);  // 逆序：b 先于 a
+}

@@ -31,6 +31,28 @@
 `ctest --preset asan-strict` 直接报错——已补上并本机跑通 27/27）；另外三个只能由 Linux CI 给出证据，
 这一点写进 TODO 对应条目，避免下一次又用"本机跑不了"当结论而没记录。
 
+### 2.0.2 wasm 规范一致性（`.wast` 驱动，2026-11-28）
+
+新工具 `cupel-wast`（`tools/cupel-wast.cpp` + `tools/wast_driver.hpp`）直接读 `ref/wasm-spec/test/core/*.wast`
+（**只读**），把 `assert_return` / `assert_trap` / `assert_invalid` 子集跑在解释器上：
+
+```bash
+./build/tools/cupel-wast.exe --dir=ref/wasm-spec/test/core --files=i32,i64,f32,f64
+```
+
+**当前真实数字**（20 个文件，2026-11-28）：
+
+| | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 合计 | **6925** | **462** | 333 |
+
+纯数值核心是**全绿**的：`i32` 457/0、`i64` 413/0、`f32` 2511/0、`f64` 2511/0、`local_get/set` 87/0、
+`nop` 87/0、`unreachable` 63/0、`call` 82/0。失败集中在**控制流校验**（`br_if` 92、`func` 84、`br` 78、`loop` 67、
+`select` 88），已归出 10 个根因并各有最小复现，登记在 `TODO.md`。
+
+**"跳过"不算通过**：333 条跳过里有多值 block（驱动不支持）、`assert_malformed`（未实现）、
+非 spectest 导入等，驱动会按类别计数打印——宁可报"跳过"也不把它混进通过率。
+
 ### 2.1 一个域一个可执行文件
 
 `Tests/Unit/CMakeLists.txt` 里每个域一行 `cupel_add_unit_test(cupel_unit_<domain> …)`。

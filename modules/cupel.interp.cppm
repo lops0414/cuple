@@ -3187,8 +3187,12 @@ Vm::~Vm() {
         ctx_stack_live_ = 0;
     }
 }
-Vm::Vm(Vm&& other) noexcept = default;
-auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
+// `inline`：这两个特殊成员是 `= default` 的**类外**定义，不加 inline 就不是隐式内联，
+// 于是在每个"用到 Vm 移动"的 TU 里各发射一份 → 与模块里的定义多重符号（LNK2005）。
+// 这类问题只在**另一个 TU 也移动 Vm** 时出现（例如新工具用 make_unique 构造含有 Vm 的包装），
+// 加 inline 是正确修法，而不是在工具侧规避。
+inline Vm::Vm(Vm&& other) noexcept = default;
+inline auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
 
 auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     -> std::uint32_t {

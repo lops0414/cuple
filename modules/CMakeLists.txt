@@ -91,6 +91,13 @@ target_sources(cupel_driver PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.driver.cppm)
 target_link_libraries(cupel_driver PUBLIC cupel_lower cupel_interp)
 
+# wasm 规范测试（.wast）的解析层：只服务 tools/cupel-wast 与它的单测，
+# 所以放在 driver 之后（依赖 wasm 的形状词汇，不依赖 interp）。
+add_library(cupel_wast_driver ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
+target_sources(cupel_wast_driver PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wast.driver.cppm)
+target_link_libraries(cupel_wast_driver PUBLIC cupel_flags)
+
 # 宿主门面（§9.2）：cupel::VM = 编译 + 装载 + 绑定注册表 + 执行。
 add_library(cupel_host ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_host PUBLIC FILE_SET CXX_MODULES FILES

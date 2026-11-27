@@ -62,7 +62,17 @@
 - [x] wasm Core 解码 + 校验 + 解释执行（数值/控制流/内存/表/调用/多值返回）
 - [x] 异常处理（`try_table`/tag）与 `catch_ref`/`rethrow`
 - [x] 宿主导入分发（运行时 + `cpp.<mod>`）
-- [ ] `ref/wasm-spec/test/core` 全量一致性通过（`br_table` 已于 2026-11-26 修好：落点/ctrl 栈收缩与 `do_br` 统一，INT-CTRL-006 覆盖单层与跨两层；剩余缺口是 wast 测试驱动的全量跑通）
+- [ ] `ref/wasm-spec/test/core` 全量一致性通过。**驱动已交付**（FEAT-WAST-001，2026-11-28）：`cupel-wast` 跑 20 个 core 文件 → **6925 通过 / 462 失败 / 333 跳过**；纯数值核心全绿（i32 457/0、i64 413/0、f32 2511/0、f64 2511/0）。失败集中在控制流校验，已归出 10 个根因（下面单列）
+- [ ] **wast 根因**：decoder 的标签空间不含函数隐式 label → `(func (export "f") (br 0))` 直接 `E_WASM_0303`（br_if 91 + func 84 + br 3 = 178 条）
+- [ ] **wast 根因**：validator：`br` 到 block 的多态 end 未把栈顶改写成 block 结果（74 条）
+- [ ] **wast 根因**：validator：多态 `select` 把缺失操作数默认成 i32（88 条）
+- [ ] **wast 根因**：validator：用 loop 的结果元数当**分支**元数（67 条）
+- [ ] **wast 根因**：解释器：`finish_frame` 从 `stack_base` 取结果而不是栈顶 → `(i32.const 0) (return (i32.const 6))` 返回 0（15 条）
+- [ ] **wast 根因**：validator：block/if 的 end 不要求精确栈高、if 无 else 时也接受结果（10 条）
+- [ ] **wast 根因**：validator：`br`/`return` 可越过当前 block 高度取操作数（9 条）
+- [ ] **wast 根因**：validator：global 初值表达式未校验（10 条）
+- [ ] **wast 根因**：validator：memory limits / data 在无 memory 时未校验（10 条）
+- [ ] **wast 根因**：decoder：`f32.const` signaling NaN 在 float 往返中被 quiet（`nan:0x0f1e2` → 0x7fc0… 而非 0x7f80…，1 条）
 - [ ] threads / atomics / futex 指令落地（§6.4）：futex 的 wait/notify 已落地；原子访存 i32/i64 `atomic.load/store` 已能解码+校验+执行（INT-ATOMIC-001，2026-11-26）；剩余 `atomic.rmw.*` 的其它算子（add/xchg/cmpxchg 已落地，INT-ATOMIC-002/003）、`atomic.fence` 已能解码执行（INT-ATOMIC-003）、8/16/32 位窄访存待补；脚本层原子 API 仍是顺序语义模拟
 - [ ] 尾调用、SIMD、多内存等其余提案（按初稿范围核对）
 - [ ] 解释器优化：**超指令融合已交付**（FEAT-PERF-001，2026-11-28）：192 条指令对 / 38 个私有合成 opcode，`fib` **+11.7%**、`method_call` +2.8%、`binary_trees` +3.7%（分配主导）；`CUPEL_NO_SUPER=1` 可关。**仍缺**：TOS 缓存（要同步 60+ 处访问点，含 **GC 根扫描**，漏一处就是漏根，需独立变更）、类型特化快速路径

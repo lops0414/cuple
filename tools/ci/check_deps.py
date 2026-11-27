@@ -48,6 +48,8 @@ ALLOWED: dict[str, set[str]] = {
     "host": {"core", "abi", "driver", "interp", "interop"},
     # driver 不是运行时域：只服务 tools/，因此可以横跨前端与执行器
     "driver": {"core", "syntax", "sema", "wasm", "abi", "lower", "interp"},
+    # wast：.wast 解析层（tools/cupel-wast 与它的单测共用）；只服务于工具，不依赖运行时域。
+    "wast": {"core"},
     "test": set(),
 }
 

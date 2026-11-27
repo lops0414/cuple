@@ -3984,7 +3984,8 @@ private:
         -> std::optional<std::pair<TypeId, std::uint32_t>> {
         for (std::uint32_t i = 0; i < sema_.types.size(); ++i) {
             const auto& ti = sema_.types[i];
-            if (!ti.is_interface) continue;
+            // §22：虚函数不只出现在 @interface 上——普通类也能声明 `virtual this`。
+            if (!ti.is_interface && ti.virtuals.empty()) continue;
             for (std::size_t k = 0; k < ti.virtuals.size(); ++k) {
                 if (ti.virtuals[k] != decl) continue;
                 TypeRef u{};

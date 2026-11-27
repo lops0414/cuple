@@ -262,3 +262,98 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }
+
+// FEAT-IFACE-010（§22 v0.20：**Base 是任意类**）：普通类也能声明 `virtual this`，
+// 它就是多态基类——对象首位放 vptr、调用走 table 0 的 call_indirect。
+// 旧实现只允许 `@interface` 当基类（`E_SEMA_0201 基类不是 @interface`）。
+CUPEL_TEST(iface, plain_class_virtual_dispatch) {
+    auto r = run_source(R"(
+import std;
+Shape: type = {
+    value: (virtual this) -> i64 = { return 1; }
+}
+Circle: type = {
+    this: Shape = ();
+    r: i64 = 5;
+    value: (override this) -> i64 = { return r * r; }
+}
+main: () -> int = {
+    c := Circle();
+    std::println("direct=(c.value())$");
+    p: std::unique_ptr<Shape> = std::make_unique<Circle>();
+    std::println("via_ptr=(p->value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"direct=25"} + static_cast<char>(10) + "via_ptr=25" + static_cast<char>(10));
+}
+
+// 基类虚函数**有函数体**时，派生类不写 override 就继承基类实现（不像 @interface 是纯虚）。
+CUPEL_TEST(iface, plain_virtual_inherits_base_impl) {
+    auto r = run_source(R"(
+import std;
+Shape: type = {
+    value: (virtual this) -> i64 = { return 7; }
+}
+Plain: type = {
+    this: Shape = ();
+    extra: i64 = 1;
+}
+main: () -> int = {
+    p := Plain();
+    std::println("(p.value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"7"} + static_cast<char>(10));
+}
+
+// 按值把派生对象赋给基类 = 切片（C++ 语义）：拷贝的是基类子对象，vptr 归位到基类表，
+// 因此调的是基类实现而不是派生实现。
+CUPEL_TEST(iface, plain_virtual_value_slicing) {
+    auto r = run_source(R"(
+import std;
+Shape: type = {
+    value: (virtual this) -> i64 = { return 1; }
+}
+Circle: type = {
+    this: Shape = ();
+    r: i64 = 5;
+    value: (override this) -> i64 = { return r * r; }
+}
+main: () -> int = {
+    c := Circle();
+    s: Shape = c;
+    std::println("(s.value())$ (c.value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 25"} + static_cast<char>(10));
+}
+
+// 边界：基类带数据成员时还不能被继承（基类子对象的字段初始化未实现）——必须报错而非静默错。
+CUPEL_TEST(iface, plain_base_with_data_rejected) {
+    auto r = run_source(R"(
+Shape: type = {
+    tag: i64 = 0;
+    value: (virtual this) -> i64 = { return 1; }
+}
+Circle: type = {
+    this: Shape = ();
+    r: i64 = 5;
+    value: (override this) -> i64 = { return r * r; }
+}
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}

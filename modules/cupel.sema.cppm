@@ -259,6 +259,8 @@ struct TypeInfo {
     std::uint32_t align{1};
     bool is_value{false};      // @value：值语义（拷贝/移动由编译器生成）
     bool is_interface{false};  // @interface：动态派发（v0.4 交付，v0.1 只登记）
+    /// §22：含虚函数的类型（不只是 @interface）——对象首位是 vptr，调用走 call_indirect。
+    bool is_polymorphic{false};
     /// @managed（§5/§22.5）：引用语义 + 由 GC 回收。变量与成员里存的是 4 字节句柄，
     /// `size/align` 仍然是**对象载荷**尺寸（分配器要用），但 `size_align_of` 对
     /// 托管类型的引用返回 {4,4}——两者必须分开看，否则帧会为句柄留出整个对象。
@@ -728,13 +730,30 @@ private:
     void build_vtable(std::uint32_t idx) {
         if (idx >= result_.types.size()) return;
         auto& ti = result_.types[idx];
-        if (ti.base == kNoType) return;
+        if (ti.base == kNoType) {
+            // 没有基类但自己声明了虚函数：方法表 = 自己的虚函数 + 虚析构槽。
+            // **@interface 例外**：它是纯虚集合、从不实例化，不该有自己的方法表
+            // （给它建表会把 table 0 的槽位错开，接口派发立刻错类型）。
+            if (!ti.is_interface && !ti.virtuals.empty()) {
+                ti.vtable = ti.virtuals;
+                ti.vtable.push_back(ti.dtor);
+            }
+            return;
+        }
         const auto bi = type_index_of(ti.base);
         if (bi == kNoType) return;
         auto& base = result_.types[bi];
-        if (!base.is_interface) {
+        if (!base.is_interface && !base.is_polymorphic) {
             error_at(ErrCode::sema_type_mismatch, ti.decl,
-                     std::format("基类 '{}' 不是 @interface（v0.1 只支持接口作为基类）",
+                     std::format("基类 '{}' 既不是 @interface 也没有虚函数：普通数据继承尚未实现"
+                                 "（§22 要求 Base 可以是任意类，这一项在 TODO 里跟踪）",
+                                 ast_.name_text(base.name)));
+            return;
+        }
+        if (!base.is_interface && base.size != 4) {
+            error_at(ErrCode::sema_type_mismatch, ti.decl,
+                     std::format("基类 '{}' 带数据成员时还不能被继承（派生对象里基类子对象的"
+                                 "字段初始化未实现）",
                                  ast_.name_text(base.name)));
             return;
         }
@@ -749,10 +768,16 @@ private:
                 break;
             }
             if (impl == kNoNode) {
-                error_at(ErrCode::sema_type_mismatch, ti.decl,
-                         std::format("类型 '{}' 没有实现接口 '{}' 的虚函数 '{}'（要标 override）",
-                                     ast_.name_text(ti.name), ast_.name_text(base.name), vn));
-            } else {
+                // §22：普通基类的虚函数**有函数体**时可以直接继承（不像 @interface 是纯虚）。
+                if (!base.is_interface && (ast_.node(v).flags & kFlagNoBody) == 0) {
+                    impl = v;
+                } else {
+                    error_at(ErrCode::sema_type_mismatch, ti.decl,
+                             std::format("类型 '{}' 没有实现接口 '{}' 的虚函数 '{}'（要标 override）",
+                                         ast_.name_text(ti.name), ast_.name_text(base.name), vn));
+                }
+            }
+            if (impl != kNoNode) {
                 // final：基类已把该虚函数标 final 的，这里不能再 override（§2.2）
                 const auto vpos = std::ranges::find(base.virtuals, v);
                 if (vpos != base.virtuals.end()) {
@@ -1087,8 +1112,21 @@ private:
             ti.laid_out = true;
             return;
         }
+        // §22（v0.20）：**任意类**都可以有虚函数——不只是 @interface。
+        // 含虚函数的类型是多态的：对象首位放 vptr（4 字节），走 table 0 的 call_indirect。
+        for (auto m : ast_.children(ti.decl)) {
+            if (ast_.node(m).kind != NodeKind::func_decl) continue;
+            if ((ast_.node(m).flags & kFlagVirtual) == 0) continue;
+            ti.virtuals.push_back(m);
+            ti.is_polymorphic = true;
+        }
+
         std::uint32_t off = 0;
         std::uint32_t align = 1;
+        if (ti.is_polymorphic) {
+            off = 4;  // vptr
+            align = 4;
+        }
         for (auto m : ast_.children(ti.decl)) {
             auto& mn = ast_.node(m);
             if (mn.kind == NodeKind::func_decl) {
@@ -1185,6 +1223,10 @@ private:
         for (const auto& m : result_.types[tidx].members) {
             if (m.name == name) return &m;
         }
+        // 基类子对象在偏移 0，字段偏移可直接复用（§22 的布局约定）。
+        if (const auto bi = type_index_of(result_.types[tidx].base); bi != kNoType) {
+            return find_member(bi, name);
+        }
         return nullptr;
     }
 
@@ -1203,6 +1245,11 @@ private:
             if (params.size() == argc) return m;
             if (fallback == kNoNode) fallback = m;
         }
+        // §22：基类的方法对派生类可见（继承后可以直接调用，不必写转发的 wrapper）。
+        if (const auto bi = type_index_of(result_.types[tidx].base); bi != kNoType) {
+            const auto inherited = find_method(bi, name, argc, skip_this);
+            if (inherited != kNoNode) return inherited;
+        }
         return fallback;
     }
 
@@ -1210,6 +1257,9 @@ private:
         if (tidx == kNoType || tidx >= result_.types.size()) return kNoNode;
         for (auto m : result_.types[tidx].methods) {
             if (ast_.node(m).a == name) return m;
+        }
+        if (const auto bi = type_index_of(result_.types[tidx].base); bi != kNoType) {
+            return find_any_method(bi, name);
         }
         return kNoNode;
     }
@@ -1906,7 +1956,11 @@ private:
         // 具体类作基类时不放行 —— 那会真的切片，必须显式转换。
         if (t.prim == Prim::user && f.prim == Prim::user) {
             const auto tidx = type_index_of(to);
-            if (tidx != kNoType && result_.types[tidx].is_interface) return derives_from(from, to);
+            // §22：上转型的判定不只看 @interface——含虚函数的普通类同样是多态基类。
+            if (tidx != kNoType &&
+                (result_.types[tidx].is_interface || result_.types[tidx].is_polymorphic)) {
+                return derives_from(from, to);
+            }
             return false;
         }
         // unique_ptr 向上转换：unique_ptr<Derived> → unique_ptr<Base>（指针表示相同，零成本）
@@ -3886,7 +3940,12 @@ private:
                      std::format("成员函数 '{}' 的重载决议有歧义", ast_.name_text(name)));
         }
         if (best != kNoNode) return best;
-        return fallback;
+        if (fallback != kNoNode) return fallback;
+        // §22：基类的方法对派生类可见——沿基类链继续找。
+        if (const auto bi = type_index_of(result_.types[tidx].base); bi != kNoType) {
+            return choose_method_overload(call, bi, name, cs);
+        }
+        return kNoNode;
     }
 
     void check_call_args(NodeId call, NodeId fn, const std::vector<NodeId>& cs, bool skip_this) {

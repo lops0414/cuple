@@ -169,6 +169,7 @@ public:
         if (raw == nullptr) return false;
         std::unique_ptr<FiberState> owned(raw);
         (void)resume_fiber(*owned, opt);
+        if (shared_) shared_->handoff_pending.fetch_sub(1, std::memory_order_acq_rel);
         return true;
     }
     /// F4 迁移接口：把执行体从本 worker 的队列**摘出**（交出所有权）。
@@ -253,6 +254,7 @@ public:
         std::uint64_t mark_by_others{};  ///< 阶段 B：非发起者完成的标记数（并行标记直接证据）
         std::uint64_t concurrent_starts{};  ///< 阶段 B：worker 活跃期发起的并发标记轮数
         std::uint64_t barrier_calls{}; ///< 阶段 B：屏障被调用次数（接线证据）
+        std::uint64_t fiber_handoffs{};  ///< F4：执行体交给其它 worker 的次数
         std::uint64_t satb_items{};    ///< 阶段 B：SATB 屏障记录的条目总数
         std::uint64_t satb_flushes{};  ///< 阶段 B：SATB 批量发布次数（远小于条目数即说明在批量）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
@@ -440,6 +442,8 @@ private:
     [[nodiscard]] auto has_other_runnable() const -> bool;
     auto fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t nargs,
                       bool is_thread) -> std::uint32_t;
+    /// §13：执行体交接是否可用（需要 worker 池 > 1 且没被 `CUPEL_FIBER_HANDOFF=0` 关掉）。
+    [[nodiscard]] auto handoff_ok_() const -> bool;
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -754,6 +758,11 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_mark_by_others{0};
         /// 阶段 B：共享 SATB 屏障队列（各 Vm 按批发布到这里，标记线程统一取）。
         std::vector<std::uint32_t> gc_satb_shared{};
+        /// F4：交接出去但还没跑完的执行体数。main 侧的通道接收靠它判断"是否还有外部
+        /// 生产者"——否则会在 producer 还没被 worker 取走时就报"通道为空且未关闭"。
+        std::atomic<std::int64_t> handoff_pending{0};
+        /// F4：执行体**交接**给其它 worker 的次数（调度器 §13 的"池不再是空的"证据）。
+        std::atomic<std::uint64_t> fiber_handoffs{0};
         /// 阶段 B：屏障被调用的总次数（不管是否在标记期）——验证"代码生成确实接线了"。
         std::atomic<std::uint64_t> gc_barrier_calls{0};
         /// 阶段 B：SATB 屏障批量发布的观测（条目数 / 发布次数）。
@@ -1642,8 +1651,40 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
     f.id = next_fiber_id_++;
     f.worker_id = 0;
+    // §13 交接策略：主执行体创建的 fiber 直接放进**待取池**，由空闲 worker 接手执行。
+    // 这样 worker 的 steal_and_resume 才有活可干（旧实现从不 push，池永远是空的，
+    // "能接手"等于"永远不接手"）。
+    // 只在主执行体侧交接：worker 上创建的 fiber 留在自己的队列（避免把自己的执行体
+    // 交给别人后本地 ctx 失效）。
+    if (handoff_ok_() && !t_on_worker) {
+        const auto idx = static_cast<std::uint32_t>(fibers_.size());
+        fibers_.push_back(nullptr);  // 槽位空：所有权已交出去
+        outbound_[idx] = f.finished;
+        shared_->fiber_handoffs.fetch_add(1, std::memory_order_relaxed);
+        shared_->handoff_pending.fetch_add(1, std::memory_order_acq_rel);
+        {
+            auto owned = std::make_unique<FiberState>(std::move(f));
+            steal_push(owned.release());  // 所有权转给待取池
+        }
+        return idx + 1u;
+    }
     fibers_.push_back(std::make_unique<FiberState>(std::move(f)));
     return static_cast<std::uint32_t>(fibers_.size());
+}
+
+/// 执行体交接是否可用：至少要有一个 worker，且用户没关掉（`CUPEL_FIBER_HANDOFF=0`）。
+auto Vm::handoff_ok_() const -> bool {
+    // 默认**关闭**：交接后 main 不再能把执行体当"本地 fiber"协作调度，而 main 侧的
+    // 通道接收目前还不能挂起等待外部生产者（docs/guide/09 的生产者/消费者示例立刻失败）。
+    // 打开方式 `CUPEL_FIBER_HANDOFF=1`；等"main 侧通道可挂起"落地后再默认开启。
+    static const bool enabled = [] {
+        const char* env = std::getenv("CUPEL_FIBER_HANDOFF");
+        return env != nullptr && env[0] == '1';
+    }();
+    if (!enabled) return false;
+    if (!shared_) return false;
+    const auto hw = default_worker_pool().size();
+    return hw > 1;
 }
 
 void Vm::start_host_callback() {
@@ -2179,6 +2220,7 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->gc_mark_by_others.load(std::memory_order_relaxed),
                    shared_->gc_concurrent_starts.load(std::memory_order_relaxed),
                    shared_->gc_barrier_calls.load(std::memory_order_relaxed),
+                   shared_->fiber_handoffs.load(std::memory_order_relaxed),
                    shared_->gc_satb_items.load(std::memory_order_relaxed),
                    shared_->gc_satb_flushes.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
@@ -5295,7 +5337,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         ctx_.yield_requested = true;
                         return std::nullopt;
                     }
-                    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                    if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
+                        shared_->threads_pending.load(std::memory_order_acquire) > 0 ||
+                        shared_->handoff_pending.load(std::memory_order_acquire) > 0) {
                         shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                         c->space_sem->acquire();
                         continue;
@@ -5349,7 +5393,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         ctx_.yield_requested = true;
                         return std::nullopt;
                     }
-                    if ((shared_->workers_active.load(std::memory_order_acquire) > 0 || shared_->threads_pending.load(std::memory_order_acquire) > 0)) {
+                    if (shared_->workers_active.load(std::memory_order_acquire) > 0 ||
+                        shared_->threads_pending.load(std::memory_order_acquire) > 0 ||
+                        shared_->handoff_pending.load(std::memory_order_acquire) > 0) {
                         // 与 chan_send 对齐：这条路径阻塞的是宿主线程，计数要记上。
                         shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
                         c->data_sem->acquire();

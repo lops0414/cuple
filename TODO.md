@@ -137,7 +137,7 @@
 - [ ] **F4-b2e** 抢占式安全点 + TSan/压力测试
 - [x] `std::atomic` 的 wait/notify / exchange / compare_exchange / fetch_sub / fetch_and·or·xor
 - [x] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`；FEAT-FUTEX-001..005）
-- [ ] F-M-P 调度器、抢占式安全点、协作挂起
+- [ ] F-M-P 调度器、抢占式安全点、协作挂起。**交接第一块已落地**（2026-11-27）：`fiber f(args)` 会把执行体放进待取池（`steal_push`），并用 `handoff_pending` 让 main 的通道接收知道"还有外部生产者"。**仍缺**：没有 worker 去池里取活（`worker_loop` 空闲时阻塞在 `wake_` 上，只在跑完 thread 任务后才试取）——需要"每 worker 一个常驻 Vm"；因此开关默认关闭（`CUPEL_FIBER_HANDOFF=1` 可试，打开后 docs/guide/09 的生产者/消费者会挂住）
 - [x] 无缓冲通道（cap=0）的发送/接收会合
 - [ ] 多线程 GC 协同、写屏障原子化
 - [x] 多线程压测用例（8 线程 × 5 万原子累加）

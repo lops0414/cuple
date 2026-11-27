@@ -328,9 +328,9 @@
 - [x] 同步测试计数（22 项）与 CLI argv 用法（guide 13 / internals）
 - [x] `docs/internals/scheduler.md` 与实现同步（wait_idle/析构、无缓冲通道、GC stress、atomic）
 - [x] `docs/internals/gc.md` 与实现同步（stress / pinned / escape）
-- [x] `docs/internals/testing.md` 与实现同步（610 用例/45 文件/压力套件）
+- [x] `docs/internals/testing.md` 与实现同步（**2026-11-27 复核：879 用例 / 49 文件 / 27 项 CTest**；此前文档写 610 用例 / 45 文件 / 22 项）
 - [x] `docs/internals/modules.md` 与工具约束同步（bench 最小 Win32 声明）
-- [x] `docs/internals/architecture.md` 数字/优化器描述同步（612 用例/371 特性/22 CTest）
+- [x] `docs/internals/architecture.md` 数字/优化器描述同步（**2026-11-27 复核：879 用例 / 565 特性 / 27 项 CTest**；此前写 612 用例 / 371 特性 / 22 项）
 - [x] `docs/internals/performance.md` 补线程扩展观测（1 vs 8 线程）
 - [x] `docs/internals` 六个文档与实现同步（architecture / gc / modules / scheduler / testing / performance）
 - [x] v0.20 语法示例 `examples/13_v020_syntax.cc2`

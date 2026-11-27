@@ -499,6 +499,8 @@ FEAT-STD-151	§8	`map<f64,V>.keys()` 返回真正的 f64（文本解析回 doubl
 FEAT-STD-152	§8	`vector<f64>.index_of/contains` 按位型比较（不再恒 -1/false）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-THR-015	§6.4	并发 `std::println` 逐行原子（out_begin/out_end 输出事务；200 次压测零交错）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-020	§6.3	`detach()` 分离线程（结束自动回收）与 `joinable()` 状态；运行退出前等待 detach 线程	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-021	§6.9	`thread::current_id()` 与 `t.id()`（线程 id 可观测）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-022	§6.9	重复 `join` trap `E_RT_0407 thread_already_joined`（旧实现第二次 join 死锁）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-STD-153	§2.3	插值作为值（`s := "v=(x)$"`）支持 f64 段（与 print 同一 str_from_f64 路径）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-154	§2.3	值上下文插值说明符 `"x=(v:.2f)$"`（浮点按精度生成文本句柄）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-155	§8	`map<bool,V>.keys()` 返回真正的布尔快照（不再两个都是 true）	done	Tests/Unit/lang/container_test.cpp	1

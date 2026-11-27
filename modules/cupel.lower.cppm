@@ -1590,6 +1590,12 @@ private:
                         case sema::Builtin::thread_joinable:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_joinable)] = true;
                             break;
+                        case sema::Builtin::thread_id:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_id)] = true;
+                            break;
+                        case sema::Builtin::thread_current_id:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_current_id)] = true;
+                            break;
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
@@ -7135,6 +7141,21 @@ private:
                     cb_->call(rt_index(abi::Rt::thread_detach));
                 }
                 return ValType::empty;
+            }
+            case sema::Builtin::thread_id: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::thread_id));
+                    return ValType::i64;
+                }
+                cb_->i64_const(0);
+                return ValType::i64;
+            }
+            case sema::Builtin::thread_current_id: {
+                cb_->call(rt_index(abi::Rt::thread_current_id));
+                return ValType::i64;
             }
             case sema::Builtin::thread_joinable: {
                 const auto& cal = ast_.node(cs[0]);

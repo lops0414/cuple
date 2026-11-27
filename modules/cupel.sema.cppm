@@ -122,6 +122,8 @@ enum class Builtin : std::uint8_t {
     thread_join,       // t.join() -> void
     thread_detach,     // t.detach() -> void（§6.1/§6.3：线程结束自动回收）
     thread_joinable,   // t.joinable() -> bool
+    thread_id,         // t.id() -> i64（§6.9 可观测性）
+    thread_current_id, // thread::current_id() -> i64（当前宿主线程）
     check_assert,
     panic_fatal,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
     // —— 通道（§6.3）——
@@ -4143,6 +4145,7 @@ private:
                 if (name == "join") return Builtin::thread_join;
                 if (name == "detach") return Builtin::thread_detach;
                 if (name == "joinable") return Builtin::thread_joinable;
+                if (name == "id") return Builtin::thread_id;
                 return std::nullopt;
             case Prim::chan_:
                 if (name == "close") return Builtin::chan_close;
@@ -4360,6 +4363,9 @@ private:
             case Builtin::atomic_exchange: return t_prim(Prim::int64);
             case Builtin::atomic_cas: return t_bool();
             case Builtin::thread_spawn: return t_prim(Prim::thread_);
+            case Builtin::thread_id:
+            case Builtin::thread_current_id: return t_prim(Prim::int64);
+
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();
             case Builtin::map_size: return t_i32();
@@ -4826,6 +4832,11 @@ private:
                     }
                 }
                 return kInvalidTypeId;
+            }
+            case Builtin::thread_current_id: {
+                // 自由函数形式：结果类型必须在这里给（`builtin_type` 只管成员调用路径）。
+                n.type = t_prim(Prim::int64);
+                return n.type;
             }
             case Builtin::sqrt_f64: {
                 if (cs.size() != 2) {
@@ -5596,6 +5607,7 @@ private:
         if (name == "rethrow") return Builtin::rethrow_ref;
         if (name == "runtime.debug_gc") return Builtin::runtime_debug_gc;
         if (name == "thread::spawn") return Builtin::thread_spawn;
+        if (name == "thread::current_id") return Builtin::thread_current_id;
         if (name == "std::after") return Builtin::timer_after;
         if (name == "check") return Builtin::check_assert;
         if (name == "panic" || name == "std::panic") return Builtin::panic_fatal;

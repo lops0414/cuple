@@ -262,12 +262,14 @@ enum class Rt : std::uint8_t {
     gc_barrier = 195,          // (i32 addr, i32 n) -> ()
     thread_detach = 196,       // (i32 token) -> ()      分离线程（§6.3）
     thread_joinable = 197,     // (i32 token) -> i32     还能 join 吗
+    thread_id = 198,           // (i32 token) -> i64     线程 id（§6.9）
+    thread_current_id = 199,   // () -> i64              当前宿主线程 id
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_joinable) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_current_id) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -479,6 +481,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_barrier: return "gc_barrier";
         case Rt::thread_detach: return "thread_detach";
         case Rt::thread_joinable: return "thread_joinable";
+        case Rt::thread_id: return "thread_id";
+        case Rt::thread_current_id: return "thread_current_id";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
     }
@@ -675,6 +679,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::gc_barrier: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::thread_detach: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::thread_joinable: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
+        case Rt::thread_id: return cupel::wasm::FuncType{{V::i32}, {V::i64}};
+        case Rt::thread_current_id: return cupel::wasm::FuncType{{}, {V::i64}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本

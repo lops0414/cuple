@@ -89,6 +89,7 @@ enum class ErrCode : u32 {
     rt_missing_import = 404,         // E_RT_0404 导入函数未提供实现
     rt_bad_handle = 405,             // E_RT_0405 句柄 generation 过期
     rt_script_io = 406,              // E_RT_0406 脚本文件打不开（宿主调 run_file）
+    rt_thread_already_joined = 407,  // E_RT_0407 重复 join（§6.9）
 
     // —— 链接（LINK）：模块装不进去，不是脚本运行得不对 ——
     // 与 RT 分开的原因：LINK 发生在"还没有开始执行"的时刻，调用方该做的是
@@ -259,6 +260,7 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_stack_overflow: return "E_RT_0403";
         case ErrCode::rt_missing_import: return "E_RT_0404";
         case ErrCode::rt_bad_handle: return "E_RT_0405";
+        case ErrCode::rt_thread_already_joined: return "E_RT_0407";
         case ErrCode::rt_script_io: return "E_RT_0406";
         case ErrCode::link_missing_host: return "E_LINK_0500";
     }
@@ -304,6 +306,7 @@ auto describe(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_stack_overflow: return "调用栈溢出";
         case ErrCode::rt_missing_import: return "导入函数没有对应实现";
         case ErrCode::rt_bad_handle: return "句柄 generation 已过期";
+        case ErrCode::rt_thread_already_joined: return "线程已经 join 过";
         case ErrCode::rt_script_io: return "脚本文件打不开";
         case ErrCode::link_missing_host: return "脚本要求宿主提供该导入，但注册表里没有";
     }

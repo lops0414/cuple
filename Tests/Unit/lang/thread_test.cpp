@@ -651,3 +651,51 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find("joinable_after=0") != std::string::npos);
     CUPEL_CHECK(r.output.find("worker 7") != std::string::npos);
 }
+
+// FEAT-THR-021（§6.9 可观测性）：`thread::current_id()` 与 `t.id()`。
+// `t.id()` 在线程启动后才非 0；两个不同线程的 id 必须不同。
+CUPEL_TEST(thread, thread_ids_are_observable) {
+    auto r = run_source(R"(
+import std;
+worker: (n: i64) = {
+    me: i64 = thread::current_id();
+    std::println("worker=(me)$");
+}
+main: () -> int = {
+    a: i64 = thread::current_id();
+    std::println("main=(a)$");
+    t := thread::spawn(worker, 1);
+    t.join();
+    tid: i64 = t.id();
+    std::println("tid_nonzero=(tid != 0)$");
+    std::println("tid_differs=(tid != a)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("tid_nonzero=true") != std::string::npos);
+    CUPEL_CHECK(r.output.find("tid_differs=true") != std::string::npos);
+}
+
+// FEAT-THR-022（§6.9）：重复 `join` 必须 trap `E_RT_0407 thread_already_joined`。
+// 旧实现第二次 join 会等一个已被消耗的信号量——直接死锁（实测挂住不返回）。
+CUPEL_TEST(thread, double_join_traps) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) = { }
+main: () -> int = {
+    t := thread::spawn(work, 1);
+    t.join();
+    t.join();
+    std::println("second joined");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.output.find("second joined") == std::string::npos);
+    CUPEL_CHECK(r.has_code(ErrCode::rt_thread_already_joined));
+}

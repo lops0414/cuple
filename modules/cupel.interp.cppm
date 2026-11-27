@@ -617,6 +617,8 @@ struct SharedState {
             /// §6.1：`thread::spawn` 是宿主 `std::thread` 的投影——一个 spawn 一个真 OS 线程。
             std::thread th{};
             std::atomic<bool> joined{false};
+            /// §6.9：线程 id（宿主线程 id 的哈希），线程启动时写入。
+            std::atomic<std::uint64_t> tid{0};
         };
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
@@ -1692,6 +1694,9 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
             const bool prev = t_on_worker;
             t_on_worker = true;
             shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
+            const auto self_tid =
+                static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            task->tid.store(self_tid, std::memory_order_release);
             // 记录宿主线程 id：用于证明"一个 spawn 一个真 OS 线程"。
             {
                 const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
@@ -3027,7 +3032,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
-                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable,
+                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -3559,6 +3564,23 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 return std::nullopt;
             }
+            case abi::Rt::thread_id: {
+                const auto token = as_u32(pop());
+                std::uint64_t tid = 0;
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        tid = shared_->thread_tasks[idx]->tid.load(std::memory_order_acquire);
+                    }
+                }
+                push(tid);
+                return std::nullopt;
+            }
+            case abi::Rt::thread_current_id: {
+                push(static_cast<std::uint64_t>(
+                    std::hash<std::thread::id>{}(std::this_thread::get_id())));
+                return std::nullopt;
+            }
             case abi::Rt::thread_joinable: {
                 const auto token = as_u32(pop());
                 bool ok = false;
@@ -3577,6 +3599,14 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if ((token & kThreadTokenBit) != 0) {
                     const auto idx = (token & ~kThreadTokenBit) - 1u;
                     if (idx < shared_->thread_tasks.size()) {
+                        // §6.9：重复 join 必须 trap `thread_already_joined`。
+                        // 旧实现第二次进到这里会等一个已经被消耗掉的 `done` 信号量——
+                        // 直接死锁（实测：`t.join(); t.join();` 挂住不返回）。
+                        if (shared_->thread_tasks[idx]->joined.load(std::memory_order_acquire)) {
+                            ctx_.trap = Diagnostic{ErrCode::rt_thread_already_joined, SourcePos{},
+                                                   Span{0, 0}, "线程已经 join 过"};
+                            return std::nullopt;
+                        }
                         gc_thread_->in_join.store(true, std::memory_order_release);
                         shared_->main_blocked_in_join.store(true, std::memory_order_release);
                         // join 等待期间必须**能响应停车请求**：把"阻塞在 join"当成

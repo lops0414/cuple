@@ -1,0 +1,32 @@
+// 诊断：同一进程内跑两轮 8 任务，比较"冷启动轮"与"预热轮"的 makespan。
+import std;
+shared sink: std::atomic<i64> = 0;
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    return acc;
+}
+round: (n: i64, tag: i64) = {
+    m0 := std::time_now_ms();
+    t1 := thread::spawn(work, n);
+    t2 := thread::spawn(work, n);
+    t3 := thread::spawn(work, n);
+    t4 := thread::spawn(work, n);
+    t5 := thread::spawn(work, n);
+    t6 := thread::spawn(work, n);
+    t7 := thread::spawn(work, n);
+    t8 := thread::spawn(work, n);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    t5.join(); t6.join(); t7.join(); t8.join();
+    m1 := std::time_now_ms();
+    std::println("round (tag)$ makespan=(m1 - m0)$");
+}
+main: () -> int = {
+    n := std::to_i64(std::env_get("CUPEL_N"));
+    if n < 1 { n = 1; }
+    round(n, 1);
+    round(n, 2);
+    round(n, 3);
+    sink.store(1);
+    return 0;
+}

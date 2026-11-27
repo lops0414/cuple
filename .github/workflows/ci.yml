@@ -95,29 +95,43 @@ jobs:
         run: ctest --preset coverage
 
   perf-scaling:
-    # §6.10 扩展比：同构核 Linux 机器上跑 bench 预设（Release、无插桩），
-    # 打印两把尺子的 run_ns 与相对 1 worker 的加速比。**不作为硬门禁**（不同 runner 的
-    # 核数不同），但把可信数据沉淀到 CI 日志里，便于判断 F4 的 6.5× 是否达成。
-    # 注意：任务数必须等于 worker 数，否则理想加速比本来就不是 W×（见 performance.md）。
+    # §6.10 扩展比：在 CI runner 上跑 bench 预设（Release、无插桩），**直接算加速比**。
+    # 不作为硬门禁（runner 的核数/核类型不同，硬阈值会误报），只把可信数据沉淀到日志。
+    # 两条测量规则（见 docs/internals/performance.md）：
+    #   ① 任务数必须等于 worker 数，否则理想加速比本来就不是 W×；
+    #   ② 只在**同类核**上比（本机验证用 CUPEL_PIN_CPUS 钉到 8 个 E 核）。
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: 配置（preset bench：Release、无 sanitizer/覆盖率/LTO）
+      - name: 配置（preset bench）
         run: cmake --preset bench
       - name: 构建基准工具
         run: cmake --build --preset bench --target cupel-bench cupel
-      - name: 扩展比实测（worker = 1..4）
+      - name: 扩展比实测
         run: |
           set -e
-          echo "## 同构核扩展比（run_ns，只含执行）"
-          for name in thread_scaling_independent thread_alloc_scaling; do
-            for w in 1 2 4; do
-              out=$(CUPEL_WORKERS=$w ./build/bench/tools/cupel-bench bench/$name.cc2 --iterations=3 --json)
-              run_ns=$(printf '%s' "$out" | python3 -c "import json,sys; print(json.load(sys.stdin)['run_ns'])")
-              echo "- $name workers=$w run_ns=$run_ns"
-            done
+          bench=./build/bench/tools/cupel-bench
+          field() { printf '%s' "$1" | python3 -c "import json,sys; print(json.load(sys.stdin)['$2'])"; }
+          cores=$(nproc)
+          echo "runner 逻辑核数: $cores"
+          echo "## 独立计算（任务数 = worker 数）"
+          for n in 2 4; do
+            if [ "$cores" -lt "$n" ]; then
+              echo "- 跳过 ${n} 任务：runner 只有 $cores 核"
+              continue
+            fi
+            f=bench/thread_scaling_${n}tasks.cc2
+            base=$(field "$(CUPEL_WORKERS=1 $bench "$f" --iterations=21 --json)" run_ns)
+            par=$(field "$(CUPEL_WORKERS=$n $bench "$f" --iterations=21 --json)" run_ns)
+            echo "- ${n} 任务：serial=$base ns，parallel($n workers)=$par ns"
+            python3 -c "print('  加速比 = %.2fx（理想 %sx）' % ($base/$par, $n))"
           done
-          echo "## STW 停车等待（worker 活跃期回收）"
-          CUPEL_WORKERS=4 ./build/bench/tools/cupel-bench bench/stw_park.cc2 --iterations=2
+          echo "## 并发分配（分配堆）"
+          a1=$(field "$(CUPEL_WORKERS=1 $bench bench/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
+          a4=$(field "$(CUPEL_WORKERS=4 $bench bench/thread_alloc_scaling.cc2 --iterations=21 --json)" run_ns)
+          echo "- alloc W=1 $a1 ns / W=4 $a4 ns"
+          python3 -c "print('  加速比 = %.2fx' % ($a1/$a4))"
+          echo "## STW 停车等待"
+          CUPEL_WORKERS=4 $bench bench/stw_park.cc2 --iterations=2

@@ -2519,8 +2519,20 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
         ctx_.frames.clear();
         return true;
     }
-    std::array<std::uint64_t, 8> rv{};
-    std::array<std::uint8_t, 8> rv_tag{};
+    // 上限由校验器保证（`wasm::kMaxFuncResults`）。这里再兜一次底：手工构造、
+    // 跳过校验的模块也不能让下面的定长数组越界。
+    if (arity > wasm::kMaxFuncResults) {
+        ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                           std::format("函数结果个数 {} 超过解释器上限 {}", arity,
+                                       wasm::kMaxFuncResults)};
+        ctx_.frames.clear();
+        return true;
+    }
+    // 定长数组 = 脚本 wasm 多值的搬运缓冲：16 是编译期上限，与**宿主**的
+    // `abi::kMaxHostResults`（4）无关——宿主结果由 thunk 打进 `HostResult`，
+    // 脚本结果走 wasm multi-value，两条路径互不共用这个数组。
+    std::array<std::uint64_t, wasm::kMaxFuncResults> rv{};
+    std::array<std::uint8_t, wasm::kMaxFuncResults> rv_tag{};
     const auto result_base = ctx_.stack.size() - arity;   // 结果在栈顶，不在栈底
     for (std::size_t i = 0; i < arity && i < rv.size(); ++i) {
         rv[i] = ctx_.stack[result_base + i];

@@ -284,6 +284,19 @@ enum class Op : std::uint16_t {
 /// 该字节是否是已实现的合法 opcode（未实现的扩展一律视为非法，见 §3.3）。
 [[nodiscard]] auto op_is_known(std::uint8_t byte) noexcept -> bool;
 
+/// 脚本侧 wasm 函数多值返回的**结果个数上限**（F22）。
+///
+/// 这是本实现的明确边界，不是规范限制：
+///   - 解释器 `Vm::finish_frame` 用定长数组把被调帧的结果搬回调用帧，16 即该数组容量；
+///     超过 16 在校验期直接拒绝（`E_WASM_0304`），而不是截断或每次返回都动态分配；
+///   - 16 恰好覆盖 wasm-spec `func.wast` 的 16 返回值用例；再往上没有实际需求，
+///     继续放大只会增加每帧搬运的固定成本。
+///
+/// **与宿主 ABI 无关**：宿主 thunk 走 `abi::HostResult`（定长 4 元，
+/// `abi::kMaxHostResults = 4`），那是宿主返回类型 schema 的打包上限；
+/// 脚本函数走 wasm multi-value，二者可以不同，见 `finish_frame` 的注释。
+inline constexpr std::size_t kMaxFuncResults = 16;
+
 /// 函数类型：(param...) -> (result...)（v0.1 最多 1 个返回值，多值留给 v0.2）。
 struct FuncType {
     std::vector<ValType> params{};

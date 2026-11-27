@@ -221,8 +221,8 @@ constexpr ValType kBot = static_cast<ValType>(0xFF);
 struct ControlFrame {
     CtrlInfo::Kind kind{};
     std::size_t height{};   ///< 进入结构时的栈高：弹栈不可越过这个下界
-    std::uint32_t arity{};  ///< end 处的结果个数（blocktype 只编码 0/1；函数最多 4）
-    std::array<ValType, 4> results{};
+    std::uint32_t arity{};  ///< end 处的结果个数（blocktype 只编码 0/1；函数最多 kMaxFuncResults）
+    std::array<ValType, kMaxFuncResults> results{};
     /// loop 的标签类型是"参数"（br 跳回循环开头），不是结果；
     /// 当前 blocktype 编码不含参数 ⇒ 恒为 0。将来支持 typeidx blocktype 时在这里填。
     std::uint32_t param_arity{};
@@ -249,7 +249,10 @@ auto validate(const WasmModule& module) -> Status {
     for (std::uint32_t i = 0; i < module.funcs.size(); ++i) {
         const auto& f = module.funcs[i];
         if (f.type_index >= module.types.size()) return bad("函数类型索引越界");
-        if (f.type.results.size() > 4) return bad("函数结果个数超过上限 4（多值返回）");
+        if (f.type.results.size() > kMaxFuncResults) {
+            return bad(std::format("函数结果个数 {} 超过上限 {}（多值返回）",
+                                   f.type.results.size(), kMaxFuncResults));
+        }
         if (f.local_types_flat.size() != f.type.params.size() + f.locals.size()) {
             return bad("局部索引空间与声明不一致");
         }
@@ -434,7 +437,8 @@ auto validate(const WasmModule& module) -> Status {
                         mark_unreachable();
                     } else {
                         // br_if 是条件跳转：值原样留在栈上（可能是未知类型 kBot）。
-                        ValType popped[4]{};
+                        // 目标可能是函数帧（arity 最多 kMaxFuncResults），缓冲必须同宽。
+                        ValType popped[kMaxFuncResults]{};
                         for (std::uint32_t k = n; k > 0; --k) {
                             const auto actual = pop_any();
                             if (!actual.has_value() || !matches(*actual, types[k - 1])) {
@@ -466,7 +470,8 @@ auto validate(const WasmModule& module) -> Status {
                             return fail_at(pc, "br_table 各标签的元数不一致");
                         }
                         const auto [types, n] = label_types(*target);
-                        ValType popped[4]{};
+                        // 同 br_if：br_table 也可以跳到函数帧，缓冲按结果上限定宽。
+                        ValType popped[kMaxFuncResults]{};
                         for (std::uint32_t k = n; k > 0; --k) {
                             const auto actual = pop_any();
                             if (!actual.has_value() || !matches(*actual, types[k - 1])) {

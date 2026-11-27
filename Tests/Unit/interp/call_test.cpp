@@ -238,3 +238,50 @@ CUPEL_TEST(interp_call, i32_return_is_sign_extended) {
     CUPEL_CHECK(r.has_value());
     if (r) CUPEL_CHECK_EQ(*r, std::int64_t{-5});
 }
+
+// F22 上限 16：16 个 wasm 结果必须**逐个按序**穿过 finish_frame 的定长搬运数组。
+// 旧实现是 8 元数组（`i < rv.size()` 会静默截断），这里用 16 个互不相同的值 +
+// 逐位比较（返回第一个错位分量的下标 + 1），丢值、错序、截断都会失败。
+CUPEL_TEST(interp_call, sixteen_results_roundtrip) {
+    constexpr std::uint32_t kResults = wasm::kMaxFuncResults;
+    static_assert(kResults == 16, "本用例锁定的就是 16 个结果的上限");
+
+    ModuleBuilder mb{};
+    const auto sixteen = mb.declare_func(FuncType{{}, std::vector<ValType>(kResults, ValType::i32)});
+    const auto verify = mb.declare_func(FuncType{{}, {ValType::i32}});
+
+    CodeBuilder c0{};
+    for (std::uint32_t i = 0; i < kResults; ++i) {
+        c0.i32_const(static_cast<std::int32_t>(0x100 + i));
+    }
+    c0.end();
+    mb.define_func(sixteen, {}, std::move(c0).take());
+
+    CodeBuilder c1{};
+    c1.call(sixteen);
+    // 结果按序留在栈上（最后一个在栈顶）：逆序落进 16 个局部。
+    for (std::uint32_t i = kResults; i-- > 0;) c1.local_set(i);
+    // acc = OR over (局部 i != 期望值)，命中时 acc = i + 1。
+    c1.i32_const(0);
+    for (std::uint32_t i = 0; i < kResults; ++i) {
+        c1.local_get(i);
+        c1.i32_const(static_cast<std::int32_t>(0x100 + i));
+        c1.op(Op::i32_ne);
+        c1.if_(ValType::i32);
+        c1.i32_const(static_cast<std::int32_t>(i + 1));
+        c1.else_();
+        c1.i32_const(0);
+        c1.end();
+        c1.op(Op::i32_or);
+    }
+    c1.end();
+    mb.define_func(verify, std::vector<ValType>(kResults, ValType::i32), std::move(c1).take());
+    mb.add_export("_start", ExternKind::func, verify);
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(verify, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{0});
+}

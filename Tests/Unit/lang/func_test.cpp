@@ -99,6 +99,47 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"2 0.25\n"});
 }
 
+// F22 上限 16：声明、return、解包全链路（脚本侧 wasm multi-value，不经宿主 ABI）。
+// 16 是 `cupel::wasm::kMaxFuncResults`：解释器用定长 16 元数组搬结果。
+CUPEL_TEST(func, multi_return_sixteen_components) {
+    auto r = run_source(R"(
+import std;
+
+sixteen: () -> (a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64,
+                i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64) = {
+    return (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+}
+
+main: () -> int = {
+    (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) := sixteen();
+    std::println("(a)$ (b)$ (c)$ (d)$ (e)$ (f)$ (g)$ (h)$ (i)$ (j)$ (k)$ (l)$ (m)$ (n)$ (o)$ (p)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n"});
+}
+
+// 负向：分量个数超过 16。上限是明确的 16，不是"无限"：解释器的定长搬运数组
+// 与每帧固定成本决定了这个边界，超出必须在校验期/语义期明确拒绝。
+CUPEL_TEST(func, multi_return_seventeen_components_rejected) {
+    auto r = run_source(R"(
+import std;
+
+too_many: () -> (a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64,
+                 i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64,
+                 q: i64) = {
+    return (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+}
+
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK_EQ(r.line_of(ErrCode::low_unsupported), 4u);
+}
+
 // 解包后的名字是普通局部：能参与算术、能再次作为多值调用的实参。
 CUPEL_TEST(func, multi_return_values_are_ordinary_locals) {
     auto r = run_source(R"(
@@ -1201,30 +1242,58 @@ main: () -> int = {
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
 }
 
-// 负向：wasm 结果上限 4。显式返回值 1 + out 3 + inout 1 = 5，必须明确报错。
+// 负向：wasm 结果上限 16。显式返回值 1 + out 15 + inout 1 = 17，必须明确报错。
 CUPEL_TEST(func, inout_param_result_limit_exceeded) {
     auto r = run_source(R"(
 import std;
 
-f: (out a: i64, out b: i64, out c: i64, inout d: i64) -> i64 = {
+too_many: (out a: i64, out b: i64, out c: i64, out d: i64, out e: i64,
+           out f: i64, out g: i64, out h: i64, out i: i64, out j: i64,
+           out k: i64, out l: i64, out m: i64, out n: i64, out o: i64,
+           inout p: i64) -> i64 = {
     a = 1;
     b = 2;
     c = 3;
-    d = d + 1;
+    d = 4;
+    e = 5;
+    f = 6;
+    g = 7;
+    h = 8;
+    i = 9;
+    j = 10;
+    k = 11;
+    l = 12;
+    m = 13;
+    n = 14;
+    o = 15;
+    p = p + 1;
     return 0;
 }
 
 main: () -> int = {
-    d: i64 = 0;
     a: i64 = 0;
     b: i64 = 0;
     c: i64 = 0;
-    f(a, b, c, d);
+    d: i64 = 0;
+    e: i64 = 0;
+    f: i64 = 0;
+    g: i64 = 0;
+    h: i64 = 0;
+    i: i64 = 0;
+    j: i64 = 0;
+    k: i64 = 0;
+    l: i64 = 0;
+    m: i64 = 0;
+    n: i64 = 0;
+    o: i64 = 0;
+    p: i64 = 0;
+    too_many(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p);
     return 0;
 }
 )");
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK_EQ(r.line_of(ErrCode::low_unsupported), 4u);
 }
 
 // 负向：非数值标量（string/容器）的 inout 不走多值写回；用户类型走地址，

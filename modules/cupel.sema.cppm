@@ -2658,9 +2658,10 @@ private:
                 error_at(ErrCode::low_unsupported, fn,
                          "多值返回目前只支持自由函数（成员函数/闭包还没接通对应的调用约定）");
             }
-            if (parts.size() < 2 || parts.size() > 4) {
+            if (parts.size() < 2 || parts.size() > cupel::wasm::kMaxFuncResults) {
                 error_at(ErrCode::low_unsupported, fn,
-                         std::format("多值返回的分量个数必须在 2..4 之间，实际 {}", parts.size()));
+                         std::format("多值返回的分量个数必须在 2..{} 之间，实际 {}",
+                                     cupel::wasm::kMaxFuncResults, parts.size()));
             }
             for (const auto pt : parts) {
                 const auto pr = ast_.type(pt);
@@ -2950,18 +2951,19 @@ private:
         const auto extra_results =
             pending_scalar_outs.size() + pending_scalar_inouts.size();
         if (extra_results != 0) {
-            // wasm 校验器把函数结果上限卡在 4（多值返回的历史上限，见 wasm.validate）；
+            // wasm 校验器把函数结果上限卡在 `wasm::kMaxFuncResults`（16，见 wasm.validate）；
             // 显式返回值（sret 不算 wasm result）占 1 个，其余全给 out / inout。
             const auto explicit_results =
                 cur_func().has_sret || ast_.type(current_return_).prim == Prim::void_
                     ? 0u
                     : 1u;
-            if (explicit_results + extra_results > 4) {
+            if (explicit_results + extra_results > cupel::wasm::kMaxFuncResults) {
                 error_at(ErrCode::low_unsupported, fn,
                          std::format("标量 out/inout 参数过多：显式返回值 {} 个 + out {} 个"
-                                     " + inout {} 个超过 wasm 的 4 个结果上限",
+                                     " + inout {} 个超过 wasm 的 {} 个结果上限",
                                      explicit_results, pending_scalar_outs.size(),
-                                     pending_scalar_inouts.size()));
+                                     pending_scalar_inouts.size(),
+                                     cupel::wasm::kMaxFuncResults));
             }
         }
         if (extra_results != 0) {

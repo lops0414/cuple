@@ -393,3 +393,32 @@ CUPEL_TEST(wasm_validate, branch_operand_depth_br_cannot_cross_inner_block) {
         cb.end();
     }));
 }
+
+// F22 上限 16：16 个结果的函数签名必须被接受（wasm-spec func.wast 的 16 返回值用例）。
+CUPEL_TEST(wasm_validate, sixteen_results_accepted) {
+    check_valid(cupel_test::single_func_module(
+        {}, std::vector<ValType>(kMaxFuncResults, ValType::i32), {}, [](CodeBuilder& cb) {
+            for (std::uint32_t i = 0; i < kMaxFuncResults; ++i) {
+                cb.i32_const(static_cast<std::int32_t>(i));
+            }
+        }));
+}
+
+// 负向：17 个结果必须在校验期被明确拒绝（E_WASM_0304），而不是截断/越界。
+CUPEL_TEST(wasm_validate, seventeen_results_rejected) {
+    constexpr std::uint32_t kTooMany = kMaxFuncResults + 1;
+    auto bytes = cupel_test::single_func_module(
+        {}, std::vector<ValType>(kTooMany, ValType::i32), {}, [](CodeBuilder& cb) {
+            for (std::uint32_t i = 0; i < kTooMany; ++i) {
+                cb.i32_const(static_cast<std::int32_t>(i));
+            }
+        });
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    if (!m) return;
+    auto st = validate(*m);
+    CUPEL_CHECK(st.has_value());
+    if (!st) return;
+    CUPEL_CHECK(st->code == ErrCode::wasm_validate_failed);
+    CUPEL_CHECK(st->message.find(std::to_string(kMaxFuncResults)) != std::string::npos);
+}

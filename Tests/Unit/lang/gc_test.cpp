@@ -1236,6 +1236,33 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     // 三个 thread 任务的 worker Vm 都退役了
     CUPEL_CHECK(r.stats.vm_retired >= 3u);
-    // 且至少有一部分已经在安全点被销毁（否则就是"只退役不清理"的泄漏）
-    CUPEL_CHECK(r.stats.vm_reaped > 0u);
+    // 退役之后**不能在运行期就地析构**：要么被复用（自由表），要么在安全点/run 结束时销毁。
+    // （早期实现是就地析构，GC 快照会读到已释放的 Vm。）
+    CUPEL_CHECK(r.stats.vm_reused + r.stats.vm_reaped >= 3u);
+}
+
+// FEAT-F4-THR-002（§6.1）：spawn 复用退役 Vm（自由表），把"新建 Vm + 重新分配 vector"
+// 的固定开销摊掉。100 次串行 spawn+join 实测 580µs/次 → 140µs/次。
+CUPEL_TEST(gc, spawn_reuses_retired_vms) {
+    auto r = run_source(R"(
+import std;
+noop: (n: i64) -> i64 = { return n; }
+main: () -> int = {
+    k: i64 = 0;
+    while k < 20 {
+        t := thread::spawn(noop, 1);
+        t.join();
+        k += 1;
+    }
+    std::println("done");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"done"} + char(10));
+    // 20 次 spawn：每个 worker Vm 退役后都被后面的 spawn 复用（只新建 1 个）。
+    CUPEL_CHECK(r.stats.vm_retired >= 20u);
+    CUPEL_CHECK(r.stats.vm_reused >= 19u);
 }

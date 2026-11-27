@@ -259,6 +259,7 @@ public:
         std::uint64_t vm_retired{};      ///< §14：退役进墓地的 worker Vm 数
         std::uint64_t vm_reaped{};       ///< §14：已被真正销毁的退役 Vm 数
         std::uint64_t distinct_threads{};  ///< §6.1：观测到的不同宿主线程数
+        std::uint64_t vm_reused{};       ///< §6.1：复用退役 Vm 的次数
         std::uint64_t satb_items{};    ///< 阶段 B：SATB 屏障记录的条目总数
         std::uint64_t satb_flushes{};  ///< 阶段 B：SATB 批量发布次数（远小于条目数即说明在批量）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
@@ -455,7 +456,12 @@ private:
     void run_handed_fiber(std::shared_ptr<FiberState> f, const wasm::Func* src_funcs);
     /// §14：worker Vm 退役/墓地清理（推迟销毁，避免扫描侧读到已释放对象）。
     static void retire_into(const std::shared_ptr<SharedState>& shared, std::shared_ptr<Vm> vm);
+    /// §6.1：从自由表取可复用 Vm（取不到返回 nullptr）与对应的状态重置。
+    auto acquire_reused() -> std::shared_ptr<Vm>;
+    void reset_for_reuse();
     auto drain_graveyard() -> std::size_t;
+    /// §6.1：运行结束时释放复用池（不再复用）。
+    auto release_vm_pool() -> std::size_t;
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -781,6 +787,8 @@ struct SharedState {
         /// §14：墓地机制的可观测计数（退役数 / 真正销毁数）。
         std::atomic<std::uint64_t> gc_vm_retired{0};
         std::atomic<std::uint64_t> gc_vm_reaped{0};
+        /// §6.1：复用退役 Vm 的次数（spawn 固定开销的证据）。
+        std::atomic<std::uint64_t> gc_vm_reused{0};
         /// §6.1：观测到的**不同宿主线程**数（"spawn 是真 OS 线程投影"的机器证据）。
         std::atomic<std::uint64_t> distinct_threads{0};
         std::atomic_flag thread_ids_lock{};
@@ -793,6 +801,9 @@ struct SharedState {
         /// 遍历快照读 `v->gc_thread_`）。所以 worker Vm 在任务结束时**不销毁**，
         /// 而是退役到这里；只有"无标记、无快照、无活跃 worker"时才清空。
         std::vector<std::shared_ptr<Vm>> vm_graveyard{};
+        /// §6.1：退役 Vm 的**可复用**自由表。spawn 的全部固定开销里，"新建 Vm +
+        /// 重新分配它的一堆 vector"占大头；复用退役对象能把这块摊掉。
+        std::vector<std::shared_ptr<Vm>> vm_free{};
         /// 退役列表的互斥（低频：每个 thread 任务一次，不在热路径上）。
         std::atomic_flag graveyard_lock{};
         /// F4：执行体**交接**给其它 worker 的次数（调度器 §13 的"池不再是空的"证据）。
@@ -1457,7 +1468,7 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
     auto raw = invoke(e->index, {}, options);
     // §14：一次运行结束、所有 join 都已完成——把退役的 worker Vm 真正销毁。
     // 放在这里而不是只靠安全点：安全点由 GC 纪元驱动，短脚本可能一次都不触发。
-    (void)drain_graveyard();
+    (void)release_vm_pool();
     if (!raw) return std::unexpected(raw.error());
 
     const auto& ft = module_->func_type(e->index);
@@ -1649,7 +1660,9 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         }
         auto task = std::make_shared<SharedState::ThreadTask>();
         shared_->thread_tasks.push_back(task);
-        auto worker = std::make_shared<Vm>(fork_for_thread());
+        // §6.1：优先复用退役的 Vm（省掉构造 + 一堆 vector 分配），取不到再 fork。
+        auto worker = acquire_reused();
+        if (!worker) worker = std::make_shared<Vm>(fork_for_thread());
         std::vector<std::uint64_t> argv(nargs);
         for (std::uint32_t i = 0; i < nargs; ++i) {
             argv[i] = load_mem(args, i * 8u, 8);
@@ -1759,12 +1772,74 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
 
 /// §14：把退役的 worker Vm 放进墓地（不析构）。低频（每个 thread 任务一次）。
 /// 静态形式：池任务的 lambda 没有 `this`（它就是 worker 自己）。
+/// §6.1：从自由表取一个可复用的 Vm（同一 SharedState、同一模块），并把它重置到
+/// "可以重新 invoke"的状态。取不到返回 nullptr（调用方 fork 一个新的）。
+auto Vm::acquire_reused() -> std::shared_ptr<Vm> {
+    for (;;) {
+        std::shared_ptr<Vm> cand{};
+        {
+            while (shared_->graveyard_lock.test_and_set(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            if (shared_->vm_free.empty()) {
+                shared_->graveyard_lock.clear(std::memory_order_release);
+                return nullptr;
+            }
+            cand = std::move(shared_->vm_free.back());
+            shared_->vm_free.pop_back();
+            shared_->graveyard_lock.clear(std::memory_order_release);
+        }
+        if (!cand) continue;
+        // 必须是同一份共享状态与同一模块，否则状态不兼容（直接丢弃）。
+        if (cand->shared_.get() != shared_.get() || cand->module_.get() != module_.get()) {
+            continue;
+        }
+        cand->reset_for_reuse();
+        shared_->gc_vm_reused.fetch_add(1, std::memory_order_relaxed);
+        return cand;
+    }
+}
+
+/// §6.1：把 Vm 重置到"可以再次 invoke"的状态。`invoke` 自己会重置大部分执行期状态，
+/// 这里清的是**跨程序残留**：执行体队列、宿主表、GC 线程标志（尤其 `leaving`——
+/// 上一个 VmScope 退出时置过它，不清就会让根扫描跳过这个 Vm）。
+void Vm::reset_for_reuse() {
+    ctx_ = ExecCtx{};
+    fibers_.clear();
+    outbound_.clear();
+    files_.clear();
+    maps_.clear();
+    sets_.clear();
+    stats_ = RunStats{};
+    current_fiber_ = 0;
+    main_finished_ = false;
+    main_result_ = 0;
+    gc_tick_ = 0;
+    reap_tick_ = 0;
+    gc_seen_epoch_ = 0;
+    if (gc_thread_) {
+        gc_thread_->leaving.store(false, std::memory_order_release);
+        gc_thread_->in_join.store(false, std::memory_order_release);
+        gc_thread_->parked_seq.store(0, std::memory_order_release);
+        gc_thread_->phase.store(0, std::memory_order_release);
+        gc_thread_->satb_local.clear();
+        gc_thread_->barrier.clear();
+        gc_thread_->gray.clear();
+        gc_thread_->assist_active = 0;
+    }
+}
+
 void Vm::retire_into(const std::shared_ptr<SharedState>& shared, std::shared_ptr<Vm> vm) {
     if (!vm || !shared) return;
     while (shared->graveyard_lock.test_and_set(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
-    shared->vm_graveyard.push_back(std::move(vm));
+    // 进自由表（可复用）；自由表超过上限时转入墓地（只等销毁，不再复用）。
+    if (shared->vm_free.size() < 64) {
+        shared->vm_free.push_back(std::move(vm));
+    } else {
+        shared->vm_graveyard.push_back(std::move(vm));
+    }
     shared->gc_vm_retired.fetch_add(1, std::memory_order_relaxed);
     shared->graveyard_lock.clear(std::memory_order_release);
 }
@@ -1784,6 +1859,22 @@ auto Vm::drain_graveyard() -> std::size_t {
     shared_->gc_vm_reaped.fetch_add(doomed.size(), std::memory_order_relaxed);
     shared_->graveyard_lock.clear(std::memory_order_release);
     return doomed.size();  // doomed 在这里析构 —— 此时无人持有它们的裸指针
+}
+
+/// §6.1：一次运行结束时释放自由表（不再复用，直接销毁；此时已无 worker 在跑）。
+auto Vm::release_vm_pool() -> std::size_t {
+    if (!shared_) return 0;
+    std::vector<std::shared_ptr<Vm>> doomed{};
+    while (shared_->graveyard_lock.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    for (auto& up : shared_->vm_free) doomed.push_back(std::move(up));
+    shared_->vm_free.clear();
+    for (auto& up : shared_->vm_graveyard) doomed.push_back(std::move(up));
+    shared_->vm_graveyard.clear();
+    shared_->graveyard_lock.clear(std::memory_order_release);
+    shared_->gc_vm_reaped.fetch_add(doomed.size(), std::memory_order_relaxed);
+    return doomed.size();
 }
 
 void Vm::run_handed_fiber(std::shared_ptr<FiberState> f,
@@ -2350,6 +2441,7 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->gc_vm_retired.load(std::memory_order_relaxed),
                    shared_->gc_vm_reaped.load(std::memory_order_relaxed),
                    shared_->distinct_threads.load(std::memory_order_relaxed),
+                   shared_->gc_vm_reused.load(std::memory_order_relaxed),
                    shared_->gc_satb_items.load(std::memory_order_relaxed),
                    shared_->gc_satb_flushes.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};

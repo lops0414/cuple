@@ -305,7 +305,8 @@
 - [x] `cupel-docexec` / `cupel-doccheck` / bench 冒烟工具
 - [x] `--repl` 逐行基础（每行独立编译执行，无跨行状态）
 - [x] **F9** REPL 持久会话（§24.3 最小版，FEAT-F9-REPL-001）：回放式会话——顶层绑定跨行存活、`:list`/`:save`/`:help`、编译/运行失败不终止会话、表达式自动回显；纯文本合成逻辑放在 `cupel.driver`（`repl_source*`/`repl_looks_like_binding`/`repl_*_statement`）并有单测
-- [ ] REPL 剩余（§24.4–24.6）：行编辑/Tab 补全/Ctrl-C、多行续行、`:type`/`:wat`/`:reset`/`:history`；无参数启动默认进 REPL（当前仍需 `--repl`）
+- [x] `cupel` **无参数默认进 REPL**（§24.1，与 `--repl` 等价；CLI 用例 ⑦ 改为喂 stdin 验证）
+- [ ] REPL 剩余（§24.4–24.6）：行编辑/Tab 补全/Ctrl-C、多行续行、`:type`/`:wat`/`:reset`/`:history`
 - [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
 - [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）

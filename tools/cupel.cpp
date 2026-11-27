@@ -32,7 +32,7 @@ void usage(std::ostream& os) {
     std::println(os, "cupel —— Cupel 运行器 v0.1.0（编译 + 内置 VM 执行）");
     std::println(os, "");
     std::println(os, "用法：cupel <脚本.cc2> [脚本参数...] [选项]   有参数 → 直跑脚本（§24.1）");
-    std::println(os, "      cupel                      无参数 → REPL（v0.2 交付）");
+    std::println(os, "      cupel                      无参数 → REPL（等价于 --repl）");
     std::println(os, "");
     std::println(os, "选项：");
     std::println(os, "  --check           只做词法/语法/语义/校验，不执行");
@@ -321,11 +321,9 @@ int main(int argc, char** argv) {
         return run_repl(opt.run);
     }
     if (opt.input.empty()) {
-        // §24.1 的 REPL 形态在 v0.2 交付（§24.3 需要会话模块 + 保留线性内存）；
-        // v0.1 明确告知而不是"静默等 stdin"，否则管道用法会挂住。
-        std::println(std::cerr, "cupel: 未给出脚本路径。REPL 将在 v0.2 交付，当前请用：cupel <脚本.cc2>");
-        usage(std::cerr);
-        return 2;
+        // §24.1：**无参数直接进 REPL**（与 `--repl` 等价）。这正是初稿的交互形态：
+        // `cupel` 回车就是会话，不必记一个开关。
+        return run_repl(opt.run);
     }
 
     cupel::driver::CompileOptions::StageNanos stages{};

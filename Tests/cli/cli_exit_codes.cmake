@@ -84,8 +84,17 @@ cli_expect("语法错" 65 STDERR_HAS "E_SYN_" CMD syntax_error.cc2)
 cli_expect("运行时 trap" 1 STDERR_HAS "E_RT_0401" CMD runtime_error.cc2)
 # ⑥ 指令预算耗尽：= 1，且带上错误码（--max-steps 的作用必须看得见）
 cli_expect("--max-steps=1" 1 STDERR_HAS "E_RT_0400" CMD ok.cc2 --max-steps=1)
-# ⑦ 无参数：REPL 未交付 → 2，且**立刻返回**（不静默等 stdin，否则管道用法会挂住）
-cli_expect("无参数" 2 STDERR_HAS "REPL" CMD)
+# ⑦ 无参数：**直接进 REPL**（§24.1）。管道喂一行脚本 + :quit，必须正常执行并退出 0。
+file(WRITE "${OUT}/_noarg_in.txt" "std::println(\"noarg ok\");
+:quit
+")
+execute_process(COMMAND "${CUPEL}" INPUT_FILE "${OUT}/_noarg_in.txt"
+                OUTPUT_VARIABLE _noarg_out ERROR_VARIABLE _noarg_err RESULT_VARIABLE _noarg_rc)
+if(NOT _noarg_rc EQUAL 0)
+    message(FATAL_ERROR "无参数 → REPL: 退出码 ${_noarg_rc}，期望 0")
+elseif(NOT _noarg_out MATCHES "noarg ok")
+    message(FATAL_ERROR "无参数 → REPL: stdout 里没有脚本输出：${_noarg_out}")
+endif()
 # ⑧ 用法错误：垃圾数字不再抛异常，走 2
 cli_expect("--max-steps=abc" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=abc)
 cli_expect("--max-steps=0" 2 STDERR_HAS "--max-steps" CMD ok.cc2 --max-steps=0)

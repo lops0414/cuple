@@ -12,7 +12,7 @@
 | `cmake --build build` | 通过 |
 | `ctest --test-dir build` | **27/27**（~92s），含 Unit / Golden / Integration / 示例 / 基准冒烟 |
 | `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`） | **27/27，0 条 ASan 报告**（~60s） |
-| `check_feature_map.py` | **541 条特性 / 49 个测试文件 / 787 个实际用例**全部有归属 |
+| `check_feature_map.py` | **573 条特性 / 49 个测试文件 / 913 个实际用例**全部有归属 |
 | `check_include.py` / `check_deps.py` / `check_hygiene.py` / 错误码门禁 | 全过（pre-commit 每次提交都跑） |
 | 1MB 编译预算（§19.6） | **-O1 中位 117.9ms（预算 120ms）**、`--fast` 99.0ms；-O2 远达标 |
 | 线程扩展比（§6.10，8 个 E 核） | 独立计算 **5.7×**、并发分配 **7.9×**；`T(2N)/T(N)` 2.04/1.84 |
@@ -30,7 +30,7 @@
 | span | `std::span<T>` 12 字节视图 + 跨边界 `(ptr,len)` 映射 | FEAT-SPAN-001/002 |
 | REPL | 回放式持久会话（绑定跨行存活、`:list`/`:save`）、无参数默认进 REPL | FEAT-F9-REPL-001 |
 
-门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 569 特性 / 901 用例。
+门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 573 特性 / 913 用例。
 
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 
@@ -101,6 +101,17 @@ worker 主动发起并发回收**默认开启**。
 
 **§19.6 编译预算**：1MB 源码 -O1 中位 117.9ms（预算 120ms）。三处改动：prescan 的 4 次
 全树遍历合成一次、去掉每函数一份 FuncType 拷贝、`func_index_` 改为按 NodeId 直接下标。
+
+## 2026-11-28 交付（第三批）
+
+| 项 | 内容 | 证据 |
+|---|---|---|
+| §4.1 类型化访问（读侧） | `typed_span<T>`/`typed_span_mut<T>`：对齐+界内检查 → `std::start_lifetime_as_array<T>` → 类型化访问；算法读元素走它，交替 A/B **−32%** | FEAT-RT-SLA-001 |
+| §4.1 类型化访问（写侧） | `fill/reverse/assign/insert/erase/swap` 走类型化视图或 `memcpy`/`memmove`：200k×100 轮 fill+reverse **8.4s → 29ms（≈290×）** | FEAT-RT-SLA-002 |
+| 成员默认值里的用户类型构造 | `p: Point = Point()` / `Point{...}` / 宿主多返回值；精确扫描（全类型扫描实测慢 18.8×）；顺带修掉 16 字节成员默认值只写 4 字节的静默错误 | FEAT-SEMA-015 |
+| `vector<optional<T>>` | 元素存 4 字节箱句柄；初始化列表/push_back/元素赋值/fill/insert/assign 都自动装箱 | FEAT-STD-OPT-003/004 |
+| 宿主重载 / 枚举 / 多返回值 / 闭包 / span / concept / std::error | 跨边界与语言清单逐项交付 | FEAT-INTEROP-OVERLOAD-001、FEAT-ENUM-001、FEAT-INTEROP-MULTI-001、FEAT-CLOSURE-001、FEAT-SPAN-001/002、FEAT-GENERIC-008、FEAT-ERR-CODE-001 |
+| 目录约定 | `bench/` 只留五个正式基准 + 冒烟门禁，诊断脚本移到 `bench/diag/` | `bench/diag/README.md` |
 
 ## 仍缺（必须由用户决策或另排期）
 

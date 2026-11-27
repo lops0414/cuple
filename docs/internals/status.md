@@ -12,7 +12,7 @@
 | `cmake --build build` | 通过 |
 | `ctest --test-dir build` | **27/27**（~92s），含 Unit / Golden / Integration / 示例 / 基准冒烟 |
 | `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`） | **27/27，0 条 ASan 报告**（~60s） |
-| `check_feature_map.py` | **573 条特性 / 49 个测试文件 / 913 个实际用例**全部有归属 |
+| `check_feature_map.py` | **578 条特性 / 50 个测试文件 / 933 个实际用例**全部有归属 |
 | `check_include.py` / `check_deps.py` / `check_hygiene.py` / 错误码门禁 | 全过（pre-commit 每次提交都跑） |
 | 1MB 编译预算（§19.6） | **-O1 中位 117.9ms（预算 120ms）**、`--fast` 99.0ms；-O2 远达标 |
 | 线程扩展比（§6.10，8 个 E 核） | 独立计算 **5.7×**、并发分配 **7.9×**；`T(2N)/T(N)` 2.04/1.84 |
@@ -30,7 +30,7 @@
 | span | `std::span<T>` 12 字节视图 + 跨边界 `(ptr,len)` 映射 | FEAT-SPAN-001/002 |
 | REPL | 回放式持久会话（绑定跨行存活、`:list`/`:save`）、无参数默认进 REPL | FEAT-F9-REPL-001 |
 
-门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 573 特性 / 913 用例。
+门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 578 特性 / 933 用例（50 个测试文件）。
 
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 

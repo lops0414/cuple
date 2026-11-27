@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # nightly：asan-strict（use-after-scope + 大 quarantine）跑全套。它比 PR 的 asan 慢得多，
+  # 只适合每天一次——但**必须真跑**，否则"严格预设"只是个名字。
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
 
 jobs:
   gate:
@@ -84,6 +89,25 @@ jobs:
         run: cmake --build --preset tsan
       - name: 测试
         run: ctest --preset tsan
+
+  asan-strict:
+    # §21.12：严格 ASan（detect_stack_use_after_return + 64MB quarantine + 2KB redzone）。
+    # 只在 nightly / 手动触发——比 PR 的 asan 慢 3~5 倍，但能抓到普通 ASan 漏掉的 use-after-scope。
+    # 本机（Windows/MSVC）已实测 `ctest --preset asan-strict` = 27/27，所以这里跑的是同一套判据。
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      ASAN_OPTIONS: detect_stack_use_after_return=1:strict_string_checks=1:quarantine_size_mb=64:max_redzone=2048:abort_on_error=1:symbolize=1:exitcode=4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: 配置（preset asan-strict）
+        run: cmake --preset asan-strict
+      - name: 构建
+        run: cmake --build --preset asan-strict
+      - name: 测试（预设自带 CUPEL_GC_STRESS=1）
+        run: ctest --preset asan-strict
 
   coverage:
     runs-on: ubuntu-24.04

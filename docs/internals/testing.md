@@ -24,9 +24,11 @@
 |---|---|---|
 | `asan` | ✅ 27/27 | MSVC ASan |
 | `asan-strict` | ✅ 27/27 | MSVC ASan + 严格选项（`abort_on_error`/`detect_stack_use_after_return` 等）|
+| `asan-strict`（**预设** `ctest --preset asan-strict`） | ✅ 27/27 | 预设自带 `CUPEL_GC_STRESS=1`；CI 里只在 nightly 跑 |
 | `ubsan` / `tsan` / `coverage` | ⛔ 预设不适用 | `CMakePresets.json` 里带 `hostSystemName != Windows` 条件：MSVC 没有 TSan、UBSan 与 gcov 那套工具链 |
 
-所以"全预设门禁绿灯"在 Windows 上能核对的只有 `asan` 与 `asan-strict`；另外三个只能由 Linux CI 给出证据，
+所以"全预设门禁绿灯"在 Windows 上能核对的只有 `asan` 与 `asan-strict`（后者此前**连 test preset 都没有**，
+`ctest --preset asan-strict` 直接报错——已补上并本机跑通 27/27）；另外三个只能由 Linux CI 给出证据，
 这一点写进 TODO 对应条目，避免下一次又用"本机跑不了"当结论而没记录。
 
 ### 2.1 一个域一个可执行文件

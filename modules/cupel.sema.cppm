@@ -1583,8 +1583,13 @@ private:
                              "暂用返回值替代");
                     break;
                 case Pass::out:
+                    // §22.3.1 第 3 条：`out` 参数由**调用方**提供存储、被调用方在其中构造。
+                    // 用户类型本来就按地址传（与 inout 同一条通路），所以可以直接支持；
+                    // 标量 out 需要"把结果写回调用者局部"，wasm 1.0 没有低成本实现（v0.2 多值返回）。
+                    if (ast_.type(ptype).prim == Prim::user) break;
                     error_at(ErrCode::low_unsupported, c,
-                             "out 参数在 v0.1 子集中尚未实现（用返回值替代）");
+                             "标量 out 参数的写回语义在 v0.1 子集中尚未实现（v0.2 随多值返回交付）；"
+                             "暂用返回值替代");
                     break;
                 case Pass::forward:
                     error_at(ErrCode::low_unsupported, c,

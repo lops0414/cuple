@@ -918,3 +918,34 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"dtor 2"} + nl + "dtor 1" + nl + "dtor 2" + nl +
                                  "dtor 1" + nl);
 }
+
+// FEAT-GC-021（§22.3.1 第 3 条）：`out` 参数——存储由**调用方**提供、被调用方在其中构造，
+// 销毁责任仍在调用方的作用域出口。
+CUPEL_TEST(gc, out_param_caller_owns_storage) {
+    auto r = run_source(R"(
+import std;
+G: type = {
+    n: i64 = 0;
+    operator=: (out this, x: i64) = { n = x; }
+    operator=: (move this) = { std::println("dtor (n)$"); }
+}
+take: (out r: G) = { r = G(9); }
+main: () -> int = {
+    {
+        o: G = ();
+        take(o);
+        std::println("o.n=(o.n)$");
+    }
+    std::println("after scope");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    // o 在作用域出口被销毁；`r = G(9)` 的临时也各析构一次。
+    CUPEL_CHECK(r.output.find("o.n=9") != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"dtor 9"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find("after scope") != std::string::npos);
+}

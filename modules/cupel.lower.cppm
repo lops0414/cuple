@@ -1685,7 +1685,15 @@ private:
         for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
             const auto& cn = ast_.node(c);
             if (cn.kind == NodeKind::func_decl) continue;  // 嵌套函数自有一套
-            if (cn.kind == NodeKind::return_stmt) {
+            if (cn.kind == NodeKind::assign) {
+                // 整体赋值要 dst/src 两个地址暂存：用户类型（逐成员/用户赋值运算符）、
+                // 容器（深拷贝）、pair。少算会让 lowering 报"预扫描没算够"。
+                const auto lt = ast_.type(ast_.node(cn.first_child).type);
+                if (lt.prim == Prim::user || lt.prim == Prim::vector_ || lt.prim == Prim::pair_) {
+                    out.push_back(ValType::i32);
+                    out.push_back(ValType::i32);
+                }
+            } else if (cn.kind == NodeKind::return_stmt) {
                 if (ast_.type(current_return_).prim == Prim::expected_) out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::throw_stmt) {
                 const auto e = cn.first_child;
@@ -3213,8 +3221,11 @@ private:
                     o.copy_param = true;
                     o.copy_src_slot = sema_.symbols[c].index;
                 }
-            } else if (n.pass == Pass::inout && ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
-                // inout 只借用地址：不拥有对象，天然不析构（live_init=false）
+            } else if ((n.pass == Pass::inout || n.pass == Pass::out) &&
+                       ast_.type(n.b).prim == Prim::user && !is_managed(n.b)) {
+                // inout / out 都只借用地址：不拥有对象，天然不析构（live_init=false）。
+                // out 的差别在**语义**：存储由调用方提供、由被调用方构造（§22.3.1 第 3 条）；
+                // 调用方在其作用域出口照常销毁它。
                 add_frame_slot(c, n.b, sema_.symbols[c].index, /*live_init=*/false,
                                /*from_param=*/true);
             }

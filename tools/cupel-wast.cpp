@@ -3091,6 +3091,7 @@ void usage() {
     std::println("");
     std::println("  --dir            .wast 所在目录（必填）");
     std::println("  --files          逗号分隔的文件名（不含 .wast）；默认 20 个核心文件");
+    std::println("  --all            目录里所有 *.wast（含默认 20 个之外的），用于全语料统计");
     std::println("  --max-failures   最多逐条打印多少个失败（默认 50）");
 }
 
@@ -3100,6 +3101,7 @@ int main(int argc, char** argv) {
     cupel::fatal::install();
     std::string dir;
     std::string files;
+    bool run_all = false;
     std::size_t max_failures = 50;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a{argv[i]};
@@ -3109,6 +3111,7 @@ int main(int argc, char** argv) {
         }
         if (a.starts_with("--dir=")) dir = std::string{a.substr(6)};
         else if (a.starts_with("--files=")) files = std::string{a.substr(8)};
+        else if (a == "--all") run_all = true;
         else if (a.starts_with("--max-failures=")) {
             const auto s = a.substr(15);
             max_failures = static_cast<std::size_t>(std::strtoull(std::string{s}.c_str(), nullptr, 10));
@@ -3123,11 +3126,30 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::vector<std::string> names;
-    if (files.empty()) {
+    if (run_all) {
+        // 枚举目录里的 *.wast —— 全语料统计就不再依赖"记得传 97 个名字"。
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator{dir, ec}) {
+            if (ec) break;
+            if (!e.is_regular_file()) continue;
+            if (e.path().extension() != ".wast") continue;
+            names.push_back(e.path().stem().string());
+        }
+        std::ranges::sort(names);
+        if (names.empty()) {
+            std::println(std::cerr, "cupel-wast: 目录里没有 *.wast：{}", dir);
+            return 2;
+        }
+    } else if (files.empty()) {
         names = {"i32",     "i64",     "f32",      "f64",     "block",
                  "br",      "br_if",   "loop",     "if",      "call",
                  "local_get", "local_set", "local_tee", "global", "memory",
                  "select",  "nop",     "unreachable", "return", "func"};
+        // 默认只跑这 20 个。**必须显式说一句**——否则很容易把
+        // "20 个文件 0 失败" 当成 "全语料 0 失败"（这个坑真踩过）。
+        std::println(std::cerr,
+                     "cupel-wast: 未给 --files/--all，只跑默认 20 个核心文件；"
+                     "要看全语料请加 --all");
     } else {
         std::size_t start = 0;
         while (start <= files.size()) {

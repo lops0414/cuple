@@ -619,6 +619,8 @@ struct SharedState {
             std::atomic<bool> joined{false};
             /// §6.9：线程 id（宿主线程 id 的哈希），线程启动时写入。
             std::atomic<std::uint64_t> tid{0};
+            /// §6.9：线程名（`t.set_name` / `t.name`）；用共享指针避免与列表遍历竞争。
+            std::shared_ptr<std::string> name{};
         };
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
@@ -3032,7 +3034,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
-                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id,
+                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -3562,6 +3564,52 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         shared_->live_threads.fetch_sub(1, std::memory_order_acq_rel);
                     }
                 }
+                return std::nullopt;
+            }
+            case abi::Rt::thread_name: {
+                const auto token = as_u32(pop());
+                std::string nm{};
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        if (auto& nm_ptr = shared_->thread_tasks[idx]->name; nm_ptr) nm = *nm_ptr;
+                    }
+                }
+                const auto h = alloc_string(nm);
+                if (ctx_.trap) return ctx_.trap;
+                push(h);
+                return std::nullopt;
+            }
+            case abi::Rt::thread_set_name: {
+                const auto h = as_u32(pop());
+                const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        auto& slot = shared_->thread_tasks[idx]->name;
+                        if (!slot) slot = std::make_shared<std::string>();
+                        std::string_view sv{};
+                        if (str_view(h, sv)) *slot = std::string{sv};
+                    }
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::thread_list: {
+                // §6.9：一行一个线程：`id=<...> name=<...> joined=<0|1>`
+                std::string out{};
+                for (std::size_t i = 0; i < shared_->thread_tasks.size(); ++i) {
+                    const auto& tt = *shared_->thread_tasks[i];
+                    out += "id=";
+                    out += std::to_string(tt.tid.load(std::memory_order_acquire));
+                    out += " name=";
+                    if (tt.name) out += *tt.name;
+                    out += " joined=";
+                    out += tt.joined.load(std::memory_order_acquire) ? "1" : "0";
+                    out.push_back(static_cast<char>(10));
+                }
+                const auto h = alloc_string(out);
+                if (ctx_.trap) return ctx_.trap;
+                push(h);
                 return std::nullopt;
             }
             case abi::Rt::thread_id: {

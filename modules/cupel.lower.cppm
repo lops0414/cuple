@@ -1596,6 +1596,15 @@ private:
                         case sema::Builtin::thread_current_id:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_current_id)] = true;
                             break;
+                        case sema::Builtin::thread_list:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_list)] = true;
+                            break;
+                        case sema::Builtin::thread_name:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_name)] = true;
+                            break;
+                        case sema::Builtin::thread_set_name:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_set_name)] = true;
+                            break;
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
@@ -7139,6 +7148,32 @@ private:
                     const auto got = lower_expr(cal.first_child, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                     cb_->call(rt_index(abi::Rt::thread_detach));
+                }
+                return ValType::empty;
+            }
+            case sema::Builtin::thread_list: {
+                cb_->call(rt_index(abi::Rt::thread_list));
+                return ValType::i32;
+            }
+            case sema::Builtin::thread_name: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::thread_name));
+                    return ValType::i32;
+                }
+                cb_->call(rt_index(abi::Rt::thread_list));
+                return ValType::i32;
+            }
+            case sema::Builtin::thread_set_name: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member && cs.size() >= 2) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    const auto arg = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, arg, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::thread_set_name));
                 }
                 return ValType::empty;
             }

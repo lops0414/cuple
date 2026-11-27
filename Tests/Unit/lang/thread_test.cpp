@@ -699,3 +699,25 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find("second joined") == std::string::npos);
     CUPEL_CHECK(r.has_code(ErrCode::rt_thread_already_joined));
 }
+
+// FEAT-THR-023（§6.9 可观测性）：线程名（`set_name`/`name`）与 `thread::list()` 清单。
+CUPEL_TEST(thread, names_and_listing) {
+    auto r = run_source(R"(
+import std;
+worker: (n: i64) = { }
+main: () -> int = {
+    t := thread::spawn(worker, 1);
+    t.set_name("worker-1");
+    t.join();
+    std::println("name=(t.name())$");
+    listing: std::string = thread::list();
+    std::println("has_name=(listing.contains(\"worker-1\"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("name=worker-1") != std::string::npos);
+    CUPEL_CHECK(r.output.find("has_name=true") != std::string::npos);
+}

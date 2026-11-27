@@ -256,7 +256,8 @@
 - [x] **F6** v0.19 Facade：`host_module<"name", lambda>` + `cupel::Module` + `VM::register_module<T>()`（初稿已废弃宏）
 
 - [x] `thread` 线程 API（§6.1/§6.3/§6.9）：`join` / `detach` / `joinable` / `id` / `thread::current_id()`；`detach` 后线程结束自动回收，运行退出前等待所有 detach 线程（FEAT-THR-020/021）；**重复 join trap `E_RT_0407`**（旧实现第二次 join 会等一个已被消耗的信号量→死锁，FEAT-THR-022）
-- [ ] `thread` 剩余 API（§6.9）：`name` / `park` / `unpark` / `cancel`（协作式取消点）、`thread::list()`、`.blocking()` 的 entersyscall；`cancel` 需要先在解释器循环里加取消检查点
+- [x] `thread::list()` 与线程名 `name`/`set_name`（§6.9 可观测性，FEAT-THR-023）：`thread::list()` 每行 `id=… name=… joined=…`
+- [ ] `thread` 剩余 API（§6.9）：`park` / `unpark`（另一个并行任务在做）、`cancel`（协作式取消点）、`.blocking()` 的 entersyscall；`cancel` 需要先在解释器循环里加取消检查点
 - [x] 宿主 → 脚本回调（无捕获 lambda/函数名；`std::function<void(std::string)>` + 字符串编组）
 - [ ] 带捕获闭包作为一等函数值（回调目前只支持无捕获 lambda/函数名）
 - [x] 宿主对象 handle generation + `__release` thunk（release 后旧句柄失效）

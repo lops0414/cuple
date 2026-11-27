@@ -249,6 +249,10 @@ struct MemberLayout {
     std::uint32_t offset{};
     std::uint32_t size{};
     cupel::syntax::NodeId init{};
+    /// 来自基类子对象（§22 "Base 是任意类"）：偏移相对**对象起点**，与基类里的相同。
+    /// 它被复制进派生类的 members 表，好处是成员访问/lowering 的 `members[index]`
+    /// 在派生类型上也能直接命中继承来的字段（否则索引会落到基类的表里、越界）。
+    bool inherited{false};
 };
 
 /// 一个用户类型（`T: type = { ... }`）的元信息。
@@ -744,17 +748,9 @@ private:
         if (bi == kNoType) return;
         auto& base = result_.types[bi];
         if (!base.is_interface && !base.is_polymorphic) {
-            error_at(ErrCode::sema_type_mismatch, ti.decl,
-                     std::format("基类 '{}' 既不是 @interface 也没有虚函数：普通数据继承尚未实现"
-                                 "（§22 要求 Base 可以是任意类，这一项在 TODO 里跟踪）",
-                                 ast_.name_text(base.name)));
-            return;
-        }
-        if (!base.is_interface && base.size != 4) {
-            error_at(ErrCode::sema_type_mismatch, ti.decl,
-                     std::format("基类 '{}' 带数据成员时还不能被继承（派生对象里基类子对象的"
-                                 "字段初始化未实现）",
-                                 ast_.name_text(base.name)));
+            // 纯数据基类（没有虚函数）：继承就是"基类子对象 + 派生字段"的值组合，
+            // 不需要方法表。派生类本来也不需要 vptr。
+            ti.vtable.clear();
             return;
         }
         ti.vtable.clear();
@@ -1160,11 +1156,14 @@ private:
                 }
                 const auto base_idx = type_index_of(mn.b);
                 if (base_idx != kNoType) ti.base = mn.b;
-                // 对象头：方法表指针（vptr，4 字节，offset 0）。基类子对象本身只有
-                // 这一个数据（@interface 不许有数据成员），所以"继承基类"在本模型里
-                // 就是"共享同一份 vptr"；派生类的成员从 offset 4 之后开始排。
-                off = 4;
-                align = std::max<std::uint32_t>(align, 4);
+                // 基类子对象占 **base 的实际尺寸**：@interface 只有 vptr（4 字节），
+                // 普通多态基类是 vptr + 自己的字段，纯数据基类则只有字段。
+                // 旧实现硬编码 `off = 4`，等于假设"基类只能是接口"。
+                const auto* bti = base_idx != kNoType ? &result_.types[base_idx] : nullptr;
+                const auto base_size = bti != nullptr ? bti->size : 4u;
+                const auto base_align = bti != nullptr ? bti->align : 4u;
+                off = base_size;
+                align = std::max(align, base_align);
                 continue;
             }
             MemberLayout ml{};
@@ -1179,6 +1178,19 @@ private:
         ti.align = align;
         ti.size = (off + align - 1) / align * align;
         if (ti.size == 0) ti.size = align;
+        // §22：把基类链上的字段**展开**进本类型的 members（带 inherited 标记）。
+        // 这样 `d.tag` 在派生类型上查表就能命中，偏移与基类里的完全一致
+        // （基类子对象在 offset 0）。不展开的话索引会落到基类的表里、越界。
+        if (ti.base != kNoType) {
+            const auto bi = type_index_of(ti.base);
+            if (bi != kNoType) {
+                for (const auto& bm : result_.types[bi].members) {
+                    auto copy = bm;
+                    copy.inherited = true;
+                    ti.members.push_back(copy);
+                }
+            }
+        }
         ti.laying_out = false;
         ti.laid_out = true;
     }

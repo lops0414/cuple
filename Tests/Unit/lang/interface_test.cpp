@@ -340,20 +340,50 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"1 25"} + static_cast<char>(10));
 }
 
-// 边界：基类带数据成员时还不能被继承（基类子对象的字段初始化未实现）——必须报错而非静默错。
-CUPEL_TEST(iface, plain_base_with_data_rejected) {
-    auto r = run_source(R"(
-Shape: type = {
-    tag: i64 = 0;
-    value: (virtual this) -> i64 = { return 1; }
+// FEAT-IFACE-011（§22 "Base 是任意类" 的最后一块）：**带数据成员的基类**也能继承。
+// 基类子对象占 offset 0 起的 base.size 字节，派生字段排在它后面；基类字段的默认值
+// 由构造路径递归写入（旧实现只写派生自己的成员，基类字段永远是零）。
+CUPEL_TEST(iface, base_with_data_is_inheritable) {
+    auto plain = run_source(R"(
+import std;
+Base: type = { tag: i64 = 9; }
+Derived: type = {
+    this: Base = ();
+    extra: i64 = 3;
 }
-Circle: type = {
-    this: Shape = ();
-    r: i64 = 5;
-    value: (override this) -> i64 = { return r * r; }
+main: () -> int = {
+    d := Derived();
+    std::println("(d.tag)$ (d.extra)$");
+    return 0;
 }
-main: () -> int = { return 0; }
 )");
-    CUPEL_CHECK(!r.compiled);
-    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(plain.compiled);
+    if (!plain.compiled) return;
+    CUPEL_CHECK(plain.ran);
+    CUPEL_CHECK_EQ(plain.output, std::string{"9 3"} + char(10));
+
+    // 带数据 + 虚函数：基类字段可读、虚派发经 vptr 走派生实现、`unique_ptr<Base>` 上转型。
+    auto poly = run_source(R"(
+import std;
+Base: type = {
+    tag: i64 = 9;
+    ident: (virtual this) -> i64 = { return tag; }
+}
+Derived: type = {
+    this: Base = ();
+    extra: i64 = 3;
+    ident: (override this) -> i64 = { return tag + extra; }
+}
+main: () -> int = {
+    d := Derived();
+    std::println("(d.tag)$ (d.ident())$");
+    p: std::unique_ptr<Base> = std::make_unique<Derived>();
+    std::println("(p->ident())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(poly.compiled);
+    if (!poly.compiled) return;
+    CUPEL_CHECK(poly.ran);
+    CUPEL_CHECK_EQ(poly.output, std::string{"9 12"} + char(10) + "12" + char(10));
 }

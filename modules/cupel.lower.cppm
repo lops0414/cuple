@@ -3518,8 +3518,15 @@ private:
     /// 成员默认值（`tag: std::string = ""`）：零初始化之后逐个写入。
     void emit_member_defaults(const ObjSlot& o, const sema::TypeInfo* ti) {
         if (ti == nullptr) return;
+        // §22：基类子对象在 offset 0，它的字段默认值也要写（旧实现只写派生自己的成员，
+        // 基类字段永远是零——基类一旦带数据，继承出来的对象就是错的）。
+        if (ti->base != sema::kNoType) {
+            emit_member_defaults(o, type_info(ti->base));
+        }
         for (const auto& m : ti->members) {
+            if (m.inherited) continue;  // 继承来的字段由上面的基类递归处理
             if (m.init == kNoNode) continue;
+            if (ast_.name_text(m.name) == "this") continue;  // 基类子对象已递归处理
             const auto prim = ast_.type(m.type).prim;
             const auto want = sema::to_valtype(ast_.type(m.type));
             cb_->local_get(o.ptr_slot);

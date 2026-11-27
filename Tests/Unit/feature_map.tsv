@@ -168,7 +168,8 @@ WASM-TABLE-002	§4.4.8	call_indirect 表槽越界与类型不符必须 trap	done
 FEAT-IFACE-001	§2.1	`@interface`：成员全纯虚 + 隐式 vptr + 方法表（call_indirect）派发	done	Tests/Unit/lang/interface_test.cpp	1
 FEAT-IFACE-002	§2.1	`this: Base`：基类子对象必须是第一个成员，vptr 占 offset 0	done	Tests/Unit/lang/interface_test.cpp	1
 FEAT-IFACE-003	§2.1	`override this` 实现基类虚函数；漏实现即类型错误	done	Tests/Unit/lang/interface_test.cpp	1
-FEAT-IFACE-010	§22	普通类也能声明 `virtual this` 成为多态基类：vptr 首位、call_indirect 派发、按值切片语义、基类实现可继承	done	Tests/Unit/lang/interface_test.cpp	4
+FEAT-IFACE-010	§22	普通类也能声明 `virtual this` 成为多态基类：vptr 首位、call_indirect 派发、按值切片语义、基类实现可继承	done	Tests/Unit/lang/interface_test.cpp	3
+FEAT-IFACE-011	§22	带数据成员的基类可继承：基类子对象占 offset 0、字段默认值由构造路径递归写入、虚派发与上转型可用	done	Tests/Unit/lang/interface_test.cpp	1
 FEAT-VAL-005	§22	`std::unique_ptr<T>` + `std::make_unique<T>(...)`：独占句柄、虚析构、move-only、空句柄幂等	done	Tests/Unit/lang/interface_test.cpp	3
 FEAT-FOR-001	§2.1	`for range do (i)`：对 vector 的计数循环，循环变量是元素引用	done	Tests/Unit/lang/interface_test.cpp	1
 SYN-GENERIC-002	§2.1	嵌套泛型实参的 `>>` 收尾（词法右移在语法层拆成两个 `>`）	done	Tests/Unit/lang/interface_test.cpp	1

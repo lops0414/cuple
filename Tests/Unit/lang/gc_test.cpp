@@ -1266,3 +1266,45 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.vm_retired >= 20u);
     CUPEL_CHECK(r.stats.vm_reused >= 19u);
 }
+
+// FEAT-GC-029（§4.2/§5.1 染色反转）：三色不靠"每轮清零标记位"实现，而是
+// 「对象 1 bit 标记位 × 堆级 color 翻转位」——每轮只翻转一个位（O(1)），
+// 存活判据是 `marked == color`。这条用例覆盖两件事：
+//   ① 翻轮次数 == 标记轮数（每轮恰好翻一次，没有多余的逐对象清零轮）；
+//   ② 多轮翻轮之后，长寿命对象仍存活、短命对象仍被回收（染色反转没有把黑白弄反）。
+CUPEL_TEST(gc, color_inversion_flips_once_per_cycle) {
+    auto r = run_source(R"(
+import std;
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+main: () -> int = {
+    // 长寿命链：跨越很多轮回收依然要被保住
+    head := Node(0);
+    cur := head;
+    for 0 ..< 2000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
+    // 制造大量短命对象，逼出多轮回收
+    for 0 ..< 20000 do (i) { junk := Node(i); }
+    // 走一遍长链，确认没被误回收
+    n: i64 = 0;
+    p := head;
+    while n < 2000 { p = p.next.value(); n += 1; }
+    std::println("walked=(n)$");
+    return 0;
+}
+)");
+    if (!r.compiled) {
+        for (const auto& d : r.diagnostics) std::println(std::cerr, "DIAG {}", d.message);
+    }
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // ① 每轮标记恰好翻一次颜色：翻轮数应等于回收轮数（允许运行结束时多翻/少翻 0）
+    CUPEL_CHECK(r.stats.runs > 0u);
+    CUPEL_CHECK(r.stats.color_flips >= static_cast<std::uint64_t>(r.stats.runs));
+    CUPEL_CHECK(r.stats.color_flips <= static_cast<std::uint64_t>(r.stats.runs) + 1u);
+    // ② 翻轮之后黑白没弄反：长链走完 2000 步
+    CUPEL_CHECK(r.output.find("walked=2000") != std::string::npos);
+}

@@ -262,6 +262,7 @@ public:
         std::uint64_t vm_reused{};       ///< §6.1：复用退役 Vm 的次数
         std::uint64_t satb_items{};    ///< 阶段 B：SATB 屏障记录的条目总数
         std::uint64_t satb_flushes{};  ///< 阶段 B：SATB 批量发布次数（远小于条目数即说明在批量）
+        std::uint64_t color_flips{};  ///< §4.2 染色反转：堆级颜色翻转次数（应等于标记轮数）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
@@ -793,6 +794,12 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_mark_by_others{0};
         /// 阶段 B：共享 SATB 屏障队列（各 Vm 按批发布到这里，标记线程统一取）。
         std::vector<std::uint32_t> gc_satb_shared{};
+        /// §4.2/§5.1（v0.21 硬约束）：**染色反转**的堆级颜色位。
+        /// 三色 = 「对象 1 bit 标记位 × 本翻转位」：`marked == color` 即本轮已标（黑），
+        /// 不等即白。每轮 GC 只 `color ^= 1`（O(1)），**禁止**遍历对象清零标记位。
+        std::atomic<std::uint32_t> gc_color{0};
+        /// 翻轮次数（= 已完成标记轮数，供测试与诊断）。
+        std::atomic<std::uint64_t> gc_color_flips{0};
         /// F4：交接出去但还没跑完的执行体数。main 侧的通道接收靠它判断"是否还有外部
         /// 生产者"——否则会在 producer 还没被 worker 取走时就报"通道为空且未关闭"。
         std::atomic<std::int64_t> handoff_pending{0};
@@ -2161,6 +2168,8 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
         const auto phase = gc_thread_->phase.load(std::memory_order_relaxed);
         const bool concurrent = phase != 0;
         assisting = phase == 1;
+        // §4.2：新对象的"黑"是相对**当前**颜色说的（染色反转）。
+        const bool color_now = (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
 
         std::uint32_t idx = 0xFFFF'FFFFu;
         for (std::size_t k = 0; k < p.free.size(); ++k) {
@@ -2176,9 +2185,10 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             p.objects[idx].size = size;
             p.objects[idx].fin = fin;
             p.objects[idx].layout = layout;
-            // 标记/清扫期间新分配的对象一律先当黑色：本轮还没扫描它，
-            // 不能让 sweep 把它当白对象回收（下一轮开始时会统一清零重标）。
-            p.objects[idx].marked = concurrent;
+            // 出生即黑：新对象的标记位直接等于**当前**颜色，因此本轮不会被 sweep 当白回收
+            // （下一轮翻轮后它自然变白，无需清零）。
+            p.objects[idx].marked = color_now;
+            (void)concurrent;
             p.objects[idx].pending_final = false;
             p.objects[idx].freed = false;
         } else {
@@ -2190,7 +2200,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             o.size = size;
             o.fin = fin;
             o.layout = layout;
-            o.marked = concurrent;
+            o.marked = color_now;
             p.objects.push_back(o);
             idx = static_cast<std::uint32_t>(p.objects.size() - 1);
             p.index[payload] = idx;
@@ -2401,19 +2411,23 @@ void Vm::gc_start_async() {
     if (shared_->workers_active.load(std::memory_order_acquire) > 0) {
         shared_->gc_concurrent_starts.fetch_add(1, std::memory_order_relaxed);
     }
-    // 标记位清零按分区做：锁序必须是「分区锁 → gc_mu」，绝不能持 gc_mu 再取分区锁
-    // （gc_mark_handle/清扫走的是相反顺序，持锁顺序反了就是死锁）。
-    for (auto& up : shared_->gc_parts) {
-        auto& p = *up;
-        std::lock_guard plk(p.mu);
-        for (auto& o : p.objects) {
-            if (!o.freed && !o.pending_final) o.marked = false;
+    {
+        // `alloc_since` 仍是每分区 O(1) 的节流计数，与标记位无关，照旧清零。
+        for (auto& up : shared_->gc_parts) {
+            auto& p = *up;
+            std::lock_guard plk(p.mu);
+            p.alloc_since = 0;
         }
-        p.alloc_since = 0;
     }
     {
         std::lock_guard lk(shared_->gc_mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
+        // §4.2/§5.1：**染色反转**——每轮只翻转一个堆级颜色位（O(1)），
+        // 不再遍历分区把 `marked` 清零（那是 O(存活对象数) 的隐藏全停顿）。
+        // 位置很关键：必须在本轮**确实要开始标记**之后（phase 检查通过）、任何标记之前。
+        // 否则被拒绝的启动也会翻轮，`color_flips` 就会多于实际回收轮数。
+        shared_->gc_color.fetch_xor(1u, std::memory_order_acq_rel);
+        shared_->gc_color_flips.fetch_add(1, std::memory_order_relaxed);
         gc_thread_->barrier.clear();
         gc_thread_->satb_local.clear();
         shared_->gc_satb_shared.clear();
@@ -2489,6 +2503,7 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->gc_vm_reused.load(std::memory_order_relaxed),
                    shared_->gc_satb_items.load(std::memory_order_relaxed),
                    shared_->gc_satb_flushes.load(std::memory_order_relaxed),
+                   shared_->gc_color_flips.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
 
@@ -2522,8 +2537,9 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     const auto it = part.index.find(h);
     if (it == part.index.end()) return;
     auto& o = part.objects[it->second];
-    if (o.freed || o.pending_final || o.marked) return;
-    o.marked = true;
+    const bool color = (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
+    if (o.freed || o.pending_final || o.marked == color) return;
+    o.marked = color;  // §4.2：标记 = 写成本轮颜色
     if (vm_id_ != shared_->gc_starter_id.load(std::memory_order_relaxed)) {
         shared_->gc_mark_by_others.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2639,9 +2655,12 @@ void Vm::gc_mark_worker() {
             for (auto& up : shared_->gc_parts) {
                 auto& p = *up;
                 std::lock_guard plk(p.mu);
+                const bool sweep_color =
+                    (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
                 for (std::size_t i = 0; i < p.objects.size(); ++i) {
                     auto& o = p.objects[i];
-                    if (o.freed || o.pending_final || o.marked) continue;
+                    // §4.2：存活判据 = 标记位等于本轮颜色；清扫**不清位**（翻轮代替清零）。
+                    if (o.freed || o.pending_final || o.marked == sweep_color) continue;
                     if (o.fin != 0) {
                         o.pending_final = true;
                         p.live_bytes = p.live_bytes > o.size ? p.live_bytes - o.size : 0;
@@ -2655,7 +2674,7 @@ void Vm::gc_mark_worker() {
                     } else {
                         o.freed = true;
                         o.pending_final = false;
-                        o.marked = false;
+                        // 刻意保留 `o.marked`：翻轮语义下它已经不代表"黑色"。
                         p.live_bytes = p.live_bytes > o.size ? p.live_bytes - o.size : 0;
                         p.free.push_back(static_cast<std::uint32_t>(i));
                     }

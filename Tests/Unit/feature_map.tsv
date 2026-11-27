@@ -450,6 +450,7 @@ FEAT-FUTEX-005	§6.4	0xFE 前缀的平坦解码/反汇编名/立即数（align+o
 FEAT-GC-STW-001	§5.4	停止世界：停车即通知（信号量唤醒，非轮询），等待耗时有界且可观测	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-027	§3.4	线性内存上限是 wasm 规范上限 65536 页而不是 `min+16`（旧实现 1.06 MiB 上限导致稍大的图直接堆耗尽）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-028	§14	worker Vm 延迟销毁（退役到墓地 + 安全点清理）：修掉"快照裸指针读到已释放 Vm"的 ASan heap-use-after-free	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-029	§5.1	染色反转：1 bit 标记位 × 堆级 color 翻转位，每轮只翻一位（O(1)），存活判据 marked==color，清扫不清位	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-F4-THR-002	§6.1	spawn 复用退役 Vm（自由表 + 状态重置）：100 次串行 spawn+join 580µs/次 → 140µs/次	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-F4-THR-001	§6.1	`thread::spawn` 是宿主 `std::thread` 的投影（真 OS 线程、join 走 std::thread::join、CUPEL_MAX_THREADS 上限 256）	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1

@@ -5,6 +5,7 @@ import std;
 import cupel.core;
 import cupel.driver;
 import cupel.interp;
+import cupel.interop;
 import cupel.test;
 #include "framework.hpp"
 
@@ -46,6 +47,51 @@ struct Ran {
     }
     auto rc = vm->run("_start");
     // 陷阱路径也要带回已产出的输出：契约违反的消息本身就打印在陷阱前
+    out.output = std::string{vm->output()};
+    out.context_switches = vm->context_switches();
+    if (!rc) {
+        out.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran = true;
+    out.rc = *rc;
+    return out;
+}
+
+// —— §9.4 多返回值：成员默认值里调用宿主多返回值函数，同样要在本帧要一块 pair 载体 ——
+std::pair<long long, long long> host_divmod(long long a, long long b) { return {a / b, a % b}; }
+
+struct HostFixture {
+    interop::HostRegistry reg{};
+    HostFixture() {
+        interop::ModuleBuilder m{reg, "host_demo"};
+        m.pair_function<&host_divmod>("divmod");
+    }
+};
+
+[[nodiscard]] auto host_registry() -> interop::HostRegistry& {
+    static HostFixture fx{};
+    return fx.reg;
+}
+
+/// 与 run_source 同一条通路，只是编译期带 schema、装载后绑 invoker。
+[[nodiscard]] auto run_source_host(std::string_view src) -> Ran {
+    Ran out{};
+    auto& reg = host_registry();
+    driver::CompileOptions opt{};
+    opt.host = &reg.schema();
+    auto c = driver::compile_text(std::string{src}, "<container>", opt);
+    out.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.diagnostics.push_back(vm.error());
+        return out;
+    }
+    vm->bind_host(&reg.schema(), reg.invoker());
+    auto rc = vm->run("_start");
     out.output = std::string{vm->output()};
     out.context_switches = vm->context_switches();
     if (!rc) {
@@ -6602,4 +6648,149 @@ main: () -> int = {
 )");
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+
+// 旧实现只预扫描函数体，临时槽在 locals 定稿之后才分配 → E_WASM_0304「局部索引越界」。
+CUPEL_TEST(container, member_default_user_type_ctor) {
+    auto r = run_source(R"(
+import std;
+
+Pt: type = { x: i64 = 3; y: i64 = 4; }
+
+Holder: type = { p: Pt = Pt(); }
+
+main: () -> int = {
+    a := Holder();
+    std::println("p=(a.p.x)$,(a.p.y)$");
+    // 同一类型构造两次：默认值表达式被发射两次（临时槽按结点去重，不能因此错位）
+    b := Holder();
+    check(b.p.x == 3, "第二个实例的 x 默认值错误");
+    check(b.p.y == 4, "第二个实例的 y 默认值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"p=3,4\n"});
+}
+
+// 花括号形态同样要过：`p: Point = Point{ .x = 1, .y = 2 }`。
+// 16 字节的值类型成员不能按单格 store 写（只会写掉前 4 字节），必须走值拷贝通道。
+CUPEL_TEST(container, member_default_user_type_brace_init) {
+    auto r = run_source(R"(
+import std;
+
+Pt: type = { x: i64 = 0; y: i64 = 0; }
+
+Holder: type = { p: Pt = Pt{ .x = 1, .y = 2 }; }
+
+main: () -> int = {
+    h := Holder();
+    std::println("p=(h.p.x)$,(h.p.y)$");
+    check(h.p.x == 1, "花括号默认值的 x 错误");
+    check(h.p.y == 2, "花括号默认值的 y 错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"p=1,2\n"});
+}
+
+// 默认值里逐层构造：Holder 的默认值构造 Inner，Inner 的默认值再构造 Pt。
+// 预扫描必须做传递闭包（否则只有第一层有临时槽），且同一函数里出现多个成员时
+// 每个表达式各自有槽（不能相互踩）。
+CUPEL_TEST(container, member_default_user_type_nested) {
+    auto r = run_source(R"(
+import std;
+
+Pt: type = { x: i64 = 5; y: i64 = 6; }
+
+Inner: type = { p: Pt = Pt(); }
+
+Holder: type = { i: Inner = Inner(); q: Pt = Pt{ .x = 7, .y = 8 }; }
+
+main: () -> int = {
+    h := Holder();
+    std::println("i=(h.i.p.x)$,(h.i.p.y)$ q=(h.q.x)$,(h.q.y)$");
+    check(h.i.p.x == 5 && h.i.p.y == 6, "传递闭包里的默认值错误");
+    check(h.q.x == 7 && h.q.y == 8, "同一对象第二个成员的默认值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"i=5,6 q=7,8\n"});
+}
+
+// §9.4：成员默认值里调用**宿主多返回值**函数 —— pair 载体与两个结果暂存同样是本帧的，
+// 少了它们会在 lowering 报"预扫描没算够"。构造两次还顺带验证"按发射次数加权"：
+// scratch 池不回收，两次发射各要一份槽，漏加权就会在第二次构造处炸。
+CUPEL_TEST(container, member_default_host_multi_return) {
+    auto r = run_source_host(R"(
+import std;
+import cpp.host_demo;
+
+Box: type = { p: std::pair<i64, i64> = host_demo::divmod(9000000007, 2); }
+
+main: () -> int = {
+    b := Box();
+    c := Box();
+    std::println("first=(b.p.first)$ second=(b.p.second)$");
+    check(b.p.first == 4500000003, "宿主多返回值的第一个结果被截断");
+    check(b.p.second == 1, "宿主多返回值的第二个结果错误");
+    check(c.p.first == 4500000003 && c.p.second == 1, "第二次构造的默认值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"first=4500000003 second=1\n"});
+}
+
+// FEAT-RT-SLA-001（§4.1 类型化访问）：元素存储是同构数组，运行时按元素宽度取
+// `std::start_lifetime_as_array<T>` 的类型化视图后直接下标读（而不是每元素一次字节读写）。
+// 这条用例把**所有可用宽度**各走一遍——宽度选错会立刻表现成"读到的值不对"，而不是性能问题。
+// 注：`vector<i8>`/`vector<i16>` 目前不在 sema 的元素白名单里（既有边界，见 TODO），
+// 所以宽度覆盖取 i32 / i64 / f32 / f64 / bool / string 六种。
+CUPEL_TEST(container, algo_typed_element_reads_cover_widths) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    b := std::vector<bool>();
+    b.push_back(true); b.push_back(false); b.push_back(true);
+    i32v := std::vector<i32>();
+    i32v.push_back(70000); i32v.push_back(-7);
+    i64v := std::vector<i64>();
+    i64v.push_back(5000000000); i64v.push_back(-7);
+    f32v := std::vector<f32>();
+    f32v.push_back(1.5); f32v.push_back(-2.5);
+    f64v := std::vector<f64>();
+    f64v.push_back(2.25); f64v.push_back(-3.5);
+    sv := std::vector<std::string>();
+    sv.push_back("a"); sv.push_back("bb");
+    std::println("bool=(std::count(b, true))$");
+    std::println("i32=(std::find(i32v, -7).value_or(-9))$ sum32=(std::sum(i32v))$");
+    std::println("i64=(std::find(i64v, -7).value_or(-9))$ sum64=(std::sum(i64v))$");
+    std::println("f32=(std::count(f32v, -2.5))$ sumf32=(std::sum(f32v))$");
+    std::println("f64=(std::find(f64v, -3.5).value_or(-9.0))$ sumf64=(std::sum(f64v))$");
+    std::println("str=(std::count(sv, "bb"))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK(r.output.find(std::string{"bool=2"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"i32=1 sum32=69993"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"i64=1 sum64=4999999993"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"f32=1 sumf32=-1"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"f64=1 sumf64=-1.25"} + nl) != std::string::npos);
+    CUPEL_CHECK(r.output.find(std::string{"str=1"} + nl) != std::string::npos);
 }

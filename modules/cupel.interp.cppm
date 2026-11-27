@@ -497,6 +497,34 @@ private:
     /// （-0.0 == 0.0、NaN != NaN），与 `vector.index_of/contains` 的按位比较有意不同。
     [[nodiscard]] auto elem_cmp(std::uint64_t a, std::uint64_t b, ElemKind kind, int& out) -> bool;
 
+    /// §4.1 的硬不变式：把脚本线性内存里**同构元素**的一段当作 C++ 类型化数组。
+    /// 前置条件（违反即返回空 span，调用方回退到逐字节路径）：
+    ///   ①`addr` 按 `alignof(T)` 对齐；②`[addr, addr + n*sizeof(T))` 在界内。
+    /// 满足时用 `std::start_lifetime_as_array<T>` 显式开启对象生存期——
+    /// 这正是初稿「所有标量/聚合的内存表示与宿主 C++ 逐位一致，热点可直接 reinterpret」
+    /// 那条不变式的落地点：**先有对象、再做类型化访问**，而不是永远按字节读写。
+    template <class T>
+    [[nodiscard]] auto typed_span(std::uint32_t addr, std::size_t n) -> std::span<const T> {
+        if (n == 0) return {};
+        const auto bytes = static_cast<std::uint64_t>(n) * sizeof(T);
+        if (addr % alignof(T) != 0) return {};
+        if (!shared_->memory.in_bounds(addr, bytes)) return {};
+        auto* raw = shared_->memory.bytes().data() + addr;
+        const auto* objs = std::start_lifetime_as_array<T>(raw, n);
+        return {objs, n};
+    }
+    /// 同上，但取**可写**视图（写路径必须先有对象，§4.1）。
+    template <class T>
+    [[nodiscard]] auto typed_span_mut(std::uint32_t addr, std::size_t n) -> std::span<T> {
+        if (n == 0) return {};
+        const auto bytes = static_cast<std::uint64_t>(n) * sizeof(T);
+        if (addr % alignof(T) != 0) return {};
+        if (!shared_->memory.in_bounds(addr, bytes)) return {};
+        auto* raw = shared_->memory.bytes().data() + addr;
+        auto* objs = std::start_lifetime_as_array<T>(raw, n);
+        return {objs, n};
+    }
+
     auto check_range(std::uint64_t addr, std::uint32_t n) -> bool;
     [[nodiscard]] auto load_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n)
         -> std::uint64_t;
@@ -1607,8 +1635,36 @@ auto Vm::elem_bits(std::uint32_t data, std::uint32_t i, std::uint32_t esize, Ele
     // 0 与 >8 只是防御，避免把越界宽度带进 read/write。
     if (esize == 0) esize = 4;
     if (esize > 8) esize = 8;
-    const auto raw = load_mem(data, i * esize, esize);
-    if (ctx_.trap) return 0;
+    // §4.1：元素存储是**同构数组**，按宽度取类型化视图后直接下标读，
+    // 而不是"每元素走一次字节读写"。视图建立失败（未对齐/越界）才回退到逐字节路径。
+    std::uint64_t raw = 0;
+    bool typed = false;
+    switch (esize) {
+        case 1: {
+            const auto sp = typed_span<std::uint8_t>(data, i + 1);
+            if (!sp.empty()) { raw = sp[i]; typed = true; }
+            break;
+        }
+        case 2: {
+            const auto sp = typed_span<std::uint16_t>(data, i + 1);
+            if (!sp.empty()) { raw = sp[i]; typed = true; }
+            break;
+        }
+        case 4: {
+            const auto sp = typed_span<std::uint32_t>(data, i + 1);
+            if (!sp.empty()) { raw = sp[i]; typed = true; }
+            break;
+        }
+        default: {
+            const auto sp = typed_span<std::uint64_t>(data, i + 1);
+            if (!sp.empty()) { raw = sp[i]; typed = true; }
+            break;
+        }
+    }
+    if (!typed) {
+        raw = load_mem(data, i * esize, esize);
+        if (ctx_.trap) return 0;
+    }
     if (kind != ElemKind::signed_int) return raw;  // 无符号/浮点/句柄：零扩展即可
     // 有符号整数：按元素宽度符号扩展（i32 元素里的 -1 必须读回 -1，而不是 4294967295）
     switch (esize) {

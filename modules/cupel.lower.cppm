@@ -1233,6 +1233,26 @@ private:
         if (needs_vector_clone(ast_.root())) {
             needed_[static_cast<std::size_t>(abi::Rt::vector_clone)] = true;
         }
+        // 成员默认值的值拷贝（emit_member_defaults → emit_copy_value）同样会递归克隆容器：
+        // `p: Point = Point()` 里 Point 含 vector 成员时要用 vector_clone。
+        // 导入必须在"声明内部函数"之前定下来（funcidx 空间不可变），所以静态先过一遍。
+        if (!needed_[static_cast<std::size_t>(abi::Rt::vector_clone)]) {
+            for (const auto& ti : sema_.types) {
+                bool hit = false;
+                for (const auto& m : ti.members) {
+                    if (m.init == kNoNode) continue;
+                    if (!member_default_needs_value_copy(m.type)) continue;
+                    if (!type_has_vector(m.type)) continue;
+                    hit = true;
+                    break;
+                }
+                if (hit) {
+                    needed_[static_cast<std::size_t>(abi::Rt::vector_clone)] = true;
+                    needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                    break;
+                }
+            }
+        }
         // std::make_unique<T> 只要 alloc（对象在堆上就地构造，没有搬移）
         if (seen(NodeKind::make_unique)) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
@@ -1907,6 +1927,32 @@ private:
     std::vector<std::uint32_t> scratch_locals_{};
     /// 用户元素容器深拷贝的内联循环临时槽（见 emit_vector_clone_user）。
     std::vector<std::uint32_t> clone_slots_{};
+
+    // —— 成员默认值的帧预扫描（§4 对象模型 / §22）——
+    // 成员默认值由 emit_member_defaults 发射，**地址属于当前正在降级的那个函数**；
+    // 默认值里再构造用户类型（`p: Point = Point()`）、调宿主多返回值函数时，需要的
+    // 临时对象槽与 scratch 局部同样只能来自本帧。wasm 的局部必须函数头一次声明，
+    // 所以 lower_function 在定稿 locals 之前按"本帧会构造哪些类型"做一次传递闭包
+    // 扫描（见 scan_member_defaults）：只对真的会被构造的类型付代价。
+    struct DefaultEdge {
+        TypeId to{kInvalidType};
+        std::uint32_t count{0};
+    };
+    std::vector<TypeId> default_types_{};                   // 闭包里的类型（发现顺序）
+    std::vector<std::uint32_t> default_sites_{};            // 本帧里的直接构造点数
+    std::vector<std::vector<DefaultEdge>> default_edges_{};  // 该类型"发射一次"里又构造谁
+    std::vector<std::vector<ValType>> default_scratch_per_{};  // "发射一次"的 scratch 需求
+    std::vector<ValType> default_scratch_{};                // 按发射次数加权后的总需求
+    std::vector<std::uint32_t> default_weight_{};           // 发射次数（每个函数重算）
+    /// 默认值的聚合拷贝里是否有"元素带用户拷贝构造的容器"（决定预留 clone_slots_）。
+    bool default_needs_clone_slots_{false};
+    /// 扫描期的写入目标（默认值里再构造 → 记成上层的边）。用下标而不是指针：
+    /// default_types_/default_edges_ 会在扫描中继续 push_back 而重新分配。
+    std::uint32_t default_edges_sink_{kNoSlot};
+    std::uint32_t default_scratch_sink_{kNoSlot};
+    /// 发射次数的上界：默认值构造成环时（`T` 的默认值构造 `T`）传播会发散，
+    /// 而上限之内已经远超真实需要；超限说明源码本身就无限递归，与这里的上界无关。
+    static constexpr std::uint32_t kMaxDefaultEmissions = 64;
     TypeId checked_bounds_type_{kInvalidType};
     std::vector<ValType> scratch_types_{};
     std::vector<bool> scratch_used_{};
@@ -1926,8 +1972,17 @@ private:
     /// wasm 的局部声明必须在函数头一次给全，所以先算后建。
     void collect_scratch(NodeId id, std::vector<ValType>& out) const {
         for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind == NodeKind::func_decl) continue;  // 嵌套函数自有一套
+            collect_scratch_node(c, out);
+            collect_scratch(c, out);
+        }
+    }
+
+    /// 单个结点的 scratch 需求（子树交给 collect_scratch 递归）。
+    /// 拆出来是为了让成员默认值表达式可以按表达式根结点扫一遍。
+    void collect_scratch_node(NodeId c, std::vector<ValType>& out) const {
+        {
             const auto& cn = ast_.node(c);
-            if (cn.kind == NodeKind::func_decl) continue;  // 嵌套函数自有一套
             if (cn.kind == NodeKind::assign) {
                 // 整体赋值要 dst/src 两个地址暂存：用户类型（逐成员/用户赋值运算符）、
                 // 容器（深拷贝）、pair。少算会让 lowering 报"预扫描没算够"。
@@ -2135,7 +2190,6 @@ private:
                     if (ast_.type(cl.b).prim == Prim::user) out.push_back(payload_vt(cl.b));
                 }
             }
-            collect_scratch(c, out);
         }
     }
 
@@ -3645,8 +3699,23 @@ private:
 
     void collect_frame_slots(NodeId id) {
         for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind == NodeKind::func_decl) continue;  // 嵌套函数的帧不属于本函数
+            collect_frame_slot(c);
+            collect_frame_slots(c);
+        }
+    }
+
+    /// 单个结点：它在本帧要不要对象槽 / 临时槽（子树交给 collect_frame_slots 递归）。
+    /// 拆出来是为了让"成员默认值"这类不在任何块里的表达式也能按表达式根结点扫一遍。
+    /// 每结点都过一次调用，所以显式要求内联：1MB 基准里 17 万个结点，调用开销可观。
+#if defined(_MSC_VER)
+    [[msvc::forceinline]]
+#elif defined(__GNUC__) || defined(__clang__)
+    [[gnu::always_inline]]
+#endif
+    void collect_frame_slot(NodeId c) {
+        {
             const auto& n = ast_.node(c);
-            if (n.kind == NodeKind::func_decl) continue;  // 嵌套函数的帧不属于本函数
             if (n.kind == NodeKind::param) {
                 // `move f: T` 把所有权接过来：返回时必须销毁。
                 // `this` 不是所有权转移（对象属于调用者），绝不能在这里销毁。
@@ -3666,6 +3735,8 @@ private:
                 }
             } else if (n.kind == NodeKind::brace_init) {
                 add_temp_slot(c, n.type);
+                // `T{...}` 的发射路径（lower_brace_init）会把 T 的成员默认值内联到本帧。
+                note_default_type(n.type);
             } else if (n.kind == NodeKind::call) {
                 // `f(Tracked())`：实参位置的构造需要一个帧内临时对象。
                 // `@managed` 例外：它分配在 GC 堆上，句柄本来就是一个值（§5）。
@@ -3713,6 +3784,10 @@ private:
                         add_temp_slot(c, n.type);
                     }
                 }
+                // 构造调用（含 @managed）：lower_call 会把该类型的成员默认值内联进本帧。
+                if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor) {
+                    note_default_type(n.type);
+                }
             } else if (n.kind == NodeKind::binary || n.kind == NodeKind::index) {
                 // 运算符重载返回用户类型时，表达式位置需要一块帧内存储接住 sret 结果
                 // （与 call 的 sret 预扫描同一条规则）。
@@ -3735,13 +3810,18 @@ private:
                         note_handle_local(sema_.symbols[c].index);
                     }
                 }
+                // 对象声明会把该类型的成员默认值**内联**发射到本帧（lower_object_decl），
+                // 默认值里的临时载体也只能是本帧的 locals：登记进默认值预扫描。
+                if (ast_.type(n.b).prim == Prim::user) note_default_type(n.b);
+            } else if (n.kind == NodeKind::make_unique) {
+                // `std::make_unique<T>` 同样把 T 的成员默认值内联发射（lower_make_unique）。
+                note_default_type(n.b);
             } else if (n.kind == NodeKind::catch_clause) {
                 // `catch(e: T)`：用户类型载荷要拷回本帧，需要一个对象槽
                 if ((n.flags & kFlagCatchAll) == 0 && ast_.type(n.b).prim == Prim::user) {
                     add_frame_slot(c, n.b, sema_.symbols[c].index, false);
                 }
             }
-            collect_frame_slots(c);
         }
     }
 
@@ -3792,6 +3872,157 @@ private:
         if (o.is_vector) o.iter_slot = next_local(base);
         obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
         obj_slots_.push_back(o);
+    }
+
+    /// 闭包里某类型的下标（kNoSlot = 不在闭包里）。
+    /// 用线性查找而不是哈希表：一个函数通常只构造 1–3 种类型，而 unordered_map
+    /// 每个函数都会分配/释放结点，热路径上比线性扫几次更贵。
+    [[nodiscard]] auto default_index_of(TypeId t) const -> std::uint32_t {
+        for (std::size_t i = 0; i < default_types_.size(); ++i) {
+            if (default_types_[i] == t) return static_cast<std::uint32_t>(i);
+        }
+        return kNoSlot;
+    }
+
+    /// 登记"本帧会内联发射其成员默认值"的类型（一个构造点算一次）。
+    /// 默认值扫描期间（default_edges_sink_ != kNoSlot）改为给上层类型记一条边：
+    /// 上层被构造 N 次，它的默认值里再构造的这个类型也就被发射 N 次。
+    void note_default_type(TypeId t) {
+        if (t == kInvalidType) return;
+        if (ast_.type(t).prim != Prim::user) return;   // 只有用户类型有成员默认值
+        if (type_info(t) == nullptr) return;
+        const bool nested = default_edges_sink_ != kNoSlot;
+        if (nested) {
+            auto& edges = default_edges_[default_edges_sink_];
+            for (auto& e : edges) {
+                if (e.to == t) {
+                    ++e.count;
+                    return;
+                }
+            }
+            edges.push_back(DefaultEdge{t, 1});
+        }
+        if (const auto idx = default_index_of(t); idx != kNoSlot) {
+            if (!nested) ++default_sites_[idx];
+            return;
+        }
+        default_types_.push_back(t);
+        default_sites_.push_back(nested ? 0u : 1u);  // 嵌套发现的类型权重全来自父类型
+        default_edges_.emplace_back();
+        default_scratch_per_.emplace_back();
+    }
+
+    /// 一个成员默认值表达式：本帧里它要的临时对象槽 / scratch 一次算齐。
+    void scan_default_expr(NodeId e) {
+        if (e == kNoNode) return;
+        collect_frame_slot(e);   // 表达式根结点自身（`Point()` / `Point{...}` / make_unique<T>）
+        collect_frame_slots(e);  // 子树
+        if (default_scratch_sink_ != kNoSlot) {
+            auto& out = default_scratch_per_[default_scratch_sink_];
+            collect_scratch_node(e, out);
+            collect_scratch(e, out);
+        }
+    }
+
+    /// 一个类型"发射一次"要降级的所有表达式，遍历范围与 emit_member_defaults 对齐：
+    /// 基类（递归）→ `this: Base = (a, b)` 的实参 → 本类型各成员的默认值。
+    void scan_one_type_defaults(TypeId t) {
+        const auto* ti = type_info(t);
+        if (ti == nullptr) return;
+        // 基类子对象：emit_member_defaults 递归发射基类的成员默认值（并可能调基类 ctor）
+        if (ti->base != sema::kNoType) note_default_type(ti->base);
+        for (const auto& m : ti->members) {
+            if (m.inherited) continue;                       // 继承字段由基类递归处理
+            if (m.init == kNoNode) continue;
+            if (ast_.name_text(m.name) == "this") continue;  // 基类子对象已递归处理
+            // `= ()`（默认构造标记）不走值拷贝，不需要源地址槽
+            if (ast_.node(m.init).kind != NodeKind::default_init &&
+                member_default_needs_value_copy(m.type)) {
+                // 聚合值拷贝要 1 个 i32（源对象地址）；元素含用户拷贝构造的容器还要
+                // emit_vector_clone_user 的 6 个内联循环槽。
+                if (default_scratch_sink_ != kNoSlot) {
+                    default_scratch_per_[default_scratch_sink_].push_back(ValType::i32);
+                }
+                if (copy_needs_user_vector_clone(m.type)) default_needs_clone_slots_ = true;
+            }
+            scan_default_expr(m.init);
+        }
+        // 基类构造的实参在本帧求值（emit_member_defaults 里对它们调 lower_expr / lower_value_as）
+        for (auto d = ast_.node(ti->decl).first_child; d != kNoNode; d = ast_.node(d).next_sibling) {
+            const auto& dn = ast_.node(d);
+            if (dn.kind != NodeKind::decl) continue;
+            if (ast_.name_text(dn.a) != "this") continue;
+            const auto init = dn.first_child;
+            if (init == kNoNode || ast_.node(init).kind != NodeKind::call) break;
+            const auto args = ast_.children(init);
+            for (std::size_t i = 1; i < args.size(); ++i) scan_default_expr(args[i]);
+            break;
+        }
+    }
+
+    /// 成员默认值的帧预扫描（见 default_types_ 处的说明）。
+    /// 两个相位：① 闭包，把每个"会被发射"的类型的默认值表达式扫一遍（临时对象槽按
+    /// 表达式结点去重，扫一遍就够）；② 把构造点数沿边传播，按发射次数补 scratch
+    /// （scratch 池不回收，每发射一次各要一份）。
+    /// 每个函数开头复位"成员默认值预扫描"的状态。
+    /// 绝大多数函数不构造用户类型（1MB 基准里 16000 个纯算术函数就是如此），
+    /// 上一次也没写过 → 直接跳过这批清空，帧预扫描对它们是**零开销**。
+    void reset_default_scan_state() {
+        if (default_types_.empty() && default_scratch_.empty() && !default_needs_clone_slots_) {
+            return;
+        }
+        // 只能整体清空（内层容器随之释放）：如果只清元素而保留外层长度，
+        // default_types_ 的下标就会和这些容器错位（曾把边记到上一个函数的槽里）。
+        default_edges_.clear();
+        default_scratch_per_.clear();
+        default_types_.clear();
+        default_sites_.clear();
+        default_scratch_.clear();
+        default_edges_sink_ = kNoSlot;
+        default_scratch_sink_ = kNoSlot;
+        default_needs_clone_slots_ = false;
+    }
+
+    void scan_member_defaults() {
+        if (default_types_.empty()) return;  // 本帧不构造任何用户类型：一行都不用扫
+        default_scratch_.clear();
+        // 相位 1：闭包（default_types_ 在本相位内还会增长，用下标循环）
+        for (std::size_t i = 0; i < default_types_.size(); ++i) {
+            default_edges_sink_ = static_cast<std::uint32_t>(i);
+            default_scratch_sink_ = static_cast<std::uint32_t>(i);
+            scan_one_type_defaults(default_types_[i]);
+            default_edges_sink_ = kNoSlot;
+            default_scratch_sink_ = kNoSlot;
+        }
+        // 相位 2：发射次数（weight[j] += weight[i] * 边上的出现次数）
+        default_weight_.assign(default_types_.size(), 0);
+        for (std::size_t i = 0; i < default_types_.size(); ++i) default_weight_[i] = default_sites_[i];
+        for (std::size_t pass = 0; pass < default_types_.size(); ++pass) {
+            bool changed = false;
+            for (std::size_t i = 0; i < default_types_.size(); ++i) {
+                if (default_weight_[i] == 0) continue;
+                for (const auto& e : default_edges_[i]) {
+                    const auto j = default_index_of(e.to);
+                    if (j == kNoSlot) continue;
+                    const auto add = std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(default_weight_[i]) * e.count,
+                        kMaxDefaultEmissions);
+                    const auto now = std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(default_weight_[j]) + add,
+                        kMaxDefaultEmissions);
+                    if (now != default_weight_[j]) {
+                        default_weight_[j] = static_cast<std::uint32_t>(now);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        for (std::size_t i = 0; i < default_types_.size(); ++i) {
+            for (std::uint32_t k = 0; k < default_weight_[i]; ++k) {
+                for (const auto vt : default_scratch_per_[i]) default_scratch_.push_back(vt);
+            }
+        }
     }
 
     void lower_function(const sema::FuncInfo& info) {
@@ -3854,12 +4085,19 @@ private:
 
         const auto t_profile0 = std::chrono::steady_clock::now();
         const auto base = static_cast<std::uint32_t>(info.slot_types.size());
+        reset_default_scan_state();
         if (body != kNoNode) collect_frame_slots(body);
         // 契约表达式也在本帧求值（pre 在序言之后、post 在 return 之前），
         // 其中的表达式级临时载体（§9.4 宿主多返回值 / sret）同样要在函数头算进来。
         for (auto c : ast_.children(info.decl)) {
             if (ast_.node(c).kind == NodeKind::contract) collect_frame_slots(c);
         }
+        // 成员默认值：`x: T` / `T{...}` / `Point()` / `make_unique<T>` 都会把 T 的成员
+        // 默认值**内联发射到本帧**（emit_member_defaults 是所有构造点的公共路径），
+        // 默认值里的构造表达式需要的临时对象槽与 scratch 也只能来自本帧。
+        // 必须在函数头定稿 locals 之前算完，否则 lowering 到那里才发现没有局部可用
+        // （E_WASM_0304 `local_set 局部索引越界`）。
+        scan_member_defaults();
         // 形参不在函数体里，必须单独收集（move 参数的对象所有权落在这里）
         for (auto c : ast_.children(info.decl)) {
             const auto& n = ast_.node(c);
@@ -3902,6 +4140,8 @@ private:
                 collect_scratch(ast_.children(c)[0], need);
             }
             collect_scratch(body, need);
+            // 成员默认值里的 scratch 需求（按发射次数加权，见 scan_member_defaults）
+            for (const auto vt : default_scratch_) need.push_back(vt);
             for (const auto vt : need) {
                 scratch_locals_.push_back(next_local(base, vt));
                 scratch_types_.push_back(vt);
@@ -3921,6 +4161,8 @@ private:
                 }
             }
         }
+        // 成员默认值的聚合拷贝也可能走内联的元素克隆循环（见 copy_needs_user_vector_clone）
+        need_clone_slots = need_clone_slots || default_needs_clone_slots_;
         if (need_clone_slots) {
             for (int k = 0; k < 6; ++k) {
                 clone_slots_.push_back(next_local(base, ValType::i32));
@@ -4157,6 +4399,35 @@ private:
             if (ast_.name_text(m.name) == "this") continue;  // 基类子对象已递归处理
             const auto prim = ast_.type(m.type).prim;
             const auto want = sema::to_valtype(ast_.type(m.type));
+            // `p: Point = ()` 是**默认构造**标记，不是表达式值（表达式位置的 `()` 只给出
+            // 一个 0，把它当对象地址去读就是在读地址 0）。这种形态保持原样：成员由对象
+            // 整体的零初始化清零，不套用 Point 自己的默认值（既有边界，见报告）。
+            const bool default_ctor_init = ast_.node(m.init).kind == NodeKind::default_init;
+            if (!default_ctor_init && member_default_needs_value_copy(m.type)) {
+                // 值语义聚合（用户类型 / pair）：和局部声明 `g := expr` 走**同一条**
+                // 值拷贝通道（emit_copy_value：用户拷贝构造优先、成员递归深拷贝）。
+                // 按位 store 只在 1/2/4/8 字节上成立：16 字节的 `Point` 会被 i32.store 只写
+                // 前 4 字节（`p: Point = Point()` 读到的是临时对象的地址残值）。
+                const auto src = scratch_local(ValType::i32);
+                if (src == kNoSlot) {
+                    error(ErrCode::low_unsupported, m.init,
+                          "内部错误：成员默认值的聚合拷贝需要 1 个临时局部，预扫描没算够");
+                    return;
+                }
+                const PushAddr dst = [&] {
+                    cb_->local_get(o.ptr_slot);
+                    if (m.offset != 0) {
+                        cb_->i32_const(static_cast<std::int32_t>(m.offset));
+                        cb_->op(WOp::i32_add);
+                    }
+                };
+                lower_value_as(m.init, m.type, ValType::i32);
+                cb_->local_set(src);
+                if (!emit_copy_value(dst, [&] { cb_->local_get(src); }, m.type, m.init)) {
+                    return;
+                }
+                continue;
+            }
             cb_->local_get(o.ptr_slot);
             // 「值 → 成员类型」走与调用点/赋值同一个转换通道：`o: std::optional<i64> = 5`
             // 之类的裸载荷必须在这里装箱（否则 5 会被当成箱句柄存进成员，
@@ -4165,6 +4436,37 @@ private:
             lower_value_as(m.init, m.type, want);
             cb_->load(store_op(m.size, prim), log2_align(m.size), m.offset);
         }
+    }
+
+    /// 成员默认值里要按"值"整拷贝的成员类型：用户值类型、pair。
+    /// span / map / set / unique_ptr / lock 不在内——它们在成员的槽里本来就是句柄或
+    /// 非拥有视图，原来的单格 store 就是它们的语义（改成深拷贝反而会改所有权）。
+    /// vector 也不在内：表达式位置的容器字面量是"地址槽里的临时头、不登记析构"，
+    /// 对它做深拷贝会把临时缓冲留在原地（既有缺陷，见本次报告的边界一节）。
+    [[nodiscard]] auto member_default_needs_value_copy(TypeId t) const -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::pair_) return true;
+        if (p != Prim::user) return false;
+        const auto* ti = type_info(t);
+        return ti != nullptr && !ti->is_managed;
+    }
+
+    /// 该类型值拷贝时是否会走到 emit_vector_clone_user（要用到 clone_slots_ 的 6 个槽）。
+    [[nodiscard]] auto copy_needs_user_vector_clone(TypeId t, int depth = 0) const -> bool {
+        if (depth > 8 || t == kInvalidType) return false;
+        if (user_vector_clone_needed(t)) return true;
+        if (ast_.type(t).prim == Prim::pair_) {
+            for (auto a : ast_.type_args_at(ast_.type(t).args)) {
+                if (copy_needs_user_vector_clone(a, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (const auto* ti = type_info(t); ti != nullptr && !ti->is_managed) {
+            for (const auto& m : ti->members) {
+                if (copy_needs_user_vector_clone(m.type, depth + 1)) return true;
+            }
+        }
+        return false;
     }
 
     /// 表达式位置的临时对象（`f(Box{...})`、`throw(ParseError{...})`）：

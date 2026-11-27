@@ -12,7 +12,7 @@
 | `cmake --build build` | 通过 |
 | `ctest --test-dir build` | **27/27**（~92s），含 Unit / Golden / Integration / 示例 / 基准冒烟 |
 | `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`） | **27/27，0 条 ASan 报告**（~60s） |
-| `check_feature_map.py` | **578 条特性 / 50 个测试文件 / 933 个实际用例**全部有归属 |
+| `check_feature_map.py` | **586 条特性 / 50 个测试文件 / 1018 个实际用例**全部有归属 |
 | `check_include.py` / `check_deps.py` / `check_hygiene.py` / 错误码门禁 | 全过（pre-commit 每次提交都跑） |
 | 1MB 编译预算（§19.6） | **-O1 中位 117.9ms（预算 120ms）**、`--fast` 99.0ms；-O2 远达标 |
 | 线程扩展比（§6.10，8 个 E 核） | 独立计算 **5.7×**、并发分配 **7.9×**；`T(2N)/T(N)` 2.04/1.84 |
@@ -30,7 +30,7 @@
 | span | `std::span<T>` 12 字节视图 + 跨边界 `(ptr,len)` 映射 | FEAT-SPAN-001/002 |
 | REPL | 回放式持久会话（绑定跨行存活、`:list`/`:save`）、无参数默认进 REPL | FEAT-F9-REPL-001 |
 
-门禁：`ctest` 27/27、`build/asan` 27/27、`feature_map` 578 特性 / 933 用例（50 个测试文件）。
+门禁：`ctest` 27/27、`build/asan` 27/27、`build/asan-strict` 27/27、`feature_map` 586 特性 / 1018 用例（50 个测试文件）。
 
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 
@@ -112,6 +112,19 @@ worker 主动发起并发回收**默认开启**。
 | `vector<optional<T>>` | 元素存 4 字节箱句柄；初始化列表/push_back/元素赋值/fill/insert/assign 都自动装箱 | FEAT-STD-OPT-003/004 |
 | 宿主重载 / 枚举 / 多返回值 / 闭包 / span / concept / std::error | 跨边界与语言清单逐项交付 | FEAT-INTEROP-OVERLOAD-001、FEAT-ENUM-001、FEAT-INTEROP-MULTI-001、FEAT-CLOSURE-001、FEAT-SPAN-001/002、FEAT-GENERIC-008、FEAT-ERR-CODE-001 |
 | 目录约定 | `bench/` 只留五个正式基准 + 冒烟门禁，诊断脚本移到 `bench/diag/` | `bench/diag/README.md` |
+
+## 2026-11-28 交付（第四批：语言/运行时收口）
+
+| 项 | 内容 | 证据 |
+|---|---|---|
+| 标量 `out` 参数 | 结果序 `[返回?, out1..outN]`，调用点逆序写回；多值返回实现，无指针通路 | FEAT-FUNC-011 |
+| 标量 `inout` 参数 | 一个形参（读入）+ 一个 result（写回）；结果序 `[返回?, out…, inout…]` | FEAT-FUNC-012 |
+| 泛型 lambda | `_` 形参/`-> _` 返回按调用点单态化；泛型函数返回闭包（`((T) -> T)`） | FEAT-LAMBDA-002 |
+| static 生命周期 | 初值失败回滚（`once_abort`）+ 递归初始化确定性诊断（`E_RT_0409`）；退出析构经论证不做 | FEAT-SEMA-017 |
+| 三本账可观测 | `--gc-stats` 打印 graph/storage/runtime + 当前占用；累计与 live 并排 | `79fdf6a` |
+| 线程剩余 API | `t.cancel()`（复用 GC 批次做检查点，开销 +0.34%）+ `t.blocking()`（STW 不等它、根仍扫它） | FEAT-THR-025 |
+| REPL | 多行续行 + `:type`/`:wat`/`:reset`/`:history`；行编辑/Tab 补全/Ctrl-C | FEAT-REPL-002/003 |
+| 示例规范 | `examples/17_v021_features.cc2` 一次演示八项 v0.21 特性，输出进 CI | `CUPEL_EXAMPLES` 含 17 |
 
 ## 仍缺（必须由用户决策或另排期）
 

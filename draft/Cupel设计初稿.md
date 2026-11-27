@@ -29,7 +29,7 @@ RAII 与 GC 不是两套机制，而是同一条析构函数的两个终点，�
 |---|---|
 | 语法 | 完全复刻 cppfront/Cpp2：类型右置、表达式导向、`:=`、`is/as`、unsafe 块、**泛型（§2.9）**；**扩展项全部登记在 §2.5**（含"cppfront 没有 defer"的核查结论，未登记即 bug）|
 | 字节码 | 完全 1:1 复刻 WASM Core 1.0/2.0 规范（二进制格式 + 校验规则 + 执行语义）|
-| GC | Go 风格三色并发标记-清除 + 混合写屏障，STW 目标 < 1ms |
+| GC | Go 风格三色并发标记-清除 + 混合写屏障，**染色反转**（标记位不清零，每轮翻转 O(1)），STW 目标 < 1ms |
 | 对象模型 | 所有标量/聚合对象布局与 C++ 基本类型完全一致，通过 `std::start_lifetime_as` 在 `std::byte` 存储上隐式开启生存期 |
 | 实现语言 | C++23（start_lifetime_as / std::byte / span / expected / mdspan / coroutines 等）|
 | 并发（基底） | **双层模型**：`fiber` 纤程 + `thread::spawn` 真并行（独占 OS 线程）；完整同步原语（mutex/rwlock/condvar/semaphore/barrier/latch/once/atomic/thread_local/chan）、C++ 内存模型语义、futex 实现、GC 多线程 STW < 1ms（§6）|
@@ -884,9 +884,14 @@ template <class T, class... Args>
  [ -8B 对象头 ][ T 对象体 ]
  对象头（union 8B）:
    bits[0..47]  size/类型索引 (wasm type idx 或 GC 类型描述符 id)
-   bits[48..55] 标记位: grey/black/white, pinned, dtor 需要否（图类型：有非平凡析构才置位）
+   bits[48..55] 标记位: 1 bit「本轮已标记」+ pinned + dtor 需要否（图类型：有非平凡析构才置位）
+                （grey/black/white 由「本对象标记位 × 每堆 color 翻转位」导出，不存三态，§5.1「染色反转」）
    bits[56..63] 分配 epoch（用于混合写屏障的 shadow 比对）
 ```
+
+对象头只存**一位**标记，不存 grey/black/white 三态：三色是「标记位 vs 每堆 `color` 翻转位」的
+比较结果（§5.1）。这样每轮 GC 开始时只需翻转一个堆级位，**不需要遍历堆清零标记**
+（否则每次回收都要付一遍 O(存活对象数) 的隐藏停顿，与 §5 的 STW 预算直接冲突）。
 
 脚本持有的是"胖句柄"：`i32 offset`（指向含对象头的 Slab 内地址）。
 
@@ -921,6 +926,22 @@ template <class T, class... Args>
   1. **Sweep termination STW**：清扫收尾、检查标记是否完成。
   2. **Mark termination STW**：图类型析构/清理、开启下一轮清扫。
   栈重扫因混合屏障被取消——这是 Go 达成亚毫秒暂停的核心，直接照搬。
+- **颜色表示：染色反转（color inversion，硬约束）**：三色**不得**用「每轮重新涂一遍」实现，
+  而是 **1 bit 对象标记位 + 1 bit 堆级 `color` 翻转位**：
+  - **每轮开始 `color ^= 1`，O(1)**；**禁止**遍历对象/标记位图去清零（`marked = false` 这类写法）。
+    那是 O(存活对象数) 的隐藏全停顿成本，堆越大越致命，直接吃掉本节 STW < 0.5ms 的预算。
+  - 判定：`mark_bit == color` → 本轮已标记（黑）；`mark_bit != color` → 白。
+    **灰 = 「已标记且仍在灰队列里」**，由队列存在性表达，对象头不存第三态（§4.2）。
+  - **清扫只回收白对象，不清位**：下一轮 `color` 再翻转，幸存者自然继续为白。
+  - 标记期间的新分配**出生即黑**（`mark_bit = color`），本轮清扫不会误收；下一轮翻转后自然变白。
+    该规则依赖写屏障在标记期间持续生效（写进新对象的指针仍被 shade）。
+  - **翻转点必须选在不能与分配并发的时刻**（标记启动的短 STW，此时 mutator 已停）；
+    若实现选择在 mutator 运行中翻转，`color` 必须是 `std::atomic` 并以 release/acquire 发布，
+    否则分配路径可能读到旧颜色，把新对象"出生即白"，本轮就被回收（use-after-free）。
+  - 位宽固定：`mark_bit` 1 bit（§4.2 对象头 bits[48..55]）、`color` 1 bit（每堆一个，
+    不是每线程——翻转只发生在标记启动的停车段内，多 mutator 共享同一个翻转位）。
+  - 验收：4 GiB / 百万对象级堆上，标记启动的停车段**不得**与存活对象数线性相关；
+    可用 `gc_stats` 的轮次计数 + 翻转后首轮 STW 时长证伪（翻轮后 STW 不应随堆增长而线性上升）。
 
 ### 5.2 触发与节奏
 

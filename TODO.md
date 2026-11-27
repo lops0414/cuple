@@ -92,6 +92,8 @@
 - [x] **F2** GOGC 触发（`goal = max(64 KiB, live×2)`）+ 分配者/安全点 assist
 - [x] `cupel.gcmap` 自定义节：对象字段位图 + vector<managed> 递归 trace（对象/容器已精确）
 - [x] **F3** 根集合精确：对象/容器/全局/局部 + 操作数栈动态句柄标记（栈位图不再保守）
+- [x] 初稿 §4.2/§5.1 增补「染色反转」硬约束（对象头只存 1 bit 标记 + 每堆 `color` 翻转位，每轮翻转 O(1)，禁止遍历清零）——2026-11-27 用户批准修订初稿
+- [ ] **F23** 实现染色反转：`gc_start_async` 当前每轮遍历分区把 `marked` 清零（O(存活对象数)），须改为堆级 `color` 翻转 + 出生即黑 + 清扫不清位
 - [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
 - [x] **F4-GC** GC 数据面互斥量收拢到 `SharedState::gc_mu`（此前每 Vm 一把锁保护共享 vector，4 worker 并发分配即堆损坏）；线程体里分配 `@managed` 解除编译期拒绝（FEAT-F4-GC-001/002）
 - [ ] TLAB 分配与 per-P 屏障缓冲
@@ -365,6 +367,7 @@
 | F4 | §6 真 M:N 线程/调度器 | fiber 协作式；`thread::spawn` 跑在 `CUPEL_WORKERS` 个 worker 上（默认 `hardware_concurrency`），每 worker 本地队列 + work stealing；共享全局/chan/cv/futex/join/atomic 与 STW GC 可用；分配堆已分区（每分区 bump arena + 独立锁，分配热路径无全局锁），join 期间由阻塞方 solo 回收，并发 `println` 已逐行原子。**已启用**：阶段 B 并发标记（根分片 + 跨 Vm 偷取 + 按轮次停车握手 + SATB 接线与批量发布，见 scheduler.md §14）；**并发缺陷已修**（2026-11-27）：worker Vm 运行期不再析构，改为退役到墓地、只在"无 worker / 无 STW / 标记 phase==0"时销毁；ASan 连跑 3 次全绿、`gc.parallel_marking` 在 GC stress 下连跑 6 次全绿。**§6.1 投影已改正**（2026-11-27）：`thread::spawn` = 真 `std::thread`（`join` 走 `std::thread::join`），不再投递 worker 池；`Vm::module_` 改共享指针使 fork O(1)；新增 `CUPEL_MAX_THREADS`（默认 256）与超限 trap。A/B：8 线程原子累加 15.0–16.7s → 10.9–11.5s。**复用已落地**（FEAT-F4-THR-002）：退役 Vm 进自由表复用 → spawn+join **580µs → 140µs/次**（本机裸 std::thread 下限 64µs、初稿预算 20–30µs，仍差约 2–5×，记为已知差距）。**仍缺**：② 运行中执行体迁移/抢占式安全点（F4-b2e）；③ TSan 全绿（仅 Linux CI 可验）；④ §6.10 8 核 ≥6.5× 需同构核环境验收 | 2026-11-26 `run_ns` 口径：并发分配 4 worker **3.21×**（阶段 A ≥2.5× 达标）、8 worker **5.66×**；独立计算 8 worker **2.91×**（本机 6P+8E+2LP 异构核，超过 6 worker 回落 E 核；任务数=worker 数才公平，见 performance.md）。CI 已加 `perf-scaling` job 沉淀同构核数据 | 继续实现 ①②；③④ 需用户确认验收环境或书面豁免 |
 | F22 | §22（v0.21 硬约束） | 已落地：图类型自动判定（SCC）、`@managed` 删除并报错、doccheck 新输出格式、§22.5 图类型含资源字段的编译期错误、§22.4 `--dump-object-kinds` 判定语料、§22.3.1 第 1/2/3/4/6 条销毁时机、§22.1 三本账（graph/storage/runtime）。**未落地**：§22.3.1 第 5 条之外的细节（标量 `out` 需 v0.2 多值返回、`static` 局部线程安全初始化）、闭包环境与 fiber 栈未计入 runtime 账 | 见 TODO「v0.21 §22 实施状态」 | 剩余项与 v0.2 里程碑绑定，补齐前不宣称 §22 完成 |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；fast/full 差分门禁已建立（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；收益上限测算：单遍直发预计 39ms → ~26ms，1MB 可到 100–110ms < 120ms 预算（见 performance.md）| `docs/deviations.md` | **BLOCKED（架构级）**：要把语义检查从「二次遍历 AST」改为「解析时就地检查」，并让 lower 直接消费 token 流；这是 P4 的主体重写，需要独立的一轮完整预算，不适合在零散回合里动 |
+| F23 | §5.1 染色反转（硬约束，2026-11-27 初稿修订） | `gc_start_async` 每轮开始对**每个分区遍历全部对象**写 `o.marked = false`（O(存活对象数) 的隐藏全停顿）；对象头/对象表没有堆级 `color` 翻转位，清扫后也靠 `marked` 语义复位 | `modules/cupel.interp.cppm`：`gc_start_async` 分区清零循环、`GcObject::marked`；初稿 §4.2/§5.1 | 下一轮改：堆级 `color` 位（翻转点放在标记启动的停车段），标记写 `mark_bit = color`，清扫只回收 `mark_bit != color` 且不清位，标记期新分配出生即黑；补"多轮翻轮后对象仍正确存活/回收"用例 + 翻轮 STW 时长不随堆线性增长 |
 
 ## v0.20 初稿新增（2026-11-21 用户修订）
 

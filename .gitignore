@@ -1,5 +1,7 @@
 # 构建产物（所有预设都落在 build/<preset>，见 CMakePresets.json）
 build/
+# 并行 agent 的独立构建目录（不参与提交）
+build-s*/
 out/
 *.obj
 *.o

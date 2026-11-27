@@ -191,6 +191,7 @@ FEAT-GC-020	§22.3.1	销毁时机 2：成员按声明逆序销毁（并修掉把
 FEAT-GC-021	§22.3.1	销毁时机 3：`out` 参数由调用方提供存储并负责销毁，被调用方在其中构造	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-022	§22.1	三本账分离：graph_bytes（gc_alloc）/ storage_bytes（cupel.alloc）/ runtime_bytes（通道缓冲等内部对象）分别计数	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-023	§22.3.1	销毁时机 6：模块级用户类型变量（静态槽、每 Vm 一份）在退出时逆序析构	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-024	§14.2	并行标记地基：根快照按 Vm 分片 + 跨 Vm 灰色队列偷取（mark_steals > 0）+ 全局 STW 归属	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-006	§5.1	异步 GC：分配超阈值自动启动后台标记/清扫（SATB 写屏障 + 快照根，与 mutator 并行）（统计经 C++ 访问器）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-007	§5.1	高压下的循环引用回收：300 个环（9000 节点）+ 3 万垃圾，自动并发回收后 live=0	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-008	§5.1	SATB 插入屏障压力：标记期间持续把新节点挂到链尾，2 万节点链遍历完整	done	Tests/Unit/lang/gc_test.cpp	1

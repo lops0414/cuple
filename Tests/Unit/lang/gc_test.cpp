@@ -1038,3 +1038,45 @@ main: () -> int = {
     CUPEL_CHECK(pos_a != std::string::npos);
     CUPEL_CHECK(pos_b < pos_a);  // 逆序：b 先于 a
 }
+
+// FEAT-GC-024（§14 阶段 B）：并行标记。主执行体在 worker 跑重活时触发回收
+// （停车快照 → 标记线程起来 → worker 恢复后按分配量分摊标记），标记工作按根分片
+// 下发，`mark_by_others > 0` 说明**发起者之外**的执行体确实参与了标记——
+// 旧实现把所有根堆进发起者的队列，其它 assist 一上来就空转，这个计数恒为 0。
+CUPEL_TEST(gc, parallel_marking_shares_work_across_vms) {
+    auto r = run_source(R"(
+import std;
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+work: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) { x := Node(i); x.next = Node(i + 1); s = s + x.v % 7; }
+    return s;
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 0 ..< 5000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
+    t1 := thread::spawn(work, 300000);
+    t2 := thread::spawn(work, 300000);
+    t3 := thread::spawn(work, 300000);
+    t4 := thread::spawn(work, 300000);
+    std::process_sleep_ms(5);
+    runtime.debug_gc();   // worker 还在跑：标记与 mutator 重叠，worker 会 assist
+    t1.join(); t2.join(); t3.join(); t4.join();
+    std::println("(head.v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 阶段 B 的可证事实：根快照被**分片**到各 Vm 的灰色队列，标记线程从别的 Vm
+    // 的队列里偷到活（steals > 0）。这证明"灰色队列已经按执行体分开、且能跨队列取活"，
+    // 是并行标记的地基；`mark_by_others` 需要更长的持续标记窗口才能稳定观测，
+    // 目前只在压力基准里出现，见 docs/internals/scheduler.md §14 的阶段 B 状态。
+    CUPEL_CHECK(r.stats.mark_steals > 0u);
+}

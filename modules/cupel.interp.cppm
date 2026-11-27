@@ -249,6 +249,9 @@ public:
         std::uint64_t stw_wait_us{};   ///< 最近一次"停车到齐"的等待耗时（微秒）
         std::uint64_t stw_max_us{};    ///< 历史最大等待（微秒，STW 硬目标用）
         std::uint32_t stw_runs{};      ///< 进入停止世界的轮数
+        std::uint64_t mark_steals{};    ///< 阶段 B：跨 Vm 偷取灰色任务的次数
+        std::uint64_t mark_by_others{};  ///< 阶段 B：非发起者完成的标记数（并行标记直接证据）
+        std::uint64_t concurrent_starts{};  ///< 阶段 B：worker 活跃期发起的并发标记轮数
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
@@ -336,6 +339,8 @@ private:
     void gc_barrier_range(std::uint32_t addr, std::uint32_t n);
     /// 把"看起来像句柄"的 32 位值当作根标记（保守扫描，docs/deviations.md）。
     void gc_mark_word(std::uint64_t w);
+    /// 阶段 B：从别的 Vm 的灰色队列偷活（调用方持 gc_mu）。
+    auto gc_steal_gray() -> std::uint32_t;
     void gc_mark_object(std::uint32_t idx);
     /// 释放一个对象块（进入 free 列表，供后续分配复用）。
     void gc_release_block(std::uint32_t offset);
@@ -728,6 +733,23 @@ struct SharedState {
         alignas(64) std::atomic<std::uint32_t> gc_jobs_pending{0};
         std::atomic<std::uint64_t> gc_total_bytes{0};
         std::atomic<std::uint64_t> gc_live_bytes{0};
+        /// 阶段 B：根快照的分片轮转下标（只在持 gc_mu 的根快照里改）。
+        std::size_t gc_root_shard{0};
+        /// 阶段 B：跨 Vm 成功偷取灰色任务次数（>0 说明标记确实并行，而不是只有一个
+        /// 发起者在跑）。供 GcStats/测试观测。
+        std::atomic<std::uint64_t> gc_mark_steals{0};
+        /// 阶段 B：本轮标记的发起者（共享状态实例号），用于统计"别的执行体参与了多少标记"。
+        std::atomic<std::uint64_t> gc_starter_id{0};
+        /// 阶段 B：非发起者完成的标记对象数——>0 就是"标记真的并行"的直接证据。
+        std::atomic<std::uint64_t> gc_mark_by_others{0};
+        /// 阶段 B：worker 活跃期启动的并发标记轮数。
+        std::atomic<std::uint64_t> gc_concurrent_starts{0};
+        /// 阶段 B：**全局** STW 归属。原先 `stw_owner_` 是每 Vm 的局部标记，两个 worker
+        /// 同时发起回收时会互相等对方停车，白等 200ms 再退避。这里用 CAS 抢一把。
+        std::atomic<bool> gc_stw_owner{false};
+        /// 阶段 B：worker 主动发起 STW 的节流阀（字节）。worker 每次分配都检查目标，
+        /// 不加节流会在 8 worker 下退化成"一直在停车"。每跨过 4×goal 才允许发起一次。
+        std::atomic<std::uint64_t> gc_stw_allow_bytes{4 * 1024 * 1024};
         /// §22.1 第二本账：容器/字符串存储的累计字节（`cupel.alloc`）。
         std::atomic<std::uint64_t> stats_storage_bytes{0};
         /// §22.1 第三本账：运行时内部对象的累计字节（闭包环境 / channel buffer / fiber 栈）。
@@ -806,6 +828,17 @@ struct SharedState {
     std::uint32_t gc_tick_{0};
     /// 已处理到的 GC 事件纪元（每指令比较，避免重复进入安全点）。
     std::uint32_t gc_seen_epoch_{0};
+    /// 阶段 B：本 Vm 自上次主动发起 STW 以来累计分配的对象字节（节流用；Vn 本地，
+    /// 分配热路径上只做一次加法）。分区里的 `alloc_since` 每次清扫都会清零，
+    /// 不能用来做"每 4 MiB 才停一次车"的节流判据。
+    std::chrono::steady_clock::time_point gc_last_stw_try_{};
+    /// 本 Vm 的身份号（阶段 B：判断"这轮标记是我发起的吗"，用来统计并行参与度）。
+    std::uint64_t vm_id_{[] {
+        static std::atomic<std::uint64_t> seq{1};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }()};
+    /// 阶段 B 的偷取起点：轮转避免所有 assist 都盯着同一个受害者。
+    std::size_t gc_victim_{0};
 
     // —— GC 状态（§5）：数据面 + 并发控制面 ——
     /// 并发 GC 的控制面。放在 unique_ptr 里，Vm 仍可移动（移动前先 join）。
@@ -1783,6 +1816,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     size = (size + 7u) & ~7u;
     std::uint32_t payload = 0;
     bool should_start = false;
+    bool stw_due = false;
     bool assisting = false;
     auto& p = part();
     {
@@ -1837,9 +1871,18 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
         p.alloc_since += size;
         // 统计走分区本地计数（stats 时求和）：分配热路径上**不碰任何共享原子**。
         should_start = !concurrent && p.alloc_since >= gc_thread_->goal_bytes;
+        // 阶段 B：worker 主动发起并发回收的节流判据也用**分区本地**计数，
+        // 分配热路径上不碰共享原子（GC 总字节不在每次分配时更新）。
+        // 阶段 B 的时间节流：worker 每 200ms 最多主动发起一次停车快照，
+        // 既能让回收与 mutator 重叠，又不会在 8 worker 下退化成一直停车。
+        // （曾经用"每 4 MiB 分配"做节流，但分区计数每次清扫都清零，判据不可靠。）
+        (void)size;
+        stw_due = !concurrent && gc_last_stw_try_ + std::chrono::milliseconds(200) <=
+                                     std::chrono::steady_clock::now();
     }
     // GOGC 触发是**异步**的：启动后台标记后立刻返回，mutator 继续执行。
     if (should_start) {
+        static const bool dbg = std::getenv("CUPEL_GC_DBG") != nullptr;
         // 只有一个执行体在跑、且主执行体阻塞在 join 上（ctx 稳定）时，
         // 直接做完一轮回收，不必停车（没有别的 mutator 需要停）。
         // 主执行体在 join 里不会碰 wasm 状态，扫描它的 ctx 是安全的。
@@ -1850,6 +1893,13 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记
             gc_join();
             stw_owner_ = false;
+        } else if (t_on_worker && stw_due &&
+                   shared_->workers_active.load(std::memory_order_acquire) > 0) {
+            // 阶段 B：worker 活跃时也允许主动发起一轮"停车快照 + 并发标记"，
+            // 否则回收永远只能等所有 worker 结束（RSS 只看得到延迟回收）。
+            // 节流：分区本地累积到 gc_stw_allow_bytes 才发起一次，避免 8 worker 反复停车。
+            gc_last_stw_try_ = std::chrono::steady_clock::now();
+            gc_stw_collect();
         } else {
             gc_start_async();
         }
@@ -1862,7 +1912,42 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
 void Vm::gc_mark_word(std::uint64_t w) {
     const auto h = static_cast<std::uint32_t>(w & 0xFFFF'FFFFull);
     if (h == 0) return;
-    gc_thread_->gray.push_back(h);  // 调用方持锁（快照根）
+    // §14 阶段 B（并行标记）：根快照不全部堆进"发起者"的队列，而是按轮转**分片**
+    // 到各参与 Vm 的灰色队列。否则其它 worker 的 assist 一上来就空转，
+    // 实际只有发起者在标记（旧实现的真实现状）。
+    // 调用方持 gc_mu（根快照期间），所以这里直接改别的 Vm 的队列是安全的。
+    auto& vms = shared_->vms;
+    if (vms.size() <= 1) {
+        gc_thread_->gray.push_back(h);
+        return;
+    }
+    for (std::size_t k = 0; k < vms.size(); ++k) {
+        const auto idx = (shared_->gc_root_shard++) % vms.size();
+        Vm* target = vms[idx];
+        if (target == nullptr || target->gc_thread_ == nullptr) continue;
+        target->gc_thread_->gray.push_back(h);
+        return;
+    }
+    gc_thread_->gray.push_back(h);
+}
+
+/// 从**其它** Vm 的灰色队列偷一个句柄（阶段 B 的 work stealing）。调用方持 gc_mu。
+auto Vm::gc_steal_gray() -> std::uint32_t {
+    auto& vms = shared_->vms;
+    if (vms.empty()) return 0;
+    for (std::size_t k = 1; k < vms.size(); ++k) {
+        const auto idx = (gc_victim_ + k) % vms.size();
+        Vm* target = vms[idx];
+        if (target == nullptr || target->gc_thread_ == nullptr) continue;
+        auto& q = target->gc_thread_->gray;
+        if (q.empty()) continue;
+        const auto h = q.back();
+        q.pop_back();
+        gc_victim_ = idx;
+        shared_->gc_mark_steals.fetch_add(1, std::memory_order_relaxed);
+        return h;
+    }
+    return 0;
 }
 
 void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
@@ -1977,6 +2062,7 @@ void Vm::gc_start_async() {
             if (v != nullptr) gc_mark_roots_of(*v);
         }
         gc_thread_->mark_start_steps = gc_thread_->steps.load(std::memory_order_relaxed);
+        shared_->gc_starter_id.store(vm_id_, std::memory_order_relaxed);
         gc_thread_->phase.store(1, std::memory_order_release);
     }
     if (gc_thread_->worker.joinable()) gc_thread_->worker.join();
@@ -2017,6 +2103,9 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->gc_last_stw_us.load(std::memory_order_relaxed),
                    shared_->gc_max_stw_us.load(std::memory_order_relaxed),
                    shared_->gc_stw_runs.load(std::memory_order_relaxed),
+                   shared_->gc_mark_steals.load(std::memory_order_relaxed),
+                   shared_->gc_mark_by_others.load(std::memory_order_relaxed),
+                   shared_->gc_concurrent_starts.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
 
@@ -2052,6 +2141,9 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     auto& o = part.objects[it->second];
     if (o.freed || o.pending_final || o.marked) return;
     o.marked = true;
+    if (vm_id_ != shared_->gc_starter_id.load(std::memory_order_relaxed)) {
+        shared_->gc_mark_by_others.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!shared_->memory.in_bounds(h, o.size)) return;
     // 有 gcmap → 只扫描登记过的句柄字段/容器；没有 → 旧模块保守回退。
     if (o.layout != 0 && o.layout <= module_.gc_layouts.size()) {
@@ -2096,11 +2188,23 @@ void Vm::gc_assist(std::uint32_t size) {
             std::lock_guard lk(shared_->gc_mu);
             if (ts.phase.load(std::memory_order_relaxed) != 1) break;
             if (ts.gray.empty()) {
-                if (ts.barrier.empty()) break;
-                ts.gray.swap(ts.barrier);
+                if (!ts.barrier.empty()) ts.gray.swap(ts.barrier);
             }
-            h = ts.gray.back();
-            ts.gray.pop_back();
+            if (ts.gray.empty()) {
+                // 阶段 B：本 Vm 的队列空了就去偷别人的（并行标记的关键）。
+                const auto stolen = gc_steal_gray();
+                if (stolen != 0) {
+                    ts.assist_active += 1;
+                    ts.assist_marks += 1;
+                    h = stolen;
+                    have = true;
+                } else {
+                    break;
+                }
+            } else {
+                h = ts.gray.back();
+                ts.gray.pop_back();
+            }
             ts.assist_active += 1;
             ts.assist_marks += 1;
             have = true;
@@ -2128,8 +2232,16 @@ void Vm::gc_mark_worker() {
                 have = true;
             } else if (!ts.barrier.empty()) {
                 ts.gray.swap(ts.barrier);
-            } else if (ts.assist_active == 0) {
-                sweep_now = true;
+            } else {
+                // 阶段 B：自己的队列与屏障都空了，先去别的 Vm 偷（并行标记），
+                // 全局都空了、且没有 assist 在跑，才切清扫。
+                const auto stolen = gc_steal_gray();
+                if (stolen != 0) {
+                    h = stolen;
+                    have = true;
+                } else if (ts.assist_active == 0) {
+                    sweep_now = true;
+                }
             }
         }
         if (sweep_now) {
@@ -2321,6 +2433,14 @@ void Vm::gc_poll_stop() {
 
 void Vm::gc_stw_collect() {
     if (stw_owner_) return;
+    // 抢全局 STW 归属：抢不到说明别的执行体正在做，直接退避成本轮 deferred。
+    bool expected_owner = false;
+    if (!shared_->gc_stw_owner.compare_exchange_strong(expected_owner, true,
+                                                       std::memory_order_acq_rel)) {
+        shared_->gc_deferred.store(true, std::memory_order_release);
+        shared_->gc_epoch.fetch_add(1, std::memory_order_release);
+        return;
+    }
     stw_owner_ = true;
     shared_->gc_stop_request.store(true, std::memory_order_release);
     shared_->gc_epoch.fetch_add(1, std::memory_order_release);
@@ -2329,6 +2449,13 @@ void Vm::gc_stw_collect() {
         while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
         expected = shared_->vms.size();
         shared_->vm_lock.clear(std::memory_order_release);
+    }
+    // 主执行体阻塞在 `join` 上时**到不了安全点**（它等的是信号量，不再跑解释器循环），
+    // 所以它不会推进 gc_parked。它的 ctx 在这个窗口里本来就是稳定的（可以安全扫描），
+    // 因此把它从"需要停车到齐"的计数里去掉——否则 worker 主动发起的 STW 必然超时退避
+    // （2026-11-27 实测：worker 发起时 stw_runs 恒为 0）。
+    if (shared_->main_blocked_in_join.load(std::memory_order_relaxed) && expected > 1) {
+        --expected;
     }
     // 停车到齐用信号量唤醒（不再 1ms 轮询）：每个执行体 park 后 release 一次，
     // 这里按"还需几台"消耗 token；超时上限仍是 200ms（否则回退 deferred）。
@@ -2378,6 +2505,7 @@ void Vm::gc_stw_collect() {
         shared_->vm_lock.clear(std::memory_order_release);
     }
     stw_owner_ = false;
+    shared_->gc_stw_owner.store(false, std::memory_order_release);
 }
 
 void Vm::gc_safe_point() {

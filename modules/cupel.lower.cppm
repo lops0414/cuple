@@ -199,6 +199,11 @@ public:
             } else if (!is_void(ast_, info.return_type) && !info.has_sret) {
                 ft.results.push_back(sema::to_valtype(ast_.type(info.return_type)));
             }
+            // §22.3.1 第 5 条：标量 out = 额外的返回值，按声明顺序追加在**显式返回值之后**。
+            // 形参本身不占 wasm 参数位（调用方不传值），函数体里是普通局部。
+            for (const auto p : info.out_params) {
+                ft.results.push_back(sema::to_valtype(ast_.type(ast_.node(p).b)));
+            }
             func_types_[info.decl] = ft;
             func_index_[info.decl] = mb_.declare_func(ft);
         }
@@ -4121,6 +4126,14 @@ private:
         }
     }
 
+    /// §22.3.1 第 5 条：把标量 out 形参的局部值按声明顺序压栈。
+    /// 调用点按相反顺序把它们写回实参变量；放在显式返回值之后（wasm 结果栈序）。
+    void emit_out_results(const sema::FuncInfo& info) {
+        for (const auto p : info.out_params) {
+            cb_->local_get(sema_.symbols[p].index);
+        }
+    }
+
     void lower_function(const sema::FuncInfo& info) {
         const auto index = func_index_[info.decl];
         CodeBuilder cb{};
@@ -4344,8 +4357,12 @@ private:
         // 每条 return 直接把 N 个结果压栈后 `return`；块本身没有结果类型。
         const bool is_multi = !info.return_types.empty();
         const bool want_value = !is_multi && !is_void(ast_, info.return_type) && !info.has_sret;
+        const bool has_out_results = !info.out_params.empty();
         const auto ret_vt = want_value ? sema::to_valtype(ast_.type(info.return_type))
                                        : ValType::empty;
+        // 注意：展开保护块只携带**显式返回值**（ret_vt）；标量 out 的值是局部，
+        // 在块结束后（以及非保护路径的帧恢复之后）再压栈，不穿过 $done。
+        const auto block_vt = is_multi ? ValType::empty : ret_vt;
         sret_slot_ = info.has_sret ? info.sret_slot : kNoSlot;
 
         // 函数级展开保护（§23.4）：本帧有对象槽、且异常可能穿过本函数时，
@@ -4354,7 +4371,7 @@ private:
         int done_level = -1;
         if (protect) {
             done_level = level();
-            cb.block(ret_vt);
+            cb.block(block_vt);
             push_ctrl();
             cb.block(ValType::exnref);
             push_ctrl();
@@ -4405,6 +4422,10 @@ private:
             cb.end();  // $done end
             pop_ctrl();
         }
+        // §22.3.1 第 5 条：out 的值是局部，等显式返回值已经落定（保护块把它带出
+        // $done / 非保护路径仍在栈上）之后再按声明顺序压栈，作为额外的 results。
+        // 放在这里也保证 post(r) 的 local_tee 看到的是显式返回值。
+        if (has_out_results) emit_out_results(info);
         cb.end();
 
         cb_ = nullptr;
@@ -5646,6 +5667,8 @@ private:
                     emit_contract_check(c);
                 }
                 // 提前返回：作用域内的对象先析构，再恢复帧指针（§22.7 逆序销毁）
+                // §22.3.1 第 5 条：out 值在显式返回值之后压栈（post 的 r tee 已做完）。
+                if (!current_func_->out_params.empty()) emit_out_results(*current_func_);
                 emit_destroy_scopes_from(0);
                 emit_frame_restore();
                 cb_->op(WOp::return_);
@@ -5692,6 +5715,12 @@ private:
                     return false;
                 }
                 const auto& ft = func_types_[fsym.index];
+                if (const auto ci = func_info_.find(fsym.index);
+                    ci != func_info_.end() && !ci->second->out_params.empty()) {
+                    error(ErrCode::low_unsupported, s,
+                          "fiber 的目标函数不能有标量 out 参数（新执行体没有调用方局部可写回）");
+                    return false;
+                }
                 const auto nargs = static_cast<std::uint32_t>(ft.params.size());
                 const auto fparams = ctor_params(fsym.index);
                 const auto buf = scratch_local(ValType::i32);
@@ -8315,7 +8344,17 @@ private:
         const auto formal = ctor_params(decl);
         // sret 目标的最后一个形参是隐藏的返回地址，不对应源语言的实参
         const bool callee_sret = sret_funcs_.contains(decl);
-        const auto n_args = callee_sret ? ft.params.size() - 1 : ft.params.size();
+        // §22.3.1 第 5 条：标量 out 形参不是 wasm 参数，值在 call 之后写回实参变量。
+        const sema::FuncInfo* callee_info = nullptr;
+        if (const auto ci = func_info_.find(decl); ci != func_info_.end()) {
+            callee_info = ci->second;
+        }
+        const auto out_count = callee_info != nullptr ? callee_info->out_params.size() : 0u;
+        const auto is_scalar_out = [&](NodeId p) {
+            if (callee_info == nullptr) return false;
+            return std::find(callee_info->out_params.begin(), callee_info->out_params.end(),
+                             p) != callee_info->out_params.end();
+        };
         std::vector<std::uint32_t> moved_live;
         // 变长参数：调用点把全部实参收进临时 vector<T>，只压一个头地址。
         if (variadic_funcs_.contains(decl)) {
@@ -8351,24 +8390,37 @@ private:
         }
         // UFCS 降级：`x.f(a)` 已被 sema 解析成自由函数 `f`，第一个实参是 receiver。
         const bool ufcs_call = ast_.node(callee).kind == NodeKind::member;
-        for (std::size_t i = 0; i < n_args; ++i) {
-            const auto arg = [&]() -> NodeId {
-                if (ufcs_call) {
-                    if (i == 0) return ast_.node(callee).first_child;  // receiver
-                    return (i < cs.size()) ? cs[i] : kNoNode;
-                }
-                auto a = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
-                if (a == kNoNode && i < formal.size()) a = ast_.node(formal[i]).first_child;
-                return a;
-            }();
-            lower_value_as(arg,
-                           i < formal.size() ? ast_.node(formal[i]).b : kInvalidType,
-                           ft.params[i],
-                           i < formal.size() ? ast_.node(formal[i]).pass : Pass::in);
+        // 按**源语言形参顺序**求值实参；标量 out 形参跳过（不是 wasm 参数），
+        // 但记住它的实参结点，call 之后按相反顺序把结果写回。
+        std::vector<NodeId> out_args{};
+        const auto arg_of = [&](std::size_t i) -> NodeId {
+            if (ufcs_call) {
+                if (i == 0) return ast_.node(callee).first_child;  // receiver
+                return (i < cs.size()) ? cs[i] : kNoNode;
+            }
+            auto a = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+            if (a == kNoNode && i < formal.size()) a = ast_.node(formal[i]).first_child;
+            return a;
+        };
+        std::size_t wasm_arg = 0;
+        // 尾随的 out 形参在 wasm 形参用完**之后**也要继续登记（它们本来就没有参数位）；
+        // 只有"非 out 形参"多出来时（类型包展开失败会残留源结点）才停止降级实参。
+        const auto wasm_param_count =
+            callee_sret ? ft.params.size() - 1 : ft.params.size();
+        for (std::size_t i = 0; i < formal.size(); ++i) {
+            const auto arg = arg_of(i);
+            const auto pass = ast_.node(formal[i]).pass;
+            if (is_scalar_out(formal[i])) {
+                out_args.push_back(arg);
+                continue;
+            }
+            if (wasm_arg >= wasm_param_count) break;
+            lower_value_as(arg, ast_.node(formal[i]).b, ft.params[wasm_arg], pass);
+            ++wasm_arg;
             // `move` 形参：所有权转交，调用返回后源对象不再有析构责任
             //（cpp2 的 definite last use：此后使用源对象本身即错误）。
-            if (i < formal.size() && ast_.node(formal[i]).pass == Pass::move_ &&
-                arg != kNoNode && ast_.node(arg).kind == NodeKind::name) {
+            if (pass == Pass::move_ && arg != kNoNode &&
+                ast_.node(arg).kind == NodeKind::name) {
                 if (auto* o = find_obj_by_slot(sema_.symbols[arg].index);
                     o != nullptr && o->live_local != kNoSlot) {
                     moved_live.push_back(o->live_local);
@@ -8393,6 +8445,32 @@ private:
             cb_->i32_const(0);
             cb_->local_set(l);
         }
+        // 结果栈序 = [显式返回值?, out1..outN]；栈顶是最后一个 out，逆序写回。
+        const auto explicit_results = ft.results.size() - out_count;
+        for (std::size_t i = out_args.size(); i-- > 0;) {
+            const auto a = out_args[i];
+            const auto out_vt = ft.results[explicit_results + i];
+            if (a == kNoNode || ast_.node(a).kind != NodeKind::name) {
+                error(ErrCode::low_unsupported, a == kNoNode ? e : a,
+                      "内部错误：标量 out 实参不是变量（sema 未拦截）");
+                cb_->op(WOp::drop);
+                continue;
+            }
+            const auto osym = sema_.symbols[a];
+            const auto dst_vt = sema::to_valtype(ast_.type(ast_.node(a).type));
+            if (osym.kind == sema::SymKind::local) {
+                coerce(*cb_, out_vt, dst_vt);
+                cb_->local_set(osym.index);
+            } else if (osym.kind == sema::SymKind::global &&
+                       osym.index < user_globals_.size()) {
+                coerce(*cb_, out_vt, dst_vt);
+                cb_->global_set(user_globals_[osym.index]);
+            } else {
+                error(ErrCode::low_unsupported, a,
+                      "内部错误：标量 out 实参不是局部/模块级变量（sema 未拦截）");
+                cb_->op(WOp::drop);
+            }
+        }
         if (callee_sret) {
             // 目标函数本身返回 void（对象是通过隐藏形参搬出去的），
             // 但对源语言来说这个表达式"是一个对象地址"：把地址留到栈上，
@@ -8400,8 +8478,9 @@ private:
             cb_->local_get(dst);
             return ValType::i32;
         }
-        if (ft.results.size() > 1) return ValType::empty;  // F22 多值：结果已在栈上
-        return ft.results.empty() ? ValType::empty : ft.results[0];
+        if (explicit_results == 0) return ValType::empty;
+        if (explicit_results == 1) return ft.results[0];  // 显式返回值仍在栈上
+        return ValType::empty;  // F22 多值：结果已在栈上
     }
 
     auto lower_method_call(NodeId e, NodeId callee, const std::vector<NodeId>& cs,
@@ -8484,6 +8563,15 @@ private:
                     return ValType::i32;
                 }
                 const auto& ft = func_types_[fsym.index];
+                // 标量 out 靠调用方局部接收回写值；新执行体没有"调用方局部"这层关系。
+                if (const auto ci = func_info_.find(fsym.index);
+                    ci != func_info_.end() && !ci->second->out_params.empty()) {
+                    error(ErrCode::low_unsupported, cs[1],
+                          "thread::spawn 的入口不能有标量 out 参数"
+                          "（跨执行体没有调用方局部可写回）");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
                 const auto nargs = static_cast<std::uint32_t>(ft.params.size());
                 const auto fparams = ctor_params(fsym.index);
                 const auto buf = scratch_local(ValType::i32);

@@ -35,11 +35,14 @@ CUPEL_TEST(sema_scope, shadowing_in_inner_block_is_allowed) {
     CUPEL_CHECK(a.ok());
 }
 
-// v0.1 的传参语义只有 in / move 两种（§2.1 传参表；docs/deviations.md）。
-// inout / out / forward / copy 必须编译期明确拒绝：静默接受会让调用点拿到
+// 传参语义的门禁：**只允许明确支持的**，其余必须编译期拒绝——静默接受会让调用点拿到
 // "调用成功但值没写回"的坏程序，比编译失败难查得多。
+//
+// 当前状态（2026-11-28）：`out` 的**标量**形态已按多值返回实现（FEAT-FUNC-011），
+// 因此从"拒绝"名单移到"接受"名单；`inout` 的**标量**形态仍未实现
+//（用户类型/容器走地址那条已有），`forward` 也仍未实现——这两者继续拒绝。
 CUPEL_TEST(sema_scope, unimplemented_pass_modes_are_rejected) {
-    for (const auto* pass : {"inout", "out", "forward"}) {
+    for (const auto* pass : {"inout", "forward"}) {
         Analyzed a{std::format("f: ({} x: int) = {{\n    x = 1;\n}}\n", pass)};
         CUPEL_CHECK(!a.ok());
         CUPEL_CHECK(a.has(ErrCode::low_unsupported));
@@ -47,7 +50,7 @@ CUPEL_TEST(sema_scope, unimplemented_pass_modes_are_rejected) {
 }
 
 CUPEL_TEST(sema_scope, implemented_pass_modes_are_accepted) {
-    for (const auto* pass : {"in", "move", "copy"}) {
+    for (const auto* pass : {"in", "move", "copy", "out"}) {
         Analyzed a{std::format(
             "f: ({} x: int) = {{\n"
             "    y := x;\n"

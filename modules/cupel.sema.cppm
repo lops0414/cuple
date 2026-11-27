@@ -579,6 +579,19 @@ auto type_name(const Ast& ast, TypeId id) -> std::string {
             s += ')';
             return s;
         }
+        case Prim::function_: {
+            // 函数类型：`(T1, T2) -> R`（最后一格是返回类型）。
+            const auto args = ast.type_args_at(t.args);
+            if (args.empty()) return "() -> <invalid>";
+            std::string s{"("};
+            for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+                if (i != 0) s += ", ";
+                s += type_name(ast, args[i]);
+            }
+            s += ") -> ";
+            s += type_name(ast, args.back());
+            return s;
+        }
         case Prim::invalid: break;
     }
     return "<invalid>";
@@ -636,6 +649,23 @@ struct SlotBinding {
     bool is_param{};
     bool is_const{};
     SymKind kind{SymKind::local};
+    /// §2.9 泛型 lambda 的绑定：非 0 时指向 `f := :(x: _) -> _ = {...}` 的 **decl 结点**。
+    /// 此时 `type` 是占位函数类型（形参/返回位是 kInvalidTypeId），要等第一次调用点定型。
+    NodeId pending_lambda{kNoNode};
+};
+
+/// §2.9 泛型 lambda 值绑定的待定信息（`f := :(x: _) -> _ = {...};` 的 `f`）。
+/// 实参类型只有在调用点才存在，所以绑定先拿到一个占位函数类型，第一次调用时
+/// 单态化并把 `decl` / 初始化器名字结点 / 作用域绑定一起回填成具体签名。
+struct PendingGenericLambdaValue {
+    NodeId decl{kNoNode};        // `decl` 语句结点（回填 b/type）
+    NodeId init{kNoNode};        // 初始化器里的 `name` 结点（改指单态化克隆）
+    NodeId templ{kNoNode};       // lambda 的模板声明（形参/返回允许留空）
+    TypeId sig{kInvalidTypeId};  // 定型后的函数类型；0 = 还没定型
+    /// 创建点的可见名字快照（名字 → 槽号）：lambda 体只允许捕获**创建时**就在作用域里的
+    /// 那一份绑定（否则闭包会在创建点读一个还没赋值的槽，属于静默错误）。存槽号而不是
+    /// 只存名字，是为了在"同名局部在 lambda 之后才声明（遮蔽）"时也能拒绝。
+    std::unordered_map<std::uint32_t, std::uint32_t> visible_slots{};
 };
 
 class Analyzer {
@@ -671,6 +701,14 @@ public:
         // 分析函数体的过程中可能实例化泛型类型：那些克隆出来的类型体同样带成员
         // 默认值，之前没有任何人分析过。这里补一遍（已分析过的类型按下标跳过）。
         analyze_member_defaults();
+        // §2.9：从未被调用过的泛型 lambda 绑定永远定不了型（lower 也没有签名可降级）——
+        // 明确报错，而不是留一个占位类型让 lowering 静默生成错代码。
+        for (const auto& [decl, pv] : pending_lambdas_) {
+            if (pv.sig != kInvalidTypeId) continue;
+            error_at(ErrCode::sema_type_mismatch, decl,
+                     "泛型 lambda 绑定的类型无法确定：它从未在调用点单态化；"
+                     "请至少调用一次，或把它作为期望函数类型的实参传入");
+        }
         return std::move(result_);
     }
 
@@ -1077,6 +1115,14 @@ private:
             if (auto f = it->names.find(name); f != it->names.end()) return f->second;
         }
         return std::nullopt;
+    }
+
+    /// 可写的名字查找：泛型 lambda 的绑定要在第一次调用点把占位类型回填成具体签名。
+    [[nodiscard]] auto lookup_mut(std::uint32_t name) -> SlotBinding* {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            if (auto f = it->names.find(name); f != it->names.end()) return &f->second;
+        }
+        return nullptr;
     }
 
     auto declare(std::uint32_t name, TypeId type, bool is_param, NodeId decl,
@@ -2371,6 +2417,35 @@ private:
         return ast_.name_text(ast_.node(decl).a).starts_with("_lambda_");
     }
 
+    /// 模板声明判定（与 collect_functions_in 的规则**必须**一致）：
+    /// 带 `<T: type>`、有省略类型的形参、或返回类型留空（`-> _`）。
+    /// 泛型 lambda 就落在后两类上，所以它在 collect_functions 里不进 `functions_`。
+    [[nodiscard]] auto is_template_decl(NodeId decl) const -> bool {
+        if (decl == kNoNode || ast_.node(decl).kind != NodeKind::func_decl) return false;
+        for (auto c = ast_.node(decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind == NodeKind::type_param) return true;
+            if (ast_.node(c).kind == NodeKind::param && ast_.node(c).b == kInvalidTypeId) {
+                return true;
+            }
+        }
+        return ast_.node(decl).b == kInvalidTypeId;
+    }
+
+    /// §2.9 泛型 lambda / 实例克隆：在**当前函数自己的子声明**里找 `_lambda_N`。
+    /// 模板（含泛型函数）实例化会把整棵函数子树克隆一份，克隆体里的 lambda 与模板里
+    /// 的原始声明**同名但类型不同**（T 已替换成具体类型）。`functions_` 是全局名字表，
+    /// 只能拿到原始的模板那一份，所以 lambda 引用必须先按「当前函数」解析。
+    [[nodiscard]] auto find_lambda_child(NodeId func_decl, std::uint32_t name) const -> NodeId {
+        if (func_decl == kNoNode) return kNoNode;
+        for (auto c = ast_.node(func_decl).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            if (ast_.node(c).kind != NodeKind::func_decl) continue;
+            if (ast_.node(c).a != name) continue;
+            if (!is_lambda_decl(c)) continue;
+            return c;
+        }
+        return kNoNode;
+    }
+
     /// 某个函数目前登记到的捕获表（找不到返回 nullptr）。
     [[nodiscard]] auto captures_of(NodeId decl) const -> const std::vector<Capture>* {
         for (const auto& fi : result_.funcs) {
@@ -2494,6 +2569,14 @@ private:
                 }
             }
             if (!hit) continue;
+            // 泛型 lambda 在**调用点**才单态化（创建点之后）：只允许捕获创建点已经
+            // 可见的那一份绑定（名字 + 槽号都要对上）。否则闭包会在创建点读一个
+            // 还没赋值的槽（静默错误），这里按"名字不存在"处理，让 lambda 体报
+            // 未声明标识符。
+            if (lev == 0 && capture_visible_.has_value()) {
+                const auto it = capture_visible_->find(name);
+                if (it == capture_visible_->end() || it->second != hit->slot) return false;
+            }
             if (!capture_supported(hit->type)) {
                 error_at(ErrCode::sema_closure_capture_type, use,
                          std::format("闭包不能捕获 '{}'（{}）：v0.1 只支持标量"
@@ -3395,6 +3478,40 @@ private:
                 TypeId declared = n.b;
                 NodeId init = ast_.node(s).first_child;
                 TypeId init_type = kInvalidTypeId;
+                // §2.9 泛型 lambda 的绑定（`f := :(x: _) -> _ = {...};`）：实参类型只在
+                // 调用点存在，这里先登记**占位**函数类型 + 待定信息；第一次调用时
+                // 单态化并回填 decl / 作用域绑定 / 初始化器名字结点（见
+                // analyze_pending_lambda_call）。只有"未标注类型"的绑定走这条路。
+                if (init != kNoNode && (declared == kInvalidTypeId || (n.flags & 1u) != 0) &&
+                    (n.flags & kFlagStatic) == 0 && ast_.node(init).kind == NodeKind::name &&
+                    current_func_index_ != kNoFuncIndex) {
+                    const auto lam = find_lambda_child(cur_func().decl, ast_.node(init).a);
+                    if (lam != kNoNode && is_template_decl(lam)) {
+                        const auto deferred = make_function_type(
+                            std::vector<TypeId>(param_nodes(lam).size(), kInvalidTypeId),
+                            kInvalidTypeId);
+                        PendingGenericLambdaValue pv{};
+                        pv.decl = s;
+                        pv.init = init;
+                        pv.templ = lam;
+                        // 创建点的可见绑定（名字 → 槽号）：声明顺序在 lambda 之后的局部
+                        // 不能被它捕获，否则闭包会在创建点读未赋值的槽。内层遮蔽外层时
+                        // 快照记内层那一份（scopes_ 从外到内遍历，后写覆盖先写）。
+                        for (const auto& sc : scopes_) {
+                            for (const auto& [visible_name, binding] : sc.names) {
+                                pv.visible_slots.insert_or_assign(visible_name, binding.slot);
+                            }
+                        }
+                        n.b = deferred;
+                        n.type = deferred;
+                        declare(name, deferred, false, s, n.pass == Pass::const_);
+                        if (n.pass == Pass::const_) result_.symbols[s].is_const = true;
+                        if (auto* b = lookup_mut(name); b != nullptr) b->pending_lambda = s;
+                        pending_lambdas_.emplace(s, std::move(pv));
+                        ast_.node(init).type = deferred;
+                        return kInvalidTypeId;
+                    }
+                }
                 // 把声明类型作为"期望类型"传下去：`x: T = ()` 这类没有自身类型的
                 // 初始化器（默认构造）只有靠它才定得下来。
                 if (init != kNoNode) init_type = analyze_expr(init, declared);
@@ -4173,6 +4290,240 @@ private:
         return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
     }
 
+    // —— §2.9 泛型 lambda：调用点 / 期望类型的单态化 ——
+    //
+    // 仓库的 lambda 是 parser 就做 λ-lifting 的**具名函数声明**（`_lambda_N`），
+    // 表达式位置只留一个指向它的 name 结点。所以「泛型 lambda」= 一个按 is_template
+    // 规则被收进 templates_ 的局部函数声明：
+    //   - 形参写 `x: _`（parser 归一成空类型）⇒ 形参类型由实参定；
+    //   - 返回写 `-> _` ⇒ 返回类型由 lambda 体的 return 收集（同泛型函数）。
+    // 单态化只做两件事：clone_tree + 类型注入，然后在**创建点作用域**里
+    // analyze_lambda_inline——后续完全复用既有的 lambda 降级（无捕获=funcref 槽号，
+    // 有捕获=closure_env_new 环境记录），没有第二条通路。
+
+    /// 「形参类型表 + 返回类型」→ function_ 类型；占位用 kInvalidTypeId 表示未定型。
+    [[nodiscard]] auto make_function_type(const std::vector<TypeId>& params, TypeId ret) -> TypeId {
+        std::vector<TypeId> sig = params;
+        sig.push_back(ret);
+        TypeRef fr{};
+        fr.prim = Prim::function_;
+        fr.args = ast_.add_type_args(std::move(sig));
+        return ast_.add_type(fr);
+    }
+
+    /// 函数声明作为值时的类型（形参类型 + 返回类型）。
+    auto function_decl_value_type(NodeId e, NodeId decl) -> TypeId {
+        std::vector<TypeId> params{};
+        for (auto p : param_nodes(decl)) params.push_back(ast_.node(p).b);
+        const auto ft = make_function_type(params, ast_.node(decl).b);
+        ast_.node(e).type = ft;
+        return ft;
+    }
+
+    /// lambda 体里有没有**带值**的 `return expr;`（`return;` 不算）。用于 `-> _`：
+    /// 没有值 return ⇒ 返回类型就是 void（否则"缺少返回值"检查会误报）。
+    /// 不下降进嵌套的 lambda 声明（它们的 return 属于它们自己）。
+    [[nodiscard]] auto has_value_return(NodeId id) const -> bool {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            const auto k = ast_.node(c).kind;
+            if (k == NodeKind::func_decl || k == NodeKind::type_decl) continue;
+            if (k == NodeKind::return_stmt) {
+                if (ast_.node(c).first_child != kNoNode) return true;
+                continue;
+            }
+            if (has_value_return(c)) return true;
+        }
+        return false;
+    }
+
+    /// 单态化一个泛型 lambda：空类型形参注入 `argt[i]`，克隆声明后在**当前创建点
+    /// 作用域**里内联分析（捕获解析走既有的 analyze_lambda_inline）。返回克隆声明。
+    /// 已标注类型的形参照原样保留（实参只要求可隐式转换，调用点 lower 负责 coerce）；
+    /// 「按期望函数类型定型」那条路上的一致性由 analyze_generic_lambda_value 逐位校验。
+    auto instantiate_generic_lambda(NodeId templ, const std::vector<TypeId>& argt, NodeId at)
+        -> NodeId {
+        const auto params = param_nodes(templ);
+        if (params.size() != argt.size()) {
+            error_at(ErrCode::sema_arity_mismatch, at,
+                     std::format("泛型 lambda 需要 {} 个形参，实际注入 {} 个类型",
+                                 params.size(), argt.size()));
+            return kNoNode;
+        }
+        std::unordered_map<NodeId, TypeId> pinject{};
+        const SubstMap subst{};  // lambda 没有 `<T: type>`（parser 不接），类型全部靠注入
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const auto pt = ast_.node(params[i]).b;
+            if (pt == kInvalidTypeId) {
+                pinject.emplace(params[i], argt[i]);
+            } else if (argt[i] != kInvalidTypeId && !assignable(pt, argt[i])) {
+                // 已标注类型的形参保持原类型；调用点按既有规则做隐式提升
+                //（`(x: i64, k: _)` 收 i32 字面量是合法的，lower 负责 coerce）。
+                error_at(ErrCode::sema_type_mismatch, params[i],
+                         std::format("泛型 lambda 的形参已标注为 {}，无法按 {} 单态化",
+                                     tname(pt), tname(argt[i])));
+                return kNoNode;
+            }
+        }
+        const auto clone = clone_tree(templ, subst, pinject);
+        ast_.add_child(ast_.root(), clone);
+        if (result_.symbols.size() < ast_.node_count()) result_.symbols.resize(ast_.node_count());
+        // `-> _` 且 lambda 体里**没有带值的 return**：返回类型就是 void。不先定型的话，
+        // analyze_function 的"缺少返回值"检查会把 `-> _ = { print(...); }` 误判成缺值。
+        if (ast_.node(clone).b == kInvalidTypeId && !has_value_return(clone)) {
+            ast_.node(clone).b = t_void();
+        }
+        analyze_lambda_inline(clone);
+        // `-> _` 且函数体没有返回值：就是 void。也覆盖"return 类型无法统一"的失败
+        // 路径（诊断已经报过），保证后续不会拿哨兵 0 当类型继续算。
+        if (ast_.node(clone).b == kInvalidTypeId) {
+            ast_.node(clone).b = t_void();
+            for (auto& fi : result_.funcs) {
+                if (fi.decl == clone) fi.return_type = t_void();
+            }
+        }
+        return clone;
+    }
+
+    /// 把一个泛型 lambda 的待定绑定按「形参类型表 argt」定型并回填。已经定型过则
+    /// 直接返回原签名（一个绑定只有一种类型，不会再造第二份）。
+    /// 回填三处：① decl 语句类型（lower 据此决定槽宽/闭包构建）；
+    ///           ② 作用域绑定由调用方按名字回填；
+    ///           ③ 初始化器 name 结点 ⇒ 指向单态化克隆（lower 在创建点生成函数值/闭包）。
+    auto specialize_pending_lambda(NodeId decl_id, const std::vector<TypeId>& argt, NodeId at)
+        -> TypeId {
+        auto it = pending_lambdas_.find(decl_id);
+        if (it == pending_lambdas_.end()) {
+            error_at(ErrCode::sema_type_mismatch, at, "内部错误：泛型 lambda 待定信息丢失");
+            return kInvalidTypeId;
+        }
+        if (it->second.sig != kInvalidTypeId) return it->second.sig;
+        const auto templ = it->second.templ;
+        // 捕获裁剪：只允许捕获**创建点**已经可见的那一份绑定（名字 + 槽号）。
+        const auto visible = it->second.visible_slots;  // 拷贝：分析期间作用域会动
+        auto saved_visible = std::move(capture_visible_);
+        capture_visible_ = visible;
+        const auto clone = instantiate_generic_lambda(templ, argt, at);
+        capture_visible_ = std::move(saved_visible);
+        if (clone == kNoNode) return kInvalidTypeId;
+        std::vector<TypeId> cps{};
+        for (auto pc : param_nodes(clone)) cps.push_back(ast_.node(pc).b);
+        const auto sig = make_function_type(cps, ast_.node(clone).b);
+        it = pending_lambdas_.find(decl_id);
+        it->second.sig = sig;
+        ast_.node(it->second.decl).b = sig;
+        ast_.node(it->second.decl).type = sig;
+        ast_.node(it->second.init).type = sig;
+        result_.symbols[it->second.init] = Symbol{SymKind::func, clone};
+        return sig;
+    }
+
+    /// 通过**绑定名**调用泛型 lambda 值（`f := :(x: _) -> _ = {...}; f(21)`）。
+    /// 第一次调用按实参类型把绑定单态化；之后该绑定永久固定为这个签名。
+    /// 换类型必须另写一个绑定（明确报错，不静默降级）。
+    auto analyze_pending_lambda_call(NodeId e, const std::vector<NodeId>& cs,
+                                     std::uint32_t callee_name) -> TypeId {
+        const auto bind0 = lookup(callee_name);
+        if (!bind0.has_value() || bind0->pending_lambda == kNoNode) {
+            error_at(ErrCode::sema_type_mismatch, e, "内部错误：泛型 lambda 绑定丢失");
+            return kInvalidTypeId;
+        }
+        const auto decl_id = bind0->pending_lambda;
+        const auto it0 = pending_lambdas_.find(decl_id);
+        if (it0 == pending_lambdas_.end()) {
+            error_at(ErrCode::sema_type_mismatch, e, "内部错误：泛型 lambda 待定信息丢失");
+            return kInvalidTypeId;
+        }
+        const auto params = param_nodes(it0->second.templ);
+        const auto nargs = cs.size() - 1;
+        if (nargs != params.size()) {
+            error_at(ErrCode::sema_arity_mismatch, e,
+                     std::format("泛型 lambda 需要 {} 个实参，实际 {}", params.size(), nargs));
+            return kInvalidTypeId;
+        }
+        // 实参只分析一次（没有期望类型）：定型与检查共用这份类型。
+        std::vector<TypeId> argt{};
+        argt.reserve(nargs);
+        for (std::size_t i = 0; i < nargs; ++i) {
+            argt.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
+        }
+        const auto sig = specialize_pending_lambda(decl_id, argt, e);
+        if (sig == kInvalidTypeId) return kInvalidTypeId;
+        if (auto* mb = lookup_mut(callee_name); mb != nullptr) mb->type = sig;
+        const auto sig_args = ast_.type_args_at(ast_.type(sig).args);
+        for (std::size_t i = 0; i < nargs && i < sig_args.size(); ++i) {
+            if (argt[i] == kInvalidTypeId) continue;
+            if (!assignable(sig_args[i], argt[i])) {
+                error_at(ErrCode::sema_type_mismatch, cs[i + 1],
+                         std::format("泛型 lambda 值 '{}' 已经按 {} 单态化，不能再接受 {} 类型的实参"
+                                     "（v0.1 边界：一个绑定只能一种类型；不同类型请各写一个绑定）",
+                                     ast_.name_text(callee_name), tname(sig), tname(argt[i])));
+            }
+        }
+        // callee 结点显式回填：lower 的间接调用按 SymKind::local + function_ 类型降级。
+        ast_.node(cs[0]).type = sig;
+        result_.symbols[cs[0]] = Symbol{SymKind::local, bind0->slot};
+        const auto ret = sig_args.empty() ? t_void() : sig_args.back();
+        ast_.node(e).type = ret;
+        return ast_.type(ret).prim == Prim::void_ ? kInvalidTypeId : ret;
+    }
+
+    /// 这个表达式是不是「当前函数里声明的泛型 lambda」的名字（还没有类型可控）。
+    /// 重载决议阶段据此跳过预分析，把定型留给用**期望形参类型**的那一次检查。
+    [[nodiscard]] auto is_generic_lambda_name(NodeId a) -> bool {
+        if (current_func_index_ == kNoFuncIndex) return false;
+        if (ast_.node(a).kind != NodeKind::name) return false;
+        const auto lam = find_lambda_child(cur_func().decl, ast_.node(a).a);
+        return lam != kNoNode && is_template_decl(lam);
+    }
+
+    /// 泛型 lambda 出现在**期望函数类型**的位置（显式标注的绑定、sort/for_each 的
+    /// 比较器、函数值实参）：直接按期望签名单态化；创建点就是这里。
+    auto analyze_generic_lambda_value(NodeId e, NodeId templ, TypeId expected) -> TypeId {
+        if (expected == kInvalidTypeId || ast_.type(expected).prim != Prim::function_) {
+            error_at(ErrCode::sema_type_mismatch, e,
+                     "泛型 lambda 的类型需要调用点实参或期望的函数类型才能定型"
+                     "（例如把它作为形参类型是 `(i64) -> i64` 的函数实参传入，"
+                     "或先绑定成变量再在调用点直接调用）；"
+                     "泛型 lambda 的函数值不能存进容器，也不能作宿主回调");
+            return kInvalidTypeId;
+        }
+        const auto expected_sig = ast_.type_args_at(ast_.type(expected).args);
+        const auto params = param_nodes(templ);
+        if (expected_sig.size() != params.size() + 1) {
+            error_at(ErrCode::sema_arity_mismatch, e,
+                     std::format("期望的函数类型需要 {} 个形参，泛型 lambda 有 {} 个",
+                                 expected_sig.empty() ? 0 : expected_sig.size() - 1,
+                                 params.size()));
+            return kInvalidTypeId;
+        }
+        std::vector<TypeId> argt(expected_sig.begin(), expected_sig.end() - 1);
+        const auto clone = instantiate_generic_lambda(templ, argt, e);
+        if (clone == kNoNode) return kInvalidTypeId;
+        // 期望类型就是**调用签名**（call_indirect 逐位比对），所以克隆的形参类型必须
+        // 与期望完全一致——不能用 assignable 的隐式提升（那会生成签名不符的模块）。
+        std::vector<TypeId> cps{};
+        for (auto pc : param_nodes(clone)) cps.push_back(ast_.node(pc).b);
+        for (std::size_t i = 0; i < cps.size() && i + 1 < expected_sig.size(); ++i) {
+            if (cps[i] != expected_sig[i]) {
+                error_at(ErrCode::sema_type_mismatch, e,
+                         std::format("泛型 lambda 的第 {} 个形参类型为 {}，与期望函数类型的 {} 不一致",
+                                     i + 1, tname(cps[i]), tname(expected_sig[i])));
+                return kInvalidTypeId;
+            }
+        }
+        const auto got_ret = ast_.node(clone).b;
+        if (got_ret != expected_sig.back()) {
+            error_at(ErrCode::sema_type_mismatch, e,
+                     std::format("泛型 lambda 的返回类型推导为 {}，与期望的 {} 不一致",
+                                 tname(got_ret), tname(expected_sig.back())));
+            return kInvalidTypeId;
+        }
+        const auto sig = make_function_type(cps, got_ret);
+        result_.symbols[e] = Symbol{SymKind::func, clone};
+        ast_.node(e).type = sig;
+        return sig;
+    }
+
     /// 实例化一个泛型类型（`Stack<i64>`）：克隆类型体 + 子类型替换 + 布局 + 排队分析方法。
     [[nodiscard]] auto instantiate_generic_type(const TypeRef& ref) -> std::uint32_t {
         const auto args = ast_.type_args_at(ref.args);
@@ -4643,6 +4994,39 @@ private:
                     return n.type;
                 }
                 if (auto b = lookup(name)) {
+                    // §2.9 泛型 lambda 绑定出现在**期望函数类型**的位置（函数实参等）：
+                    // 按期望签名单态化，创建点的捕获可见性用登记时的快照裁剪。
+                    if (b->pending_lambda != kNoNode && b->kind == SymKind::local &&
+                        expected != kInvalidTypeId &&
+                        ast_.type(expected).prim == Prim::function_) {
+                        const auto decl_id = b->pending_lambda;
+                        const auto pit = pending_lambdas_.find(decl_id);
+                        if (pit != pending_lambdas_.end()) {
+                            const auto esig = ast_.type_args_at(ast_.type(expected).args);
+                            if (esig.size() != param_nodes(pit->second.templ).size() + 1) {
+                                error_at(ErrCode::sema_arity_mismatch, e,
+                                         std::format("期望的函数类型需要 {} 个形参，泛型 lambda 有 {} 个",
+                                                     esig.empty() ? 0 : esig.size() - 1,
+                                                     param_nodes(pit->second.templ).size()));
+                            } else {
+                                const std::vector<TypeId> argt(esig.begin(), esig.end() - 1);
+                                const auto sig = specialize_pending_lambda(decl_id, argt, e);
+                                if (sig != kInvalidTypeId && sig != expected) {
+                                    error_at(ErrCode::sema_type_mismatch, e,
+                                             std::format("泛型 lambda 的单态化类型是 {}，与期望的 {} 不一致",
+                                                         tname(sig), tname(expected)));
+                                }
+                                if (sig != kInvalidTypeId) {
+                                    if (auto* mb = lookup_mut(name); mb != nullptr) {
+                                        mb->type = sig;
+                                    }
+                                    result_.symbols[e] = Symbol{SymKind::local, b->slot};
+                                    ast_.node(e).type = sig;
+                                    return sig;
+                                }
+                            }
+                        }
+                    }
                     // kind 通常是 local；闭包捕获在 lambda 自己的作用域里也登记成
                     // SlotBinding（kind = capture，slot = 环境字节偏移），必须原样传递。
                     result_.symbols[e] = Symbol{b->kind, b->slot};
@@ -4695,6 +5079,31 @@ private:
                         return kInvalidTypeId;
                     }
                 }
+                // §2.9 lambda 引用：先看**当前函数自己的** `_lambda_N` 子声明。
+                // 模板（含泛型函数）实例化会克隆整棵函数子树，克隆体里的 lambda 与
+                // 模板里的原始声明同名但类型不同（T 已替换），全局名字表只能拿到原始
+                // 那一份，所以必须按「当前函数」解析。
+                if (current_func_index_ != kNoFuncIndex) {
+                    if (const auto lam = find_lambda_child(cur_func().decl, name);
+                        lam != kNoNode) {
+                        if (is_template_decl(lam)) {
+                            // 泛型 lambda：只能用期望的函数类型（或调用点实参）定型。
+                            return analyze_generic_lambda_value(e, lam, expected);
+                        }
+                        result_.symbols[e] = Symbol{SymKind::func, lam};
+                        // §2.9：lambda 在**创建点**内联分析（捕获需要外层作用域）。
+                        analyze_lambda_inline(lam);
+                        // 其余与下面的函数名作值完全同一条通路。
+                        if (expected != kInvalidTypeId &&
+                            ast_.type(expected).prim == Prim::function_) {
+                            n.type = expected;
+                            return expected;
+                        }
+                        if (expected == kInvalidTypeId) return function_decl_value_type(e, lam);
+                        n.type = kInvalidTypeId;
+                        return kInvalidTypeId;
+                    }
+                }
                 if (auto f = functions_.find(name); f != functions_.end()) {
                     // 函数名作为值：v0.1 允许直接调用与作为比较器传给 sort；
                     // symbol.index 带上 decl，调用点/比较器各自解读
@@ -4703,10 +5112,11 @@ private:
                                  std::format("重载函数 '{}' 作为值使用时无法确定签名",
                                              ast_.name_text(name)));
                     }
-                    result_.symbols[e] = Symbol{SymKind::func, f->second.front()};
+                    const auto decl = f->second.front();
+                    result_.symbols[e] = Symbol{SymKind::func, decl};
                     // §2.9：lambda 在**创建点**内联分析（捕获需要外层作用域）。
-                    if (is_lambda_decl(f->second.front())) {
-                        analyze_lambda_inline(f->second.front());
+                    if (is_lambda_decl(decl)) {
+                        analyze_lambda_inline(decl);
                     }
                     // F22 标量 inout：写回需要调用方的局部变量。函数值经
                     // `call_indirect` 调用时没有这个约定（签名也表达不出 pass 模式），
@@ -4726,18 +5136,7 @@ private:
                     }
                     // 没有期望类型（如 `f := dbl;`）：按声明本身构造函数类型，
                     // 这样函数值可以存进变量、再间接调用。
-                    if (expected == kInvalidTypeId) {
-                        const auto decl = f->second.front();
-                        std::vector<TypeId> sig{};
-                        for (auto p : param_nodes(decl)) sig.push_back(ast_.node(p).b);
-                        sig.push_back(ast_.node(decl).b);
-                        TypeRef fr{};
-                        fr.prim = Prim::function_;
-                        fr.args = ast_.add_type_args(std::move(sig));
-                        const auto ft = ast_.add_type(fr);
-                        n.type = ft;
-                        return ft;
-                    }
+                    if (expected == kInvalidTypeId) return function_decl_value_type(e, decl);
                     n.type = kInvalidTypeId;
                     return kInvalidTypeId;
                 }
@@ -5066,6 +5465,11 @@ private:
                 if (ast_.node(cs[0]).kind == NodeKind::name &&
                     (lookup(ast_.node(cs[0]).a).has_value() ||
                      peek_outer(ast_.node(cs[0]).a))) {
+                    // §2.9 泛型 lambda 值：第一次调用点按实参单态化（回填绑定类型）。
+                    if (const auto pv = lookup(ast_.node(cs[0]).a);
+                        pv.has_value() && pv->pending_lambda != kNoNode) {
+                        return analyze_pending_lambda_call(e, cs, ast_.node(cs[0]).a);
+                    }
                     (void)analyze_expr(cs[0], kInvalidTypeId);
                     const auto callee_kind = result_.symbols[cs[0]].kind;
                     // 局部变量或闭包捕获的函数值都走间接调用（lower 走 call_indirect）。
@@ -5073,6 +5477,15 @@ private:
                         ast_.type(ast_.node(cs[0]).type).prim == Prim::function_) {
                         const auto ft = ast_.type(ast_.node(cs[0]).type);
                         const auto sig = ast_.type_args_at(ft.args);
+                        // 占位函数类型（仍含 kInvalidTypeId）说明这是一个**还没单态化**的
+                        // 泛型 lambda 值被当作值转手（赋给别名 / 被捕获 / 进容器）：
+                        // 拿哨兵 0 去 call_indirect 会静默生成错签名，必须明确拒绝。
+                        if (std::ranges::find(sig, kInvalidTypeId) != sig.end()) {
+                            error_at(ErrCode::sema_type_mismatch, cs[0],
+                                     "泛型 lambda 的函数值只能直接调用：它还没有具体签名"
+                                     "（不能先赋给另一个变量、被捕获或存进容器后再调用）");
+                            return kInvalidTypeId;
+                        }
                         const auto nargs = cs.size() - 1;
                         if (sig.empty() || nargs + 1 != sig.size()) {
                             error_at(ErrCode::sema_arity_mismatch, e,
@@ -5544,6 +5957,10 @@ private:
         if (n.kind == NodeKind::default_init && n.type == kInvalidTypeId) {
             return kInvalidTypeId;
         }
+        // §2.9 泛型 lambda 实参自身没有类型：这里预分析只会得到"无法定型"，留给
+        // check_call_args 用**期望形参类型**定型。重载多于一个时按"无类型"参与打分，
+        // 同分即报歧义（这是诚实的：没有实参类型就没法挑重载）。
+        if (is_generic_lambda_name(a)) return kInvalidTypeId;
         return analyze_expr(a, kInvalidTypeId);
     }
 
@@ -6454,6 +6871,14 @@ private:
             // 三者的值实参都要靠这条 hint 才能接受 `()`。其余位置仍按"无期望类型"
             // 分析，不改变既有的字面量/重载规则。
             const auto elem_value_hint = [&](std::size_t argi) -> TypeId {
+                // sort 的比较器：给出 `(T, T) -> bool` 期望签名，泛型 lambda 的 `_`
+                // 形参（`v.sort([](a: _, b: _) -> bool = ...)`）才能在这里定型。
+                if (*bi == Builtin::vector_sort || *bi == Builtin::vector_stable_sort) {
+                    if (argi != 1) return kInvalidTypeId;
+                    const auto va = ast_.type_args_at(ast_.type(lt).args);
+                    if (va.size() != 1) return kInvalidTypeId;
+                    return make_function_type({va[0], va[0]}, t_bool());
+                }
                 std::size_t value_index = 0;
                 switch (*bi) {
                     case Builtin::vector_push:
@@ -7569,7 +7994,11 @@ private:
                 // 实参先全部分析（lambda 比较器要先完成提升），再校验比较器。
                 const auto elem = algo_vec_elem(call, cs[1], api);
                 if (cs.size() == 3) {
-                    (void)analyze_expr(cs[2], kInvalidTypeId);
+                    // 比较器带期望签名：泛型 lambda（`(a: _, b: _) -> bool`）靠它定型。
+                    const auto cmp_t = elem != kInvalidTypeId
+                                           ? make_function_type({elem, elem}, t_bool())
+                                           : kInvalidTypeId;
+                    (void)analyze_expr(cs[2], cmp_t);
                     check_sort_comparator(call, cs[2], api);
                 }
                 if (elem != kInvalidTypeId) {
@@ -7757,7 +8186,11 @@ private:
                     return kInvalidTypeId;
                 }
                 const auto elem = algo_vec_elem(call, cs[1], "std::for_each");
-                (void)analyze_expr(cs[2], kInvalidTypeId);  // 让 lambda 先在符号表里落地
+                // 期望签名 `(T) -> void`：泛型 lambda 的 `_` 形参在这里定型。
+                const auto each_t = elem != kInvalidTypeId
+                                        ? make_function_type({elem}, t_void())
+                                        : kInvalidTypeId;
+                (void)analyze_expr(cs[2], each_t);  // 让 lambda 先在符号表里落地
                 const auto& fsym = result_.symbols[cs[2]];
                 if (fsym.kind != SymKind::func) {
                     error_at(ErrCode::sema_type_mismatch, cs[2],
@@ -7977,6 +8410,11 @@ private:
     std::vector<OuterLevel> outer_scopes_{};
     static constexpr std::size_t kNoOuter = static_cast<std::size_t>(-1);
     std::size_t capture_outer_{kNoOuter};
+    /// §2.9 泛型 lambda 值绑定：decl 结点 → 待定信息（第一次调用点定型）。
+    std::unordered_map<NodeId, PendingGenericLambdaValue> pending_lambdas_{};
+    /// 非空时表示"正在单态化某个泛型 lambda"：resolve_capture 只允许捕获创建点
+    /// 快照里的那些绑定（名字 → 槽号），防止闭包捕获声明顺序在它之后的局部变量。
+    std::optional<std::unordered_map<std::uint32_t, std::uint32_t>> capture_visible_{};
 };
 
 }  // namespace

@@ -1302,3 +1302,271 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::syn_bad_assignment_target));
 }
+
+
+// f64 调用，各自单态化一份实现（一个绑定只能一种类型，见下面的负向用例）。
+CUPEL_TEST(lambda, generic_deduced_param_two_types) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    double_it := :(x: _) -> _ = { return x + x; };
+    halve := :(x: _) -> _ = { return x / 2.0; };
+    std::println("(double_it(21))$");
+    std::println("(halve(5.0))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42\n2.5\n"});
+}
+
+// 泛型 lambda 与捕获组合：lambda 体读外层局部（创建时刻的值拷贝），实参 i64 定型。
+// 降级走既有的 closure_env_new + call_indirect 通路。
+CUPEL_TEST(lambda, generic_with_capture) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    base := 100;
+    add_base := :(x: _) -> _ = { return x + base; };
+    std::println("(add_base(23))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"123\n"});
+}
+
+// 在泛型函数体内定义并调用泛型 lambda：每个 T 实例各克隆一份（T 已替换），
+// i64 与 f64 各走一次单态化。
+CUPEL_TEST(lambda, generic_inside_generic_function) {
+    auto r = run_source(R"(
+import std;
+
+apply_twice: <T: type>(v: T) -> T = {
+    twice := :(x: _) -> _ = { return x + x; };
+    return twice(v);
+}
+
+main: () -> int = {
+    std::println("(apply_twice(10))$");
+    std::println("(apply_twice(1.25))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"20\n2.5\n"});
+}
+
+// 形态 B：泛型函数返回「用 T 的闭包」。T 在实例化时被替换，返回体里的 lambda
+// 与它的名字引用都必须解析到**这个实例自己**的那份克隆（同名但类型不同）；
+// 第二行用 `_` 让返回的 lambda 再按调用点定型一次。
+CUPEL_TEST(lambda, generic_function_returning_closure) {
+    auto r = run_source(R"(
+import std;
+
+make_adder: <T: type>(v: T) -> ((T) -> T) = { return :(x: T) -> T = { return x + v; }; }
+make_mul: <T: type>(v: T) -> ((T) -> T) = { return :(x: _) -> _ = { return x * v; }; }
+
+main: () -> int = {
+    a := make_adder(10);
+    b := make_mul(2.0);
+    std::println("(a(5))$");
+    std::println("(b(1.25))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"15\n2.5\n"});
+}
+
+// 泛型 lambda 直接作为**期望函数类型**的实参：定型点是这个实参位置，
+// 捕获在创建点（也就是实参位置）解析，不需要额外标注。
+CUPEL_TEST(lambda, generic_as_function_argument) {
+    auto r = run_source(R"(
+import std;
+
+apply: (g: (i64) -> i64, v: i64) -> i64 = { return g(v); }
+
+main: () -> int = {
+    base := 10;
+    r := apply(:(x: _) -> _ = { return x + base; }, 32);
+    s := apply(:(x: _) -> _ = { return x * 2; }, 21);
+    std::println("(r)$");
+    std::println("(s)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42\n42\n"});
+}
+
+// sort / for_each 的比较器/迭代器也能写 `_`：期望签名（元素类型）由调用点给出，
+// 单态化后仍走既有的"直接 call、无闭包环境"比较器通路。
+CUPEL_TEST(lambda, generic_comparator_and_for_each) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    nums := std::vector<i64>{ 3, 1, 2 };
+    std::for_each(nums, :(x: _) -> void = { std::println("(x)$"); });
+    nums.sort([](a: _, b: _) -> bool = { return a < b; });
+    std::println("(nums[0])$ (nums[1])$ (nums[2])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"3\n1\n2\n1 2 3\n"});
+}
+
+// `-> _` 且 lambda 体里没有带值 return ⇒ 返回 void（不能误报"缺少返回值"）。
+CUPEL_TEST(lambda, generic_void_return_deduced) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    say := :(x: _) -> _ = { std::println("(x)$"); };
+    say(1);
+    say(2);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1\n2\n"});
+}
+
+// 混合形态：一个形参已标注 i64、另一个 `_`。字面量 3 先按 i32 推导，
+// 传给已标注的 i64 形参按既有赋值规则隐式提升（lower 负责 coerce）。
+CUPEL_TEST(lambda, generic_mixed_typed_and_deduced_param) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    n := 5;
+    f := :(x: _, k: i64) -> _ = { return x * k + n; };
+    std::println("(f(3, 2))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"11\n"});
+}
+
+// 负向（明确拒绝，不静默）：同一个绑定换一种类型调用。v0.1 没有运行期分发，
+// 一个绑定只保留第一次定型的那份实现，第二次必须报"只能一种类型"。
+CUPEL_TEST(lambda, generic_two_types_on_one_binding_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    f := :(x: _) -> _ = { return x + x; };
+    y := f(21);
+    std::println("(y)$");
+    z := f(2.5);
+    std::println("(z)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK_EQ(r.line_of(ErrCode::sema_type_mismatch), 8u);
+}
+
+// 负向：先赋给另一个变量再调用。类型在别名处还没定型，别名也就不可能带上签名——
+// 明确拒绝（而不是拿占位类型去 call_indirect 生成错签名）。
+CUPEL_TEST(lambda, generic_alias_then_call_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    f := :(x: _) -> _ = { return x + x; };
+    g := f;
+    y := g(21);
+    std::println("(y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}
+
+// 负向：泛型 lambda 存进容器。容器元素类型本身不支持函数值（v0.1 边界），
+// 这里确认它是明确的编译期诊断，而不是"能编译但跑出垃圾"。
+CUPEL_TEST(lambda, generic_stored_in_container_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    v: std::vector<(i64) -> i64> = ();
+    f := :(x: _) -> _ = { return x + x; };
+    v.push_back(f);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+}
+
+// 负向：lambda 体捕获**声明顺序在它之后**的局部。泛型 lambda 在调用点才单态化，
+// 若不按创建点的可见集合裁剪，就会登记一条"创建时还没赋值"的捕获（静默读到 0）。
+CUPEL_TEST(lambda, generic_capture_after_declaration_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    f := :(x: _) -> _ = { return x + later; };
+    later := 100;
+    y := f(1);
+    std::println("(y)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
+}
+
+// 负向：同一行语义的遮蔽变体——内层同名局部在 lambda **之后**声明。快照按
+// 「名字 + 槽号」比对，所以这里同样拒绝（不能拿到内层那份未赋值的槽）。
+CUPEL_TEST(lambda, generic_capture_shadowed_after_declaration_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    n := 1;
+    f := :(x: _) -> _ = { return x + n; };
+    if true {
+        n := 100;
+        y := f(1);
+        std::println("(y)$");
+    }
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_unknown_identifier));
+}
+
+// 负向：从未在调用点（或期望函数类型的位置）出现过的泛型 lambda 绑定没有类型，
+// 必须明确报错——不能留一个占位类型给 lowering。
+CUPEL_TEST(lambda, generic_unused_binding_rejected) {
+    auto r = run_source(R"(
+import std;
+
+main: () -> int = {
+    f := :(x: _) -> _ = { return x + x; };
+    std::println("no call");
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+}

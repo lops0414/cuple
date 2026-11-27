@@ -783,9 +783,15 @@ auto Parser::parse_param_list(NodeId func) -> coro::Task<bool> {
         TypeId type = kInvalidType;
         bool type_pack = false;
         if (match(Tok::colon)) {
-            type = parse_type();
-            // 类型参数包展开 `xs: Ts...`：`...` 在**类型之后**（值变长 `xs...: T` 的 `...` 在名字之后）。
-            if (match(Tok::ellipsis)) type_pack = true;
+            // `x: _`（§2.9 deduced 形参）：与省略 `: 类型` 等价——形参类型留空，
+            // 由调用点实参（泛型函数）或期望函数类型（泛型 lambda）定型。
+            if (check(Tok::identifier) && ts_.text_of(peek()) == "_") {
+                take();
+            } else {
+                type = parse_type();
+                // 类型参数包展开 `xs: Ts...`：`...` 在**类型之后**（值变长 `xs...: T` 的 `...` 在名字之后）。
+                if (match(Tok::ellipsis)) type_pack = true;
+            }
             // v0.20 参数后缀糖：T' = in，T& = inout，T&& = move。
             if (match(Tok::apostrophe)) {
                 pass = Pass::in;
@@ -2430,8 +2436,18 @@ auto Parser::parse_lambda(const Token& intro) -> coro::Task<NodeId> {
     ast_->node(lfn).a = ast_->intern(std::format("_lambda_{}", lambda_count_++));
     if (!co_await parse_param_list(lfn)) co_return kNoNode;
     TypeId ret = kInvalidType;
-    if (match(Tok::arrow)) ret = parse_type();
-    if (ret == kInvalidType) {
+    bool deduced_ret = false;
+    if (match(Tok::arrow)) {
+        // `-> _`（§2.9）：返回类型由 lambda 体的 return 表达式推导，与泛型函数的
+        // `-> _` 同一约定（留空 ⇒ sema 在单态化时收集 return 类型）。
+        if (check(Tok::identifier) && ts_.text_of(peek()) == "_") {
+            take();
+            deduced_ret = true;
+        } else {
+            ret = parse_type();
+        }
+    }
+    if (ret == kInvalidType && !deduced_ret) {
         TypeRef v{};
         v.prim = Prim::void_;
         ret = ast_->add_type(v);

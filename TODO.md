@@ -262,7 +262,7 @@
 - [x] `thread` 线程 API（§6.1/§6.3/§6.9）：`join` / `detach` / `joinable` / `id` / `thread::current_id()`；`detach` 后线程结束自动回收，运行退出前等待所有 detach 线程（FEAT-THR-020/021）；**重复 join trap `E_RT_0407`**（旧实现第二次 join 会等一个已被消耗的信号量→死锁，FEAT-THR-022）
 - [x] `thread::list()` 与线程名 `name`/`set_name`（§6.9 可观测性，FEAT-THR-023）：`thread::list()` 每行 `id=… name=… joined=…`
 - [x] `thread` 的 `park()` / `unpark()`（§6.1，FEAT-THR-024）：许可上限 1、可提前给许可；park 用 2ms 轮询 + `gc_poll_stop()` 参与 STW 协议；detach/join 之后 unpark 安全
-- [ ] `thread` 剩余 API（§6.9）：`cancel`（协作式取消点）、`.blocking()` 的 entersyscall；`cancel` 需要先在解释器循环里加取消检查点
+- [x] **`thread` 剩余 API**（§6.9，FEAT-THR-025，2026-11-28）：①`t.cancel()` 协作式取消（**复用**每 32 条指令的 GC 批次做检查点，每指令零新增；实测开销 **+0.34%**，在噪声内），取消后线程以 `E_RT_0408` 结束、`join` 有限时间返回、token 不泄漏；②`t.blocking()` = entersyscall，STW 停车时**不等它**但**根快照仍扫它**——实测停车等待从 93ms（等满 200ms 超时）降到 **0µs**。**边界**：取消是协作式的（卡在不可打断的宿主调用里要等返回）；`t.blocking()` 是 **self 语义**（接收者只为 API 形状，只覆盖紧随其后的那一次宿主调用）；脚本层看不到取消状态（`join` 是 void，状态在 ABI 返回值上）
 - [x] 宿主 → 脚本回调（无捕获 lambda/函数名；`std::function<void(std::string)>` + 字符串编组）
 - [x] **带捕获闭包**作为一等函数值（§2.9，FEAT-CLOSURE-001）：值语义捕获（创建时快照）、闭包可存变量/作实参/作返回值、嵌套闭包自动向上传播捕获；**边界**：写捕获拒绝（E_SEMA_0211）、捕获容器/用户类型拒绝（E_SEMA_0210）、作 sort 比较器/宿主回调/thread 入口/cv 谓词/按名字直接调用拒绝（E_SEMA_0212）；**环境记录 v0.1 不回收**（与 expected 箱子同策略，计入 runtime_bytes 第三本账）
 - [ ] 回调仍只支持无捕获 lambda/函数名（带捕获闭包跨宿主边界需环境存活协议，见上一条边界）

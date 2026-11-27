@@ -110,6 +110,7 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 | `E_RT_0405` | `rt_bad_handle` | 句柄 generation 过期 | 使用已回收对象的句柄（v0.3 GC 启用后）|
 | `E_RT_0406` | `rt_script_io` | 脚本文件打不开 | 宿主调 `cupel::VM::run_file` 传了不存在的路径 |
 | `E_RT_0407` | `rt_thread_already_joined` | 重复 `join` | 对同一个线程调用两次 `t.join()`（§6.9） |
+| `E_RT_0408` | `rt_thread_cancelled` | 线程被协作式取消 | 目标线程在取消检查点（每 32 条指令，或 `park` 等待中）看到 `t.cancel()` 置的标志（§6.9） |
 
 > `E_RT_0406` 与 `E_RT_0404` 必须分开：前者是"路径不对"（宿主查路径），后者是
 > "导入没人接"（宿主补注册项）。混成一个码，宿主第一眼就会去查错的地方。

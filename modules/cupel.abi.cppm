@@ -317,12 +317,24 @@ enum class Rt : std::uint8_t {
     /// 记账走 `note_runtime_alloc`：累计与 `runtime_live_bytes`（当前占用）**同时**加——
     /// 它们 v0.1 不回收，与闭包环境 / optional 箱子同策略。
     alloc_runtime = 216,  // (i32 size) -> i32
+    // —— §6.9 线程剩余 API：协作式取消 + entersyscall 申报 ——
+    /// (i32 token) -> ()：置目标线程的**取消标志**（幂等）。目标线程在解释器主循环的
+    /// 取消检查点（每 32 条指令一次）看到标志后，以 `E_RT_0408 rt_thread_cancelled`
+    /// 结束本次 `run()`/`invoke()`；`join()` 照常返回（不挂死、槽位不泄漏）。
+    /// 取消是**协作式**的：阻塞在宿主调用里的线程要等该调用返回才生效（§6.9）。
+    thread_cancel = 217,
+    /// (i32 token) -> ()：声明**当前线程**进入系统调用（Go 的 `entersyscall`）。
+    /// 申报面向"紧随其后的那一次宿主导入调用"：该调用期间本线程不参与世界停止
+    /// （STW）的停车协议（它承诺不碰线性内存/GC 对象）；调用返回即 `leavesyscall`，
+    /// 先补一次停车应答再回到解释器循环。参数 token 只提供 API 形状（与
+    /// `thread_park` 一致：动作作用于当前线程；线程自己的 token 在 spawn 返回前不可得）。
+    thread_blocking = 218,
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::alloc_runtime) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_blocking) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -542,6 +554,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_set_name: return "thread_set_name";
         case Rt::thread_park: return "thread_park";
         case Rt::thread_unpark: return "thread_unpark";
+        case Rt::thread_cancel: return "thread_cancel";
+        case Rt::thread_blocking: return "thread_blocking";
         case Rt::closure_env_new: return "closure_env_new";
         case Rt::vector_find: return "vector_find";
         case Rt::vector_count: return "vector_count";
@@ -755,7 +769,9 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_name: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::thread_set_name: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::thread_park:
-        case Rt::thread_unpark: return cupel::wasm::FuncType{{V::i32}, {}};
+        case Rt::thread_unpark:
+        case Rt::thread_cancel:
+        case Rt::thread_blocking: return cupel::wasm::FuncType{{V::i32}, {}};
         // 闭包环境记录：分配 size 字节（8 字节对齐），返回记录地址。
         case Rt::closure_env_new: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // vector 算法：kind 编码比较语义（0 有符号 / 1 无符号或布尔 / 2 f64 / 3 f32 / 4 string）

@@ -135,6 +135,8 @@ enum class Builtin : std::uint8_t {
     thread_set_name,   // t.set_name(s)
     thread_park,       // t.park() -> void：阻塞**当前**线程，直到 t.unpark()（许可可提前给）
     thread_unpark,     // t.unpark() -> void：唤醒等待 t 的线程（幂等，许可上限 1）
+    thread_cancel,     // t.cancel() -> void：置取消标志（协作式，取消检查点生效）
+    thread_blocking,   // t.blocking() -> void：当前线程申报进入系统调用（entersyscall）
     check_assert,
     panic_fatal,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
     // —— 通道（§6.3）——
@@ -5818,6 +5820,8 @@ private:
                 if (name == "set_name") return Builtin::thread_set_name;
                 if (name == "park") return Builtin::thread_park;
                 if (name == "unpark") return Builtin::thread_unpark;
+                if (name == "cancel") return Builtin::thread_cancel;
+                if (name == "blocking") return Builtin::thread_blocking;
                 return std::nullopt;
             case Prim::chan_:
                 if (name == "close") return Builtin::chan_close;
@@ -5909,7 +5913,9 @@ private:
             case Builtin::thread_joinable:
             case Builtin::thread_name:
             case Builtin::thread_park:
-            case Builtin::thread_unpark: return {0, 0};
+            case Builtin::thread_unpark:
+            case Builtin::thread_cancel:
+            case Builtin::thread_blocking: return {0, 0};
             case Builtin::thread_set_name: return {1, 1};
             case Builtin::time_unix_ms: return {0, 0};
             case Builtin::set_values: return {0, 0};
@@ -6060,7 +6066,9 @@ private:
             case Builtin::thread_name: return t_prim(Prim::string_);
             case Builtin::thread_set_name:
             case Builtin::thread_park:
-            case Builtin::thread_unpark: return t_void();
+            case Builtin::thread_unpark:
+            case Builtin::thread_cancel:
+            case Builtin::thread_blocking: return t_void();
 
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();
@@ -6937,6 +6945,8 @@ private:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:
+            case Builtin::thread_cancel:
+            case Builtin::thread_blocking:
             case Builtin::chan_close:
             case Builtin::chan_len:
             case Builtin::chan_cap:

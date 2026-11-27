@@ -778,3 +778,146 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find("unpark_detached_ok") != std::string::npos);
     CUPEL_CHECK(r.output.find("unpark_joined_ok") != std::string::npos);
 }
+
+// §6.9 协作式取消：`t.cancel()` 置取消标志，目标线程在解释器主循环的**取消检查点**
+// （每 32 条指令）看到它，以 `E_RT_0408 rt_thread_cancelled` 结束本次 run/invoke。
+// 判据（全部确定性，无 sleep 断言）：
+//   ① 用 shared atomic 握手保证"worker 已在长循环里"之后再 cancel；
+//   ② `done` 必须仍是 0——证明 worker 是被中途取消的，不是自己跑完的；
+//   ③ cancel 到 join 返回的时间上界 2s——证明线程有限时间内结束、join 不挂死。
+CUPEL_TEST(thread, cancel_stops_target_and_join_returns) {
+    auto r = run_source(R"(
+import std;
+shared go: std::atomic<i64> = 0;
+shared done: std::atomic<i64> = 0;
+worker: () = {
+    go.store(1);
+    n: i64 = 0;
+    while n < 50000000 { n = n + 1; }
+    done.store(1);            // 被取消的线程走不到这里
+}
+main: () -> int = {
+    t := thread::spawn(worker);
+    while go.load() == 0 { }  // 握手：worker 已经开始跑长循环
+    start := std::time_now_ms();
+    t.cancel();
+    t.join();
+    elapsed := std::time_now_ms() - start;
+    std::println("done=(done.load())$");
+    std::println("joinable=(t.joinable())$");
+    std::println("join_elapsed_lt_2000=(elapsed < 2000)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("done=0\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("joinable=0\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("join_elapsed_lt_2000=true\n") != std::string::npos);
+}
+
+// §6.9 取消的边界：对**已 join**、**已 detach**、以及**正在跑**的线程重复调用
+// `t.cancel()` 都必须安全（幂等：重复置 true 没有任何副作用），join 仍能正常返回。
+CUPEL_TEST(thread, cancel_is_idempotent_and_safe_after_end) {
+    auto r = run_source(R"(
+import std;
+work: () = { }
+main: () -> int = {
+    t := thread::spawn(work);
+    t.join();
+    t.cancel();                     // 已结束/已 join：槽位仍在，安全
+    t.cancel();                     // 幂等
+    std::println("cancel_after_join_ok");
+    d := thread::spawn(work);
+    d.detach();
+    d.cancel();                     // detach 后（可能仍在跑）：安全
+    std::println("cancel_detached_ok");
+    l := thread::spawn(work);
+    l.cancel();                     // 存活线程重复取消
+    l.cancel();
+    l.join();
+    std::println("cancel_live_twice_ok");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("cancel_after_join_ok\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("cancel_detached_ok\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("cancel_live_twice_ok\n") != std::string::npos);
+}
+
+// §6.9 entersyscall（`.blocking()`）：申报"紧随其后的那次宿主调用是系统调用"。
+// 窗口内该线程不参与 STW 的停车协议——它不跑解释器（`ctx_` 冻结，根照扫）、
+// 也不碰堆，STW 不该为它等满 200ms 超时。
+// 判据：主线程调 `runtime.debug_gc()`（真 STW）时，另一个线程正在 blocking 里睡眠；
+//   - `stw_runs > 0`：这一轮确实发生了 STW（否则断言没有意义）；
+//   - `stw_max_us < 100000`（100ms）：若 blocking 没被识别，STW 会等满 200ms 超时。
+// 脚本层拿不到自己的 token（见上面 park 用例的注释）：sleeper 用一次嵌套 spawn 拿到
+// 一个合法 thread 句柄充当 `blocking()` 的接收者——`blocking()` 作用于**当前线程**。
+CUPEL_TEST(thread, blocking_sleep_does_not_stall_stw) {
+    auto r = run_source(R"(
+import std;
+shared ready: std::atomic<i64> = 0;
+noop: () = { }
+sleeper: () = {
+    d := thread::spawn(noop);     // 只为拿一个 thread 句柄（API 形状；动作作用于当前线程）
+    ready.store(1);               // 告诉 main：马上进入 blocking 系统调用
+    d.blocking();                 // entersyscall：下一次宿主调用被豁免停车协议
+    std::process_sleep_ms(300);   // ← 被豁免的那次调用（窗口在这里）
+    d.join();
+}
+main: () -> int = {
+    t := thread::spawn(sleeper);
+    while ready.load() == 0 { }   // 握手：sleeper 已就绪
+    i: i64 = 0;
+    while i < 4 { runtime.debug_gc(); i = i + 1; }
+    t.join();
+    std::println("blocking_join_ok");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("blocking_join_ok\n") != std::string::npos);
+    CUPEL_CHECK(r.stats.stw_runs > 0);
+    CUPEL_CHECK(r.stats.stw_max_us < 100'000);
+}
+
+// §6.9 entersyscall 边界：窗口只覆盖**紧随其后的那一次**宿主调用；调用返回即
+// leavesyscall。这里验证窗口关闭后线程照常访问线性内存/GC 对象（string 存储、
+// vector 缓冲）不受影响，且线程正常结束、join 正常返回。
+CUPEL_TEST(thread, blocking_window_ends_after_the_call) {
+    auto r = run_source(R"(
+import std;
+shared ready: std::atomic<i64> = 0;
+noop: () = { }
+sleeper: () = {
+    d := thread::spawn(noop);
+    d.blocking();
+    std::process_sleep_ms(20);    // 被申报的窗口
+    d.join();
+    // 窗口已关闭：下面照常访问线性内存/GC 对象（string 存储 + vector 缓冲 + println）
+    msg: std::string = "after-blocking";
+    v: std::vector<i64> = ();
+    v.push_back(42);
+    std::println("(msg)$ v0=(v[0])$");
+    ready.store(1);
+}
+main: () -> int = {
+    t := thread::spawn(sleeper);
+    while ready.load() == 0 { }
+    t.join();
+    std::println("blocking_window_closed_ok");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("after-blocking v0=42\n") != std::string::npos);
+    CUPEL_CHECK(r.output.find("blocking_window_closed_ok\n") != std::string::npos);
+}

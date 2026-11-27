@@ -89,6 +89,15 @@ struct ExnObject {
     std::uint32_t tag{};
     std::uint64_t payload{};
 };
+
+/// §6.9 线程控制位：**token 表与线程 Vm 共享同一份**的取消标志。
+/// 放宿主堆（`shared_ptr`）而不是 `Vm` 的原子成员：`Vm` 必须可移动（原子成员会删掉
+/// 移动构造），而 `t.cancel()` 只拿到 token 下标，必须能定位到线程 Vm 正在轮询的那个
+/// 对象。`cancel` 由取消方写、目标线程在取消检查点读，单布尔用 relaxed 就够
+/// （真正的同步点是线程结束时的 `done` 信号量）。
+struct ThreadFlags {
+    std::atomic<bool> cancel{false};
+};
 /// 虚拟机：一个实例 = 一份独立的线性内存 + 全局变量 + 执行栈。
 /// 多个实例可以并存（§6.3 实例隔离），同一实例不适合并发调用。
 class Vm {
@@ -783,6 +792,13 @@ struct SharedState {
             /// 槽位销毁（thread_tasks 生命周期结束）时许可对象一起析构，不会悬垂。
             std::atomic<int> park_permits{0};
             std::shared_ptr<std::counting_semaphore<1000000>> park_sem{};
+            /// §6.9：取消标志（token 表是唯一事实来源）。线程的 `Vm` 持有同一份
+            /// `shared_ptr`，在解释器主循环的取消检查点上轮询。
+            std::shared_ptr<ThreadFlags> flags{std::make_shared<ThreadFlags>()};
+            /// §6.9：结束形态——线程因子取消而结束（`invoke` 返回 `E_RT_0408`）。
+            /// `join()` 在 ABI 层把它作为返回值（0/1）交回；脚本层 `t.join()` 仍是 void
+            /// （lower 对 `fiber_join` 的结果 `drop`，见 `thread_join` 的降级）。
+            std::atomic<bool> cancelled{false};
         };
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
@@ -1085,6 +1101,14 @@ struct SharedState {
     std::uint32_t reap_tick_{0};  ///< §14：墓地清理的节流计数
     /// 已处理到的 GC 事件纪元（每指令比较，避免重复进入安全点）。
     std::uint32_t gc_seen_epoch_{0};
+    /// §6.9 当前线程的取消标志（spawn 出来的线程指向自己 `ThreadTask` 的那一份；
+    /// 主执行体持有自己的一份，永远不会被 `t.cancel()` 置位）。取消检查点每 32 条
+    /// 指令读一次 `flags_->cancel`。
+    std::shared_ptr<ThreadFlags> flags_{std::make_shared<ThreadFlags>()};
+    /// §6.9 entersyscall 的"下一跳是系统调用"标记：`t.blocking()` 在**本线程**的
+    /// 宿主调用边界上置真；紧随其后的那次宿主导入调用进入时消费它并置
+    /// `gc_thread_->blocking_active`（只有本线程读写，不需要原子）。
+    bool blocking_armed_{false};
     /// 阶段 B：本 Vm 自上次主动发起 STW 以来累计分配的对象字节（节流用；Vn 本地，
     /// 分配热路径上只做一次加法）。分区里的 `alloc_since` 每次清扫都会清零，
     /// 不能用来做"每 4 MiB 才停一次车"的节流判据。
@@ -1123,6 +1147,11 @@ struct SharedState {
         /// 本 Vm 当前是否阻塞在 `join` 上（停车到齐的计数必须逐个 Vm 判断）。
         /// 放在这里而不是 Vm 里：Vm 要可移动，std::atomic 成员会删掉移动构造。
         std::atomic<bool> in_join{false};
+        /// §6.9 entersyscall：本 Vm 正处在一个**已申报的**系统调用里。
+        /// `t.blocking()` 之后的那次宿主导入调用进入时置真、返回时置假（见
+        /// `invoke_host` 的 `SyscallScope`）。STW 的停车达成判定可以跳过本 Vm：
+        /// 此刻解释器不在跑、`ctx_` 是冻结的（根扫描安全），而该调用承诺不碰堆。
+        std::atomic<bool> blocking_active{false};
         std::uint64_t mark_start_steps{};
         /// 共享灰色队列（worker 与 GC assist 都从这里取活）。
         std::vector<std::uint32_t> gray{};
@@ -2038,6 +2067,9 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         // §6.1：优先复用退役的 Vm（省掉构造 + 一堆 vector 分配），取不到再 fork。
         auto worker = acquire_reused();
         if (!worker) worker = std::make_shared<Vm>(fork_for_thread());
+        // §6.9：把 token 槽的取消标志接到线程的 Vm 上——`t.cancel()` 只拿得到 token
+        // 下标（写 `task->flags->cancel`），线程的取消检查点轮询的是同一个对象。
+        worker->flags_ = task->flags;
         std::vector<std::uint64_t> argv(nargs);
         for (std::uint32_t i = 0; i < nargs; ++i) {
             argv[i] = load_mem(args, i * 8u, 8);
@@ -2047,7 +2079,10 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         shared_->threads_pending.fetch_add(1, std::memory_order_acq_rel);
         if (t_on_worker) {
             // 嵌套 spawn：没有空闲 worker 可等，直接在独立 Vm 上同步跑完。
-            (void)worker->invoke(fidx, argv);
+            const auto rc = worker->invoke(fidx, argv);
+            if (!rc && rc.error().code == ErrCode::rt_thread_cancelled) {
+                task->cancelled.store(true, std::memory_order_release);
+            }
             shared_->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
             task->done.release();
             return token;
@@ -2076,7 +2111,11 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 }
                 shared->thread_ids_lock.clear(std::memory_order_release);
             }
-            (void)worker->invoke(fidx, argv);
+            const auto rc = worker->invoke(fidx, argv);
+            // §6.9：记录结束形态（取消 → join 的 ABI 返回值 1，见 fiber_join）。
+            if (!rc && rc.error().code == ErrCode::rt_thread_cancelled) {
+                task->cancelled.store(true, std::memory_order_release);
+            }
             if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 // 最后一个线程退出：推进纪元，让主执行体在下一个安全点补做 deferred GC。
                 shared->gc_epoch.fetch_add(1, std::memory_order_release);
@@ -2228,9 +2267,13 @@ void Vm::reset_for_reuse() {
     gc_tick_ = 0;
     reap_tick_ = 0;
     gc_seen_epoch_ = 0;
+    // §6.9：复用的 Vm 不能带上一个线程的取消标志/entersyscall 申报。
+    flags_ = std::make_shared<ThreadFlags>();
+    blocking_armed_ = false;
     if (gc_thread_) {
         gc_thread_->leaving.store(false, std::memory_order_release);
         gc_thread_->in_join.store(false, std::memory_order_release);
+        gc_thread_->blocking_active.store(false, std::memory_order_release);
         gc_thread_->parked_seq.store(0, std::memory_order_release);
         gc_thread_->phase.store(0, std::memory_order_release);
         gc_thread_->satb_local.clear();
@@ -3280,6 +3323,14 @@ void Vm::gc_stw_collect() {
                 ++n;  // 正在退出：不会再改 ctx，视为已满足停车
                 continue;
             }
+            // §6.9 entersyscall：已申报在系统调用里的线程不参与停车协议。它此刻不在
+            // 解释器循环里（`ctx_` 冻结，根快照读它是安全的），且它承诺不碰堆——
+            // 于是不必为它等停车（旧的 200ms 超时正是被这种睡眠线程拖出来的）。
+            // 注意：只"不等它"，它的根仍然会被 `gc_start_async` 正常扫描（宁可多扫）。
+            if (v->gc_thread_->blocking_active.load(std::memory_order_acquire)) {
+                ++n;
+                continue;
+            }
             if (v->gc_thread_->parked_seq.load(std::memory_order_acquire) == my_seq) ++n;
         }
         return n;
@@ -3390,6 +3441,32 @@ auto Vm::str_view(std::uint32_t hdr, std::string_view& out) -> bool {    const a
 }
 
 auto Vm::invoke_host(std::uint32_t import_index) -> Status {
+    // §6.9 entersyscall / leavesyscall（Go 的 runtime.entersyscall/leavesyscall 语义）。
+    // `t.blocking()` 申报的是"**紧随其后的那一次**宿主调用是系统调用"：
+    //   - 进入：若上一指令 `t.blocking()` 已申报（`blocking_armed_`），消费申报并把
+    //     `blocking_active` 置真 —— 本次调用期间 STW 的停车到齐判定可以跳过本线程。
+    //     安全性依据：此刻解释器不在跑（`ctx_` 冻结，根扫描不会读到并发修改），
+    //     而申报方承诺这次调用不碰线性内存/GC 对象（进入 blocking 的语义边界）。
+    //   - 退出：先清 `blocking_active`，再补一次 `gc_poll_stop()` —— exitsyscall 握手：
+    //     回到解释器之前重新参与停车协议，**绝不在根快照进行中继续改 `ctx_`**
+    //     （否则就是停车协议最怕的"被扫的 Vm 正在跑"，ASan 下表现为 container-overflow）。
+    // 申报位只在本次调用里有效（消费即清），因此 `.blocking()` 之后的下一次宿主调用
+    // 就是被豁免的那一次；再下一次回到正常停车协议。
+    struct SyscallScope {
+        Vm* vm{nullptr};
+        bool entered{false};
+        ~SyscallScope() {
+            if (vm == nullptr || !entered) return;
+            vm->gc_thread_->blocking_active.store(false, std::memory_order_release);
+            vm->gc_poll_stop();
+        }
+    };
+    const bool syscall_entered = blocking_armed_;
+    if (syscall_entered) {
+        blocking_armed_ = false;
+        gc_thread_->blocking_active.store(true, std::memory_order_release);
+    }
+    SyscallScope syscall_scope{this, syscall_entered};
     const auto& imp = module_->imports[import_index];
     if (imp.module != abi::kRuntimeModule) {
         // 宿主模块（§9）：`cpp.<mod>`。先看注册表里有没有这个符号——没有就是
@@ -3471,6 +3548,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
                           abi::Rt::thread_park, abi::Rt::thread_unpark,
+                          abi::Rt::thread_cancel, abi::Rt::thread_blocking,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -4072,10 +4150,46 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 // 2ms 轮询，循环里调用 `gc_poll_stop()` 参与 STW（否则 GC 根扫描会与
                 // 这个线程的 ctx 并发，见 fiber_join 处的说明）。
                 while (!tt.park_sem->try_acquire_for(std::chrono::milliseconds(2))) {
+                    // §6.9：取消也要能打断 park（否则被取消的线程要等一次 unpark 才结束）。
+                    if (flags_ != nullptr && flags_->cancel.load(std::memory_order_acquire)) {
+                        ctx_.trap = Diagnostic{ErrCode::rt_thread_cancelled, SourcePos{},
+                                               Span{0, 0},
+                                               "线程已被协作式取消（park 等待中）"};
+                        return std::nullopt;
+                    }
                     gc_poll_stop();
                 }
                 // 唤醒已消费 → 许可归零，下一次 park 必须重新等 unpark（不会累积）。
                 tt.park_permits.store(0, std::memory_order_release);
+                return std::nullopt;
+            }
+            case abi::Rt::thread_cancel: {
+                // §6.9：协作式取消——置目标线程的取消标志（幂等，重复调用无副作用）。
+                // 目标线程在解释器主循环的取消检查点（每 32 条指令）看到标志后以
+                // `E_RT_0408 rt_thread_cancelled` 结束本次 run/invoke：
+                // `run()`/`invoke()` 返回明确的错误，`join()` 照常返回（`done` 总会被
+                // release），token 槽位保留（`thread_tasks` 只增不删，与 park/unpark 一致）。
+                // 注意：取消是**协作式**的——阻塞在宿主调用（含 sleep/park 之外的
+                // 不可打断调用）里的线程要等该调用返回才生效。
+                const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        shared_->thread_tasks[idx]->flags->cancel.store(true,
+                                                                      std::memory_order_release);
+                    }
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::thread_blocking: {
+                // §6.9：entersyscall —— 申报**当前线程**紧随其后的那次宿主调用是系统调用
+                // （接收者只提供 API 形状，与 `t.park()` 一致：脚本层拿不到自己的 token，
+                // 见 thread_park 用例的注释）。真正的窗口在 `invoke_host` 的
+                // `SyscallScope` 里：进入下一次宿主调用时置 `blocking_active`，
+                // 返回时清掉并补一次停车应答（leavesyscall）。
+                // 语义边界：窗口内**不得**访问线性内存/GC 对象（只能做真正的系统调用）。
+                (void)as_u32(pop());
+                blocking_armed_ = true;
                 return std::nullopt;
             }
             case abi::Rt::thread_unpark: {
@@ -4144,6 +4258,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto token = as_u32(pop());
                 if ((token & kThreadTokenBit) != 0) {
                     const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    bool was_cancelled = false;
                     if (idx < shared_->thread_tasks.size()) {
                         // §6.9：重复 join 必须 trap `thread_already_joined`。
                         // 旧实现第二次进到这里会等一个已经被消耗掉的 `done` 信号量——
@@ -4170,10 +4285,16 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                             tt.th.join();
                             shared_->live_threads.fetch_sub(1, std::memory_order_acq_rel);
                         }
+                        // §6.9：join 的返回值 = 线程的结束形态（0 = 正常结束，
+                        // 1 = 在取消检查点上被取消）。脚本层 `t.join()` 的签名是 void，
+                        // lower 会 `drop` 这个值；这里保留它是为了让 ABI 层/宿主能拿到
+                        // 取消状态（`ThreadTask::cancelled` 同源）。**绝不 trap**：
+                        // 取消是预期内的协作式结束，join 方不该被它打断。
+                        was_cancelled = tt.cancelled.load(std::memory_order_acquire);
                         shared_->main_blocked_in_join.store(false, std::memory_order_release);
                         gc_thread_->in_join.store(false, std::memory_order_release);
                     }
-                    push(0);
+                    push(was_cancelled ? 1 : 0);
                     return std::nullopt;
                 }
                 const auto idx = token == 0 ? 0xFFFF'FFFFu : token - 1u;
@@ -6867,6 +6988,18 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             gc_thread_->steps.fetch_add(32, std::memory_order_relaxed);
             // 标记期的安全点 assist：mutator 顺带分摊对象（§5.2）。
             if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);
+            // §6.9 取消检查点（N = 32 条指令）：只看本线程的取消标志。
+            // 复用上面这个"每 32 条指令"的 GC 批量点，**不新增每指令开销**（本块之外
+            // 没有任何取消相关指令）。取 N=32 的理由：解释器每条指令本来就要读一次
+            // GC 纪元，32 条指令 ≈ 亚微秒级的取消延迟，远低于"有限时间内结束"的
+            // 任何判据；检查成本被既有的批量分支摊掉（实测见交付报告 / bench）。
+            // 取消是协作式的：置 `E_RT_0408` 后走与其它 trap 相同的收尾路径，
+            // 与其它 trap 相同的收尾路径，`run()/invoke()` 返回 ErrCode::rt_thread_cancelled。
+            if (flags_ != nullptr && flags_->cancel.load(std::memory_order_relaxed)) {
+                trap_now(ErrCode::rt_thread_cancelled,
+                         "线程已被协作式取消（取消检查点：每 32 条指令）");
+                break;
+            }
         }
         auto& fr = ctx_.frames.back();
 

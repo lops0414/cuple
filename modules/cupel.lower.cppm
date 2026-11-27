@@ -1829,6 +1829,12 @@ private:
                         case sema::Builtin::thread_unpark:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_unpark)] = true;
                             break;
+                        case sema::Builtin::thread_cancel:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_cancel)] = true;
+                            break;
+                        case sema::Builtin::thread_blocking:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_blocking)] = true;
+                            break;
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
@@ -8652,6 +8658,21 @@ private:
                     cb_->call(rt_index(bi == sema::Builtin::thread_park
                                            ? abi::Rt::thread_park
                                            : abi::Rt::thread_unpark));
+                }
+                return ValType::empty;
+            }
+            case sema::Builtin::thread_cancel:
+            case sema::Builtin::thread_blocking: {
+                // §6.9：`t.cancel()` 置目标 token 的取消标志；`t.blocking()` 是**当前**
+                // 线程的 entersyscall 申报（接收者只提供 API 形状，与 `t.park()` 同）。
+                // 两者都返回 void，导入签名 (i32) -> ()。
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(bi == sema::Builtin::thread_cancel
+                                           ? abi::Rt::thread_cancel
+                                           : abi::Rt::thread_blocking));
                 }
                 return ValType::empty;
             }

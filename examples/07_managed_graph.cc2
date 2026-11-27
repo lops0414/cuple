@@ -1,7 +1,7 @@
 // ===========================================================================
-// 07_managed_graph.cc2 —— GC 的边界：@managed 是显式 opt-in
-// 特性：FEAT-GC-001（@managed 引用语义）/ FEAT-GC-002（环可回收）
-//       FEAT-GC-003（析构降级为 finalizer）
+// 07_managed_graph.cc2 —— GC 的边界：自引用类型自动成为图类型
+// 特性：FEAT-GC-001（图类型：引用语义、4 字节句柄）/ FEAT-GC-002（环可回收）
+//       FEAT-GC-003（图类型析构在回收点执行）
 // 运行：cupel examples/07_managed_graph.cc2
 // 期望输出：
 //   tree has 3 children; root id = 1
@@ -13,24 +13,25 @@
 //   orphan id = 99
 // ===========================================================================
 //
-// ★ 本文件是唯一使用 GC 的示例。其余所有示例（01–06、08–10）都不分配托管对象，
+// ★ 本文件是唯一出现图类型的示例。其余所有示例（01–06、08–10）都不含图类型，
 //   因此它们的执行路径上 GC 从不运行、写屏障从不插入、栈图是空的——
-//   "不写 @managed，你的程序和 C++ 一样零 GC 开销"是可被 dump 出来验证的性质。
+//   "类型不成环就没有 GC 开销"是可被 dump 出来验证的性质（§22.2/§22.4）。
 //
 import std;
 
 // ---------------------------------------------------------------------------
-// @managed：引用语义、堆分配、由 GC 回收。适用于"图"（父子环、观察者、
-// 长生命周期的缓存），也就是 RAII 无法用值语义表达的结构。
+// 不需要任何标注：Node 的字段图里有 Node 自身（parent / children），
+// 引用图成环 ⇒ 编译器自动把 Node 判为图类型：引用语义、堆分配、由 GC 回收。
+// 适用于"图"（父子环、观察者、长生命周期的缓存），也就是值语义无法表达的结构。
 //
-// 它的 operator=(move this) 此时是 finalizer：
-//   · 调用时机不确定（不可达之后、某次 sweep 时）
-//   · 与其它对象的 finalizer 顺序不确定
-//   · 不得 throw / 不得阻塞 / 不得访问其它托管对象 / 不得复活自己
+// 图类型的 operator=(move this) 在 GC 回收点执行（不是作用域出口）：
+//   · 调用时机不确定（不可达之后、某次清扫批次）
+//   · 与其它图类型对象的析构顺序不确定
+//   · 不得 throw / 不得阻塞 / 不得访问其它图类型对象 / 不得复活自己
 // ---------------------------------------------------------------------------
-Node: @managed type = {
+Node: type = {
     id      : i64 = 0;
-    parent  : std::optional<Node> = {};     // 可空托管引用（存 4B 句柄，非指针）
+    parent  : std::optional<Node> = {};     // 可空图类型引用（存 4B 句柄，非指针）
     children: std::vector<Node> = {};       // 容器里存的也是句柄，随类型描述符被扫描
 
     operator=: (out this, i: i64) = { id = i; }
@@ -41,7 +42,7 @@ Node: @managed type = {
     }
 
     operator=: (move this) = {
-        std::println("  [finalize] node (id)$");   // 仅示例：真实 finalizer 不该打印
+        std::println("  [finalize] node (id)$");   // 仅示例：真实析构不该打印
     }
 }
 
@@ -60,16 +61,16 @@ main: () -> int = {
     }
     std::println("--- tree unreachable ---");
 
-    // --- 调试用同步回收，观察 finalizer（生产代码不应依赖手动回收）---
+    // --- 调试用同步回收，观察图类型析构（生产代码不应依赖手动回收）---
     runtime.debug_gc();
 
-    // --- 需要"确定时刻释放"的资源，不要靠 finalizer ---
-    //     正确做法：资源仍用 RAII 值类型持有，托管对象只持有它的值副本或显式句柄。
+    // --- 需要"确定时刻释放"的资源，不要靠 GC 回收点 ---
+    //     正确做法：资源仍由 RAII 值类型持有，图类型对象只持有它的值副本或显式 id。
     //     这里没有 defer —— 析构函数本身就是确定的清理点，不需要第二个机制。
     {
         f := std::fs::File.open("/tmp/cupel-managed.log");   // 语句 1
-        f.write("deterministic close, not finalizer\n");      // 语句 2
-        orphan := Node(99);               // 托管对象；它与文件无关，互不牵连
+        f.write("deterministic close, not gc\n");             // 语句 2
+        orphan := Node(99);               // 图类型对象；它与文件无关，互不牵连
         std::println("orphan id = (orphan.id)$");
     }                                     // 块结束：f 先析构（close），orphan 只等待 GC
     return 0;

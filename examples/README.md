@@ -23,9 +23,9 @@
 | `02_raii.cc2` | **零开销 RAII**：析构时机 / 逆序 / 展开 / 「没有 defer」/ move | FEAT-RAII-001..005 | 否 |
 | `03_exceptions.cc2` | cppfront 异常模型：`throw(x)`/`catch`/`rethrow()`/`expected` | FEAT-EXC-001..005, FEAT-ERR-002 | 否 |
 | `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝/移动计数、无堆返回 | FEAT-VAL-001..005 | 否 |
-| `05_interfaces.cc2` | `@interface` 虚析构 + `unique_ptr`（不用 `@managed` 的多态） | FEAT-IFACE-001..003 | 否 |
+| `05_interfaces.cc2` | `@interface` 虚析构 + `unique_ptr`（不用图类型的多态） | FEAT-IFACE-001..003 | 否 |
 | `06_containers.cc2` | vector/map/string、ranges 循环、`pre/post` 契约 | FEAT-STD-001..002, FEAT-CONTRACT-001 | 否 |
-| `07_managed_graph.cc2` | **GC 的唯一边界**：`@managed`、环回收、finalizer | FEAT-GC-001..004 | 否 |
+| `07_managed_graph.cc2` | **唯一的图类型示例**：自引用 `Node`、环回收、回收点析构（无需标注） | FEAT-GC-001..004 | 否 |
 | `08_threads.cc2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | FEAT-THR-001..006 | 否 |
 | `09_channels.cc2` | `fiber` + `chan` + `select` 管道 | FEAT-FIBER-001, FEAT-CHAN-001..003 | 否 |
 | `10_interop.cc2` | 宿主注册的类型/函数/常量/回调 | FEAT-INT-001..003 / FEAT-INT-010 | **是**（`host/host_demo.cpp`）|
@@ -63,14 +63,14 @@ done
 | 类别 | 名称 |
 |---|---|
 | I/O | `std::print` / `std::println`（配合 `(expr)$` 插值）|
-| 文件 | `std::fs::File`：`open` / `is_open` / `read_all` / `read_line` / `write` / `close`（RAII，析构必关）|
+| 文件 | `std::fs::File`：`open` / `is_open` / `read_all` / `read_line` / `write` / `close` / `id`（RAII，析构必关；`id()` 只留宿主句柄标识，§22.5）|
 | 容器 | `std::vector` / `std::map` / `std::string` / `std::optional` / `std::pair` / `std::expected` |
 | 同步 | `std::mutex` / `std::scoped_lock` / `std::condition_variable` / `std::atomic<T>` / `std::memory_order` |
 | 线程 | `thread::spawn` / `join` / `detach` / `current_id` |
 | 通道 | `chan<T>(cap)` / `<-` 收发 / `close` / `for ch do (v)`（关闭即结束）/ `select` |
 | GC | `runtime.debug_gc()`（脚本侧唯一调试入口；统计走 C++ `Vm::gc_stats()`；`gc::root` 见 §9.6，宿主侧用）|
 | 时间 | `std::after(ms)`（select 超时惯用法）/ `std::chrono` |
-| 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败打印 msg 并退出码 1，不参与逐字节比对）|
+| 断言 | `check(cond, msg)`（编译器注入的 prelude 函数，不是模块成员；失败抛 `CheckFailed`，未捕获时打印 msg 并以退出码 70 退出，不参与逐字节比对）|
 
 > **命名归属**：脚本里的 `std::` 指 **cupel 标准库**，大部分成员映射到 C++ 标准库
 > （`vector`/`string`/`mutex`/`atomic`/`chrono`/`expected`…），但 `std::fs::File` 与 `std::after`
@@ -88,6 +88,6 @@ examples/
 └── NN_topic.cc2           # 编号保证阅读顺序 = 学习顺序
 ```
 
-编号是刻意的：`01`–`06` 只用值语义与 RAII（无任何 `@managed`；容器/字符串的存储分配走 stdlib 运行时，不算选了 GC 语义），`07` 才第一次出现托管对象，
+编号是刻意的：`01`–`06` 只用值语义与 RAII（不含任何图类型；容器/字符串的存储分配走 stdlib 运行时，不算选了 GC 语义），`07` 才第一次出现自引用结构（图类型），
 `08`–`09` 引入并发，`10` 跨出语言边界，`11` 演示类的运算符重载（§2.6），`12` 演示泛型与单态化（§2.9）。这个顺序本身就是设计主张——
-**GC 是 opt-in，默认路径与 C++ 一样零开销**。
+**GC 不是开关，是类型形状的后果；没有图类型的程序与 C++ 一样零开销**。

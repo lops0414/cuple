@@ -12,7 +12,7 @@
 > 源码扩展名 = `.cc2`（cpp2 语法血统 + Cupel 的 C）；字节码 = `.wasm`（1:1 承诺）。
 > 名字与扩展名刻意解耦，将来改名不动任何文件后缀。
 >
-> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.20**（2026-11-21）；修订记录见文末附录 A
+> 实现语言：现代 C++23 · 单机解释/执行 · 本文档为设计草案 **v0.21**（2026-11-27）；修订记录见文末附录 A
 >
 
 ---
@@ -20,10 +20,10 @@
 ## 0. 设计目标一句话
 
 **"用 cpp2 的语法（含零开销 RAII 与原生异常）写字节码级的 wasm 程序，由带 Go 式 GC 的 C++23 VM 执行——
-但 GC 只在你显式要求时才出现。"**
+RAII 与 GC 不是两套机制，而是同一条析构函数的两个终点，用户无需标注。"**
 
-三条不可退让的底线：**RAII 是唯一销毁机制**（§22）、**异常是 cppfront 原本那套**（§23）、
-**交互与批处理共用一条执行路径**（§24）。
+三条不可退让的底线：**析构函数是唯一销毁机制**（§22）、**异常是 cppfront 原本那套**（§23）、
+**交互与批处理共用一条执行路径**（§24）。GC 不再是用户开关：类型形状决定终点（§22.2）。
 
 | 维度 | 决策 |
 |---|---|
@@ -41,7 +41,7 @@
 | 性能 | **解释执行必须看齐 Wren**（同机同基准 ≤ 1.00×，JIT 后 ≤ 0.75×）；未达标即视为项目失败（§19）|
 | 文档 | 使用指南按章拆分为 `docs/` 下的独立 Markdown，示例代码可执行、与实现同版本（§20）|
 | 内存正确性 | **ASan / LSan 下 0 报告、0 泄漏（0 UAF）**；自研堆须实现 poison 协议让 ASan 看得见内部边界；**不接受任何抑制白名单**（§21）|
-| 销毁模型 | **cppfront 原样的零开销 RAII：RAII 是唯一销毁机制**；值/资源类型确定销毁、无对象头无屏障；GC 仅服务显式标注的 `@managed` 图结构（§22）|
+| 销毁模型 | **cppfront 原样的零开销 RAII：析构函数是唯一销毁机制**；值/资源类型作用域终点确定销毁、无对象头无屏障；图类型由编译器按类型引用图自动判定（用户不标注），GC 回收点执行同一个析构（§22）|
 | 异常 | **保留 cppfront 的原生异常**：`throw(x)` / `catch(e: T)` / `catch(_)` / `rethrow()`；不抛时零开销（wasm `try_table`）；异常与 `expected` 分层使用（§23）|
 | REPL / CLI | `cupel x.cc2` 直接运行；`cupel` 无参数进交互 REPL；**REPL 与编译器共用唯一执行路径**，中断走正常展开（§24）|
 | 示例 | `examples/` 是**可执行规范**：每个语言特性有对应 `.cc2`，输出即断言，与 `feature_map` / `docs/guide` 三向绑定（§25）|
@@ -150,7 +150,7 @@ cupel/                                  # Git 仓库根，CMake 工程根
 ├── examples/                          # ★ 可执行规范：每个特性一个 .cc2（§25）
 │   ├── README.md                      # 索引 + 门禁 + stdlib 表面契约
 │   ├── 01_hello.cc2 … 10_interop.cc2（另有 `11_operators.cc2`、`12_generics.cc2`，§2.6/§2.9）
-│   │                                  # 编号 = 阅读顺序 = 学习顺序（01–06 无 @managed，§8 分配口径）
+│   │                                  # 编号 = 阅读顺序 = 学习顺序（01–06 不含图类型，§22.2）
 │   ├── data/words.txt                 # 06 的输入样本
 │   └── host/host_demo.cpp             # 10 的宿主侧（§9.2 Facade 三形态示例）
 └── docs/                              # 使用指南（§20）、参考手册、内部设计
@@ -230,7 +230,7 @@ Point: type = {
 }
 
 // ==== 销毁与异常（cppfront 原样，§22 / §23）====
-// 析构不是 "~T()"，而是 operator= 的 move-this 形式；RAII 是唯一销毁机制
+// 析构不是 "~T()"，而是 operator= 的 move-this 形式；析构函数是唯一销毁机制
 Resource: @value type = {
     h: i32 = -1;
     operator=: (out this, p: std::string) = { h = open(p); if h < 0 { throw(IOError{p}); } }
@@ -252,7 +252,7 @@ n := s as int;            // 显式转换，失败即异常
 // ==== unsafe 块（raw 指针能力被完全隔离）====
 unsafe {
     q := new int;         // **线性内存原始分配**（cupel.alloc，无对象头、不进 GC——unsafe 的
-                          // 语义就是自担风险的手动管理，§22 的 I1/I2 不因 unsafe 松动）
+                          // 语义就是自担风险的手动管理，§22 的 I2/I3 不因 unsafe 松动）
     *q = 10;
     raw := std::addressof(x);
 }
@@ -556,14 +556,15 @@ Task<Node*> Parser::parse_expression(int min_bp) {
 「语法完全复刻 cppfront」不等于"一个字都不加"——并发与 GC 是本项目独有的运行时能力，
 必须有语法面暴露。但**任何不在本表登记的元素都算 bug**，包括"顺手加的糖"。
 
-**已删除的两项**（v0.9 遗留，核查后撤销）：
+**已删除的三项**（v0.9 / v0.20 遗留，核查后撤销）：
 
 | 曾写 | 核查结果 | 处置 |
 |---|---|---|
 | `defer stmt;` | `ref/cppfront/source/lex.h:1142-1161` 关键字表无 `defer`；`source/` 零命中 | **删除**。清理只由析构承担（§22.7）|
 | `@resource type` | `docs/cpp2/metafunctions.md` 内建清单无 `@resource` | **删除**。move-only 用"写移动构造、不写拷贝"表达（§22.2）|
+| `@managed` / `@deferred_release` 元函数 | cppfront 无；且"手动选择 GC"本就不该由用户决定（v0.21 否决）| **删除**。图类型由类型引用图自动判定（§22.2），资源边界由编译期自动禁止（§22.5）|
 
-**保留的语法增补（7 项，逐条给出缺证与理由）**：
+**保留的语法增补（9 项，逐条给出缺证与理由）**：
 
 | # | 元素 | cppfront 是否有 | cupel 为什么加 | 施工约束 |
 |---|---|---|---|---|
@@ -572,11 +573,10 @@ Task<Node*> Parser::parse_expression(int min_bp) {
 | 3 | `ch <- v` / `v <- ch` | 无（`<-` 不在运算符表）| 收发语法比 `ch.send(v)` 更能表达阻塞语义 | **唯一新增运算符**；进 Pratt 表，左结合，优先级低于赋值、高于比较（详见 §2.4.6 D）|
 | 4 | `select { case ... }` | 无 | 多路复用是 Go 并发的必要部分 | 语句形式；`case <- ch:` / `case v <- ch:` / `case ch <- x:` / `case default:` |
 | 5 | `shared` 声明修饰符 | **无**（`lex.h:853` 只把 `shared.new` 当作 `std::make_shared` 的语法糖，不是修饰符）| §6.3：普通全局默认线程局部，跨线程共享必须显式 | 仅可用于 `namespace` 作用域变量与类成员；与 `thread_local` 互斥 |
-| 6 | `@managed` / `@deferred_release` 元函数 | 无 | GC 托管类型（§22.6）与"托管持有资源"的显式逃生口 | 元函数属于 AST 层，不动词法；`@deferred_release` 只允许与 `@managed` 同用 |
-| 7 | 泛型类型 `name: <T: type> type = {…}` | **无**（当前版 cppfront 泛型只覆盖函数/lambda：`functions.md:52/123`、`declarations.md:32`；泛型类型未进 docs/cpp2）| `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型，stdlib 无法没有它；语法沿用函数的同一形态，不另造文法 | 仅 `type` 声明位允许 `<T: type>` 参数表；实例化 = 编译期单态化（§2.9）；**特化/偏特化支持（v0.20 裁决）**：机制 = cpp2 原生 requires 尾随约束（`declarations.md:108-110`——条件为 false 的特化"如同未声明"），显式特化即写一个更受限的 requires 版本 |
-| 8 | `'` 类型后缀（参数 in 语义 / 常量类型）| 无 | C++ `const T` 的简写投影：参数写 `(x: T')` 比 `(in x: T)` 短，常量声明 `x: f32'` 一眼可辨（v0.20）| 仅类型语法位置生效（§2.2 词法注记）；与 `&`/`&&` 后缀糖构成完整参数形态 |
-| 9 | `elif` 关键字 | 无（关键字表无此项；生成代码里是 `else if`）| 深层嵌套条件下少一层缩进（v0.20）| 纯语法糖，展开为 `else if`，不新增语义；进关键字表 + 完美哈希表 |
-| 10 | `concept` 定义 `C: concept = {…}` | 无（cpp2 只**消费** C++ concept——`is` 约束里写 `std::integral` 等现成概念；concept 定义语法未进 docs/cpp2）| 自定义约束无法表达则 `is` 只能依赖 C++ 内建概念，泛型约束力残缺（v0.20 裁决：把 C++ concept 语法带过来）| 定义形态沿用 cpp2 统一声明投影；concept 体 = 编译期 bool 表达式（requires 子句 + is 判定），实例化点求值 |
+| 6 | 泛型类型 `name: <T: type> type = {…}` | **无**（当前版 cppfront 泛型只覆盖函数/lambda：`functions.md:52/123`、`declarations.md:32`；泛型类型未进 docs/cpp2）| `vector<T>` / `map<K,V>` / `chan<T>` 本身就是泛型类型，stdlib 无法没有它；语法沿用函数的同一形态，不另造文法 | 仅 `type` 声明位允许 `<T: type>` 参数表；实例化 = 编译期单态化（§2.9）；**特化/偏特化支持（v0.20 裁决）**：机制 = cpp2 原生 requires 尾随约束（`declarations.md:108-110`——条件为 false 的特化"如同未声明"），显式特化即写一个更受限的 requires 版本 |
+| 7 | `'` 类型后缀（参数 in 语义 / 常量类型）| 无 | C++ `const T` 的简写投影：参数写 `(x: T')` 比 `(in x: T)` 短，常量声明 `x: f32'` 一眼可辨（v0.20）| 仅类型语法位置生效（§2.2 词法注记）；与 `&`/`&&` 后缀糖构成完整参数形态 |
+| 8 | `elif` 关键字 | 无（关键字表无此项；生成代码里是 `else if`）| 深层嵌套条件下少一层缩进（v0.20）| 纯语法糖，展开为 `else if`，不新增语义；进关键字表 + 完美哈希表 |
+| 9 | `concept` 定义 `C: concept = {…}` | 无（cpp2 只**消费** C++ concept——`is` 约束里写 `std::integral` 等现成概念；concept 定义语法未进 docs/cpp2）| 自定义约束无法表达则 `is` 只能依赖 C++ 内建概念，泛型约束力残缺（v0.20 裁决：把 C++ concept 语法带过来）| 定义形态沿用 cpp2 统一声明投影；concept 体 = 编译期 bool 表达式（requires 子句 + is 判定），实例化点求值 |
 
 **不是语法的两项，别混进上表**：
 
@@ -690,7 +690,7 @@ lowering：pre 内联在函数入口（检查 + 违约路径调 report_violation
 | `declarations.md` | 统一声明 `name: type = value` / `name := value`；类型别名 `name :== ...`；对象别名 `name : type == ...`；**参数默认值**（`declarations.md:48`，v0.20 显式登记）；**requires 尾随约束**（`declarations.md:108`，v0.20 显式登记）；**可变参数名字/模板参数**（`name...` / `Ts...: type`，`declarations.md:7/100`，v0.20 显式登记） | §2.1、**§2.9** | 声明 v0.1；别名 v0.2；默认值/requires/variadic v0.20 |
 | `expressions.md` | UFCS：`f(x)` 仅自由 / `x.f()` 先成员后自由 / `x..f()` 仅成员；`_` 通配与显式丢弃；`is` 类型/值查询（静态+动态）；`as` 安全转换；`inspect` 模式匹配（catchall `is _` 必需）；`..<` / `..=`；`$` 捕获与字符串插值 | §2.4 | 插值/`_`/range v0.1；UFCS/is/as/inspect v0.2 |
 | `functions.md` | 参数 `in/copy/inout/out/move`/`forward`；**泛型**：deduced 参数 `(x)`/`(x: _)`、约束 `(x: _ is C)`、显式类型表 `<T: type, U: type>`、返回类型推导 `-> _`/`-> forward _`/`-> forward_ref _`、泛型 lambda；返回 `->` 与语句函数；函数类型；控制流全集；definite last-use 自动 `move` | §2.1、§2.2、§22.8、**§2.9** | v0.1（非泛型部分）；泛型 v0.2（函数）/v0.4（类型） |
-| `types.md` | `this` 参数；`this: Base` 继承（**基类是任意类**——值/资源/托管类型皆可作基类，`@interface` 只是元函数、与继承无关，见 §22.2）；`virtual`/`override`/`final`；`implicit` 转换控制；`operator=` 三形态与生成规则；`operator<=>`/`operator==` | §22、§2.6 | operator= v0.1；virtual/implicit v0.2；基类规则 v0.20 明文 |
+| `types.md` | `this` 参数；`this: Base` 继承（**基类是任意类**——值/资源/图类型皆可作基类，`@interface` 只是元函数、与继承无关，见 §22.2）；`virtual`/`override`/`final`；`implicit` 转换控制；`operator=` 三形态与生成规则；`operator<=>`/`operator==` | §22、§2.6 | operator= v0.1；virtual/implicit v0.2；基类规则 v0.20 明文 |
 | `objects.md` | 保证初始化（无未初始化对象）；`new` 堆对象 | §4 | v0.2 |
 | `namespaces.md` | `namespace` 嵌套与限定；`using` | §2.1 | v0.2 |
 | `contracts.md` | pre/post/assert、契约组、谓词、violation handler | §2.7 | v0.2 |
@@ -731,7 +731,7 @@ serialize: <T: type> (v: T) = { /*…*/ } requires (T is std::integral);
 serialize: <T: type> (v: T) = { /*…*/ } requires (T is ContiguousRange);   // 偏特化
 
 //  concept 定义（v0.20 裁决：cpp2 只消费现成 C++ concept，自定义约束语法未进 docs/cpp2，
-//  登记 §2.5 第 10 项扩展——统一声明投影，concept 体 = 编译期 bool 表达式）
+//  登记 §2.5 第 9 项扩展——统一声明投影，concept 体 = 编译期 bool 表达式）
 Numeric: concept = { requires (T is std::integral) || requires (T is std::floating_point); }
 dot: <T: Numeric> (a: T, b: T) -> T = { return a * b; }
 
@@ -761,13 +761,14 @@ Stack: <T: type> type = {
    按代入类型**重发泛型体**，单遍直发即可单态化。两路产物语义一致（§26.6-1）。
    声明点只查文法与结构，实例化点查全部语义（两阶段，与 C++ 模板同理）。
 2. **约束检查**：`is` 约束与 `requires` 尾随条件（v0.20：cpp2 原生，`declarations.md:108`）
-   在实例化点求值；自定义 `concept`（§2.5 第 10 项）同样实例化点展开；违约 → 编译期错误，
+   在实例化点求值；自定义 `concept`（§2.5 第 9 项）同样实例化点展开；违约 → 编译期错误，
    **同时报实例化点与泛型声明点两处位置**（§18.2 格式）。requires 条件为 false 的特化
    "如同未声明"（declarations.md:110）——重载决议在存活特化间进行，全不满足才报错。
 3. **产物**：每份实例化 = 独立 wasm 函数/类型，符号按参数编码（如 `add$i32$f64`）；
    **未被调用的实例化由优化器 DCE 删除，不进产物**（§26.2，与"未用函数"同一条规则）。
-4. **GC 协同**：实例化后写屏障、gcmap、对象头按具体类型生成——泛型代码不付运行期泛型税，
-   也不产生 GC 盲区（指针槽在实例化后完全可知）。
+4. **GC 协同**：实例化后按具体类型重算分类（是否图类型）、字段图、写屏障与 gcmap——泛型代码
+   不付运行期泛型税，也不产生 GC 盲区（指针槽在实例化后完全可知）。`Stack<Node>` 与
+   `Stack<int>` 的对象类别可以不同，这是单态化的直接收益。
 5. **防膨胀**：递归实例化深度上限 **512**（超限编译期报错）；`--inst-stats` 报告
    实例化总数、最大深度、每实例化代码体积；CI 对 `examples/` 产物体积设回归阈值（§16 风险 21）。
 6. **特化/偏特化（v0.20 裁决：支持）**：机制即 cpp2 requires——更受限的 requires 版本
@@ -839,7 +840,7 @@ VM 在加载模块时执行与规范完全一致的类型栈校验：
 
 - **wasm32 内存模型**：cupel 所有指针/引用/句柄 = 32 位偏移量（i32），指向 VM 的线性内存或对象堆。
 - **线性内存**（`memory` 段）承载：静态数据、字符串、unsafe 指针可达区域（`std` 缓冲区）。
-- **对象堆**（GC 管辖）承载：所有 `fiber`/new 出来的聚合对象、闭包、channel、slice——见 §4。
+- **对象堆**（GC 管辖）承载：图类型对象、逃逸到堆的值对象、闭包环境、channel buffer、slice 存储——见 §4 与 §22.2（对象类别由编译器判定，用户无标注）。
 - 两个空间统一**句柄空间**（i32 值按区间区分：线性内存偏移 / GC 堆压缩句柄）；
   GC 堆物理上在宿主侧 64 位内存，**不占 wasm 线性内存页**——REPL 重建实例、data 段写入
   都不会触碰 GC 堆（§24.3 的坑 1 因此只关乎线性内存常量区）。
@@ -883,7 +884,7 @@ template <class T, class... Args>
  [ -8B 对象头 ][ T 对象体 ]
  对象头（union 8B）:
    bits[0..47]  size/类型索引 (wasm type idx 或 GC 类型描述符 id)
-   bits[48..55] 标记位: grey/black/white, pinned, finalizer 需要否
+   bits[48..55] 标记位: grey/black/white, pinned, dtor 需要否（图类型：有非平凡析构才置位）
    bits[56..63] 分配 epoch（用于混合写屏障的 shadow 比对）
 ```
 
@@ -918,7 +919,7 @@ template <class T, class... Args>
   混合屏障的关键性质：**标记期间删除或插入的指针都会被扫描**，mutator 无需 STW 重扫栈。
 - **STW 仅两小段**（目标各 < 0.5ms）：
   1. **Sweep termination STW**：清扫收尾、检查标记是否完成。
-  2. **Mark termination STW**：finalizer/清理、开启下一轮清扫。
+  2. **Mark termination STW**：图类型析构/清理、开启下一轮清扫。
   栈重扫因混合屏障被取消——这是 Go 达成亚毫秒暂停的核心，直接照搬。
 
 ### 5.2 触发与节奏
@@ -1303,16 +1304,17 @@ for (;;) {
 | `std::map<K,V>` / `set<K>` | Swisstable 风格哈希表（GC 感知）；拷贝 = 整体深拷贝（§22.11）|
 | `std::expected<T,E>` | C++23 `std::expected` 直通；与异常分层使用（§23.5）|
 | `std::chrono` / `time` | C++ chrono 直通 |
-| `std::fs::File` | **cupel stdlib 的 API（C++ 没有这个类型，对应物是 `std::fstream`）**：`open`/`is_open`/`read_all`/`read_line`/`write`/`close`，析构必关 |
+| `std::fs::File` | **cupel stdlib 的 API（C++ 没有这个类型，对应物是 `std::fstream`）**：`open`/`is_open`/`read_all`/`read_line`/`write`/`close`/`id`，析构必关；`id()` 放弃所有权、只留宿主句柄标识（§22.5 通道 A）|
 | `std::after(ms)` | **cupel stdlib**：一次性超时通道，`select` 的超时惯用法（§6.3）|
 | `gc::collect` / `gc::stats` | **cupel stdlib**：显式回收与统计；`gc::root` 见 §9.6（宿主侧）|
 | `check(cond, msg)` | **编译器注入的 prelude 函数**（不是 stdlib 模块成员）：失败**抛 `CheckFailed` 异常**（可 `catch`，§23），未捕获时打印 `file:line: check failed: msg` 后以退出码 `70` 退出（§24.1）——与 §18.7.1 的"脚本级异常"通道同一条，**不是 trap、也不是退出码 1**（v0.17 修正 §8 旧表述）；示例用它做断言（§25.3）|
 | `std.thread`（`thread`/`mutex`/`rwlock`/`condvar`/`semaphore`/`barrier`/`atomic`/`thread_local`/`chan`） | **内建原语**，由 VM 直接实现（futex + 原子指令），非 stdlib 模拟；详见 §6.2–§6.5 |
 
-> **分配口径（v0.12 裁决）**：容器/字符串的 buffer 走 GC 堆的 `cupel.alloc`（原始存储，
-> **无对象头**）；`@managed` 实例化才走 `cupel.alloc_managed`（对象头 + finalizer 注册 +
-> 托管登记）。二者分开 import、分开计数：用了容器 ≠ 选了 GC 语义。
-> §22.4 的"零开销"门禁只看 `alloc_managed`。
+> **分配口径（v0.12 裁决，v0.21 修订）**：容器/字符串的 buffer 走 GC 堆的 `cupel.alloc`
+> （原始存储，**无对象头**）；图类型实例才走 `cupel.alloc_graph`（对象头 + 类型描述符里的
+> 析构索引 + 字段图登记）。二者分开 import、分开计数：用了容器 ≠ 选了 GC 语义。
+> §22.4 的"零开销"门禁只看**用户类型**的 `alloc_graph`；运行时内部对象（闭包环境 /
+> channel buffer / fiber 栈）走 `cupel.alloc_runtime`，单独记账（§22.1 三本账）。
 > **泛型归属**：容器不是内建魔法——`vector<T>` 等全部用 §2.9 的泛型机制写成
 > （stdlib 本身就是普通 cupel 泛型代码），v0.4 与泛型类型机制同版交付。
 
@@ -1514,7 +1516,7 @@ main: () -> int = {
 | 级别 | 判定条件 | 传递方式 | 生命周期 | 典型例子 |
 |---|---|---|---|---|
 | **Inline（零封送）** | `std::is_trivially_copyable_v<T>` 且不含指针/句柄字段，`sizeof(T) ≤ 16` | 按 wasm 标量多值（i32/i64/f32/f64 组合）直接压栈；大聚合按线性内存传地址 | 调用期值语义，无登记 | `Point`、`float3`、`Rect` |
-| **Handle（不透明句柄）** | 含非平凡析构 / 有身份 / 含 STL 成员 | `i32` 句柄索引 → 宿主侧 handle 表 `{type_id, generation, T*}` | 引用计数 + generation 防悬垂；可注册 finalizer | `Counter`、`std::string`、`File` |
+| **Handle（不透明句柄）** | 含非平凡析构 / 有身份 / 含 STL 成员 | `i32` 句柄索引 → 宿主侧 handle 表 `{type_id, generation, T*}` | 引用计数 + generation 防悬垂；handle 表释放时调用宿主析构 | `Counter`、`std::string`、`File` |
 | **Root（脚本对象被宿主持有）** | 宿主持有脚本 class 实例 | `cupel::gc::root<T>` RAII | 注册为 GC root（§9.6） | 脚本回调对象、观察者 |
 
 选择规则（编译期自动判定，可用 `.force_handle()` / `.force_inline()` 覆盖）：
@@ -1587,8 +1589,9 @@ button.set_handler([on_click](int id) { (void)on_click(id); });
 3. **注册类型含 GC 指针时需提供 trace 描述**：
    `m.class_<Node>("Node").field<&Node::next>("next")` 时，若 `next` 为脚本对象指针，
    builder 自动登记该字段偏移到 GC 的字段图（field map）；否则标记器无法追踪 → 悬垂。
-4. **finalizer**：Handle 型宿主对象由 handle 表释放时调用析构；脚本对象若注册了 `__drop`，
-   由 GC finalizer 线程在标记结束后调用（不保证及时性，不得依赖其释放稀缺资源）。
+4. **析构**：Handle 型宿主对象由 handle 表释放时调用宿主析构；脚本侧图类型的析构由 GC
+   在回收点调用（§22.6），不保证及时性；图类型本就不允许持有稀缺资源（§22.5），
+   所以"晚释放"不会波及 fd/socket/锁。
 
 ### 9.7 安全模型
 
@@ -1776,7 +1779,7 @@ cupel::compile<cupel::pipeline::full>(src);   // 慢速路径：AST→HIR→MIR�
 |---|---|
 | v0.1 | **全手写** Lexer/Tokenizer + 递归下降/Pratt Parser（**对称协程形态**：`Task`/`Generator`/分段 `Arena`，§2.4.6；cpp2 文法核心子集，含 golden 测试、深度压测与依赖审计）→ 校验器 → 解释器，标量算术 + 函数 + 结构化控制流，单线程，bump 分配器 + start_lifetime_as，无 GC（泄漏式 arena）；**销毁与异常同步落地**（§22/§23：`operator=(move this)` 逆序析构、`try_table` 展开、`throw(x)`/`catch`/`rethrow()`）；**CLI 双形态**（`cupel x.cc2` 直跑 + `cupel` 进 REPL 基础版，§24）；本版即 §12.1 快速路径（单遍直发，无 AST/MIR；§26 从 v0.2.5 起）；`_` 丢弃与 `..<`/`..=` 范围运算符（§2.8）；示例 `01`–`04` 全绿 |
 | v0.1 前置（v0.0 骨架） | Git 仓库 + CMake(≥3.30) + `CMakePresets.json` + **C++20 模块骨架**（core/syntax/sema/wasm 空模块可编译）+ `import std;` 工具链实测 + 自研 `cupel.test` + **致命路径设施**（§18.7：零弹窗、`exit 3/4`、`fatal_trap.txt` 就地符号化，含子进程自测）+ `Tests/Unit/feature_map.tsv` 与 CI 门禁（§17、§18）|
-| v0.2 | 聚合对象 + 堆 + 三色并发 GC（含混合屏障、gcmap）+ STW 统计上报；**`@managed` 与 finalizer 语义**（§22.6）；**REPL 声明重建**（会话模块 + 保留线性内存 + `:save`，§24.3）；**类运算符重载（§2.6）**；**契约 pre/post/assert + 契约组（§2.7）**；UFCS/is/as/inspect/别名/using/virtual/implicit（§2.8 矩阵 v0.2 项）；**泛型函数/lambda/`forward`/约束/返回推导（§2.9）**；示例 `05`–`07` 全绿 |
+| v0.2 | 聚合对象 + 堆 + 三色并发 GC（含混合屏障、gcmap）+ STW 统计上报；**自动图类型判定与 GC 回收点析构**（§22.2/§22.6）；**REPL 声明重建**（会话模块 + 保留线性内存 + `:save`，§24.3）；**类运算符重载（§2.6）**；**契约 pre/post/assert + 契约组（§2.7）**；UFCS/is/as/inspect/别名/using/virtual/implicit（§2.8 矩阵 v0.2 项）；**泛型函数/lambda/`forward`/约束/返回推导（§2.9）**；示例 `05`–`07` 全绿 |
 | v0.2.5 | **优化器 v1（§26；慢速路径贯通，§12.2/§12.3）**：HIR→MIR（SSA+CFG）完整改造 + Pass 3/4/5/6/7/8/9（常量折叠、SCCP、死分支、GVN、DCE、无用变量、复制传播）+ 结构化重建 + `--opt-stats` / `--verify-ir` / `-O0/-O1/-O2` 三档；`opt/` 反证用例全套；差分测试（快速 vs 慢速路径逐字节一致，§26.6-1）进 CI |
 | v0.3 | **多线程地基（第一优先级，§6）**：F-M-P 调度器 + `fiber` + channel + GC assist；`thread::spawn/join/detach`（**= `std::thread` 构造的语法糖，T 池外运行，不进 F-M-P**，§6.1）；futex（`memory.atomic.wait/notify`）+ `mutex` + `condition_variable` + `atomic<T>`；共享内存（shared 标志 + max）；`Tests/Unit/thread/` 全套 + TSAN 零告警 |
 | v0.3.1 | 同步原语补全：`shared_mutex` / `semaphore` / `barrier` / `latch` / `once` / `atomic_ref` / `thread_local` 语义校验；`Sendable` 编译期检查；死锁检测（等待图）|
@@ -1877,7 +1880,7 @@ main: () -> int = {
 | §6.7 多线程 GC | 无外部参照（自研）；Go runtime `mgcmark.fiber` 设计思路 + `std::atomic` 语义 | 屏障原子化、TLAB 根、分批 STW |
 | §22 销毁模型（RAII）| `cppfront/docs/cpp2/types.md`（`operator=` 三形态、`move this` 即析构、成员逆序销毁、`this: Base` 基类写法）、`metafunctions.md`（`@value` / `@interface` 生成什么）| **逐一对照**：cupel 的 `operator=(move this)` 必须是 cppfront 那个语义，不许自创 `~T()` |
 | §22.7 没有 `defer` | `source/lex.h:1142-1161` 关键字表（无此项）、`docs/cpp2/types.md:39`（清理只有析构）| 核查结论与替代写法（作用域/已有 RAII 类型/自定义守卫）|
-| §22.5/§22.6 GC 边界与 finalizer | 无外部参照（自研）| 三条不变式（§22.1）+ 五条 finalizer 约束（§22.6）即规范 |
+| §22.5/§22.6 资源边界与图类型析构 | 无外部参照（自研）| 四条不变式（§22.1）+ 五条图类型析构约束（§22.6）即规范 |
 | §23.2 异常语法 | `cppfront/docs/cpp2/functions.md`（`throw`/`try`/`catch` 一节）、`docs/cpp2/contracts.md`（post 在异常下不求值）、`source/parse.h:7014`（`throw` 必须带括号）| 语法零自创；`rethrow()` 是函数不是语法（§23.2）|
 | §23.4 异常字节码 | `wasm-spec/document/core/syntax/instructions.rst`（`try_table`/`throw_ref`/`catch_all`）、`binary/modules.rst`（**tag section id 13**）、`valid/instructions.rst`、`exec/instructions.rst` | 编码与校验逐条实现；`ref/wasm-spec` **已含**该提案（与 threads 不同，无缺口）|
 | §24 CLI / REPL | 无外部参照（自研）| 单一执行路径（§24.2）与三路等价测试是唯一验收口径 |
@@ -1954,10 +1957,12 @@ main: () -> int = {
    残余风险：①poison 与 quarantine 带来 2–3× 时间/内存开销，故**检测构建与 §19 基准构建
    必须物理分离**，混用会得出错误性能结论；②读到未初始化内存 ASan 不报，需 MSan（暂列 v0.6 后）；
    ③数据竞争型 UAF 只能靠 TSAN，单一工具绿灯不构成 0 UAF 结论。
-15. **RAII 与 GC 的边界误用**（§22.5）：把资源类型（fd/socket/锁）放进 `@managed` 对象，
-    等于把"确定释放"换成"某次 GC 之后"，但代码语法上完全合法，评审很难靠肉眼抓住。
-    缓解手段——编译期禁止该组合（默认报错），逃生通道必须写 `@deferred_release`，
-    并把它做成 ``tools/gate/deferred_release_count`` 的**趋势指标**（数量只许降不许升）。
+15. **资源类型进入图类型**（§22.5）：把资源类型（fd/socket/锁）放进图类型对象，等于把
+    "确定释放"换成"某次 GC 之后"。v0.21 起这是**编译期错误**（字段图自动检测），
+    不再依赖评审肉眼；`@deferred_release` 逃生口已删除。残余风险——① 资源藏在整数 id
+    背后时编译器无法识别（通道 A 的自然后果），只能靠宿主注册 API 的 `bad_handle` trap
+    兜底；② 图类型析构的间接阻塞 / 复活无法静态判定，靠调试构建 trap + 发布构建计数
+    （§22.6），并要求 ``tools/gate/gc_dtor_violation`` 的计数只许降不许升。
 16. **wasm EH 提案的工具链支持面**（§23.4）：`try_table` / `catch_all_ref` / `throw_ref` 在
     wabt、wasm-tools、各浏览器引擎里的落地版本不一致，可能出现"我们能生成、校验器不认"。
     缓解手段——`ref/` 基线锁定 commit（§15.1）、CI 里对同一产物跑两个校验器、
@@ -2191,8 +2196,8 @@ Tests/
 │   │   ├── ctor_fail_no_leak_test.cpp # out 参数构造抛出：已构成员被销毁、无泄漏
 │   │   ├── moved_from_test.cpp        # 移空对象可安全析构；移动后使用必须编译失败
 │   │   ├── scope_guard_test.cpp       # 自定义守卫类型：析构执行一次、不可拷贝、动作 noexcept
-│   │   ├── managed_no_resource_test.cpp # @managed 持有资源类型必须编译失败（§22.5）
-│   │   ├── finalizer_rules_test.cpp   # finalizer 五条约束（阻塞/访问他人/复活 → trap）
+│   │   ├── graph_no_resource_test.cpp  # 图类型持有资源类型必须编译失败（§22.5）
+│   │   ├── graph_dtor_rules_test.cpp  # 图类型析构五条约束（阻塞/访问他人/复活 → trap）
 │   │   ├── throw_syntax_neg_test.cpp  # 裸 `throw x;` 必须编译失败（parse.h:7014）
 │   │   ├── catch_order_test.cpp       # 首个匹配分支；catch(_) 兜底
 │   │   ├── rethrow_identity_test.cpp  # rethrow() 不拷贝、异常对象地址不变
@@ -2230,13 +2235,14 @@ Tests/
 │   │   ├── keep_dtor_test.cpp         # 未使用但非平凡析构 ⇒ 析构调用必须仍在
 │   │   ├── safepoint_test.cpp         # for(;;) 内抢占检查不可删（GC stress 下有超时断言）
 │   │   ├── trap_order_test.cpp        # 除零先于日志，优化后顺序不变
-│   │   ├── escape_test.cpp            # 不逃逸 @managed ⇒ alloc_managed import 计数 0（§8 分配口径）
+│   │   ├── escape_test.cpp            # 不逃逸的图类型 ⇒ alloc_graph import 计数 0（§8 分配口径）
 │   │   ├── gvn_inline_test.cpp        # 重复计算/内联阈值边界
 │   │   ├── structurize_test.cpp       # CFG→block/loop/if，含 try_table 边界
 │   │   ├── unreachable_replace_test.cpp # 死区整段替换为单条 unreachable
 │   │   ├── differential_o0_o2_test.cpp  # examples/ 全量 -O0 vs -O2 逐字节一致
 │   │   └── compile_budget_test.cpp    # 1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms
 │   ├── gc/
+│   │   ├── graph_dtor_test.cpp         # GC 回收点析构恰好一次、顺序无关、超预算 trap（§22.6）
 │   │   ├── mark_sweep_test.cpp
 │   │   ├── write_barrier_test.cpp     # 混合屏障：删除/插入两路径（含原子指针写）
 │   │   ├── gc_assist_test.cpp
@@ -2734,7 +2740,7 @@ docs/
 │   ├── 08-collections-and-stdlib.md   # vector/map/string/slice、std 模块
 │   ├── 09-concurrency.md              # fiber/thread/mutex/condvar/atomic/chan（对应 §6）
 │   ├── 10-host-interop.md             # 宿主注册类型与函数、双向调用（对应 §9）
-│   ├── 11-ownership-and-raii.md       # ★ RAII 是唯一销毁机制、三类对象、GC 边界（§22）
+│   ├── 11-ownership-and-raii.md       # ★ 一条析构函数、两个终点：值/资源/图类型与 GC 边界（§22）
 │   ├── 12-exceptions.md               # ★ throw/try/catch/rethrow、异常安全、trap 不可捕获（§23）
 │   ├── 13-repl-and-cli.md             # ★ REPL 用法/命令/续行/中断、CLI 选项与退出码（§24）
 │   ├── 14-embedding.md                # 嵌入宿主程序、生命周期、线程 attach
@@ -3025,61 +3031,112 @@ CI 用「退出码 + 文件是否存在」两列就能分流，不必人读日�
 
 ---
 
-## 22. 所有权与销毁：零开销 RAII（cppfront 原样保留）
+## 22. 所有权与销毁：一条析构函数，两个销毁终点
 
-> **定位声明（不可协商）**：cupel 的销毁模型就是 cppfront 的模型——**RAII 是唯一的销毁机制**。
-> 不搞"GC + 手动 close"的双轨制，更不允许 GC 成为"忘了写析构"的兜底。
-> GC（§5、§7）的地位被严格限定：**它只服务一类对象（`@managed` 图结构），
-> 且这类对象的存在必须在源码里显式标注**。默认路径上，cupel 与 C++ 一样：没有 GC、
-> 没有写屏障、没有对象头、没有运行时析构注册表。
+> **定位声明（v0.21 重构，不可协商）**：cupel 的销毁机制只有一种——用户写的**析构函数**
+> （cppfront 的 `operator=: (move this)`）。用户**不写**任何"请 GC 管理这个对象"的标记，
+> 也不写 `free` / `defer`（`close()` 只作为显式错误上报手段，正常释放仍由析构完成）；
+> 对象走栈还是走 GC 堆，由编译器按**类型引用图的形状**
+> 自动判定（§22.2）。析构终点有两个，执行的是同一段析构代码：
+> **① 静态终点**——作用域出口（含 `return` / `break` / `continue` / 异常展开），
+> 由 lowering 按 cfront 的方式逐层插入析构调用（§22.3）；
+> **② 动态终点**——共享图对象不可达后的 GC 回收点，由 GC 按类型描述符里的析构索引调用
+> 同一个析构函数（§22.6）。
+>
+> 一句话：**GC 只决定"内存何时可以复用"，析构函数决定"逻辑资源何时释放"；
+> 二者由编译器接在一起，用户只写析构。** 默认路径（不含图类型的程序）与 C++ 一样：
+> 没有对象头、没有写屏障、没有运行时析构注册表。
 
-### 22.1 三条不变式
+### 22.1 四条不变式（v0.21 取代 v0.9 的 I1–I3）
 
 | 编号 | 不变式 | 违反时的表现 |
 |---|---|---|
-| **I1** | 存储在词法作用域内的对象，**销毁时刻由作用域决定**，与 GC 无关 | 编译期错误（把资源塞进托管对象，见 §22.5）|
-| **I2** | 只有 `@managed` 类型的对象可以没有确定销毁时刻 | 默认 `type` 无此豁免，写不出来 |
-| **I3** | **不存在第二种清理机制** | 没有 `defer`（§22.7 核实结论）；finalizer 就是托管对象的析构（§22.6）|
+| **I1** | 每个对象有且只有一个析构函数；**不存在第二种清理机制**（无 `defer`、无手动 `free`/`close` 调用、无外部回收回调 API） | 语言不提供这些写法 |
+| **I2** | 析构终点由所有权形态唯一决定：值/资源类型 → 静态终点；图类型 → 动态终点 | 编译器自动分类，不存在"选错开关"|
+| **I3** | **含资源的类型必须走静态终点**：fd / socket / 锁 的释放时刻必须确定 | 图类型含资源字段 → 编译期错误（§22.5）|
+| **I4** | 图类型在 GC 回收点执行的就是 I1 的同一个析构函数，不是另行注册的回调 | 语言不提供注册回调的 API；GC 元数据只有类型描述符里的析构索引 |
 
-"零开销"的第一含义不是"快"，而是**你不为不用的东西付费**。校验口径（v0.12 裁决，
-消灭"容器 buffer 在 GC 堆（§8）"与旧门禁"零 GC import"的自相矛盾）分**两本账**：
+"零开销"的第一含义不是"快"，而是**你不为不用的东西付费**。校验口径（v0.21 重定，
+承接 v0.12 的分配口径并补上第三本账）分**三本账**：
 
-- **用户语义账**：`@managed` 是唯一的 opt-in 开关。`examples/01`–`06`、`08`–`10` 没有任何
-  `@managed`，因此产物中**无 `alloc_managed` 调用、无对象头写入、无 finalizer 注册、
-  无托管登记**——dump 出 wasm 逐条核对（§22.4），不是口头承诺。
-- **stdlib 存储账**：容器/字符串的 buffer 在 GC 堆（§8），用了容器就有 `cupel.alloc` 调用、
-  `cupel.gcmap` 非空、GC 会运行——这是存储需求，与"用户选了 GC 语义"正交，不进 §22.4 门禁。
-  旧表述"零 GC 分配、无写屏障、空栈图"既不符合事实（容器在分配），还漏掉真正的危险：
-  **buffer 被 GC 漏扫 = UAF**，恰恰必须靠 gcmap 把容器指针登记成根来防（§5.3）。
-  两本账分开计数，各自机器可查。
+- **用户语义账**：源码里没有"启用 GC"的写法。`examples/01`–`06`、`08`–`10` 不含图类型，
+  因此产物中**没有用户类型的 `alloc_graph` 调用、没有对象头写入、没有析构索引登记**——
+  `--dump-object-kinds` 与 wasm 逐条核对（§22.4），不是口头承诺。
+- **stdlib 存储账**：容器/字符串的 buffer 在 GC 堆（§8），走 `cupel.alloc`（原始存储、
+  **无对象头**）；用了容器就有 `cupel.alloc` 调用、`cupel.gcmap` 非空、GC 会运行——
+  这是存储需求，与"用户选了 GC 语义"正交，不进 §22.4 门禁。
+- **运行时内部账**：闭包环境、channel buffer、fiber 栈等运行时对象走 `cupel.alloc_runtime`
+  （对象头 + 内部类型描述符），不计入用户类型门禁。
 
-### 22.2 三类对象（语法上就能分清）
+三本账分开计数，各自机器可查。旧表述"零 GC 分配、无写屏障、空栈图"既不符合事实
+（容器在分配），还漏掉真正的危险：**buffer 被 GC 漏扫 = UAF**，恰恰必须靠 gcmap
+把容器指针登记成根来防（§5.3）。
 
-| 类别 | 声明 | 存储位置 | 语义 | 销毁 | 额外开销 |
+### 22.2 三类对象：分类由类型形状决定，不由用户标注决定
+
+分类只看**类型引用图**（编译期可判定、跨模块稳定）：
+
+1. 内联字段（值类型成员、容器元素类型）产生**内联边**；
+2. `*T` 字段（安全代码里的受管指针）与闭包按引用捕获产生**引用边**；
+3. 若类型 `T` 在引用图中可达 `T`（自环，或 `T` 所在的强连通分量大小 > 1），
+   `T` 是**图类型**，该分量中所有类型都是图类型；
+4. 其余类型是**值类型**；若 `T` 的字段图（递归）中含**资源类型**（fd/socket/锁/
+   不可拷贝句柄），则 `T` 是**资源类型**（必须仅可移动）。
+
+注：`*T` 指向的**独立堆对象**由 GC 回收（走 `alloc_graph`，带对象头）；若 `T` 有非平凡析构，
+回收点执行它。`T` 本身是值类型不改变这一点——"图类型"描述的是**类型是否成环**，
+不是"这个对象在哪"。
+
+| 类别 | 判定 | 存储位置 | 语义 | 析构终点 | 额外开销 |
 |---|---|---|---|---|---|
-| **值类型**（默认）| `type` / `@value type` / 内建标量 | 栈帧、内联在父对象、线性内存 | 值语义：拷贝 = 拷贝对象本体 | **确定**，作用域逆序 | **0**（无头 / 无屏障 / 无注册）|
-| **资源类型**（仅可移动）| 写 `operator=: (move this)` 析构 + `operator=: (out this, move that)` 移动构造、**不写拷贝**；要显式声明不可拷贝可加 `@noncopyable` | 同上 | **仅可移动**（C++ 规则：声明了移动构造，拷贝构造不生成），持有 OS 句柄 | **确定**，且析构强制 `noexcept` | **0** |
-| **托管类型** | `@managed type` 或 `@managed class`（cupel 元函数，§2.5 登记）| GC 堆，变量是 4B 句柄（§4.3）| 引用语义：拷贝 = 拷贝句柄 | **不确定**，不可达后 sweep 时 finalizer | 分配 + 写屏障 + 扫描 |
+| **值类型**（默认）| 引用图无自环、字段图无资源 | 栈帧、内联在父对象、容器 buffer | 值语义：拷贝 = 拷贝对象本体 | **静态**：作用域逆序（cfront 式插入，§22.3）| **0**（无头 / 无注册；含 GC 指针时按字段图登记）|
+| **资源类型**（仅可移动）| 字段图含资源 | 同上 | **仅可移动**（写移动构造、不写拷贝；必要时 `@noncopyable`）| **静态**，且必须；析构强制 `noexcept` | **0**（含 GC 指针时同值类型，按字段图登记）|
+| **图类型**（编译器自动判定）| 引用图含自环 / SCC | GC 堆，变量是 4B 句柄（§4.3）| 引用语义：拷贝 = 拷贝句柄 | **动态**：不可达后 GC 回收点执行析构（§22.6）| 分配 + 写屏障 + 扫描 |
 
-> **勘误**：v0.9 在这里写过一个 `@resource` 元函数，说它是"cupel 新增的元函数"。
-> 核查 `ref/cppfront` 后确认——cppfront **没有** `@resource`（`docs/cpp2/metafunctions.md`
-> 的内建清单里只有 `ordered`/`copyable`/`value`/`basic_value`/`struct`/`hashable`/`interface`/
-> `polymorphic_base`/`union`/`encapsulated`/`noncopyable`/`singleton`/`autodiff`/`enum`/`flag_enum`/
-> `print`/`regex`/`name` 等），而且**也不需要**：cpp2 的类就是 C++ 的类，
-> 写了移动构造不写拷贝，类型自然就是 move-only，`File` 不会被误拷贝。
-> 所以 `@resource` 已删除，不再新增这个元函数。
+判定例子（这八行就是 `--dump-object-kinds` 的验收语料）：
 
-**继承规则（v0.20 明文，破除"只有接口可以当基类"的误读）**：cpp2 的继承就是 C++ 的
-继承——`this: Base` 的 **Base 是任意类**：值类型、资源类型、`@managed` 托管类型、
-`@interface` 接口、普通多态基类（`@polymorphic_base`）皆可。`@interface`
-（`metafunctions.md:170-174`）只是元函数：让函数默认纯虚、补虚析构，**它不进入语言
-文法、不产生任何继承限制**（cpp2 没有 C#/Java 式硬编码 interface——原文："Cpp2 has
-no `interface` feature hardwired into the language"）。多态布局：凡含虚函数的类
-对象加 vptr（走 wasm table `call_indirect` 分发，§3.1），与 C++ 对象模型一致。
+| 声明 | 分类 | 理由 |
+|---|---|---|
+| `Vec2: type = { x: double; y: double; }` | 值类型 | 无引用边 |
+| `Node: type = { value: int; next: *Node; }` | 图类型 | `Node → Node` 自环 |
+| `Tree: type = { left: *Tree; right: *Tree; }` | 图类型 | 自环 |
+| `Holder: type = { p: *int; }` | 值类型（含 GC 句柄）| `p` 指向堆上的 `int`，`int` 无字段，不成环；`Holder` 栈槽按 gcmap 登记 |
+| `std::fs::File` | 资源类型 | 仅可移动、持有 OS 句柄 |
+| `FileHolder: type = { f: std::fs::File; }` | 资源类型 | 内联资源字段 |
+| `Bad: type = { next: *Bad; f: std::fs::File; }` | **编译错误** | 图类型含资源字段（§22.5）|
+| `std::vector<Node>` | 值类型（元素为图类型时拷贝句柄）| 容器本体无环；元素语义按元素自身（§22.11）|
 
-### 22.3 销毁时机（六条规则，与 C++/cppfront 一致）
+**为什么删掉 `@managed` / `@deferred_release`（v0.21 决议，否决 v0.9 的显式 opt-in）**：
 
-1. **局部对象**：作用域退出时逆序销毁（含 `break`/`continue`/`return`/`goto` 跳出）。
+- 用户不需要"选择 GC"。是否需要动态生命周期由**数据结构形状**客观决定：写了
+  `next: *Node` 就是图，写了内联字段就是值。让用户标注等于把编译器本可做的推断
+  外包给用户，而标错（忘标/多标）通常不报错，只表现为性能损失或泄漏。
+- `@deferred_release` 只是 `@managed` 的配套逃生口。图类型不得持有资源之后（§22.5），
+  它失去存在理由；"想晚释放资源"本身就是设计错误，正确做法是持 id（通道 A）。
+- 两个元函数在 cppfront 中都不存在（§2.5 已登记为删除项）。删掉它们，cupel 的语法面
+  与 cppfront 更近，不是更远；元函数不参与词法，删除不牵动 lexer。
+
+分类结果是**编译期元数据**，写进类型描述符：`kind ∈ {value, resource, graph}`、
+`dtor_index`、字段图。跨模块使用只看描述符，不做二次推断；`--dump-object-kinds`
+打印全部分类结果供评审与门禁比对（§22.4）。
+
+**继承规则（v0.20 明文，继续有效）**：cpp2 的继承就是 C++ 的继承——`this: Base` 的
+**Base 是任意类**：值类型、资源类型、图类型、`@interface` 接口、普通多态基类
+（`@polymorphic_base`）皆可。`@interface`（`metafunctions.md:170-174`）只是元函数：
+让函数默认纯虚、补虚析构，**它不进入语言文法、不产生任何继承限制**（cpp2 没有
+C#/Java 式硬编码 interface——原文："Cpp2 has no `interface` feature hardwired into
+the language"）。多态布局：凡含虚函数的类对象加 vptr（走 wasm table `call_indirect`
+分发，§3.1），与 C++ 对象模型一致。图类型作为基类时，派生对象同样是图类型
+（SCC 判定含基类边）。
+
+### 22.3 静态终点：cfront 式析构插入（我们比 cfront 多做一步）
+
+cfront 的做法是**在作用域出口插入析构调用**。cupel 的 lowering 用同一套机制，
+但覆盖**所有**出口，并把同一个析构索引同时写进类型描述符，供 GC 回收点调用。
+
+#### 22.3.1 六条销毁时机（与 C++/cppfront 一致）
+
+1. **局部对象**：作用域退出时逆序销毁（含 `break` / `continue` / `return` / 异常展开跳出）。
 2. **成员**：按声明顺序构造，**逆序销毁**；基类子对象（`this: Base`）与数据成员在同一个
    声明序列里排序，因此"让成员先于基类声明"就能让它的生命期覆盖基类——cpp2 不需要
    `base_from_member` 这类变通（见 `ref/cppfront/docs/cpp2/types.md`）。
@@ -3090,64 +3147,117 @@ no `interface` feature hardwired into the language"）。多态布局：凡含�
 6. **全局 / `static` 局部**：`static` 局部首次执行时线程安全初始化，程序退出时逆序销毁；
    普通全局变量是**线程局部**的（§6.3），随线程结束销毁。
 
-反例（必须写进文档与 lint）：在 `dtor` 里 `throw`。cpp2 的析构是 `noexcept`，
+反例（必须写进文档与 lint）：在析构里 `throw`。cpp2 的析构是 `noexcept`，
 抛出即 `std::terminate` 语义；cupel 把它定义为**编译期错误**，不留到运行时。
+
+#### 22.3.2 插入算法（lowering 的规范形态）
+
+```
+for each scope S (按词法嵌套，内层先处理):
+    dtors(S) = 按构造逆序排列的 (对象, dtor_index)，只含非平凡析构
+    for each exit edge e of S:
+        # e ∈ {fallthrough, return, break, continue, throw}
+        emit_cleanup(e, dtors(S))     # 逐条 emit call dtor_index，逆序
+        # trap 不是 exit edge：它终止进程，不生成 cleanup（见下一条说明）
+```
+
+- **没有析构责任的作用域不加 cleanup 帧**（零成本）：`dtors(S)` 为空时什么都不发。
+- **多个出口共享一个 cleanup pad**：`return`/`break`/`continue` 跳到本层的 pad，
+  跑完再跳向目标；不复制析构代码（cfront 的朴素做法会复制）。
+- **异常展开**用嵌套 `try_table` + `throw_ref`（§23.4）：每层只跑自己的析构，
+  跑完继续向外抛；不引入运行时"清理栈"。
+- **trap 不展开**：越界/除零/空指针按 wasm 语义终止进程，不执行析构——与 C++
+  `std::terminate` 同语义，文档必须明示（示例 `03_exceptions.cc2` 有对照注释）。
+- **平凡析构不插调用**：判据 `std::is_trivially_destructible_v<T>`，与 §26.4-1 的
+  DCE 规则同一判据；优化后仍保留非平凡析构（`opt/keep_dtor.cc2`）。
+
+#### 22.3.3 与 cfront 的差别（"cfront 能做，为什么我们做不到"）
+
+| 维度 | cfront | cupel |
+|---|---|---|
+| 插入点 | 静态作用域出口 | 同左 **+ GC 回收点**（同一 `dtor_index`）|
+| 异常展开 | 无（早期 C++ 无 EH）| `try_table` 逐层插入，每层只跑自己的析构 |
+| 出口代码 | 每个出口复制一份 | 共享 cleanup pad，按出口跳转 |
+| 优化 | 无 | 平凡析构省略、逃逸对象标量化（§26.2 #11）、无用 store 删除 |
+| 判定"哪里需要终点" | 词法作用域 | 词法作用域 + 类型引用图（图类型没有静态终点，交给 GC）|
+
+**结论**：插入析构指令本身不是难点，cfront 在 1980 年代就做到了；真正的难点是
+"哪些对象没有静态终点"。v0.21 的答案是：**没有静态终点的对象，其类型必然在引用图中
+成环；成环的类型由 GC 负责回收，并在回收点调用同一个析构**。于是插入器只处理静态终点，
+动态终点由 GC 类型描述符兜底，两路不重叠、也不互相猜测。
 
 ### 22.4 "零开销"怎么证明（可验收，不许宣称）
 
 | 断言 | 验证手段 | 落点 |
 |---|---|---|
 | 值类型无对象头 | `sizeof(Vec2) == 16`，与 C++ 逐字节相同；`offsetof` 对齐一致 | `Tests/Unit/lang/layout_test.cpp` |
-| 无 `@managed` 对象头 | 扫描产物：`examples/01`–`06`、`08`–`10` 中 `import "cupel" "alloc_managed"` 计数为 0（容器/字符串 buffer 走 `cupel.alloc`，**允许存在**——stdlib 存储成本 ≠ 用户选了 GC，§8 分配口径）| `tools/gate/no_managed_allocs` |
-| 值类型 store 无屏障 | `cupel.wb_*` 只允许出现在「含 GC 指针的堆对象」的指针 store（容器 buffer 元素、托管字段）；用户值类型（栈槽/内联成员）的 store 无屏障——按 gcmap bitmap + 类型描述符逐位核对 | 同上 |
+| 只有图类型与 `*T` 独立对象走 `alloc_graph` | `examples/01`–`06`、`08`–`10` 中**用户类型**的 `import "cupel" "alloc_graph"` 计数为 0；容器/字符串 buffer 走 `cupel.alloc`（允许存在，§8 分配口径）；`--dump-object-kinds` 与产物逐类型对照 | `tools/gate/no_graph_allocs` |
+| 值类型 store 无屏障 | `cupel.wb_*` 只允许出现在「GC 堆对象的指针字段 / 容器 buffer 元素」的 store；不含 GC 指针的栈槽与纯值内联成员的 store 无屏障——按 gcmap bitmap + 类型描述符逐位核对 | 同上 |
 | 栈图精确 | `cupel.gcmap` 每帧 bitmap 与「该帧实际存活的 GC 指针槽」逐位一致——容器/字符串指针计入，所以**不要求为空，但必须准**：多标浪费 GC 时间，漏标即 UAF | `Tests/Golden` |
 | 析构内联 | 循环体内无额外 bookkeeping 指令（对比 C++ 编译同构代码的指令数，差 ≤ 5%）| `tools/bench/raii_vs_cpp` |
-| 无运行时析构队列 | 不存在 finalizer 队列 / 引用计数表（对比 JVM/Go 的 finalizer registry）| 代码评审 + 符号扫描 |
+| 无用户可见的析构注册 | 不存在外部回收注册 API / 用户回调队列；GC 元数据只有类型描述符里的 `dtor_index` | 代码评审 + 符号扫描 |
+| 分类可复现 | 同一源码两次编译 `--dump-object-kinds` 逐字节一致；跨模块引用不改变分类（只看类型描述符）| `Tests/Golden` |
 
 这条表的意义：**"零开销 RAII" 在我们这个"自带 GC 的运行时"里是可疑命题**，
-所以它必须能被机器验证，否则就退化成营销词。
+所以它必须能被机器验证，否则就退化成营销词。v0.21 新增的两行（分类可复现、
+无用户可见注册）正是"自动分类"相对"用户标注"的可验证优势：分类若靠用户手写，
+就永远无法证明"这个程序真的不需要 GC"。
 
-### 22.5 GC 边界：谁能持有谁（编译期强制）
+### 22.5 资源 × 图类型：编译期自动禁止（没有逃生标记）
 
-| 持有者 ↓ / 被持有 → | 值类型 | 资源类型 | 托管类型 |
+| 持有者 ↓ / 被持有 → | 值类型 | 资源类型 | 图类型 |
 |---|---|---|---|
-| **值类型** | ✅ 内联 | ✅ 内联（最常见） | ⚠️ 允许（存 4B 句柄），该字段必须登记进字段图，否则 GC 扫不到 → 悬垂 |
-| **资源类型** | ✅ | ❌ 禁止（资源不可复制） | ⚠️ 同上 |
-| **托管类型** | ✅ 内联在堆对象里 | ❌ **默认禁止**（见下）| ✅ 句柄，随类型描述符扫描 |
+| **值类型** | ✅ 内联 | ✅ 内联 | ✅ 4B 句柄（该字段登记进字段图，否则 GC 扫不到 → 悬垂）|
+| **资源类型** | ✅ 内联 | ✅ 内联（整体仍不可复制：`FileHolder { f: File }` 合法，`FileHolder` 本身 move-only）| ✅ 句柄（自己不复制，只引用）|
+| **图类型** | ✅ 内联在堆对象里（析构递归）| ❌ **编译期错误**（自动检测，无标记可绕过）| ✅ 句柄，随类型描述符扫描 |
 
-**"托管对象不得按值持有资源类型"是硬规则**，理由直白：托管对象的销毁时刻不确定，
-把 fd / socket / 锁 放进去，等于把"确定释放"换成"某次 GC 之后再说"——
-那就不是 RAII 了。真需要时有两条例外通道，且都必须显式写出来：
+表中的"值类型"指**字段图不含资源的纯值类型**；含资源的值类型在递归检测中按资源类型处理。
+
+**"图类型不得持有资源类型"是硬规则，且由编译器自动执行**，理由直白：图类型的析构
+在 GC 回收点，把 fd / socket / 锁 放进去，等于把"确定释放"换成"某次 GC 之后再说"——
+那就不是 RAII 了。检测范围包括字段、容器元素、闭包捕获与基类子对象；命中即
+`E_SEM_*`（新错误码，施工时分配编号，登记 §18.3），**没有 `@deferred_release` 之类的标记能把它
+变成合法代码**——v0.9 的通道 B 已随 `@managed` 一起删除（§22.2 决议）。
+
+真需要"对象活着、资源另管"时，只有一条通道（通道 A），且它把所有权关系写在类型里：
 
 ```cpp2
-// 通道 A（推荐）：资源仍由值类型持有在作用域里，托管对象只持有它的"句柄/ID"
 {
-    f := std::fs::File.open("log.txt");        // 确定性生命周期
-    node := Node(7);
-    node.sink = f.id();                        // 托管对象只记一个整数 id
-    node.emit("hello");                        // 经宿主导航表写回
-}                                              // f 在这里关；node 之后被 GC 回收也没问题
-
-// 通道 B（明确接受不确定性）：打上标记，文档与评审必须说明为什么可以晚释放
-FinalizingFile: @managed @deferred_release type = { f: std::fs::File = (); }
+    f := std::fs::File.open("log.txt");        // 资源类型：静态终点，作用域出口关闭
+    node := Node(7);                            // 图类型：动态终点，GC 回收
+    node.sink = f.id();                         // 只记整数 id，不持有 File
+    node.emit("hello");                         // 经宿主导航表写回
+}                                               // f 在这里关；node 之后被回收也没问题
 ```
 
-`@deferred_release` 的作用不是让代码能跑，而是**在代码里留下证据**：
-grep 这个标记就能列出全部"靠 GC 收尾的资源"，评审时逐条过。
+`f.id()` 是显式"放弃所有权、只留标识"的动作。若宿主对象已销毁，用 id 访问会 trap
+`bad_handle`（§9.6），不会 UAF——这正是通道 A 比"晚释放"安全的地方。
 
-### 22.6 托管对象的析构 = finalizer（约束清单）
+unsafe 块内的 raw 指针不受本分类影响（§2.1）：它可以是线性内存地址，编译器不把它
+当 GC 引用；手工管理仍是用户自担风险，但**不会**让资源偷偷进入图类型。
 
-`@managed` 类型的 `operator=(move this)` 语义变为 finalizer。以下五条是**语义要求**，
-违反者编译期拒绝（能静态判定的）或运行时 trap（不能静态判定的）：
+### 22.6 图类型的析构 = GC 回收时执行（约束清单）
 
-1. **不得 throw**（与普通析构同一条规则）。
-2. **不得阻塞**（不许拿锁、不许等 channel、不许 IO 等待）——finalizer 在标记/清扫线程上跑。
-3. **不得访问其它托管对象**：目标对象可能已被 finalize（顺序未定义），只能碰自己的内联成员。
+图类型的 `operator=: (move this)` 在 GC 判定不可达后、内存复用前执行。以下五条是
+**语义要求**，v0.21 起对图类型自动适用（不再需要用户声明任何东西）：
+
+1. **不得 throw**（与普通析构同一条规则；编译期强制 `noexcept`）。
+2. **不得阻塞**（不许拿锁、不许等 channel、不许 IO 等待）——析构在 GC 清扫批次上跑。
+3. **不得访问其它图类型对象**：目标对象可能已被回收（顺序未定义），只能碰自己的
+   内联字段与整数 id。
 4. **不得复活自己**（不得把 `this` 存进任何可达位置）。
 5. **至多执行一次**；进程退出时**不保证**执行（`gc::collect()` 后才保证跑过）。
 
-推论：托管对象里的"资源"实际上只有两种安全形态——句柄/ID（通道 A）或
-显式接受不确定释放（通道 B）。这条推论写进 `docs/guide/11_ownership.md` 的反例集。
+**判定方式**：能静态判定的违反（直接 `throw`、明显的图对象字段访问、`this` 逃逸）
+→ **编译期错误**；不能静态判定的（间接阻塞、经宿主回调复活）→ 调试构建运行时 trap，
+发布构建记录一次 `gc_dtor_violation` 计数并继续（不静默）。
+
+**执行预算**：单次图类型析构 ≤ 50 µs（调试构建超时 trap）。这是"资源不进图类型"的
+另一条理由：真正的稀缺资源释放不该依赖这个预算；预算也保证 §5.1 的 STW 目标不被
+用户析构拖垮（析构在并发清扫批次执行，不计入 STW 窗口，但计入 §19.8 的 GC 吞吐账）。
+
+推论：图类型里能安全存在的东西只有两类——值类型内联字段（含容器，容器析构递归），
+以及整数 id / 宿主句柄（通道 A）。这条推论写进 `docs/guide/11_ownership.md` 的反例集。
 
 ### 22.7 核实结论：cppfront 没有 `defer`，cupel 也不提供
 
@@ -3162,6 +3272,8 @@ grep 这个标记就能列出全部"靠 GC 收尾的资源"，评审时逐条过
 | `docs/cpp2/` 有无任何作用域退出语句 | 无。cpp2 的清理手段只有析构（`operator=: (move this)`，`types.md:39`）|
 
 **因此删除 `defer`**：语法 100% 复刻 cppfront 是硬约束，"看起来方便"不构成新增语法的理由。
+注意 v0.21 的自动析构插入**不是 `defer`**：插入点是编译器按所有权算出来的固定终点
+（作用域出口 / GC 回收点），用户不能指定任意语句在退出时执行——那才是 `defer`。
 顺带纠正另一处：`std::scope_exit` 属于 C++26 的 `<scope>`，**C++23 没有**，
 所以不能再写"脱糖成 `std::scope_guard`"——那个名字在 C++23 里不存在。
 
@@ -3205,27 +3317,35 @@ cpp2 的 `move` 参数接受右值，并且**在实参的"确定最后一次使�
 
 | # | 反例 | 为什么错 | 正确写法 |
 |---|---|---|---|
-| 1 | 把 `File` 放进 `@managed` 对象，等 GC 关 | 销毁时刻不确定 → 句柄泄漏窗口不可控 | 通道 A（作用域持有）|
-| 2 | 用 GC 兜底"忘了 delete" | 违反 I3，且掩盖所有权设计缺陷 | 值语义 + 作用域 |
-| 3 | `dtor` 里 `throw` | 析构为 `noexcept`，展开中再抛 = terminate | 记录错误状态，由显式 `close()` 返回 `expected` |
-| 4 | 循环引用 + 值语义（`vector<Node>` 互相持有）| 值语义表达不了环 | 环必须用 `@managed`（§22.6）|
+| 1 | 把 `File` 放进图类型对象，等 GC 关 | 图类型析构在回收点 → 释放时刻不确定；且这种类型**根本编译不过**（§22.5）| 通道 A（作用域持有 + 只记 id）|
+| 2 | 用 GC 兜底"忘了 delete" | 值类型没有 delete 可忘；图类型由 GC 回收是设计而不是补救 | 值语义 + 作用域 |
+| 3 | 析构里 `throw` | 析构为 `noexcept`，展开中再抛 = terminate | 记录错误状态，由显式 `close()` 返回 `expected` |
+| 4 | 循环引用 + 值语义（`vector<Node>` 互相持有）| 值语义表达不了环；但**不需要标注**——`*Node` 字段自动使 `Node` 成为图类型（§22.2）| 直接用 `*Node`；`@managed` 已无此物（v0.21 删除）|
 | 5 | 自己写的守卫里放会失败的动作（I/O、`throw`）| 析构是 `noexcept`，失败即 `terminate` | 守卫只做不会失败的事：解锁、关句柄、计数 |
 | 6 | 手工 `close()` 后又依赖析构 | 双重释放风险 | 析构里 `if (valid) close();` 幂等 |
 | 7 | 把 `out` 参数当返回值用（不构造就返回）| 违反"保证初始化" | 每条路径都 `=` 赋值，或 `throw` |
 | 8 | 复制资源类型（自己写 `operator=: (out this, that)`）| 两个所有者 = 两个析构 | 只写移动构造、不写拷贝（必要时加 `@noncopyable`）|
+| 9 | 图类型析构里读另一个图类型对象 | 回收顺序未定义，对方可能已被回收 | 只碰自己的内联字段与整数 id（§22.6）|
+| 10 | 图类型析构里做 I/O 或加锁 | 析构在 GC 清扫批次上跑，阻塞会拖垮吞吐 | 只做不会失败、不会等待的事 |
 
 ### 22.10 检查点（评审逐条核对）
 
-1. 任意一段代码，能指出每个对象的销毁时刻；指不出来即为设计缺陷。
-2. `@managed` 出现处必须有注释说明"为什么值语义表达不了"。
-3. `@deferred_release` 全仓库可 grep 列举，数量应接近 0。
-4. 全仓库无 `defer`（grep 应为 0 命中）；清理点全部是析构或作用域边界。
+1. 任意一段代码，能指出每个对象的析构终点（静态出口或 GC 回收）与类型分类依据；
+   指不出来即为设计缺陷。
+2. `examples/` 与 `docs/guide/` 中**不存在** `@managed` / `@deferred_release`（均已在 v0.21
+   删除）；对这两个目录 grep 应为 0 命中（设计文档里讨论「为什么删除」的文字不算）。
+3. `--dump-object-kinds` 的分类结果与源码中的自引用结构逐条对得上；评审只看这份输出，
+   不看注释。
+4. 全仓库无 `defer`（grep 应为 0 命中）；清理点全部是析构，或由析构在 GC 回收点执行。
 5. 析构全部 `noexcept`；无析构抛出的静态检查告警。
 6. 移动后对象状态合法（`Tests/Unit/lang/moved_from_test.cpp`）。
 7. 示例 `02_raii.cc2` / `04_value_types.cc2` 输出与注释逐字节一致。
-8. `examples/01`–`06`、`08`–`10` 产物中 `alloc_managed` 与 finalizer 注册计数为 0（§22.4 门禁；容器/字符串的 `cupel.alloc` 允许存在，§8 分配口径）。
+8. `examples/01`–`06`、`08`–`10` 产物中**用户类型**的 `alloc_graph` 与析构索引登记计数
+   为 0（§22.4 门禁；容器/字符串的 `cupel.alloc` 允许存在，§8 分配口径）。
 9. **每个 stdlib 容器 `w := v` 都能整体拷贝**（`Tests/Unit/stdlib/container_copy_test.cpp` 全绿）；
    全仓库不存在"容器不能整体拷贝"类错误码——出现即视为回归（§22.11）。
+10. 图类型的析构用例覆盖：恰好一次、回收顺序无关、超预算 trap、违规访问编译期拒绝
+    （`Tests/Unit/gc/graph_dtor_test.cpp`，§18.1）。
 
 ---
 
@@ -3244,7 +3364,7 @@ cpp2 的 `move` 参数接受右值，并且**在实参的"确定最后一次使�
 |---|---|
 | 容器**变量** | 值类型（§22.2 第一类）：本体是 `{ptr, len, cap}`（`map`/`set` 是表描述符）。**拷贝变量 = 整体深拷贝**：分配新 buffer + 逐元素拷贝 |
 | 容器 **buffer** | 存储与释放归属按 §8（GC 堆托管；v0.1 是泄漏式 arena），责任唯一、无共享。拷贝必分配新 buffer，所以"浅拷贝该由谁释放"这个问题**没有实例**——不是被解决了，是被消灭了 |
-| **元素** | 按元素**自身**的拷贝语义逐个拷贝（递归）：值类型元素 → 拷贝本体（深）；托管类型元素 → 拷贝**句柄**（`@managed` 的定义就是引用语义，§22.2，这是规则不是漏洞）；**资源类型 / `@noncopyable` 元素 → 编译期错误**（sema 阶段 `E_SEM_*`，与 §22.5"资源不可复制"是同一条规则，不新设错误码） |
+| **元素** | 按元素**自身**的拷贝语义逐个拷贝（递归）：值类型元素 → 拷贝本体（深）；图类型元素 → 拷贝**句柄**（图类型的定义就是引用语义，§22.2，这是规则不是漏洞）；**资源类型 / `@noncopyable` 元素 → 编译期错误**（sema 阶段 `E_SEM_*`，与 §22.5"资源不可复制"是同一条规则，不新设错误码） |
 | **别名** | 拷贝后 `w` 与 `v` 完全独立：改 `w` 不影响 `v`。要共享数据必须**显式**拿 `std::slice<T>` 视图——拷贝 slice 只拷 `{ptr,len,cap}` 三值、不拷数据，且 slice **无所有权、不参与释放**（悬垂由 §21.10 场景 6/7 的边界检查兜底） |
 | **成本** | 深拷贝 O(n)，如实计入 §19 性能账；拷贝时机由 cppfront 的既有规则控制——参数默认 `in`（廉价可拷贝按值、否则绑原值，`ref/cppfront/docs/cpp2/functions.md:357`），**拷贝只发生在显式 init / 按值传参 / 赋值处**；要转移用 `move`（§22.8），优化器可把"拷贝后源即死亡"的拷贝降级为移动（definite last use），这是既有规则的推论，不是为跑分开的特例 |
 
@@ -3266,14 +3386,14 @@ lowering 契约（v0.17 补：**双路共享**——慢速路径在 `cupel.lower
 | 元素类别 | `w := v` 的 lowering |
 |---|---|
 | trivially copyable（`vector<i64>` / `vector<Vec2>`）| 分配 + `memory.copy` 整块拷贝（线性内存内）|
-| 含托管元素（`vector<Node>`）| 分配 + 句柄拷贝循环 + 写屏障插桩（§5.1 序列）|
+| 含图类型元素（`vector<Node>`）| 分配 + 句柄拷贝循环 + 写屏障插桩（§5.1 序列）|
 | 其他可拷贝类型（含嵌套容器 `vector<vector<i64>>`）| 分配 + 逐元素调用元素拷贝构造，**递归**应用本表 |
 | 资源类型 / `@noncopyable` 元素 | **sema 阶段编译期报错**（`E_SEM_*`），lowering 收不到这种代码 |
 
 验收（`Tests/Unit/stdlib/`，§18.1）：
 
 - `container_copy_test.cpp`：`w := v` 后改 `w[0]` 不影响 `v[0]`；嵌套容器递归独立；
-  `vector<Node>` 拷贝后两容器共享元素对象（句柄语义，改 `Node` 字段双方可见——这是 `@managed` 的语义）；
+  `vector<Node>` 拷贝后两容器共享元素对象（句柄语义，改 `Node` 字段双方可见——这是图类型的语义）；
   `string` 拷贝独立。
 - `slice_view_test.cpp`：拷贝 slice 不拷数据（ptr 相同）、写穿透双方可见、slice 不负责释放。
 - `container_copy_neg_test.cpp`：`vector<std::fs::File>` 整体拷贝 → 编译错误，
@@ -3674,19 +3794,19 @@ auto run_repl(const ReplOptions& opt) -> int {
 | `02_raii.cc2` | **零开销 RAII**：逆序析构、栈展开、无 `defer`、`move` | 否 |
 | `03_exceptions.cc2` | `throw(x)` / `catch` / `rethrow()` / `expected` 分工 | 否 |
 | `04_value_types.cc2` | `@value`、手写 `operator=`、拷贝移动计数、按值返回 | 否 |
-| `05_interfaces.cc2` | `@interface` + 虚析构 + `unique_ptr`（不用 `@managed` 的多态）| 否 |
+| `05_interfaces.cc2` | `@interface` + 虚析构 + `unique_ptr`（不用图类型的多态）| 否 |
 | `06_containers.cc2` | vector/map/string、ranges 循环、`pre/post` 契约 | 否 |
-| `07_managed_graph.cc2` | **唯一**的 GC 示例：`@managed`、环回收、finalizer | **是** |
+| `07_managed_graph.cc2` | **唯一**的图类型示例：自引用 `Node`、环回收、回收点析构（文件名保留历史命名）| **是** |
 | `08_threads.cc2` | 真线程、原子、锁守卫、条件变量、`shared`/线程局部 | 否 |
 | `09_channels.cc2` | `fiber` + `chan` + `select` 管道 | 否 |
 | `10_interop.cc2` | 宿主注册类型/函数/常量/回调（配 `host/host_demo.cpp`）| 否 |
 | `11_operators.cc2` | 类运算符重载：`operator+/-/+=/[]`、memberwise `<=>`、`==` 自动推导（§2.6）| 否 |
 | `12_generics.cc2` | 泛型：deduced 参数、`<T: type>`、`is` 约束、泛型类型 `Stack<T>` 单态化（§2.9）| 否 |
 
-**编号顺序本身是设计主张**：`01`–`06` 无任何 `@managed`（容器/字符串的 stdlib 存储分配
-不算"选了 GC"，§8 分配口径），`07` 才出现托管对象，`08`–`09` 引入并发，`10` 跨出语言边界。
-这条阅读顺序等价于在告诉用户
-"GC 语义是 opt-in，默认路径与 C++ 一样零开销"（§22.4 的可验证断言）。
+**编号顺序本身是设计主张**：`01`–`06` 不含任何图类型（容器/字符串的 stdlib 存储分配
+不算"选了 GC"，§8 分配口径），`07` 第一次出现自引用结构（图类型），`08`–`09` 引入并发，
+`10` 跨出语言边界。这条阅读顺序等价于在告诉用户
+"GC 不是开关，是类型形状的后果；默认路径与 C++ 一样零开销"（§22.2/§22.4 的可验证断言）。
 
 ### 25.3 三条门禁（缺一不可）
 
@@ -3707,7 +3827,7 @@ CI 落地命令：
 ```bash
 tools/docexec --examples examples --check-header-output   # 门禁 1+2
 tools/gate/feature_links examples Tests/Unit/feature_map.tsv  # 门禁 3
-tools/gate/no_managed_allocs examples/0[1-6]_*.cc2 examples/08_*.cc2 examples/09_*.cc2  # §22.4：无 @managed 实例化（cupel.alloc 允许，§8）
+tools/gate/no_graph_allocs examples/0[1-6]_*.cc2 examples/08_*.cc2 examples/09_*.cc2  # §22.4：用户类型无 alloc_graph（cupel.alloc 允许，§8）
 ```
 
 ### 25.4 示例即 stdlib 表面的契约
@@ -3794,7 +3914,7 @@ AST ──► HIR（有类型、cpp2 语义，仍是树）
 | 8 | 无用变量消除 + 局部重编号 | 删除从未被读的 local，重排索引 | 产物里不再有那个变量 |
 | 9 | 复制传播 + 局部合并 | 消除 `local.get/local.set` 往返 | **栈机最大的垃圾来源**，§19.4 的 1.5–2× 主要靠它 |
 | 10 | LICM + 强度削减 + 归纳变量 | 循环不变量提到循环外；乘法变加法 | `for i: a[i*4]` → 指针递增 |
-| 11 | 逃逸分析 + 栈上分配/标量替换 | 不逃逸的 `@managed` 对象拆成标量 | `v := Vec2(1,2)` 完全消失，产物中 `alloc_managed` 调用计数 0 |
+| 11 | 逃逸分析 + 栈上分配/标量替换 | 不逃逸的图类型对象拆成标量 | `v := Vec2(1,2)` 完全消失，产物中 `alloc_graph` 调用计数 0 |
 | 12 | 未使用函数/全局/类型消除 | 全模块可达性（导出符号、import 保留）| 写了没用的辅助函数不进产物 |
 | 13 | 尾调用 | `return f(...)` → `return_call`（**tail-call 提案**，非 Core 1.0，需特性探测；不支持则保持普通调用）| 深递归不涨栈 |
 | 14 | 结构化重建 | CFG → `block/loop/if` | — |
@@ -3842,7 +3962,7 @@ SCCP 在死分支之前（它才产出"常量条件"这个事实）；DCE 放在
    也不需要保留原来的"产出结果"约定。这是结构化字节码里唯一干净的 DCE 形态。
 5. **`try_table` 区域内的删除要保守**：只删"区域内无副作用、不被 catch 使用、不参与清理"的指令；
    跨区域移动一律禁止。理由：EH 边的存在让"指令执行与否"本身可被观察（catch 会被触发）。
-6. **写屏障与 store 是原子对**：可以删除无人使用的 `@managed` 分配（分配本身不可观测），
+6. **写屏障与 store 是原子对**：可以删除无人使用的图类型分配（分配本身不可观测），
    但不能留下 store 而删掉屏障（§5.1），也不能反过来。
 7. **trap 语义不可改变**：`1/0` 不许折叠成任意值；越界访问不许删。
    整数溢出按 wasm 定义是 wrapping，可安全折叠；**浮点不做 `x*0→0`、`x+0→x`**
@@ -3893,7 +4013,7 @@ REPL 每片段有 1 ms 硬预算，超预算自动降级到发射层 pass 子集
 | `opt/keep_dtor.cc2` | 未使用但非平凡析构的变量，其析构调用**必须仍在** |
 | `opt/safepoint.cc2` | `for(;;)` 内抢占检查保留：GC stress 下能被中断（有超时断言）|
 | `opt/trap_order.cc2` | 先除零后写日志 → 优化后 trap 仍先发生（顺序不可换）|
-| `opt/escape.cc2` | 不逃逸的 `@managed` 对象：产物中 `alloc_managed` import 调用计数 = 0（§8 分配口径）|
+| `opt/escape.cc2` | 不逃逸的图类型对象：产物中 `alloc_graph` import 调用计数 = 0（§8 分配口径）|
 
 5. **`-O2` 下 ASan/TSAN 仍须绿灯**（§21）。注意一个陷阱：若优化把访问整个删掉，
    ASan 会"假绿"——因此 ASan 套件固定跑 `-O1` 与 `-O2` 两档，并比对两次的**报告数**与
@@ -3943,7 +4063,7 @@ modules/cupel.opt.verify.cppm       # :verify
 
 ---
 
-*本文档为 cupel 设计基准（v0.14），后续实现必须遵守 §2.4 + §2.4.6（手写 + 对称协程 + Pratt 前端）、
+*本文档为 cupel 设计基准（v0.21），后续实现必须遵守 §2.4 + §2.4.6（手写 + 对称协程 + Pratt 前端）、
 §2.5（语法增补登记，含"cppfront 没有 defer"的核实结论）、§6（多线程基底）、§17（Git/CMake/模块）、
 §18（特性测试）、§19（Wren 性能线）、§20（分章文档）、§21（ASan 零 UAF）、
 §22–§23（RAII 与异常语义，cppfront 原样）、§24（REPL 单一执行路径）、
@@ -3962,7 +4082,7 @@ v0.1 初稿 → v0.2 增补 ①手写 tokenizer/parser 强约束（§2.4）；�
 → v0.8 增补 ⑩**内存正确性硬约束**（§21）：ASan/LSan 零报告零泄漏、自研堆 poison 协议、
 quarantine、协程帧自证、线性内存三层防御、GC 与 poison 时序、检测有效性反证用例、抑制白名单必须为空
 → v0.9 增补 ⑪**销毁模型定为 cppfront 原样的零开销 RAII**（§22）：RAII 是唯一销毁机制、
-`@managed` 为 GC 的显式 opt-in、托管对象不得持有资源类型；
+`@managed` 为 GC 的显式 opt-in、托管对象不得持有资源类型（**v0.21 已废除**，见附录 A v0.21）；
 ⑫**异常模型**（§23）：`throw(x)`/`catch(e: T)`/`catch(_)`/`rethrow()`、wasm `try_table` 零成本落地、
 异常/`expected`/trap/panic 四通道分工；⑬**REPL 与 CLI**（§24）：`cupel x.cc2` 直跑、无参数进交互、
 会话模块 + 保留线性内存 + REPL frame；⑭**示例语料库 `examples/`**（§25）作为可执行规范
@@ -3977,14 +4097,15 @@ quarantine、协程帧自证、线性内存三层防御、GC 与 poison 时序�
 §21.9（ASan 退出码对齐）、§16 风险 20、§13 v0.0 骨架验收
 → **v0.12 容器拷贝语义**：⑱新增 §22.11——`w := v` 对 stdlib 容器**必须整体深拷贝**，
 否决"E_LOW_0300 容器不能整体拷贝（v0.1 禁止）"提议：浅拷贝归属（消灭而非解决：
-拷贝必分配新 buffer）、元素拷贝（递归按元素自身语义；托管元素拷句柄、
+拷贝必分配新 buffer）、元素拷贝（递归按元素自身语义；图类型元素拷句柄、
 资源元素 sema 编译错）两条语义定死；§8 四行标注拷贝语义、§12 加 lowering 分派跨引、
 §13 v0.4 改"同版交付不许先禁后补"、§18.1 加 stdlib 三个测试、§22.10 加检查点 9；
 ⑲**分配口径裁决（消灭 §8 ↔ §22.4 矛盾）**：容器/字符串 buffer 走 GC 堆 `cupel.alloc`
-（原始存储、无对象头），`@managed` 实例化才走 `alloc_managed`（对象头+finalizer+登记）；
+（原始存储、无对象头），`@managed` 实例化才走 `alloc_managed`（对象头+finalizer+登记；v0.21 更名为 `alloc_graph` 并改为自动判定）；
 §22.4 门禁由"零 GC import / 无写屏障 / 空栈图"改为"**零 `alloc_managed` / 值类型 store
-无屏障 / 栈图精确**"，§22.1 校验口径改为两本账（用户语义账 + stdlib 存储账），
-`tools/gate/no_gc_imports` 更名 `no_managed_allocs`，逃逸分析三处对齐 `alloc_managed`
+无屏障 / 栈图精确**"（v0.21 再修订为 `no_graph_allocs` + 按类型分类计数），
+§22.1 校验口径改为三本账（用户语义账 + stdlib 存储账 + 运行时内部账），
+`tools/gate/no_gc_imports` 更名 `no_managed_allocs`（v0.21 再更名 `no_graph_allocs`），逃逸分析三处对齐 `alloc_managed`
 → **v0.13 扩展名与线程定型**：⑳源码扩展名 `.cp2` → **`.cc2`**（全文与 `examples/` 文件名同步改名，
 cpp2 血统 + Cupel 的 C；与语言名解耦的承诺不变）；㉑**`thread::spawn` 定型为宿主 `std::thread`
 构造的语法糖**（T = 宿主线程的投影：池外运行、不进 F-M-P、不参与 work stealing；
@@ -4027,7 +4148,7 @@ parser 双模式发射端、§2.4.5、§2.9 单态化时机、§7.2、§24.1/24.
 ㉛**全局变量语义裁决**——"per-instance global"只在 T 成立；F 会被调度器跨 M 迁移，载体
 挂实例会让全局变量换 M 后变值。改为 **per-执行上下文 global 区**（调度器随 F 切换换基址，
 T 实例天然独立），§6.3/§6.4 连带修订。
-㉜**unsafe `new` 语义修正**——不是"GC 托管对象"（否则 GC 不再纯 opt-in），是线性内存原始
+㉜**unsafe `new` 语义修正**——不是"GC 托管对象"（否则 GC 不再纯 opt-in；v0.21 起 GC 不再是 opt-in，而是类型形状的后果），是线性内存原始
 分配（cupel.alloc，无对象头不进 GC）；§22 I1/I2 不因 unsafe 松动。
 ㉝**语义三处统一**——check() 失败 = 抛 CheckFailed、未捕获退出码 70（§8 旧"退出码 1"作废，
 §24.1 的 1 只留"main 返回非零"）；契约违约默认 = 抛 ContractViolation（§2.7 旧"终止进程"
@@ -4107,7 +4228,7 @@ false"如同未声明"，更特化者胜出）；**concept 定义**（`C: concep
 现成 C++ concept，定义语法登记 §2.5 第 10 项扩展）；返回推导/多参数已有。v1 范围外
 只剩运行期反射式泛型、ADL/SFINAE。
 ㊹**继承规则明文（§22.2/§2.8 types.md 行）**——破除"只有接口可以当基类"误读：Base 是
-任意类（值/资源/托管/接口/普通多态基类皆可）；`@interface` 只是元函数
+任意类（值/资源/图类型/接口/普通多态基类皆可）；`@interface` 只是元函数
 （metafunctions.md:170-174："Cpp2 has no interface feature hardwired into the
 language"），不进入文法、不产生继承限制。
 ㊺**散点**——§2.8 矩阵三行补登记（common.md `?:`+pack、declarations.md 默认值/requires/
@@ -4117,3 +4238,35 @@ SYN-EXPR-001、SYN-STMT-001、SYN-GEN-001..003）；§2.5 prelude check() 退出
 ㊻**中途撤销记录**——用户先令"去掉 shared、全局共享可见"，后撤销："保留 shared，
 手动写 shared 比 thread_local 少写几个字"。**§6.3 默认隔离 + shared 显式共享的 v0.17
 模型原样保留，本轮零改动**。
+
+### v0.21（2026-11-27）：废除手动 `@managed`——一条析构函数，GC 与 RAII 两个终点
+
+用户命令（原话）：*"什么手动 @manage 给我否决掉，RAII 必须完美融入 GC 回收，降低用户心智负担。
+这不是很简单吗，但是 cfront 做法也就是插入析构指令，难道我们还做不到？"* 裁决：**v0.9 的
+"GC 显式 opt-in"作废**。用户不标注 GC，分类由类型形状决定；cfront 式析构插入保留并扩展。
+
+㊼**§22 全节重构**——① 四条不变式（I1 析构函数唯一、I2 终点由所有权形态决定、I3 资源必须
+静态终点、I4 GC 回收点执行同一析构）；② 三类对象改为按**类型引用图**自动判定（值/资源/
+图类型；`*T` 字段成环即图类型，判定写进类型描述符，跨模块稳定）；③ 新增 §22.3.2 插入算法
+（cleanup chain + cleanup pad + `try_table` 逐层展开 + trap 不展开 + 平凡析构省略）与
+§22.3.3 与 cfront 的逐维对照；④ §22.5 资源×图类型改为**编译期自动禁止**（`E_SEM_*`），
+删除通道 B；⑤ §22.6 图类型析构五条约束 + 50µs 预算 + 静态/动态判定分工；⑥ §22.4 门禁改为
+`no_graph_allocs`，新增"分类可复现""无用户可见析构注册"两行，三本账（用户语义 / stdlib
+存储 / 运行时内部）。
+㊽**删除两个元函数**——`@managed` / `@deferred_release` 从 §2.5 增补表移除（增补由 10 项降为
+9 项，concept 引用同步改第 9 项），列入"已删除三项"；ABI 名 `alloc_managed` → `alloc_graph`，
+门禁 `no_managed_allocs` → `no_graph_allocs`，运行时内部对象新增 `alloc_runtime` 记账。
+㊾**散点同步**——§0 一句话/决策表、§1.2 目录注释、§2.1 unsafe 注释、§2.9 实例化后重算分类、
+§3.4 对象堆、§4.2 对象头标记位（dtor）、§8 分配口径、§9.3/§9.6 宿主析构、§13 v0.2、
+§15.2 证据表、§16 风险 15（误用面降为编译期错误，残余风险改为 id 隐藏与间接违规）、
+§18.1（`graph_no_resource_test` / `graph_dtor_test` / `graph_dtor_rules_test`）、
+§20 指南 11 标题、§25 示例 07 与编号说明、§26.2 #11 / §26.4 #6 / §26.6 escape 用例、
+附录 A 历史条目的编年注。
+㊿**为什么不是"把一切放进 GC 堆"**——cfront 式插入只能处理静态终点；把值类型也搬上 GC 堆
+会给每个对象加对象头/屏障，直接违反 §22.4 的"值类型无对象头"与 §19 性能线。v0.21 的解法是
+**按形状分流**：能静态定终点的走栈（零开销），不能的（成环）才进 GC 堆——用户仍然只写析构，
+分类由编译器做。"RAII 完美融入 GC"因此不是语义妥协，而是把"选择"从用户手里拿走。
+
+**后续施工项**（本文件外，本轮未改）：`examples/05_interfaces.cc2` 与
+`examples/07_managed_graph.cc2` 头注释、`examples/README.md` 清单、`docs/guide/11_ownership.md`、
+`Tests/Unit/feature_map.tsv` 的 FEAT-GC-* 描述、`tools/gate/no_graph_allocs` 实现。

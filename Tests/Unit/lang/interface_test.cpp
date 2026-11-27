@@ -412,3 +412,30 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"42 7"} + char(10));
 }
+
+// FEAT-IFACE-013（§22）：`this: Base = (a, b)` 把实参转给基类构造函数。
+// 旧实现在**语法层**就拒了（声明初始化器走普通表达式解析，`(5, 6)` 不是合法表达式），
+// 单参数 `this: Base = (5)` 更糟：被当成标量初始化值，基类构造函数静默不执行。
+CUPEL_TEST(iface, base_ctor_takes_arguments) {
+    auto r = run_source(R"(
+import std;
+Base: type = {
+    a: i64 = 0;
+    b: i64 = 0;
+    operator=: (out this, x: i64, y: i64) = { a = x * 2; b = y * 3; }
+}
+Derived: type = {
+    this: Base = (5, 6);
+    extra: i64 = 7;
+}
+main: () -> int = {
+    d := Derived();
+    std::println("(d.a)$ (d.b)$ (d.extra)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"10 18 7"} + char(10));
+}

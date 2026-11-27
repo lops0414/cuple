@@ -1214,6 +1214,29 @@ auto Parser::parse_declaration() -> coro::Task<NodeId> {
             if (!expect(Tok::r_brace)) co_return kNoNode;
             auto init = ast_->make(NodeKind::default_init, span_of(lb));
             ast_->add_child(node, init);
+        } else if (in_type_body_ && ts_.text_of(name_tok) == "this" &&
+                   check(Tok::l_paren)) {
+            // `this: Base = (a, b)`：**基类构造实参表**（§22 "派生构造先构造基类子对象"）。
+            // 这里不能走普通表达式解析：`(a, b)` 不是合法表达式（逗号不是运算符），
+            // 旧实现会直接报 `E_SYN_0101 期望 ) 实际是 ,`。
+            // 解析成 call 节点（callee = 基类名字），lower 用它来调基类构造函数：
+            // 单参数 `this: Base = (5)` 在旧路径里会被当成标量初始化值静默忽略构造函数。
+            const auto lb = take();  // '('
+            auto callee = ast_->make(NodeKind::name, span_of(name_tok));
+            const auto bt = ast_->type(type);
+            ast_->node(callee).a = bt.prim == Prim::user ? bt.pointee : name;
+            auto call = ast_->make(NodeKind::call, span_of(lb));
+            ast_->add_child(call, callee);
+            if (!check(Tok::r_paren)) {
+                for (;;) {
+                    auto arg = co_await parse_expression(0);
+                    if (arg == kNoNode) co_return kNoNode;
+                    ast_->add_child(call, arg);
+                    if (!match(Tok::comma)) break;
+                }
+            }
+            if (!expect(Tok::r_paren)) co_return kNoNode;
+            ast_->add_child(node, call);
         } else {
             auto init = co_await parse_expression(0);
             if (init != kNoNode) ast_->add_child(node, init);

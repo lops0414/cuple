@@ -3523,17 +3523,49 @@ private:
         if (ti->base != sema::kNoType) {
             const auto* bti = type_info(ti->base);
             emit_member_defaults(o, bti);
-            // §22：派生构造要先构造**基类子对象**——基类若有零参构造函数，必须在这里调用
-            // （否则只写了字段默认值，基类构造函数里的逻辑全被跳过）。
+            // §22：派生构造要先构造**基类子对象**——基类的构造函数（带参优先）在这里调用
+            // （否则只写了字段默认值，构造函数里的逻辑全被跳过）。
             // 放在 emit_member_defaults 里是因为它是所有构造点（声明/临时/{} 初始化）的公共路径。
             if (bti != nullptr) {
-                for (auto c : bti->ctors) {
-                    if (!ctor_params(c).empty()) continue;
-                    if (auto f = func_index_.find(c); f != func_index_.end()) {
-                        cb_->local_get(o.ptr_slot);
-                        cb_->call(f->second);
+                // `this: Base = (a, b)` 的实参：基类成员声明上挂着的 call 节点。
+                NodeId base_call = kNoNode;
+                for (auto d = ast_.node(ti->decl).first_child; d != kNoNode;
+                     d = ast_.node(d).next_sibling) {
+                    if (ast_.node(d).kind != NodeKind::decl) continue;
+                    if (ast_.name_text(ast_.node(d).a) != "this") continue;
+                    const auto init = ast_.node(d).first_child;
+                    if (init != kNoNode && ast_.node(init).kind == NodeKind::call) {
+                        base_call = init;
                     }
                     break;
+                }
+                if (base_call != kNoNode) {
+                    const auto args = ast_.children(base_call);
+                    const std::size_t argc = args.empty() ? 0 : args.size() - 1;
+                    for (auto c : bti->ctors) {
+                        if (ctor_params(c).size() != argc) continue;
+                        auto f = func_index_.find(c);
+                        if (f == func_index_.end()) continue;
+                        cb_->local_get(o.ptr_slot);
+                        const auto cps = ctor_params(c);
+                        for (std::size_t i = 0; i < argc; ++i) {
+                            const auto want =
+                                sema::to_valtype(ast_.type(ast_.node(cps[i]).b));
+                            const auto got = lower_expr(args[i + 1], want);
+                            coerce(*cb_, got, want);
+                        }
+                        cb_->call(f->second);
+                        break;
+                    }
+                } else {
+                    for (auto c : bti->ctors) {
+                        if (!ctor_params(c).empty()) continue;
+                        if (auto f = func_index_.find(c); f != func_index_.end()) {
+                            cb_->local_get(o.ptr_slot);
+                            cb_->call(f->second);
+                        }
+                        break;
+                    }
                 }
             }
         }

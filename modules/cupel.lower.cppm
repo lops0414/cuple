@@ -223,9 +223,27 @@ public:
         }
 
         const auto t_run2 = std::chrono::steady_clock::now();
+        static const bool kLowerProfile = std::getenv("CUPEL_LOWER_PROFILE") != nullptr;
+        if (kLowerProfile) {
+            const auto us = [&](auto a, auto b) {
+                return static_cast<double>(
+                           std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()) /
+                       1000.0;
+            };
+            std::println(std::cerr, "[lower] prescan={}ms decl={}ms", us(t_run0, t_run1),
+                         us(t_run1, t_run2));
+        }
         // 2) 逐个函数降级函数体
         for (const auto& info : sema_.funcs) lower_function(info);
         const auto t_run3 = std::chrono::steady_clock::now();
+        if (kLowerProfile) {
+            const auto us = [&](auto a, auto b) {
+                return static_cast<double>(
+                           std::chrono::duration_cast<std::chrono::microseconds>(b - a).count()) /
+                       1000.0;
+            };
+            std::println(std::cerr, "[lower] bodies={}ms", us(t_run2, t_run3));
+        }
 
         // 3) 数据段 = 方法表（头部，地址已用于 vptr）+ 字符串池；内存页数按需扩大
         if (!vt_blob_.empty() || !string_blob_.empty()) {
@@ -394,6 +412,8 @@ private:
     std::uint32_t data_base_{kDataBase};
     std::uint32_t obj_area_{0};                    ///< 对象全局区字节数
     std::vector<std::uint32_t> global_obj_addr_{};  ///< 每个对象全局的静态地址
+    /// 源码里出现过的节点种类（一次遍历填充，供 prescan 查询；替代多次全树 uses_kind）。
+    std::array<bool, 128> kind_seen_{};
     /// std::vector<T> 的帧内布局：{ptr:i32@0, len:i32@4, cap:i32@8}
     static constexpr std::uint32_t kVectorBytes = 12;
     static constexpr std::uint32_t kVecPtrOff = 0;
@@ -772,6 +792,19 @@ private:
     }
 
     /// 整棵子树里是否出现过某种节点（用于预扫描导入）。
+    /// **一次**遍历收集"源码里出现过哪些节点种类"。
+    /// 旧实现每问一次就全树走一遍（prescan 里有四处），1MB 源码下等于多走 4 棵树。
+    void collect_kinds(NodeId id) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            kind_seen_[static_cast<std::size_t>(ast_.node(c).kind)] = true;
+            collect_kinds(c);
+        }
+    }
+
+    [[nodiscard]] auto seen(NodeKind kind) const -> bool {
+        return kind_seen_[static_cast<std::size_t>(kind)];
+    }
+
     [[nodiscard]] auto uses_kind(NodeId id, NodeKind kind) const -> bool {
         if (id == kNoNode) return false;
         if (ast_.node(id).kind == kind) return true;
@@ -995,6 +1028,7 @@ private:
     }
 
     void prescan_imports() {
+        collect_kinds(ast_.root());
         needed_.fill(false);
         // main(args) 需要在函数声明前登记 argv 导入。
         for (const auto& info : sema_.funcs) {
@@ -1090,7 +1124,7 @@ private:
             needed_[static_cast<std::size_t>(abi::Rt::vector_clone)] = true;
         }
         // std::make_unique<T> 只要 alloc（对象在堆上就地构造，没有搬移）
-        if (uses_kind(ast_.root(), NodeKind::make_unique)) {
+        if (seen(NodeKind::make_unique)) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
         // throw 用户类型载荷：箱子在宿主堆上（§23.4），要 alloc。
@@ -1111,16 +1145,16 @@ private:
         }
         // 契约违反走 print_str + unreachable（§2.1：默认"可恢复"的完整形态随
         // §17.2 运行时域交付；v0.1 的可观测行为 = 消息 + 陷阱）
-        if (uses_kind(ast_.root(), NodeKind::contract)) {
+        if (seen(NodeKind::contract)) {
             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
         }
         // 下标越界的陷阱也带一句消息（§4.4.8），同样要 print_str
-        if (uses_kind(ast_.root(), NodeKind::index)) {
+        if (seen(NodeKind::index)) {
             needed_[static_cast<std::size_t>(abi::Rt::print_str)] = true;
         }
         // 字符串插值作为**值**使用（非 print 的格式串）：逐段拼接 + 整数转串。
         // 多登记两个导入无害（未用到的 import 不影响语义），换来"不漏导入"。
-        if (uses_kind(ast_.root(), NodeKind::interp_string)) {
+        if (seen(NodeKind::interp_string)) {
             needed_[static_cast<std::size_t>(abi::Rt::str_concat)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64)] = true;
             needed_[static_cast<std::size_t>(abi::Rt::str_from_f64_prec)] = true;

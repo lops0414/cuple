@@ -290,7 +290,7 @@
 - [x] 优化差分测试：`--opt` 与未优化同源码输出一致
 - [x] golden 优化快照（字节数 + FNV-1a）
 - [ ] IR 不变式 / 反证用例
-- [ ] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms；2026-11-24 实测 -O0 为 268ms，见 docs/internals/performance.md，-O1 预算未达标）
+- [ ] 编译时间预算（1MB 源码 -O2 ≤ 400ms / -O1 ≤ 120ms）。2026-11-27 复测（`bench/gen_1mb.py`，9 次中位）：默认 **120.6ms**（lex 5.7/parse 25.2/sema 19.1/lower 51.9/check 18.3）、`--fast` **102.4ms**。**-O2 达标**；**-O1 在边界**（默认 120.6ms）——prescan 的多次全树遍历已改成一次遍历（省约 3ms），剩余大头是 lower 52ms 与 parse 25ms
 
 ## 10. CLI / REPL / 工具链（§24）
 

@@ -267,12 +267,15 @@ enum class Rt : std::uint8_t {
     thread_list = 200,         // () -> i32              线程清单（字符串句柄，§6.9）
     thread_name = 201,         // (i32 token) -> i32     线程名
     thread_set_name = 202,     // (i32 token, i32 str) -> ()
+    // §6.1 park/unpark：许可上限 1（Go 语义，unpark 可以先于 park 给"许可"）。
+    thread_park = 203,         // (i32 token) -> ()      阻塞当前线程，直到 token 的许可可用
+    thread_unpark = 204,       // (i32 token) -> ()      给目标线程一个许可（幂等）
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_set_name) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::thread_unpark) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -489,6 +492,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_list: return "thread_list";
         case Rt::thread_name: return "thread_name";
         case Rt::thread_set_name: return "thread_set_name";
+        case Rt::thread_park: return "thread_park";
+        case Rt::thread_unpark: return "thread_unpark";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
     }
@@ -690,6 +695,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::thread_list: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::thread_name: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::thread_set_name: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
+        case Rt::thread_park:
+        case Rt::thread_unpark: return cupel::wasm::FuncType{{V::i32}, {}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本

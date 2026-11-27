@@ -1605,6 +1605,12 @@ private:
                         case sema::Builtin::thread_set_name:
                             needed_[static_cast<std::size_t>(abi::Rt::thread_set_name)] = true;
                             break;
+                        case sema::Builtin::thread_park:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_park)] = true;
+                            break;
+                        case sema::Builtin::thread_unpark:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_unpark)] = true;
+                            break;
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
@@ -7174,6 +7180,20 @@ private:
                     const auto arg = lower_expr(cs[1], ValType::i32);
                     coerce(*cb_, arg, ValType::i32);
                     cb_->call(rt_index(abi::Rt::thread_set_name));
+                }
+                return ValType::empty;
+            }
+            case sema::Builtin::thread_park:
+            case sema::Builtin::thread_unpark: {
+                // §6.1：`t.park()` / `t.unpark()` —— 接收者只是"许可槽"，park 阻塞的是
+                // **当前**线程（与 Go 的 park/unpark 一致）。实参 0 个，返回 void。
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(bi == sema::Builtin::thread_park
+                                           ? abi::Rt::thread_park
+                                           : abi::Rt::thread_unpark));
                 }
                 return ValType::empty;
             }

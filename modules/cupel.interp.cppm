@@ -621,6 +621,14 @@ struct SharedState {
             std::atomic<std::uint64_t> tid{0};
             /// §6.9：线程名（`t.set_name` / `t.name`）；用共享指针避免与列表遍历竞争。
             std::shared_ptr<std::string> name{};
+            /// §6.1 `park()/unpark()`：每线程一个"许可"（Go 语义：可以先给许可再 park）。
+            /// 许可上限 1 由 `park_permits` 保证（unpark 只做 0→1 的 CAS），信号量只负责
+            /// 唤醒——**不能**直接靠 release 计数，否则多次 unpark 会让后续 park 连醒几次。
+            /// 这两个字段就放在槽位里（而不是按 token 索引的共享 map）：槽位插入发生在
+            /// token 交给脚本之前，park/unpark 只需按下标定位，天然不需要新锁；
+            /// 槽位销毁（thread_tasks 生命周期结束）时许可对象一起析构，不会悬垂。
+            std::atomic<int> park_permits{0};
+            std::shared_ptr<std::counting_semaphore<1000000>> park_sem{};
         };
         std::vector<std::shared_ptr<ThreadTask>> thread_tasks{};
         /// 所有执行体共享的 stdout 缓冲（serialized worker 下无锁）。
@@ -1670,6 +1678,8 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
             return 0;
         }
         auto task = std::make_shared<SharedState::ThreadTask>();
+        // §6.1 park/unpark：许可信号量与槽位同寿命，创建时建好——park/unpark 就能无锁查找。
+        task->park_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
         shared_->thread_tasks.push_back(task);
         // §6.1：优先复用退役的 Vm（省掉构造 + 一堆 vector 分配），取不到再 fork。
         auto worker = acquire_reused();
@@ -3035,6 +3045,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
+                          abi::Rt::thread_park, abi::Rt::thread_unpark,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -3591,6 +3602,45 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                         std::string_view sv{};
                         if (str_view(h, sv)) *slot = std::string{sv};
                     }
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::thread_park: {
+                // §6.1：阻塞**当前宿主线程**，直到有人对该 token 调 `unpark()`。
+                // 许可可以先给（unpark 早于 park）：快路径直接消费并返回。
+                const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) == 0) return std::nullopt;
+                const auto idx = (token & ~kThreadTokenBit) - 1u;
+                if (idx >= shared_->thread_tasks.size()) return std::nullopt;
+                auto& tt = *shared_->thread_tasks[idx];
+                if (tt.park_permits.exchange(0, std::memory_order_acq_rel) > 0) {
+                    // 吃掉与许可对应的唤醒 token；即使被并发的另一个 park 先吃掉也不影响
+                    // 语义（那一方同样拿到了这个许可）。
+                    (void)tt.park_sem->try_acquire();
+                    return std::nullopt;
+                }
+                shared_->blocked_host_waits.fetch_add(1, std::memory_order_relaxed);
+                // 阻塞期间必须**能响应停车请求**：与 `fiber_join` 同一协议——把长等待拆成
+                // 2ms 轮询，循环里调用 `gc_poll_stop()` 参与 STW（否则 GC 根扫描会与
+                // 这个线程的 ctx 并发，见 fiber_join 处的说明）。
+                while (!tt.park_sem->try_acquire_for(std::chrono::milliseconds(2))) {
+                    gc_poll_stop();
+                }
+                // 唤醒已消费 → 许可归零，下一次 park 必须重新等 unpark（不会累积）。
+                tt.park_permits.store(0, std::memory_order_release);
+                return std::nullopt;
+            }
+            case abi::Rt::thread_unpark: {
+                // §6.1：给目标线程一个许可（0→1 的 CAS 保证幂等；重复 unpark 不累积）。
+                const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) == 0) return std::nullopt;
+                const auto idx = (token & ~kThreadTokenBit) - 1u;
+                if (idx >= shared_->thread_tasks.size()) return std::nullopt;
+                auto& tt = *shared_->thread_tasks[idx];
+                int expected = 0;
+                if (tt.park_permits.compare_exchange_strong(expected, 1,
+                                                            std::memory_order_acq_rel)) {
+                    tt.park_sem->release();
                 }
                 return std::nullopt;
             }

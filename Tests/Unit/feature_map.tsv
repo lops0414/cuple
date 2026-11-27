@@ -502,6 +502,7 @@ FEAT-THR-020	§6.3	`detach()` 分离线程（结束自动回收）与 `joinable(
 FEAT-THR-021	§6.9	`thread::current_id()` 与 `t.id()`（线程 id 可观测）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-022	§6.9	重复 `join` trap `E_RT_0407 thread_already_joined`（旧实现第二次 join 死锁）	done	Tests/Unit/lang/thread_test.cpp	1
 FEAT-THR-023	§6.9	线程名（`set_name`/`name`）与 `thread::list()` 清单（id/name/joined）	done	Tests/Unit/lang/thread_test.cpp	1
+FEAT-THR-024	§6.1	`park()`/`unpark()`：许可上限 1、可提前给许可；park 走 2ms 轮询 + gc_poll_stop 响应 STW；detach/join 后 unpark 安全	done	Tests/Unit/lang/thread_test.cpp	2
 FEAT-STD-153	§2.3	插值作为值（`s := "v=(x)$"`）支持 f64 段（与 print 同一 str_from_f64 路径）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-154	§2.3	值上下文插值说明符 `"x=(v:.2f)$"`（浮点按精度生成文本句柄）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-155	§8	`map<bool,V>.keys()` 返回真正的布尔快照（不再两个都是 true）	done	Tests/Unit/lang/container_test.cpp	1
@@ -552,4 +553,5 @@ FEAT-F4-OBS-001	§6.6	阻塞宿主线程的计数：cv.wait/atomic.wait/futex/ch
 FEAT-F4-OBS-002	§6.3	多 fiber + 有缓冲通道（收发遇到满/空）不阻塞宿主线程：计数仍为 0，结果正确	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-002	§2.4	`n: namespace = { ... }`：成员名加 `n::` 前缀（不做作用域嵌套）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-F9-REPL-001	§24.3	REPL 持久会话（回放式）：顶层绑定跨行存活、`:list`/`:save`/`:help`、失败不终止会话、表达式自动回显	done	Tests/Unit/lang/driver_diff_test.cpp	3
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

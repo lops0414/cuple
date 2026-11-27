@@ -721,3 +721,60 @@ main: () -> int = {
     CUPEL_CHECK(r.output.find("name=worker-1") != std::string::npos);
     CUPEL_CHECK(r.output.find("has_name=true") != std::string::npos);
 }
+
+// FEAT-THR-024（§6.1）：`t.park()` / `t.unpark()` 的许可语义——unpark 可以**先于**
+// park 给许可（Go 的 park/unpark：许可计数上限 1，重复 unpark 不累积）。
+// 验证方式：main 先连续两次 `t.unpark()`，随后 `t.park()` 必须立即返回（后续语句
+// 执行 + 时间上界双重证据）。脚本层拿不到"worker 自己的句柄"（`thread::spawn` 的
+// 返回值只在父线程可见，语言里也没有把 thread 句柄传进新线程的写法），因此实际
+// 阻塞-唤醒路径无法在脚本里跨线程配对，这里只验证"许可可以先给"这一半。
+CUPEL_TEST(thread, thread_park_unpark_wakes) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) = { }
+main: () -> int = {
+    t := thread::spawn(work, 1);
+    t.join();
+    t.unpark();              // 许可先给：即使此刻没人 park 也要记住
+    t.unpark();              // 幂等：不累积出第二个许可
+    start: i64 = std::time_now_ms();
+    t.park();                // 许可已给 → 立即返回（若实现错误这里会永久挂住）
+    elapsed: i64 = std::time_now_ms() - start;
+    std::println("park_returned");
+    std::println("elapsed_lt_2000=(elapsed < 2000)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("park_returned") != std::string::npos);
+    CUPEL_CHECK(r.output.find("elapsed_lt_2000=true") != std::string::npos);
+}
+
+// FEAT-THR-024（§6.1）边界：对已经 `detach()`（可能已结束）或已经 `join()` 的线程
+// 调 `unpark()` 不得崩溃/陷阱；给出去的许可仍然生效（随后的 `park()` 立即返回）。
+CUPEL_TEST(thread, thread_unpark_detached_is_safe) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) = { }
+main: () -> int = {
+    t := thread::spawn(work, 1);
+    t.detach();
+    t.unpark();              // 已 detach 的线程：只是给许可，不得崩溃
+    t.unpark();              // 幂等
+    std::println("unpark_detached_ok");
+    d := thread::spawn(work, 2);
+    d.join();
+    d.unpark();              // 已 join 的线程：槽位仍在，同样安全
+    d.park();                // 许可已给 → 立即返回
+    std::println("unpark_joined_ok");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("unpark_detached_ok") != std::string::npos);
+    CUPEL_CHECK(r.output.find("unpark_joined_ok") != std::string::npos);
+}

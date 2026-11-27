@@ -127,6 +127,8 @@ enum class Builtin : std::uint8_t {
     thread_list,       // thread::list() -> string（§6.9 可观测性）
     thread_name,       // t.name() -> string
     thread_set_name,   // t.set_name(s)
+    thread_park,       // t.park() -> void：阻塞**当前**线程，直到 t.unpark()（许可可提前给）
+    thread_unpark,     // t.unpark() -> void：唤醒等待 t 的线程（幂等，许可上限 1）
     check_assert,
     panic_fatal,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
     // —— 通道（§6.3）——
@@ -4151,6 +4153,8 @@ private:
                 if (name == "id") return Builtin::thread_id;
                 if (name == "name") return Builtin::thread_name;
                 if (name == "set_name") return Builtin::thread_set_name;
+                if (name == "park") return Builtin::thread_park;
+                if (name == "unpark") return Builtin::thread_unpark;
                 return std::nullopt;
             case Prim::chan_:
                 if (name == "close") return Builtin::chan_close;
@@ -4240,7 +4244,9 @@ private:
             case Builtin::time_now_ms: return {0, 0};
             case Builtin::thread_id:
             case Builtin::thread_joinable:
-            case Builtin::thread_name: return {0, 0};
+            case Builtin::thread_name:
+            case Builtin::thread_park:
+            case Builtin::thread_unpark: return {0, 0};
             case Builtin::thread_set_name: return {1, 1};
             case Builtin::time_unix_ms: return {0, 0};
             case Builtin::set_values: return {0, 0};
@@ -4376,7 +4382,9 @@ private:
             case Builtin::thread_current_id: return t_prim(Prim::int64);
             case Builtin::thread_list:
             case Builtin::thread_name: return t_prim(Prim::string_);
-            case Builtin::thread_set_name: return t_void();
+            case Builtin::thread_set_name:
+            case Builtin::thread_park:
+            case Builtin::thread_unpark: return t_void();
 
             case Builtin::chan_len:
             case Builtin::chan_cap: return t_i32();

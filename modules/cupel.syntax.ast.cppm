@@ -71,6 +71,9 @@ enum class NodeKind : std::uint8_t {
     inspect_stmt,   // `inspect (e) { is p => { ... } ... }`：children = [被检表达式, inspect_arm*]
     inspect_arm,    // 一个分支：a = InspectPatternKind，children = [模式字面量?, 块]
     select_case,    // 一个分支：a = SelectCaseKind，children = [通道, 值/绑定名, 块]
+    /// 枚举成员（`red;`，只在 `T: @enum type = { ... }` 的类型体里出现）：
+    /// a = 成员名；b 未用。值是**声明顺序**（0 起），由 sema 分配。
+    enum_member,
 };
 
 /// inspect 分支的模式种类（存 Node::a）。
@@ -169,6 +172,11 @@ optional_,
     /// `code()` / `category()` / `message()` 是三个内置方法，`message()` 返回字符串。
     /// 对象不回收（与 expected 箱同策略，记入 `stats_storage_bytes`）。
     error_,
+    /// 脚本枚举（`Color: @enum type = { red; green; blue; }`）：
+    /// `pointee` 存枚举**名字**（名字池下标，与 `user` 同形），底层是 4 字节有符号整数
+    /// （与 `int32` 同 wasm 车道）。它**不是**聚合：不进对象槽、不拷贝构造、不析构。
+    /// 与整数之间只能显式 `as` 转换，跨枚举禁止（sema 的 assignable 负责）。
+    enum_,
 };
 
 /// 类型引用：Prim + 可选的被指向类型（指针）。TypeId 0 表示"未定型"。
@@ -219,6 +227,10 @@ inline constexpr std::uint16_t kFlagRangeInclusive = 1u << 13;
 inline constexpr std::uint16_t kFlagHasLabel = 1u << 14;
 /// 二元/下标/复合赋值节点走了用户类型的运算符重载；node.b 是选中的 `operator@` 声明
 inline constexpr std::uint16_t kFlagOperatorCall = 1u << 15;
+/// 类型声明带 `@enum`（`Color: @enum type = { red; green; blue; }`）。
+/// flags 的 16 位已按**结点种类**复用（13/14/15 分别被 final/range、virtual/label、
+/// variadic/operator-call 占着），这条只在 `type_decl` 上解释，与它们不冲突。
+inline constexpr std::uint16_t kFlagEnum = 1u << 14;
 
 /// 一个 AST 节点。字段刻意扁平化：48 字节、无指针、可整体 memcpy。
 struct Node {
@@ -342,6 +354,16 @@ public:
         return id < types_.size() ? types_[id] : TypeRef{};
     }
 
+    /// 类型池条目数（含 0 号哨兵）。
+    [[nodiscard]] auto type_count() const noexcept -> std::size_t { return types_.size(); }
+
+    /// 就地改写类型池的某一项（**只给 sema 的枚举类型规范化用**）。
+    /// 调用方必须保证改写后的 `TypeRef` 与池里已有条目等值或唯一，
+    /// 否则 `add_type` 的去重前提被破坏（同一类型会有两个 TypeId）。
+    void set_type(TypeId id, TypeRef t) noexcept {
+        if (id != kInvalidType && id < types_.size()) types_[id] = t;
+    }
+
     // —— 泛型实参池（去重）：`std::expected<i64, std::string>` 的 `<...>` 部分 ——
     // TypeRef::args 存的是「下标 + 1」，0 表示"不是泛型实例"。
     [[nodiscard]] auto add_type_args(std::vector<TypeId> args) -> std::uint32_t {
@@ -409,6 +431,7 @@ private:
             case NodeKind::default_init: return "defaultinit";
             case NodeKind::brace_init: return "braceinit";
             case NodeKind::as_expr: return "as";
+            case NodeKind::enum_member: return "enum_member";
         }
         return "?";
     }
@@ -471,6 +494,7 @@ private:
             case Prim::file_: return "std::fs::File";
             case Prim::mutex_: return "std::mutex";
             case Prim::lock_: return "std::unique_lock";
+            case Prim::enum_: return "enum";
         }
         return "?";
     }
@@ -480,8 +504,9 @@ private:
         auto t = types_[id];
         if (t.prim == Prim::pointer) return "*" + type_name(t.pointee);
         // 用户类型的 pointee 是**名字池下标**（不是结点号）：parser 只 intern 名字，
-        // 类型是否存在由 sema 判（§2.2）。
-        if (t.prim == Prim::user) return std::string{name_text(t.pointee)};
+        // 类型是否存在由 sema 判（§2.2）。枚举同形，只是 prim 不同。
+        if (t.prim == Prim::user || t.prim == Prim::enum_)
+            return std::string{name_text(t.pointee)};
         return std::string{prim_name(t.prim)};
     }
 
@@ -493,6 +518,7 @@ private:
         switch (n.kind) {
             case NodeKind::name:
             case NodeKind::member:
+            case NodeKind::enum_member:
                 out += ' ';
                 out += name_text(n.a);
                 break;
@@ -545,6 +571,7 @@ private:
                 out += name_text(n.a);
                 if ((n.flags & kFlagValueType) != 0) out += " @value";
                 if ((n.flags & kFlagManaged) != 0) out += " @managed";
+                if ((n.flags & kFlagEnum) != 0) out += " @enum";
                 break;
             default:
                 break;

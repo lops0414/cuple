@@ -24,6 +24,9 @@ enum class SymKind : std::uint8_t {
     member,   // 成员变量 → index 是类型内的字段序号
     method,   // 成员函数（隐式 this）→ index 是函数声明的 NodeId
     ctor,     // 构造调用 → index 是选中的 `operator=(out this, ...)` 声明（0 = 全部默认）
+    /// 枚举成员常量（`Color::red`）→ index 是**整数值**（i32 位型）。
+    /// 它是编译期常量：不能作为赋值目标、不占帧槽，降级期直接发 i32 立即数。
+    enum_const,
 };
 
 struct Symbol {
@@ -310,6 +313,13 @@ struct MemberLayout {
     bool inherited{false};
 };
 
+/// 一个枚举成员（§2.2 `@enum`）：名字 + 编译期整数值（按声明顺序从 0 递增）。
+/// 值不可重复，因此 `值 → 名字` 的打印映射是单值的（lower 靠它实现 `(c)$` 打名字）。
+struct EnumValue {
+    std::uint32_t name{};
+    std::int32_t value{0};
+};
+
 /// 一个用户类型（`T: type = { ... }`）的元信息。
 struct TypeInfo {
     cupel::syntax::NodeId decl{};
@@ -331,6 +341,10 @@ struct TypeInfo {
     bool is_resource{false};
     bool laid_out{false};
     bool laying_out{false};
+    /// 枚举（§2.2）：底层是 4 字节有符号整数，布局固定 {4, 4}；没有字段/方法/析构。
+    /// 成员名与值在 `enum_values`（值即声明序号）。
+    bool is_enum{false};
+    std::vector<EnumValue> enum_values{};
     std::vector<MemberLayout> members{};
     std::vector<cupel::syntax::NodeId> methods{};  // 全部成员函数（不含 ctor/dtor）
     std::vector<cupel::syntax::NodeId> ctors{};    // `operator=(out this, ...)`
@@ -724,6 +738,7 @@ private:
             case Prim::pointer: return "*" + tname(t.pointee);
             case Prim::type_: return "type";
             case Prim::user: return std::string{ast_.name_text(t.pointee)};
+            case Prim::enum_: return std::string{ast_.name_text(t.pointee)};
             case Prim::file_: return "std::fs::File";
             case Prim::mutex_: return "std::mutex";
             case Prim::lock_: return "std::unique_lock";
@@ -844,6 +859,9 @@ private:
     // —— 类型表（§2.1 类型定义；§4 布局）——
     void collect_types() {
         collect_types_in(ast_.root());
+        // 枚举类型规范化必须在 layout_type 之前：布局按 prim 判定标量/聚合，
+        // 池里还是 `user` 的枚举会被当成用户对象（要对象槽、要析构）。
+        canonicalize_enums();
         classify_graph_types();  // §22.2：图类型由类型引用图自动判定（v0.21 起没有 @managed）
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) build_vtable(i);
@@ -921,6 +939,63 @@ private:
                 if ((n.flags & kFlagForward) != 0) continue;
                 // 类型别名（`name : type == Target`）在 parser 已展开，这里不建 TypeInfo。
                 if (n.b != kInvalidType) continue;
+                // 枚举（`T: @enum type = { red; green; blue; }`，§2.2）：
+                // 成员名按声明顺序从 0 编号；值不可重复（打印名字要做 值→名字 映射）。
+                // 枚举不走泛型/图类型/布局的常规通路（没有字段、没有方法、没有析构）。
+                const bool is_enum = (n.flags & kFlagEnum) != 0;
+                if (is_enum) {
+                    TypeInfo et{};
+                    et.decl = c;
+                    et.name = n.a;
+                    et.is_enum = true;
+                    et.size = 4;
+                    et.align = 4;
+                    et.laid_out = true;
+                    for (auto m : ast_.children(c)) {
+                        const auto& mn = ast_.node(m);
+                        if (mn.kind == NodeKind::enum_member) {
+                            for (const auto& ev : et.enum_values) {
+                                if (ev.name == mn.a) {
+                                    error_at(ErrCode::sema_duplicate_symbol, m,
+                                             std::format("枚举成员 '{}' 重复声明",
+                                                         ast_.name_text(mn.a)));
+                                }
+                            }
+                            et.enum_values.push_back(EnumValue{
+                                mn.a, static_cast<std::int32_t>(et.enum_values.size())});
+                            continue;
+                        }
+                        if (mn.kind == NodeKind::type_param) {
+                            error_at(ErrCode::low_unsupported, m,
+                                     "不支持泛型枚举：枚举成员是编译期常量，不能依赖类型参数");
+                            continue;
+                        }
+                        if (mn.kind == NodeKind::requires_clause) {
+                            error_at(ErrCode::low_unsupported, m,
+                                     "枚举不支持 requires 特化");
+                            continue;
+                        }
+                        // 其余子节点（成员变量/成员函数）在 parser 已经被拒；
+                        // 走到这里说明有一条我没料到的解析路径，明说而不是静默忽略。
+                        error_at(ErrCode::sema_type_mismatch, m,
+                                 std::format("枚举 '{}' 的体内只允许成员名（`red; green; ...`）",
+                                             ast_.name_text(n.a)));
+                    }
+                    if (et.enum_values.empty()) {
+                        error_at(ErrCode::sema_type_mismatch, c,
+                                 std::format("枚举 '{}' 至少要有一个成员", ast_.name_text(n.a)));
+                    }
+                    if (types_by_name_.contains(n.a)) {
+                        error_at(ErrCode::sema_duplicate_symbol, c,
+                                 std::format("类型 '{}' 重复定义", ast_.name_text(n.a)));
+                        continue;
+                    }
+                    const auto idx = static_cast<std::uint32_t>(result_.types.size());
+                    types_by_name_.emplace(n.a, idx);
+                    type_by_decl_.emplace(c, idx);
+                    result_.types.push_back(std::move(et));
+                    continue;
+                }
                 // 泛型类型声明只登记，等实例化点克隆（§2.9）
                 bool is_generic = false;
                 for (auto m : ast_.children(c)) {
@@ -967,6 +1042,96 @@ private:
     [[nodiscard]] auto owner_type_of(NodeId fn) const -> std::uint32_t {
         if (auto it = func_owner_.find(fn); it != func_owner_.end()) return it->second;
         return kNoType;
+    }
+
+    /// 把类型池里 `Prim::user` + 枚举名的条目**就地**改写成 `Prim::enum_`（§2.2）。
+    ///
+    /// 为什么必须改池里那一格而不是"用的时候再判"：TypeId 的身份在 sema/lowering 里
+    /// 到处当键用（槽类型、`to == from`、`lt == rt`、泛型实参），同一种类型只能有一个 id。
+    /// parser 不知道某个名字日后会被声明成枚举，先建成 `user`；sema 认识类型声明之后就
+    /// 地纠正，之后 `add_type({enum_, Color})` 的去重会命中同一格。
+    /// 前提：枚举名不能同时是泛型实例（`args == 0`），由"不支持泛型枚举"保证。
+    void canonicalize_enums() {
+        for (std::uint32_t i = 1; i < ast_.type_count(); ++i) {
+            const auto t = ast_.type(static_cast<TypeId>(i));
+            if (t.prim != Prim::user || t.args != 0) continue;
+            const auto it = types_by_name_.find(t.pointee);
+            if (it == types_by_name_.end() || !result_.types[it->second].is_enum) continue;
+            TypeRef e{};
+            e.prim = Prim::enum_;
+            e.pointee = t.pointee;
+            ast_.set_type(static_cast<TypeId>(i), e);
+        }
+    }
+
+    /// 枚举类型的规范 TypeId（`pointee` 是枚举名）；非枚举名会得到一个普通 `user` id。
+    [[nodiscard]] auto t_enum(std::uint32_t name) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::enum_;
+        r.pointee = name;
+        return ast_.add_type(r);
+    }
+
+    /// TypeId → 枚举类型下标（不是枚举返回 kNoType）。
+    [[nodiscard]] auto enum_index_of(TypeId t) const -> std::uint32_t {
+        const auto r = ast_.type(t);
+        if (r.prim != Prim::enum_) return kNoType;
+        if (auto it = types_by_name_.find(r.pointee); it != types_by_name_.end()) {
+            return it->second;
+        }
+        return kNoType;
+    }
+
+    /// 名字 → 枚举类型下标（不是枚举或不存在返回 kNoType）。
+    [[nodiscard]] auto enum_index_by_name(std::uint32_t name) const -> std::uint32_t {
+        if (auto it = types_by_name_.find(name); it != types_by_name_.end()) {
+            return result_.types[it->second].is_enum ? it->second : kNoType;
+        }
+        return kNoType;
+    }
+
+    /// `Color::red` → 枚举成员查找结果。
+    struct EnumMemberLookup {
+        bool prefix_is_enum{false};  // `::` 左边确实声明成了枚举
+        bool found{false};           // 成员命中
+        std::uint32_t enum_name{0};  // 枚举名（名字池 id）
+        std::int32_t value{0};
+    };
+
+    /// 按整名（`Color::red`）查枚举成员。**不 intern**（sema 里避免动名字池）。
+    [[nodiscard]] auto lookup_enum_member(std::uint32_t full_name) const -> EnumMemberLookup {
+        EnumMemberLookup r{};
+        const auto text = ast_.name_text(full_name);
+        const auto sep = text.rfind("::");
+        if (sep == std::string_view::npos) return r;
+        const auto prefix = text.substr(0, sep);
+        const auto member = text.substr(sep + 2);
+        for (const auto& [nm, idx] : types_by_name_) {
+            if (!result_.types[idx].is_enum) continue;
+            if (ast_.name_text(nm) != prefix) continue;
+            r.prefix_is_enum = true;
+            r.enum_name = nm;
+            for (const auto& ev : result_.types[idx].enum_values) {
+                if (ast_.name_text(ev.name) == member) {
+                    r.found = true;
+                    r.value = ev.value;
+                    return r;
+                }
+            }
+            return r;
+        }
+        return r;
+    }
+
+    /// 枚举成员列表（诊断用）：`red / green / blue`。
+    [[nodiscard]] auto enum_member_list(std::uint32_t enum_idx) const -> std::string {
+        std::string out;
+        if (enum_idx >= result_.types.size()) return out;
+        for (const auto& ev : result_.types[enum_idx].enum_values) {
+            if (!out.empty()) out += " / ";
+            out += ast_.name_text(ev.name);
+        }
+        return out;
     }
 
     [[nodiscard]] auto type_index_of(TypeId t) const -> std::uint32_t {
@@ -1041,6 +1206,9 @@ private:
             }
             return;
         }
+        // 枚举是 4 字节标量：`pointee` 是**名字池 id**，不是 TypeId，绝不能当引用边递归
+        // （否则会把名字 id 当 TypeId 查出一个无关类型，凭空造出 SCC 把类型标成图类型）。
+        if (r.prim == Prim::enum_) return;
         if (r.pointee != 0 && r.pointee != kNoNode) {
             // `*T` / `unique_ptr<T>`：pointee 里存的是元素/被指类型
             collect_ref_users(r.pointee, out);
@@ -1290,6 +1458,25 @@ private:
             MemberLayout ml{};
             ml.name = mn.a;
             ml.type = mn.b;
+            // 枚举字段的默认值只接受本枚举成员（或 `()`）：
+            // 成员默认值**不经过** analyze_expr（它在类型声明里、不在函数体里），
+            // 不在这里把关的话 `c: Color = 5;` 会绕过"枚举与整数必须显式转换"，
+            // 变成静默接受的 i32 —— 正是本轮要避免的那种"看起来能过"。
+            if (ast_.type(mn.b).prim == Prim::enum_ && mn.first_child != kNoNode) {
+                const auto& init = ast_.node(mn.first_child);
+                bool default_ok = init.kind == NodeKind::default_init;
+                if (!default_ok && init.kind == NodeKind::name) {
+                    const auto em = lookup_enum_member(init.a);
+                    default_ok = em.found && ast_.type(mn.b).pointee == em.enum_name;
+                }
+                if (!default_ok) {
+                    error_at(ErrCode::sema_type_mismatch, mn.first_child,
+                             std::format("枚举字段 '{}' 的默认值必须是本枚举成员"
+                                         "（例如 `{}::red`）或 `()`",
+                                         ast_.name_text(mn.a),
+                                         ast_.name_text(ast_.type(mn.b).pointee)));
+                }
+            }
             ml.offset = off;
             ml.size = sz;
             ml.init = mn.first_child;
@@ -1425,8 +1612,20 @@ private:
             return;
         }
         if (r.prim == Prim::vector_ || r.prim == Prim::span_ || r.prim == Prim::unique_ptr_ ||
-            r.prim == Prim::expected_ || r.prim == Prim::atomic_) {
-            for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
+            r.prim == Prim::expected_ || r.prim == Prim::atomic_ ||
+            r.prim == Prim::optional_ || r.prim == Prim::pair_ || r.prim == Prim::map_ ||
+            r.prim == Prim::set_ || r.prim == Prim::chan_) {
+            for (auto a : ast_.type_args_at(r.args)) {
+                // 枚举做容器/泛型实参明确拒绝（本轮边界）：元素访问/拷贝/宿主边界都还
+                // 没有对应的表示约定，放行会变成"能编译但语义没定义"。
+                if (ast_.type(a).prim == Prim::enum_) {
+                    error_at(ErrCode::low_unsupported, at,
+                             std::format("枚举 '{}' 暂不能作为 {} 的元素/类型实参"
+                                         "（边界：枚举只能当独立标量；容器请存 int）",
+                                         tname(a), tname(t)));
+                }
+                check_declared_type(a, at);
+            }
             return;
         }
         if (r.prim != Prim::user) return;
@@ -1437,7 +1636,9 @@ private:
 
     [[nodiscard]] auto t_user(std::uint32_t tidx) -> TypeId {
         TypeRef r{};
-        r.prim = Prim::user;
+        // 枚举与用户类型共用 `pointee = 名字` 的形态，但 prim 不同：
+        // 用同一个入口避免"把枚举当聚合"的 TypeId 混进来（见 canonicalize_enums）。
+        r.prim = result_.types[tidx].is_enum ? Prim::enum_ : Prim::user;
         r.pointee = result_.types[tidx].name;
         return ast_.add_type(r);
     }
@@ -1572,6 +1773,30 @@ private:
                         bits = in.a ? 1u : 0u;
                         if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) declared = t_bool();
                         break;
+                    case NodeKind::name: {
+                        // 枚举成员做模块级常量初值（`c: Color = Color::red;`）：
+                        // 它是编译期整数常量，可以进 wasm global 的初值（常量折叠）。
+                        const auto em = lookup_enum_member(in.a);
+                        if (!em.found) {
+                            error_at(ErrCode::sema_type_mismatch, init,
+                                     "v0.1 的模块级变量初值必须是整型/浮点/布尔字面量或枚举成员");
+                            ok = false;
+                            declared = t_i32();
+                            break;
+                        }
+                        bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(em.value));
+                        const auto et = t_enum(em.enum_name);
+                        if ((n.flags & 1u) != 0 || declared == kInvalidTypeId) {
+                            declared = et;
+                        } else if (declared != et) {
+                            error_at(ErrCode::sema_type_mismatch, init,
+                                     std::format("枚举成员 '{}' 的类型是 {}，与声明的 {} 不符",
+                                                 ast_.name_text(in.a),
+                                                 ast_.name_text(em.enum_name), tname(declared)));
+                            ok = false;
+                        }
+                        break;
+                    }
                     case NodeKind::default_init: {
                         // `shared m: std::mutex = ();` / `shared cv: std::condition_variable = ();`
                         // 宿主资源句柄的初值只有"空"一种；`std::atomic<i64> = ();` 是 0。
@@ -1756,7 +1981,8 @@ private:
             case Prim::bool_:
             case Prim::string_:
             case Prim::pointer:
-            case Prim::function_: return true;
+            case Prim::function_:
+            case Prim::enum_: return true;  // 枚举是 4 字节整数，按值捕获没有所有权问题
             default: return false;
         }
     }
@@ -2339,6 +2565,10 @@ private:
             return derives_from(fa[0], ta[0]);             // 派生 → 基类，允许
         }
         if (to == from) return true;
+        // 枚举（§2.2）：只允许**同枚举**隐式赋值/传参（上面已处理）。
+        // 与整数、与其它枚举之间一律不隐式转换：C++ 里 enum 能悄悄退化成 int 是
+        // 一大类 bug 来源（跨枚举越界值、把 3 当 Color::blue），这里必须写显式 `as`。
+        if (ast_.type(to).prim == Prim::enum_ || ast_.type(from).prim == Prim::enum_) return false;
         // 句柄类（容器/expected/宿主资源）：只有完全同一实例才能互相赋值
         if (ast_.type(to).prim == Prim::vector_ || ast_.type(from).prim == Prim::vector_) {
             return false;
@@ -2539,8 +2769,12 @@ private:
                                              ast_.name_text(name), tname(declared)));
                     } else {
                         error_at(ErrCode::sema_type_mismatch, s,
-                                 std::format("'{}' 声明为 {}，初始化器是 {}", ast_.name_text(name),
-                                             tname(declared), tname(init_type)));
+                                 std::format("'{}' 声明为 {}，初始化器是 {}{}", ast_.name_text(name),
+                                             tname(declared), tname(init_type),
+                                             ast_.type(declared).prim == Prim::enum_
+                                                 ? "（枚举与整数之间必须显式 `as`："
+                                                   "`Color::red`，或 `n as Color`）"
+                                                 : ""));
                     }
                 }
                 check_declared_type(declared, s);
@@ -2736,6 +2970,21 @@ private:
                     } else if (kind == InspectPatternKind::type) {
                         // `is T`：静态类型直接判定；unique_ptr<@interface> 走运行时 vptr 比较
                         const auto tt = ast_.node(arm).b;
+                        // parser 只能把 `is Color::red` 解析成"类型模式"（成员名长得像限定类型名）。
+                        // 不在这里报错的话，这条分支永远匹配不上 —— 静默的错误行为。
+                        const auto tr = ast_.type(tt);
+                        if (tr.prim == Prim::user && !types_by_name_.contains(tr.pointee)) {
+                            if (const auto em = lookup_enum_member(tr.pointee);
+                                em.prefix_is_enum) {
+                                error_at(ErrCode::low_unsupported, arm,
+                                         "inspect 暂不支持枚举成员模式（`is Color::red`）；"
+                                         "请写 `if x == Color::red`");
+                            } else {
+                                error_at(ErrCode::sema_unknown_identifier, arm,
+                                         std::format("未知类型 '{}'",
+                                                     ast_.name_text(tr.pointee)));
+                            }
+                        }
                         const bool yes = subj != kInvalidTypeId && tt != kInvalidTypeId &&
                                          (subj == tt || derives_from(subj, tt));
                         bool runtime = false;
@@ -3390,6 +3639,17 @@ private:
                              std::format("未知类型 '{}'", ast_.name_text(name)));
                     return kInvalidTypeId;
                 }
+                // `Color{...}`：枚举没有字段，也不做聚合初始化（取成员写 `Color::red`）。
+                if (result_.types[it->second].is_enum) {
+                    error_at(ErrCode::sema_type_mismatch, cs[0],
+                             std::format("枚举 '{}' 不能做花括号初始化：取成员写 `{}::成员名`，"
+                                         "整数转枚举写 `n as {}`",
+                                         ast_.name_text(name), ast_.name_text(name),
+                                         ast_.name_text(name)));
+                    const auto eid = t_user(it->second);
+                    n.type = eid;
+                    return eid;
+                }
                 const auto ti = it->second;
                 for (std::size_t i = 1; i + 1 < cs.size(); i += 2) {
                     const auto fname = ast_.node(cs[i]).a;
@@ -3436,12 +3696,36 @@ private:
                 if (cs.empty()) return kInvalidTypeId;
                 const auto from = analyze_expr(cs[0], kInvalidTypeId);
                 const auto to = n.b;
+                if (from == kInvalidTypeId) return kInvalidTypeId;
+                // 枚举（§2.2）：唯一被允许的显式转换是「整数 ↔ 枚举」与「同枚举恒等」。
+                // 跨枚举即使写 `as` 也拒绝——两个枚举的成员集互不相干，静默按整数转
+                // 等于允许 `Size::big` 变成 `Color::blue`，这正是要防的那类 bug。
+                const bool to_enum = ast_.type(to).prim == Prim::enum_;
+                const bool from_enum = ast_.type(from).prim == Prim::enum_;
+                if (to_enum || from_enum) {
+                    if (from == to) {
+                        n.type = to;
+                        return to;
+                    }
+                    const bool from_int = is_integer(ast_.type(from));
+                    const bool to_int = is_integer(ast_.type(to));
+                    if ((to_enum && from_int) || (from_enum && to_int)) {
+                        n.type = to;
+                        return to;
+                    }
+                    error_at(ErrCode::sema_type_mismatch, e,
+                             (to_enum && from_enum)
+                                 ? std::format("禁止跨枚举转换（{} → {}）：枚举只能与整数显式互转",
+                                               tname(from), tname(to))
+                                 : std::format("不支持从 {} 到 {} 的 as 转换（枚举只能与整数互转）",
+                                               tname(from), tname(to)));
+                    return kInvalidTypeId;
+                }
                 if (!is_scalar(to)) {
                     error_at(ErrCode::sema_type_mismatch, e,
                              std::format("as 的目标类型必须是标量，实际是 {}", tname(to)));
                     return kInvalidTypeId;
                 }
-                if (from == kInvalidTypeId) return kInvalidTypeId;
                 const bool scalar_from = is_scalar(from);
                 const bool str_to_int =
                     ast_.type(from).prim == Prim::string_ &&
@@ -3541,6 +3825,25 @@ private:
                 // 内存序参数被接受并原样忽略（语义登记在 docs/deviations.md）。值是 i32 常量。
                 if (ast_.name_text(name).starts_with("std::memory_order::")) {
                     n.type = t_i32();
+                    return n.type;
+                }
+                // 枚举成员 `Color::red`（§2.2）：编译期常量，值是声明顺序（i32 立即数）。
+                // 只在 `::` 左边确实是一个**枚举类型**时接管；否则（`mod::f` / `ns::g` /
+                // 宿主常量 `mod::Color::Red`）继续走后面的普通查找。
+                if (const auto em = lookup_enum_member(name); em.prefix_is_enum) {
+                    if (!em.found) {
+                        const auto ei = enum_index_by_name(em.enum_name);
+                        error_at(ErrCode::sema_unknown_identifier, e,
+                                 std::format("枚举 '{}' 没有成员 '{}'（可用：{}）",
+                                             ast_.name_text(em.enum_name),
+                                             ast_.name_text(name).substr(
+                                                 ast_.name_text(name).rfind("::") + 2),
+                                             enum_member_list(ei)));
+                        return kInvalidTypeId;
+                    }
+                    result_.symbols[e] =
+                        Symbol{SymKind::enum_const, static_cast<std::uint32_t>(em.value), true};
+                    n.type = t_enum(em.enum_name);
                     return n.type;
                 }
                 if (auto b = lookup(name)) {
@@ -3748,6 +4051,35 @@ private:
                     case Op::le:
                     case Op::gt:
                     case Op::ge: {
+                        // 枚举（§2.2）：只允许**同一枚举**的 ==/!=。顺序比较（< <= > >=）
+                        // 依赖"成员声明顺序即大小"这一约定，语义上容易与显式值冲突，
+                        // 本轮明确拒绝；跨枚举 / 枚举与整数也不放行（要比较先 `as int`）。
+                        if (tl.prim == Prim::enum_ || tr.prim == Prim::enum_) {
+                            const bool same = lt == rt;
+                            if (same && (n.op == Op::eq || n.op == Op::ne)) {
+                                n.type = t_bool();
+                                break;
+                            }
+                            if (same) {
+                                error_at(ErrCode::sema_type_mismatch, e,
+                                         std::format("枚举 '{}' 只支持 ==/!= 比较", tname(lt)));
+                            } else if (tl.prim == Prim::enum_ && tr.prim == Prim::enum_) {
+                                error_at(ErrCode::sema_type_mismatch, e,
+                                         std::format("跨枚举不可比较：'{}' 与 '{}'"
+                                                     "（先各自 `as int` 再比）",
+                                                     tname(lt), tname(rt)));
+                            } else {
+                                // 只有一侧是枚举：枚举与整数之间没有隐式等价
+                                const auto en = tl.prim == Prim::enum_ ? lt : rt;
+                                const auto ot = tl.prim == Prim::enum_ ? rt : lt;
+                                error_at(ErrCode::sema_type_mismatch, e,
+                                         std::format("枚举 '{}' 不能与 {} 直接比较"
+                                                     "（先 `as int`，或把整数 `as {}`）",
+                                                     tname(en), tname(ot), tname(en)));
+                            }
+                            n.type = t_bool();
+                            break;
+                        }
                         // 字符串只支持相等性比较（顺序比较需要 locale 语义，v0.1 不做）
                         if (tl.prim == Prim::string_ && tr.prim == Prim::string_) {
                             // 顺序比较按字节字典序（运行期 str_cmp），相等性同一条路径
@@ -3844,6 +4176,14 @@ private:
                     }
                 }
                 const auto lt = analyze_expr(l, kInvalidTypeId);
+                // 枚举成员（`Color::red = ...`）是编译期常量，不能赋值。
+                if (ln.kind == NodeKind::name &&
+                    result_.symbols[l].kind == SymKind::enum_const) {
+                    error_at(ErrCode::syn_bad_assignment_target, l,
+                             std::format("'{}' 是枚举成员常量，不能赋值",
+                                         ast_.name_text(ln.a)));
+                    return kInvalidTypeId;
+                }
                 // §2.9：捕获是创建时刻的**只读快照**（v0.1 值语义）。允许写副本只会让
                 // 程序看起来"改了外层变量"而实际没有，这里明确拒绝。
                 if (ast_.node(l).kind == NodeKind::name &&
@@ -4183,6 +4523,15 @@ private:
                     }
                     error_at(ErrCode::sema_unknown_identifier, e,
                              std::format("std::pair 没有成员 '{}'", text));
+                    return kInvalidTypeId;
+                }
+                if (const auto eidx = enum_index_of(lt); eidx != kNoType) {
+                    error_at(ErrCode::sema_unknown_identifier, e,
+                             std::format("枚举 '{}' 没有成员 '{}'（枚举值写 `{}::名字`，"
+                                         "转整数写 `x as int`）",
+                                         ast_.name_text(result_.types[eidx].name),
+                                         ast_.name_text(n.a),
+                                         ast_.name_text(result_.types[eidx].name)));
                     return kInvalidTypeId;
                 }
                 const auto tidx = type_index_of(lt);
@@ -5030,6 +5379,19 @@ private:
         -> TypeId {
         const auto callee = cs[0];
         const auto argc = cs.size() - 1;
+        // `Color(...)`：枚举没有构造函数。两个合法写法：`Color::red`（成员）与
+        // `n as Color`（显式整数转换）——把它们写在诊断里，避免"到底该怎么写"的猜谜。
+        if (result_.types[tidx].is_enum) {
+            const auto en = ast_.name_text(result_.types[tidx].name);
+            error_at(ErrCode::sema_call_non_function, call,
+                     std::format("枚举 '{}' 没有构造函数：取成员写 `{}::成员名`，"
+                                 "整数转枚举写 `n as {}`",
+                                 en, en, en));
+            for (std::size_t i = 1; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+            const auto t = t_user(tidx);
+            ast_.node(call).type = t;
+            return t;
+        }
         const auto ctor = find_ctor(tidx, argc);
         if (ctor == kNoNode && argc != 0) {
             error_at(ErrCode::sema_arity_mismatch, call,
@@ -5439,7 +5801,16 @@ private:
                     error_at(ErrCode::sema_type_mismatch, fmt,
                              "std::format 的格式串必须是字符串字面量");
                 }
-                for (std::size_t i = 2; i < cs.size(); ++i) (void)analyze_expr(cs[i], kInvalidTypeId);
+                for (std::size_t i = 2; i < cs.size(); ++i) {
+                    const auto at = analyze_expr(cs[i], kInvalidTypeId);
+                    // 枚举在 std::format 里没有"名字 or 整数"的既定语义：明确拒绝并给
+                    // 两条改写路径，而不是让 lowering 落到通用错误上（那里不知道类型）。
+                    if (at != kInvalidTypeId && ast_.type(at).prim == Prim::enum_) {
+                        error_at(ErrCode::low_unsupported, cs[i],
+                                 "std::format 不支持枚举实参：要名字用 std::println 直接"
+                                 "打印，要整数写 `x as int`");
+                    }
+                }
                 return t_prim(Prim::string_);
             }
             case Builtin::println:
@@ -5462,9 +5833,10 @@ private:
                 for (std::size_t i = 2; i < cs.size(); ++i) {
                     const auto t = analyze_expr(cs[i], kInvalidTypeId);
                     if (t != kInvalidTypeId && !is_numeric(ast_.type(t)) &&
-                        ast_.type(t).prim != Prim::bool_ && ast_.type(t).prim != Prim::string_) {
+                        ast_.type(t).prim != Prim::bool_ && ast_.type(t).prim != Prim::string_ &&
+                        ast_.type(t).prim != Prim::enum_) {
                         error_at(ErrCode::sema_type_mismatch, cs[i],
-                                 "println 的参数必须是标量或字符串");
+                                 "println 的参数必须是标量或字符串（枚举按成员名打印）");
                     }
                 }
                 return kInvalidTypeId;

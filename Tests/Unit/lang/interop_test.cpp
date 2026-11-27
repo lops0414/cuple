@@ -31,6 +31,12 @@ long long host_answer() { return 42; }
 // i32 车道：验证窄整数不被符号扩展污染
 int host_negate(int v) { return -v; }
 
+// —— 枚举跨边界（§2.2 / §9）：宿主侧**不区分枚举类型**，只看到底层 i32 ——
+// 脚本侧必须写显式 `c as int` 才能把枚举传进来；反过来宿主交回的整数要
+// `n as Color` 才能赋给枚举变量。这条取舍写进 docs/reference 之外的本文件顶部。
+int host_enum_code(int v) { return v * 10; }
+int host_enum_next(int v) { return (v + 1) % 3; }
+
 // —— std::span<const T> 跨边界（§9.5）——
 // 宿主函数的 C++ 签名就是 std::span<const T>；线上表示由 span_function 拆成
 // (ptr,len) 两个 i64，thunk 再零拷贝地拼回视图。
@@ -117,6 +123,8 @@ struct test_host {
         m.function<&host_is_even>("is_even");
         m.function<&host_answer>("answer");
         m.function<&host_negate>("negate");
+        m.function<&host_enum_code>("enum_code");
+        m.function<&host_enum_next>("enum_next");
         // §9.5：宿主形参写成 std::span<const T>，脚本侧传 (ptr,len)。
         m.span_function<&host_span_sum>("span_sum");
         m.span_function<&host_span_sum_i32>("span_sum_i32");
@@ -887,4 +895,293 @@ main: () -> int = {
         CUPEL_CHECK_EQ(static_cast<int>(rc.error().code), static_cast<int>(ErrCode::rt_trap));
         CUPEL_CHECK(rc.error().message.find("结果") != std::string::npos);
     }
+}
+// ---------------------------------------------------------------------------
+// 枚举跨边界（§2.2 `@enum` + §9 整数车道）：声明 → 取值 → 比较 → 打印名字 →
+// 传宿主 → 宿主返回整数 → 显式转换回枚举。失败路径单独断言错误码与提示文字。
+// ---------------------------------------------------------------------------
+CUPEL_TEST(enum, declare_member_compare_print) {
+    auto r = run_source(R"(
+import std;
+
+Color: @enum type = { red; green; blue; };
+
+main: () -> int = {
+    c: Color = Color::blue;
+    std::println("c=(c)$");            // 插值串打印成员名
+    std::println("brace={}", c);       // {} 占位同样打印名字
+    check(c == Color::blue, "枚举 == 失败");
+    check(c != Color::red, "枚举 != 失败");
+    check((c as int) == 2, "枚举值不是声明序号");
+    check((Color::green as int) == 1, "第二个成员的值应为 1");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("c=blue") != std::string::npos);
+    CUPEL_CHECK(r.output.find("brace=blue") != std::string::npos);
+}
+
+CUPEL_TEST(enum, int_to_enum_explicit_and_unknown_value) {
+    auto r = run_source(R"(
+import std;
+
+Color: @enum type = { red; green; blue; };
+
+main: () -> int = {
+    n := 1;
+    c: Color = n as Color;             // 整数 → 枚举必须显式
+    std::println("c=(c)$");
+    bad := 7;                          // 成员表里没有 7
+    d: Color = bad as Color;
+    std::println("d=(d)$");            // 未知值退化成十进制整数，不崩
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("c=green") != std::string::npos);
+    CUPEL_CHECK(r.output.find("d=7") != std::string::npos);
+}
+
+CUPEL_TEST(enum, global_constant_folds) {
+    // 枚举成员是编译期常量：可以进 wasm global 的初值（常量折叠）。
+    auto r = run_source(R"(
+import std;
+
+Color: @enum type = { red; green; blue; };
+FAVORITE: Color = Color::green;
+
+main: () -> int = {
+    std::println("fav=(FAVORITE)$");
+    check(FAVORITE == Color::green, "全局枚举常量丢失");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("fav=green") != std::string::npos);
+}
+
+CUPEL_TEST(enum, host_boundary_roundtrip) {
+    // 脚本把枚举传给宿主（宿主参数是 int）；宿主返回整数，脚本显式转回枚举。
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+Color: @enum type = { red; green; blue; };
+
+main: () -> int = {
+    c: Color = Color::green;
+    code := host_demo::enum_code(c as int);   // green = 1 → 10
+    std::println("code=(code)$");
+    back: Color = code as Color;              // 10 不在成员表里：按整数打印
+    std::println("back=(back)$");
+    nxt := host_demo::enum_next(c as int);    // green → blue
+    d: Color = nxt as Color;
+    std::println("next=(d)$");
+    check(d == Color::blue, "宿主往返后不是 blue");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("code=10") != std::string::npos);
+    CUPEL_CHECK(r.output.find("back=10") != std::string::npos);
+    CUPEL_CHECK(r.output.find("next=blue") != std::string::npos);
+}
+
+CUPEL_TEST(enum, reject_implicit_int) {
+    // 整数直接喂枚举变量：编译期拒绝（必须写 `as Color`）。
+    auto r = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    c: Color = 2;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(r.message_contains("枚举与整数之间必须显式"));
+}
+
+CUPEL_TEST(enum, reject_cross_enum_compare_and_cast) {
+    auto cmp = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+Size: @enum type = { small; big; };
+main: () -> int = {
+    a: Color = Color::red;
+    b: Size = Size::big;
+    ok := a == b;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!cmp.compiled);
+    CUPEL_CHECK(cmp.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(cmp.message_contains("跨枚举不可比较"));
+
+    auto cast = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+Size: @enum type = { small; big; };
+main: () -> int = {
+    s: Size = Color::red as Size;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!cast.compiled);
+    CUPEL_CHECK(cast.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(cast.message_contains("禁止跨枚举转换"));
+}
+
+CUPEL_TEST(enum, reject_enum_as_container_element) {
+    // 枚举做容器元素：明确报错（容器请存 int），不静默生成半成品布局。
+    auto r = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    v: std::vector<Color> = std::vector<Color>();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK(r.message_contains("暂不能作为"));
+}
+
+CUPEL_TEST(enum, reject_unknown_member_and_ctor) {
+    auto bad_member = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    c: Color = Color::purple;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad_member.compiled);
+    CUPEL_CHECK(bad_member.has_code(ErrCode::sema_unknown_identifier));
+    CUPEL_CHECK(bad_member.message_contains("可用：red / green / blue"));
+
+    auto bad_ctor = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    c: Color = Color(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!bad_ctor.compiled);
+    CUPEL_CHECK(bad_ctor.has_code(ErrCode::sema_call_non_function));
+    CUPEL_CHECK(bad_ctor.message_contains("没有构造函数"));
+}
+
+CUPEL_TEST(enum, struct_field_and_default) {
+    // 枚举可以做结构体字段（4 字节整数布局）——包括成员默认值里的枚举成员
+    // （那条路径 sema 不分析表达式结点，lowering 靠名字直接还原常量）。
+    auto r = run_source(R"(
+import std;
+
+Color: @enum type = { red; green; blue; };
+
+Box: type = {
+    c: Color = Color::red;
+    n: int = 0;
+}
+
+main: () -> int = {
+    b: Box = Box();
+    std::println("init=(b.c)$");
+    b.c = Color::green;
+    std::println("set=(b.c)$");
+    d: Box = Box{ .c = Color::blue, .n = 3 };
+    std::println("brace=(d.c)$ (d.n)$");
+    check(d.c == Color::blue, "字段枚举值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("init=red") != std::string::npos);
+    CUPEL_CHECK(r.output.find("set=green") != std::string::npos);
+    CUPEL_CHECK(r.output.find("brace=blue 3") != std::string::npos);
+}
+
+CUPEL_TEST(enum, reject_bad_field_default) {
+    // 成员默认值不经过 analyze_expr：必须由 sema 单独把关，否则 `c: Color = 5`
+    // 会静默变成 i32 5，绕过"枚举与整数必须显式转换"。
+    auto r = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+Box: type = { c: Color = 5; }
+main: () -> int = {
+    b: Box = Box();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(r.message_contains("默认值必须是本枚举成员"));
+}
+
+CUPEL_TEST(enum, reject_format_and_ordered_compare) {
+    auto fmt = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    c: Color = Color::red;
+    s := std::format("{}", c);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!fmt.compiled);
+    CUPEL_CHECK(fmt.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK(fmt.message_contains("std::format 不支持枚举实参"));
+
+    auto ord = analyze_with_host(R"(
+import std;
+Color: @enum type = { red; green; blue; };
+main: () -> int = {
+    c: Color = Color::red;
+    ok := c < Color::blue;
+    return 0;
+}
+)");
+    CUPEL_CHECK(!ord.compiled);
+    CUPEL_CHECK(ord.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(ord.message_contains("只支持 ==/!="));
+}
+
+CUPEL_TEST(enum, function_param_return_and_capture) {
+    // 枚举是标量：可以做形参/返回值/闭包捕获（4 字节值拷贝），不需要对象槽。
+    auto r = run_source(R"(
+import std;
+
+Color: @enum type = { red; green; blue; };
+
+next_of: (c: Color) -> Color = {
+    if (c as int) == 2 {
+        return Color::red;
+    }
+    return ((c as int) + 1) as Color;
+}
+
+main: () -> int = {
+    a: Color = next_of(Color::red);
+    std::println("next=(a)$");
+    target: Color = a;
+    hit := :(c: Color) -> bool = {
+        return c == target;
+    };
+    std::println("hit=(hit(a))$");
+    check(a == Color::green && hit(a), "枚举形参/返回/捕获错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK(r.output.find("next=green") != std::string::npos);
+    CUPEL_CHECK(r.output.find("hit=true") != std::string::npos);
 }

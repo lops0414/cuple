@@ -1995,6 +1995,15 @@ private:
                     if (cb2 == sema::Builtin::vector_span) {
                         out.push_back(ValType::i32);  // 源 vector 头地址
                     }
+                    if (cb2 == sema::Builtin::println || cb2 == sema::Builtin::print) {
+                        // 枚举实参按名字打印：每个枚举实参 1 个 i32 暂存值。
+                        // （插值串里出现的枚举段由 interp_string 分支自己算，不会重复。）
+                        for (std::size_t ai = 2; ai < ccs.size(); ++ai) {
+                            if (ast_.type(ast_.node(ccs[ai]).type).prim == Prim::enum_) {
+                                out.push_back(ValType::i32);
+                            }
+                        }
+                    }
                     if (cb2 == sema::Builtin::span_at) {
                         out.push_back(ValType::i32);  // span 头地址
                         out.push_back(ValType::i32);  // 下标
@@ -2073,6 +2082,13 @@ private:
                 // 插值作为值：acc（已拼接的串）+ tmp（下一段）
                 out.push_back(ValType::i32);
                 out.push_back(ValType::i32);
+                // 枚举段的名字映射要 1 个 i32 暂存（每段各一个：链式 if 内不能复用）
+                for (auto sc = cn.first_child; sc != kNoNode; sc = ast_.node(sc).next_sibling) {
+                    if (ast_.node(sc).kind == NodeKind::string_lit) continue;
+                    if (ast_.type(ast_.node(sc).type).prim == Prim::enum_) {
+                        out.push_back(ValType::i32);
+                    }
+                }
             } else if (cn.kind == NodeKind::vector_init) {
                 // 表达式位置的容器字面量（`g.push_back(std::vector<i64>{1, 2})`）：
                 // 12 字节头得先落在帧内，再交给调用方——需要一个地址槽。
@@ -6163,6 +6179,11 @@ private:
                             const auto got = lower_expr(c, ValType::f64);
                             coerce(*cb_, got, ValType::f64);
                             cb_->call(rt_index(abi::Rt::str_from_f64));
+                        } else if (t.prim == Prim::enum_) {
+                            // 枚举段：与 print 同一套 值→名字 映射，结果是一个字符串句柄。
+                            const auto got = lower_expr(c, ValType::i32);
+                            coerce(*cb_, got, ValType::i32);
+                            emit_enum_name(cn.type, c);
                         } else {
                             error(ErrCode::low_unsupported, c,
                                   "字符串插值的值目前只支持字符串/整数/浮点（布尔待交付）");
@@ -6194,6 +6215,19 @@ private:
                     return ValType::i32;
                 }
                 const auto sym = sema_.symbols[e];
+                // 枚举成员（`Color::red`）：编译期常量 → 直接 i32 立即数（常量折叠）。
+                if (sym.kind == sema::SymKind::enum_const) {
+                    cb_->i32_const(static_cast<std::int32_t>(sym.index));
+                    return ValType::i32;
+                }
+                // sema 没有分析过这个结点（类型成员的默认值会在这里被重新降级）：
+                // 枚举成员仍可从名字与类型池还原成常量。
+                if (sym.kind == sema::SymKind::none) {
+                    if (const auto* ev = enum_member_value(e)) {
+                        cb_->i32_const(ev->value);
+                        return ValType::i32;
+                    }
+                }
                 if (sym.kind == sema::SymKind::global) {
                     const auto vt = sema::to_valtype(ast_.type(n.type));
                     // 宿主资源全局（mutex / condition_variable）：值为 0 的句柄没有意义，
@@ -11245,9 +11279,72 @@ private:
         return ValType::empty;
     }
 
+    /// 枚举值（栈顶 i32）→ 成员名字符串句柄；值不在成员表里时给十进制整数文本
+/// （`n as Color` 可能带进任意整数，打印不能因此崩掉或空着）。
+/// 需要一个 i32 scratch 暂存值（`collect_scratch` 按枚举打印点逐个预留），
+/// 然后一条 `值 == 成员值 ? 名字 : ...` 的链把名字选出来。
+void emit_enum_name(TypeId et, NodeId at) {
+        const auto tmp = scratch_local(ValType::i32);
+        if (tmp == kNoSlot) {
+            error(ErrCode::low_unsupported, at,
+                  "内部错误：枚举打印需要 1 个临时局部，预扫描没算够");
+            cb_->op(WOp::drop);
+            cb_->i32_const(static_cast<std::int32_t>(intern_string("")));
+            return;
+        }
+        const auto idx = sema_.type_of_name(ast_.type(et).pointee);
+        if (idx == sema::kNoType || sema_.types[idx].enum_values.empty()) {
+            coerce(*cb_, ValType::i32, ValType::i64);
+            cb_->call(rt_index(abi::Rt::str_from_i64));
+            return;
+        }
+        const auto& values = sema_.types[idx].enum_values;
+        cb_->local_set(tmp);
+        for (const auto& ev : values) {
+            cb_->local_get(tmp);
+            cb_->i32_const(ev.value);
+            cb_->op(WOp::i32_eq);
+            cb_->if_(ValType::i32);
+            push_ctrl();
+            cb_->i32_const(static_cast<std::int32_t>(intern_string(ast_.name_text(ev.name))));
+            cb_->else_();
+        }
+        // 最内层 else：不认识的整数，按十进制打印。
+        cb_->local_get(tmp);
+        coerce(*cb_, ValType::i32, ValType::i64);
+        cb_->call(rt_index(abi::Rt::str_from_i64));
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            cb_->end();
+            pop_ctrl();
+        }
+    }
+
     void emit_print_str(std::string_view s) {
         cb_->i32_const(static_cast<std::int32_t>(intern_string(s)));
         cb_->call(rt_index(abi::Rt::print_str));
+    }
+
+    /// 枚举成员名（`Color::red`）→ 成员值，**不依赖** sema 的逐节点符号。
+    ///
+    /// 为什么需要它：类型成员的**默认值**不在任何函数体里，sema 不会对那个表达式
+    /// 结点做 `analyze_expr`（因此 symbols[node].kind == none），但合成构造/对象
+    /// 初始化会把它重新降级一次。枚举成员是纯编译期常量，按名字查类型池即可。
+    [[nodiscard]] auto enum_member_value(NodeId name_node) const -> const sema::EnumValue* {
+        if (name_node == kNoNode || ast_.node(name_node).kind != NodeKind::name) return nullptr;
+        const auto text = ast_.name_text(ast_.node(name_node).a);
+        const auto sep = text.rfind("::");
+        if (sep == std::string_view::npos) return nullptr;
+        const auto prefix = text.substr(0, sep);
+        const auto member = text.substr(sep + 2);
+        for (const auto& ti : sema_.types) {
+            if (!ti.is_enum) continue;
+            if (ast_.name_text(ti.name) != prefix) continue;
+            for (const auto& ev : ti.enum_values) {
+                if (ast_.name_text(ev.name) == member) return &ev;
+            }
+            return nullptr;
+        }
+        return nullptr;
     }
 
     /// 按说明符打印一个值：`[<|>|^]?[width]?[type]`，type 为 `x`/`b`/`o`/`d` 或浮点 `.Nf`。
@@ -11328,7 +11425,10 @@ private:
         const bool integer = ref.prim == Prim::int8 || ref.prim == Prim::uint8 ||
                              ref.prim == Prim::int16 || ref.prim == Prim::uint16 ||
                              ref.prim == Prim::int32 || ref.prim == Prim::uint32 ||
-                             ref.prim == Prim::int64 || ref.prim == Prim::uint64;
+                             ref.prim == Prim::int64 || ref.prim == Prim::uint64 ||
+                             // 枚举带显式整数说明符（`{:x}` / `{:08}`）时按底层整数排版：
+                             // 无说明符才打成员名（spec.empty() 已在函数开头分派）。
+                             ref.prim == Prim::enum_;
         if (integer && (suffix.empty() || suffix == "d" || suffix == "x" || suffix == "b" ||
                         suffix == "o")) {
             const auto got = lower_expr(arg, ValType::i64);
@@ -11384,6 +11484,14 @@ private:
             case Prim::bool_: {
                 (void)lower_expr(arg, ValType::i32);
                 cb_->call(rt_index(abi::Rt::print_bool));
+                break;
+            }
+            case Prim::enum_: {
+                // 枚举打印**名字**（`(c)$` → `blue`）；未知值退化成十进制整数。
+                const auto got = lower_expr(arg, ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                emit_enum_name(t, arg);
+                cb_->call(rt_index(abi::Rt::print_str));
                 break;
             }
             case Prim::float32: {

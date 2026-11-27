@@ -1313,10 +1313,19 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         if (text == "value") ast_->node(node).flags |= kFlagValueType;
         else if (text == "interface") ast_->node(node).flags |= kFlagInterface;
         else if (text == "managed") ast_->node(node).flags |= kFlagManaged;
+        // §2.2 枚举：`Color: @enum type = { red; green; blue; }`（cppfront 形态）。
+        else if (text == "enum") ast_->node(node).flags |= kFlagEnum;
         else {
             report(ErrCode::low_unsupported, ann,
-                   std::format("未知注解 '@{}'（支持 @value / @interface / @managed）", text));
+                   std::format("未知注解 '@{}'（支持 @value / @interface / @managed / @enum）",
+                               text));
         }
+    }
+    if ((ast_->node(node).flags & kFlagEnum) != 0 &&
+        (ast_->node(node).flags & (kFlagValueType | kFlagInterface | kFlagManaged)) != 0) {
+        report(ErrCode::syn_invalid_decl, name_tok,
+               "@enum 不能与 @value / @interface / @managed 组合：枚举是独立的标量类型");
+        co_return kNoNode;
     }
     if (!expect(Tok::kw_type)) co_return kNoNode;
     // `requires <条件>`（类型特化）：与函数声明同一条解析路径。
@@ -1342,10 +1351,20 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         ast_->add_child(node, rc);
     }
     if (match(Tok::semicolon)) {  // 前置声明
+        if ((ast_->node(node).flags & kFlagEnum) != 0) {
+            report(ErrCode::syn_invalid_decl, name_tok,
+                   "@enum 需要完整定义：`T: @enum type = { 成员; ... };`");
+            co_return kNoNode;
+        }
         ast_->node(node).flags |= kFlagForward;
         co_return node;
     }
     if (match(Tok::eq_eq)) {  // 类型别名：name : type == Target;
+        if ((ast_->node(node).flags & kFlagEnum) != 0) {
+            report(ErrCode::syn_invalid_decl, name_tok,
+                   "@enum 是独立类型，不能写成类型别名（`==`）");
+            co_return kNoNode;
+        }
         const auto target = parse_type();
         if (target == kInvalidType) co_return kNoNode;
         ast_->node(node).b = target;
@@ -1359,6 +1378,30 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         co_return kNoNode;
     }
     take();
+    // 枚举体：只有 `名字;`，值按声明顺序从 0 递增（不加 `= 值`——那会引出
+    // "显式值能否重复/跳号/超出底层宽度"一串语义，先明确拒绝而不是静默）。
+    if ((ast_->node(node).flags & kFlagEnum) != 0) {
+        while (!check(Tok::r_brace) && !at_end() && budget_ok()) {
+            if (!check(Tok::identifier)) {
+                report(ErrCode::syn_invalid_decl, peek(),
+                       "枚举成员必须是标识符：`red; green; blue;`");
+                co_return kNoNode;
+            }
+            const auto mt = take();
+            auto member = ast_->make(NodeKind::enum_member, span_of(mt));
+            ast_->node(member).a = ast_->intern(ts_.text_of(mt));
+            ast_->add_child(node, member);
+            if (check(Tok::eq)) {
+                report(ErrCode::low_unsupported, peek(),
+                       "枚举成员暂不支持显式值；值按声明顺序从 0 递增");
+                co_return kNoNode;
+            }
+            if (!expect(Tok::semicolon)) co_return kNoNode;
+        }
+        if (!expect(Tok::r_brace)) co_return kNoNode;
+        match(Tok::semicolon);
+        co_return node;
+    }
     const bool prev = in_type_body_;
     in_type_body_ = true;
     while (!check(Tok::r_brace) && !at_end() && budget_ok()) {

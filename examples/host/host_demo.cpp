@@ -27,6 +27,16 @@ inline void host_set_logger(std::function<void(std::string)> cb) { g_logger = st
 inline void host_run_logging(std::string msg) { g_logger(std::move(msg)); }
 
 // ---------------------------------------------------------------------------
+// 枚举跨边界（§2.2 × §9）：宿主侧**不区分枚举类型**——脚本里的
+//   `Color: @enum type = { red; green; blue; };`
+// 传到宿主就是底层 int（wasm i32 车道）；宿主返回的 int 由脚本显式 `as Color`
+// 转回枚举。所以这三个函数的签名就是普通 int，没有 cupel::enum_ 之类的注册项。
+// 这就是本轮的边界：跨边界只有整数，枚举的类型安全只在脚本侧编译期成立。
+// ---------------------------------------------------------------------------
+inline int enum_code(int v) { return v * 10; }
+inline int enum_next(int v) { return (v + 1) % 3; }
+
+// ---------------------------------------------------------------------------
 // 类型式模块注册（Facade 形态 A）：lambda 参数必须写具体类型 cupel::Module&，
 // 不能 auto& —— 依赖类型的 m.function<...> 会把 < 解析成小于号。
 // builder 成员全部返回 Module&，链式/分号写法任选。
@@ -44,6 +54,10 @@ inline constexpr auto kRegisterHost = [](cupel::Module& m) {
     // 枚举跨边界（§9.2）：宿主枚举值注册成"命名空间常量"，脚本侧写 mod::Color::Red。
     m.global<int>("Color::Red", 1);
     m.global<int>("Color::Green", 2);
+
+    // 脚本自定义枚举 ↔ 宿主：按底层整数进出（见上面的 enum_code / enum_next 注释）
+    m.function<&enum_code>("enum_code");
+    m.function<&enum_next>("enum_next");
 
     // 宿主→脚本回调（std::function<void(std::string)>）
     m.function<&host_set_logger>("set_logger");

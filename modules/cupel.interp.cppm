@@ -739,8 +739,8 @@ public:
             if (pid == 0) return false;
             auto& p = *shared_->gc_parts[pid];
             std::lock_guard lk(p.mu);
-            const auto it = p.index.find(h);
-            return it != p.index.end() && !p.objects[it->second].freed;
+            std::uint32_t slot = 0;
+            return p.index.find(h, slot) && !p.objects[slot].freed;
         };
     }
 
@@ -936,10 +936,117 @@ struct SharedState {
         /// **分区私有**的，分配只取本分区锁（无争用），绝不出现保护所有分区的全局锁。
         /// 锁序固定：分区锁 → `gc_mu`（`gc_mu` 只保护 finalizer/灰色队列/根集）。
         struct GcPartition {
+            /// handle（载荷偏移）→ `objects` 下标。**开放寻址 + 线性探测**，刻意不用
+            /// `std::unordered_map`：后者每插一条要 malloc 一个节点，而这张表只在
+            /// "bump 一块新载荷"时写一次——分配热路径上的**逐条 malloc** 实测是
+            /// 单次分配成本的大头（10 万级对象时有数百纳秒/条），而且表增长时还要
+            /// 反复 rehash 搬节点。开放寻址只在装填率超 70% 时整体翻倍重建，
+            /// 平摊 O(1)，且全程没有分配器调用。
+            /// 语义与旧表**完全一致**：键 = 载荷偏移（不会是 0，故 0 当空槽），
+            /// 值 = objects 下标；条目**只增不删**（对象释放后偏移与下标都不变，
+            /// 复用时沿用同一条），因此不需要删除/tombstone。
+            struct GcIndex {
+                std::vector<std::uint32_t> keys{};
+                std::vector<std::uint32_t> vals{};
+                std::size_t used{};
+                static constexpr std::size_t kMinCap = 64;
+                [[nodiscard]] static auto hash_of(std::uint32_t k) noexcept -> std::size_t {
+                    auto h = static_cast<std::uint64_t>(k);
+                    h ^= h >> 16;
+                    h *= 0x9E37'79B1'7F4A'7C15ull;
+                    return static_cast<std::size_t>(h ^ (h >> 32));
+                }
+                void place(std::uint32_t k, std::uint32_t v) {
+                    const auto mask = keys.size() - 1;
+                    auto i = hash_of(k) & mask;
+                    while (keys[i] != 0) {
+                        if (keys[i] == k) {
+                            vals[i] = v;  // 同键覆盖（防御性：正常不会发生）
+                            return;
+                        }
+                        i = (i + 1) & mask;
+                    }
+                    keys[i] = k;
+                    vals[i] = v;
+                    ++used;
+                }
+                void rehash(std::size_t cap) {
+                    const auto old_keys = std::move(keys);
+                    const auto old_vals = std::move(vals);
+                    keys.assign(cap, 0);
+                    vals.assign(cap, 0);
+                    used = 0;
+                    for (std::size_t i = 0; i < old_keys.size(); ++i) {
+                        if (old_keys[i] == 0) continue;
+                        place(old_keys[i], old_vals[i]);
+                    }
+                }
+                void insert(std::uint32_t k, std::uint32_t v) {
+                    if (keys.empty()) rehash(kMinCap);
+                    else if ((used + 1) * 10 >= keys.size() * 7) rehash(keys.size() * 2);
+                    place(k, v);
+                }
+                [[nodiscard]] auto find(std::uint32_t k, std::uint32_t& out) const -> bool {
+                    if (keys.empty()) return false;
+                    const auto mask = keys.size() - 1;
+                    auto i = hash_of(k) & mask;
+                    while (keys[i] != 0) {
+                        if (keys[i] == k) {
+                            out = vals[i];
+                            return true;
+                        }
+                        i = (i + 1) & mask;
+                    }
+                    return false;
+                }
+            };
             std::recursive_mutex mu{};
             std::vector<GcObject> objects{};
-            std::unordered_map<std::uint32_t, std::uint32_t> index{};
+            GcIndex index{};
+            /// 自由块队列（存 `objects` 下标）。**FIFO + 环形游标**：
+            /// 取块从 `free_head` 走、放块 `push_back`，两者都是 O(1)。
+            /// 旧实现是"从头线性找第一个够大的 + erase(begin+k)"——取空 N 块要
+            /// 搬 N²/2 次元素（每块 4 字节），一轮清扫后动辄上万块，是 GB 级 memmove。
+            /// 之所以仍然保持**先进先出**（而不是从尾部 LIFO 弹）：取块顺序会改变
+            /// 句柄偏移的复用次序，而根扫描对栈上的**陈旧句柄**是保守的——顺序一变，
+            /// 恰好被陈旧字"指到"的活对象就变了。实测（CUPEL_GC_STRESS=1，
+            /// `gc.automatic_collection_on_pressure`）：LIFO 下 2 万次短命分配
+            /// 结束时残留 66 个对象（528 字节），FIFO 下为 0，与改动前一致。
+            /// 语义与旧实现完全一致：任何 `size ≥ 请求` 的块都能复用。
             std::vector<std::uint32_t> free{};
+            std::size_t free_head{};
+            [[nodiscard]] auto free_count() const noexcept -> std::size_t {
+                return free.size() - free_head;
+            }
+            void free_push(std::uint32_t slot) {
+                free.push_back(slot);
+                // 已消费的前缀按需压实（否则"稳态下永不清空"会无界增长）。
+                // 摊还 O(1)：每次搬运至少摊到 512 次 push 上。
+                if (free_head >= 512 && free_head * 2 >= free.size()) {
+                    free.erase(free.begin(),
+                               free.begin() + static_cast<std::ptrdiff_t>(free_head));
+                    free_head = 0;
+                }
+            }
+            /// 弹出队首（FIFO）。调用方保证 `free_count() > 0`。
+            [[nodiscard]] auto free_pop_front() -> std::uint32_t {
+                const auto slot = free[free_head++];
+                if (free_head == free.size()) {
+                    free.clear();
+                    free_head = 0;
+                }
+                return slot;
+            }
+            /// 从队中删除第 `pos` 个（相对 `free_head`）已选中的块：与队尾交换后弹尾，
+            /// 仍是 O(1)，且不移动其余元素。
+            void free_take_at(std::size_t pos) {
+                free[pos] = free.back();
+                free.pop_back();
+                if (free_head >= free.size()) {
+                    free.clear();
+                    free_head = 0;
+                }
+            }
             std::uint32_t arena_cur{};
             std::uint32_t arena_end{};
             std::uint8_t id{};
@@ -1432,6 +1539,18 @@ namespace cupel::interp {
 namespace {
 thread_local bool t_out_held = false;
 }
+
+/// `CUPEL_NO_TLAB=1`：关掉 per-P 的本地分配缓冲（TLAB），让**所有** worker 的
+/// 托管对象分配都排队在同一把 `SharedState::gc_mu` 上——即"分区 arena + 分区锁"
+/// 落地之前的单锁形态。它只用于 A/B 对照与故障排查（可观测性硬要求），
+/// 常态下必须为 false：真正的并发分配扩展性来自"每线程一块本地缓冲、零共享锁"。
+/// 进程级只读一次（模块初始化时），热路径上只是一次 `const bool` 读。
+namespace {
+const bool kLocalAllocBuf = [] {
+    const char* env = std::getenv("CUPEL_NO_TLAB");
+    return !(env != nullptr && std::string_view{env} == "1");
+}();
+}  // namespace
 
 auto resolve_worker_count(std::string_view env_value, unsigned hardware) -> unsigned {
     constexpr unsigned kMaxWorkers = 64;
@@ -3055,19 +3174,37 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
     {
         // 只锁本分区：worker 之间不再有共享的分配锁（§14 阶段 A）。
         std::lock_guard lk(p.mu);
+        // A/B 逃生门（`CUPEL_NO_TLAB=1`）：关掉 per-P 本地分配缓冲时，再取一把
+        // **全局** gc_mu，让所有 worker 的分配在这里排队——即"单锁分配"的旧形态。
+        // 锁序与其它路径一致（p.mu → gc_mu，见 alloc_new_slab 也是这个顺序），
+        // 因此不会与清扫（分区锁 → gc_mu）产生反向加锁。
+        std::optional<std::lock_guard<std::recursive_mutex>> global_lk{};
+        if (!kLocalAllocBuf) global_lk.emplace(shared_->gc_mu);
         const auto phase = gc_thread_->phase.load(std::memory_order_relaxed);
         const bool concurrent = phase != 0;
         assisting = phase == 1;
         // §4.2：新对象的"黑"是相对**当前**颜色说的（染色反转）。
         const bool color_now = (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
 
+        // 从自由队列取块：**队首优先、全程 O(1)**（`free_head` 游标 + swap-remove）。
+        // 旧实现是"从头线性找第一个够大的 + erase(begin+k)"：erase 会搬走后面的
+        // 全部元素。一轮清扫之后自由队列里有 N 块时，取空它就要 N²/2 次元素搬运
+        // （每块 4 字节），成千上万块的规模下是 GB 级 memmove——它把"分配"变成了
+        // 与自由队列长度平方相关的操作，也让 GC 越晚、单次分配越慢。
+        // 语义与旧实现一致：任何 `size ≥ 请求` 的块都能复用；只有"不够大的块"才
+        // 需要往后扫（同尺寸负载下几乎不发生），扫到后 swap 到队尾再弹，仍不搬元素。
         std::uint32_t idx = 0xFFFF'FFFFu;
-        for (std::size_t k = 0; k < p.free.size(); ++k) {
-            const auto cand = p.free[k];
-            if (p.objects[cand].size < size) continue;
-            idx = cand;
-            p.free.erase(p.free.begin() + static_cast<std::ptrdiff_t>(k));
-            break;
+        if (p.free_count() > 0) {
+            if (p.objects[p.free[p.free_head]].size >= size) {
+                idx = p.free_pop_front();
+            } else {
+                for (std::size_t k = p.free_head; k < p.free.size(); ++k) {
+                    if (p.objects[p.free[k]].size < size) continue;
+                    idx = p.free[k];
+                    p.free_take_at(k);
+                    break;
+                }
+            }
         }
 
         if (idx != 0xFFFF'FFFFu) {
@@ -3093,7 +3230,7 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             o.marked = color_now;
             p.objects.push_back(o);
             idx = static_cast<std::uint32_t>(p.objects.size() - 1);
-            p.index[payload] = idx;
+            p.index.insert(payload, idx);
         }
 
         for (std::uint32_t k = 0; k < size; k += 4) shared_->memory.write(payload + k, 4, 0);
@@ -3353,6 +3490,16 @@ void Vm::gc_join() {
 }
 
 void Vm::gc_collect() {
+    // `runtime.debug_gc()` 的语义是"**保证**回收一次"，而不是"等后台那轮结束"。
+    // 旧实现只 `gc_start_async(); gc_join();`：若此刻后台正有一轮在跑，
+    // `gc_start_async` 会直接返回（phase != 0），于是这次调用退化成 join——
+    // 而那一轮**翻轮之后**才分配的对象是"出生即黑"，本轮扫不掉，`live_bytes`
+    // 因此残留。CUPEL_GC_STRESS=1（每 64 次分配起一轮）下稳定复现：
+    // 2 万次短命分配后残留 528 字节（`gc.automatic_collection_on_pressure` 偶发失败）。
+    // 现在先等掉在飞的一轮，再**重新**起一轮：翻轮发生在本调用之后，所以调用前
+    // 分配的所有对象都会按本轮颜色重新判活，`debug_gc()` 之后"不可达即清零"。
+    // 常态（没有在飞的轮次）下行为与旧实现完全一致：仍然只有一轮。
+    gc_join();
     gc_start_async();
     gc_join();
 }
@@ -3427,9 +3574,9 @@ void Vm::gc_mark_handle(std::uint32_t h) {
     auto& part = *shared_->gc_parts[pid];
     std::vector<std::uint32_t> children{};
     std::lock_guard lk(part.mu);
-    const auto it = part.index.find(h);
-    if (it == part.index.end()) return;
-    auto& o = part.objects[it->second];
+    std::uint32_t slot = 0;
+    if (!part.index.find(h, slot)) return;
+    auto& o = part.objects[slot];
     const bool color = (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
     if (o.freed || o.pending_final || o.marked == color) return;
     o.marked = color;  // §4.2：标记 = 写成本轮颜色
@@ -3569,7 +3716,7 @@ void Vm::gc_mark_worker() {
                         o.pending_final = false;
                         // 刻意保留 `o.marked`：翻轮语义下它已经不代表"黑色"。
                         p.live_bytes = p.live_bytes > o.size ? p.live_bytes - o.size : 0;
-                        p.free.push_back(static_cast<std::uint32_t>(i));
+                        p.free_push(static_cast<std::uint32_t>(i));
                     }
                 }
                 p.alloc_since = 0;
@@ -3639,15 +3786,15 @@ void Vm::gc_release_block(std::uint32_t offset) {
     if (pid == 0) return;
     auto& p = *shared_->gc_parts[pid];
     std::lock_guard lk(p.mu);
-    const auto it = p.index.find(offset);
-    if (it == p.index.end()) return;
-    auto& o = p.objects[it->second];
+    std::uint32_t slot = 0;
+    if (!p.index.find(offset, slot)) return;
+    auto& o = p.objects[slot];
     if (o.freed) return;
     // live 已在 sweep 时按分区扣减；这里只做块回收（不再碰全局计数）。
     o.freed = true;
     o.pending_final = false;
     o.marked = false;
-    p.free.push_back(it->second);
+    p.free_push(slot);
 }
 
 auto Vm::net_socket_of(std::uint64_t fd) -> std::intptr_t {

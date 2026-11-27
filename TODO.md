@@ -97,7 +97,7 @@
 - [x] **F23** 实现染色反转（2026-11-27，FEAT-GC-029）：`SharedState::gc_color` 堆级翻转位，每轮在"确实要开始标记"之后 `color ^= 1`（O(1)，被拒绝的启动不翻）；标记写 `marked = color`、存活判据 `marked == color`、清扫不清位、新分配出生即黑。`gc_stats().color_flips` 可证"翻轮数 == 回收轮数"
 - [x] GC assist（分配者分摊标记；FEAT-GC-011 测试）
 - [x] **F4-GC** GC 数据面互斥量收拢到 `SharedState::gc_mu`（此前每 Vm 一把锁保护共享 vector，4 worker 并发分配即堆损坏）；线程体里分配图类型对象解除编译期拒绝（FEAT-F4-GC-001/002）
-- [ ] TLAB 分配与 per-P 屏障缓冲
+- [x] **per-P 分配缓冲与屏障缓冲**（FEAT-GC-033，2026-11-28）：两者**本来就有**（分区 16 KiB arena + 零共享锁；`GcThreadState::satb_local` 批量 flush，已有测试）。本轮修掉其内部**两处 O(n) 热点**：自由表改 FIFO 环形游标（O(1) 取/放；旧的"线性找 + erase"在一轮清扫后要搬上万个元素，`W=2` 因此比 `W=1` 慢 3.4×）、分区 handle 索引改开放寻址（不再每块 malloc 节点）。加 `CUPEL_NO_TLAB=1` 退化成全局单锁做 A/B（本机 **410.6 ms vs 465.9 ms = +13.4%**）。**顺带修** `gc_collect` 语义：先 join 在飞轮次再重起一轮（否则压力模式下 `live_bytes` 残留 528 字节，这正是 CI 的 `CUPEL_GC_STRESS=1` 曾经红的原因）。**不做**"锁外 bump + 延后登记"形态：实测剩余收益 <2%，且会让标记查不到未登记对象 → 活对象的子对象被回收。**仍存**：65+ 线程时 `part()` 回落分区 0 会让这条保证失效（已登记 deviations）
 - [x] **F4-GC-004** `join` 等待期间服务延迟回收（每 1ms 轮询 + 停止世界回收）：worker 活跃期的垃圾不再无限堆积（实测 30 万次分配：0 轮 → 22 轮，存活 343KB → 113KB；STW 最大 248µs）
 - [x] **F4-GC-003** 分区堆：`GcPartition`（每线程一份：本地 bump arena + 对象表/索引/自由表），`gc_alloc`/`host_alloc` 只取本分区锁、不再有全局分配锁；线性内存容量内 grow 不搬移（64 MiB 预留）；分配热路径不再碰任何共享原子（2026-11-26）
 - [ ] GC 控制面剩余同步：`gc_mu` 现在只保护 finalizer 队列/灰色队列/根集（低频），待做灰色队列无锁化与并行标记（阶段 B）

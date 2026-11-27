@@ -1777,3 +1777,40 @@ main: () -> int = {
                      r.ran.stats.runtime_bytes, c.min_runtime);
     }
 }
+
+// FEAT-GC-033：`gc_collect()`（脚本侧 `runtime.debug_gc()`）必须保证
+// **"调用前分配的对象都按本轮颜色重新判活"**。旧实现是 `gc_start_async(); gc_join();`——
+// 如果后台恰好有一轮在飞，`gc_start_async` 直接返回、这次调用退化成 join，
+// 而那一轮**翻轮之后**分配的对象"出生即黑"，本轮扫不掉 → live_bytes 残留。
+// 压力模式下（每 N 次分配就自动回收）稳定复现，这也是 CI 的 `CUPEL_GC_STRESS=1` 曾经红过的原因。
+// 现在先 join 在飞轮次、再重新起一轮；这条用例在压力模式下指向的就是那个窗口。
+CUPEL_TEST(gc, explicit_collect_after_churn_leaves_nothing) {
+    auto r = run_source(R"(
+Node: type = {
+    id: i64 = 0;
+    next: Node = ();
+    operator=: (out this, i: i64) = { id = i; }
+}
+make_pair: (i: i64) -> i64 = {
+    a := Node(i);
+    b := Node(i + 1);
+    a.next = b;
+    return a.id + b.id;
+}
+main: () -> int = {
+    acc: i64 = 0;
+    for 0 ..< 20000 do (i) { acc = acc + make_pair(i); }
+    runtime.debug_gc();   // 调用前的 4 万个节点必须全部可判为垃圾
+    runtime.debug_gc();
+    std::println("acc=(acc % 1000)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 关键断言：显式回收之后没有残留（含回收期间新分配的对象）
+    CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
+    // Σ(i + i+1) for i∈[0,20000) = 20000×20000 = 4e8 → mod 1000 = 0
+    CUPEL_CHECK_EQ(r.output, std::string{"acc=0"} + static_cast<char>(10));
+}

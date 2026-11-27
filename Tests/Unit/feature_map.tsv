@@ -588,4 +588,5 @@ FEAT-LAMBDA-002	§2.8	泛型 lambda：形参 `_`/返回 `-> _` 按调用点单�
 FEAT-ERR-HOST-001	§9.4	宿主 C++ 异常 → 脚本 `std::error`：`system_error`→`io`（code=error_code）、`invalid_argument`/`out_of_range`→`bounds`、其余 `std::exception`→`runtime`；非 `std::exception` 也给固定 message 而非 trap；`cupel.err` 自定义节携带 `std::error` tag	done	Tests/Unit/lang/interop_test.cpp	8
 FEAT-PERF-001	§7.2	解释器超指令融合（解释器内部 peephole）：192 条指令对规则 / 38 个私有合成 opcode，在 `load_module` 里就地改写解码副本（字节与校验结果不变），`CUPEL_NO_SUPER=1` 可关掉做 A/B	done	Tests/Unit/interp/e2e_test.cpp	1
 FEAT-RT-HEAP-001	§4.1	`rt::Heap` 与 §4.1/§4.2/§21.3 对齐：quarantine 淘汰改为"两个预算都超才淘汰"（取大者）+ `CUPEL_QUARANTINE_MB`；释放后对象体填 `0xFF`；跨 slab 查表改用 `base_offset`（修掉第二 slab 对象既不进 quarantine 也不记账的 bug）	done	Tests/Unit/rt/heap_test.cpp	11
+FEAT-GC-033	§6.10	per-partition 分配缓冲（16 KiB arena，零共享锁）内部两处 O(n) 热点：自由表改 FIFO 环形游标（O(1) 取/放）、分区 handle 索引改开放寻址；`CUPEL_NO_TLAB=1` 可退化成全局单锁做 A/B；`gc_collect` 语义收紧（先 join 在飞轮次再重起一轮）	done	Tests/Unit/lang/gc_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

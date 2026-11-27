@@ -310,9 +310,12 @@ enum class Rt : std::uint8_t {
     /// 不被 GC 扫描），并把 size 累加进 `stats_runtime_bytes`（累计语义，与
     /// `runtime_bytes` 一致）。与 `alloc` 的区别**只在记账口径**：`alloc` 记第二本账
     /// `storage_bytes`（容器/字符串存储），本入口记第三本账 `runtime_bytes`。
-    /// 当前使用方：`expected<T,E>` 的 24 字节箱子（§23.5，lower 的 `emit_expected_box`）。
+    /// 当前使用方（lower 侧全部「脚本不持有地址」的内部表示对象）：
+    ///   `expected<T,E>` 的 24 字节箱子（§23.5，`emit_expected_box`）、`std::error` 的
+    ///   16 字节块（`emit_error_object`）、throw 用户类型载荷箱、fiber / `thread::spawn`
+    ///   的实参缓冲（`nargs×8`）、`select` 的等待表（`branches×8`）。
     /// 记账走 `note_runtime_alloc`：累计与 `runtime_live_bytes`（当前占用）**同时**加——
-    /// 箱子 v0.1 不回收，与闭包环境 / optional 箱子同策略。
+    /// 它们 v0.1 不回收，与闭包环境 / optional 箱子同策略。
     alloc_runtime = 216,  // (i32 size) -> i32
 };
 

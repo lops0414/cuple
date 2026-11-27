@@ -56,6 +56,46 @@ struct Ran {
     return out;
 }
 
+/// `run_source` + 模块的**运行时导入名**（`module == "cupel"` 的那些）。
+/// 导入表是 lower 预扫描"这次分配打算记进哪本账"的直接证据：
+/// 预扫描漏登记时 `rt_index` 只会在函数声明之后补导入，直接报内部错误
+/// "导入 'xxx' 在函数声明之后才登记"，所以"导入在不在表里"是可核对的硬证据。
+struct RanWithImports {
+    Ran ran{};
+    std::vector<std::string> rt_imports{};
+
+    [[nodiscard]] auto has_import(std::string_view name) const -> bool {
+        return std::ranges::find(rt_imports, name) != rt_imports.end();
+    }
+};
+
+[[nodiscard]] auto run_source_with_imports(std::string_view src) -> RanWithImports {
+    RanWithImports out{};
+    auto c = driver::compile_text(std::string{src}, "<gc>");
+    out.ran.diagnostics = c.diagnostics;
+    if (!c.ok()) return out;
+    out.ran.compiled = true;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        out.ran.diagnostics.push_back(vm.error());
+        return out;
+    }
+    for (const auto& im : vm->module().imports) {
+        if (im.module == "cupel") out.rt_imports.push_back(im.name);
+    }
+    auto rc = vm->run("_start");
+    out.ran.output = std::string{vm->output()};
+    if (!rc) {
+        out.ran.diagnostics.push_back(rc.error());
+        return out;
+    }
+    out.ran.ran = true;
+    out.ran.rc = *rc;
+    out.ran.stats = vm->gc_stats();
+    return out;
+}
+
 }  // namespace
 
 // FEAT-GC-001：@managed 是引用语义。两个变量拿同一个句柄，通过一个写、另一个看得见——
@@ -1532,4 +1572,208 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.color_flips <= static_cast<std::uint64_t>(r.stats.runs) + 1u);
     // ② 翻轮之后黑白没弄反：长链走完 2000 步
     CUPEL_CHECK(r.output.find("walked=2000") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-GC-032（§22.1 三本账 · 最后一批运行时缓冲归位）
+//
+// 这五处分配在语义上都是**运行时内部表示对象**——脚本侧拿不到地址（只拿到
+// tag 载荷 / 句柄），也不是容器/字符串的存储：
+//   ① `std::error` 的 16 字节块（`emit_error_object`）；
+//   ② `throw` 用户类型的载荷箱（`emit_user` 载荷拷贝，tag 参数 = 箱地址）；
+//   ③ `fiber f(args...)` 的实参缓冲（`nargs×8`，交给 `fiber_new`）；
+//   ④ `select` 的等待表（`branches×8`，交给 `select_wait`）；
+//   ⑤ `thread::spawn(f, args...)` 的实参缓冲（`nargs×8`）。
+// 它们此前走 `Rt::alloc`，会落进第二本账 `storage_bytes`（容器存储账），
+// 让"存储账"里混进与容器无关的字节。现在改走 `alloc_runtime` → 第三本账。
+//
+// 每条断言两路证据（都不依赖具体实现数字）：
+//   静态：导入表里**必须**有 `alloc_runtime`、且**没有** `alloc`
+//         （脚本里没有任何容器/字符串拼接；`alloc` 只在容器/拼接路径登记）；
+//   动态：`storage_bytes` 必须为 0（第二本账一分没沾），`runtime_bytes` 有下界。
+// ---------------------------------------------------------------------------
+
+// ① throw 用户类型 → 载荷箱进第三本账，第二本账不涨。
+CUPEL_TEST(gc, throw_payload_box_counts_as_runtime_bytes) {
+    // 同一份源码只改**循环次数**：帧槽、函数形状、导入表全都一样，所以差量的主体
+    // 就是"每次 throw 一个载荷箱"（这正是第三本账该记的东西）。执行体栈容量也会随
+    // 执行路径微增（第三本账的第 ③ 项），故断言只取下界 + 量级上界。
+    const auto make_src = [](int n) {
+        std::string src = R"(
+import std;
+Err: @value type = { code: i64 = 0; }
+boom: (k: i64) = { throw(Err{ .code = k }); }
+main: () -> int = {
+    total: i64 = 0;
+    for 0 ..< )";
+        src += std::to_string(n);
+        src += R"( do (i) {
+        try { boom(i); }
+        catch(e: Err) { total += e.code; }
+    }
+    std::println("throw loop done");
+    return 0;
+}
+)";
+        return src;
+    };
+
+    const auto none = run_source_with_imports(make_src(0));
+    const auto many = run_source_with_imports(make_src(8));
+    CUPEL_CHECK(none.ran.compiled);
+    CUPEL_CHECK(many.ran.compiled);
+    CUPEL_CHECK(none.ran.ran);
+    CUPEL_CHECK(many.ran.ran);
+    if (!none.ran.ran || !many.ran.ran) return;
+
+    // 静态：预扫描把这一路的分配登记成 `alloc_runtime`（表里没有 `alloc`）。
+    CUPEL_CHECK(none.has_import("alloc_runtime"));
+    CUPEL_CHECK(many.has_import("alloc_runtime"));
+    CUPEL_CHECK(!none.has_import("alloc"));
+    CUPEL_CHECK(!many.has_import("alloc"));
+
+    // 动态：载荷箱只进第三本账，第二本账保持 0（走 alloc 的话这里会是 8×箱子大小）。
+    CUPEL_CHECK_EQ(none.ran.stats.storage_bytes, 0u);
+    CUPEL_CHECK_EQ(many.ran.stats.storage_bytes, 0u);
+    CUPEL_CHECK(many.ran.stats.runtime_bytes >= none.ran.stats.runtime_bytes);
+    // 8 次 throw × 箱子（Err 至少含一个 i64 ⇒ 下界 8 字节）= 64 字节；
+    // 上限按"箱子不会超过 32 字节"排除重复记账（Err 只有一个 i64 成员）。
+    const auto delta = many.ran.stats.runtime_bytes - none.ran.stats.runtime_bytes;
+    std::println("§22.1 throw-payload: graph={} storage={} runtime={} Δruntime={}（8 次）",
+                 many.ran.stats.graph_bytes, many.ran.stats.storage_bytes,
+                 many.ran.stats.runtime_bytes, delta);
+    CUPEL_CHECK(delta >= 8u * 8u);
+    // 差量里还含"执行体栈容量随执行路径增长"的那部分（第三本账本来就有这一项，
+    // 见 `exec_ctx_bytes`），所以只能给量级上的上界，用来排除"一次 throw 记了
+    // 十几倍"这类重复记账（Err 只有一个 i64 成员，箱子不会超过几十字节）。
+    CUPEL_CHECK(delta <= 8u * 128u);
+}
+
+// ② thread::spawn 传参 → 实参缓冲进第三本账。小 n + 每个 token 都 join（可复现）。
+CUPEL_TEST(gc, thread_spawn_args_buffer_counts_as_runtime_bytes) {
+    const auto make_src = [](int n) {
+        std::string src = R"(
+import std;
+worker: (a: i64, b: i64) = {
+    s: i64 = a * 2 + b;
+}
+main: () -> int = {
+)";
+        for (int i = 0; i < n; ++i) {
+            src += "    t";
+            src += std::to_string(i);
+            src += " := thread::spawn(worker, 1, 2);\n";
+        }
+        for (int i = 0; i < n; ++i) {
+            src += "    t";
+            src += std::to_string(i);
+            src += ".join();\n";
+        }
+        src += "    std::println(\"spawn done\");\n    return 0;\n}\n";
+        return src;
+    };
+
+    const auto none = run_source_with_imports(make_src(0));
+    const auto four = run_source_with_imports(make_src(4));
+    CUPEL_CHECK(none.ran.compiled);
+    CUPEL_CHECK(four.ran.compiled);
+    CUPEL_CHECK(none.ran.ran);
+    CUPEL_CHECK(four.ran.ran);
+    if (!none.ran.ran || !four.ran.ran) return;
+    CUPEL_CHECK_EQ(four.ran.output, std::string{"spawn done"} + char(10));
+
+    CUPEL_CHECK(four.has_import("alloc_runtime"));
+    CUPEL_CHECK(!four.has_import("alloc"));
+
+    CUPEL_CHECK_EQ(none.ran.stats.storage_bytes, 0u);
+    CUPEL_CHECK_EQ(four.ran.stats.storage_bytes, 0u);
+    CUPEL_CHECK(four.ran.stats.runtime_bytes >= none.ran.stats.runtime_bytes);
+    // 4 次 spawn × 2 个 i64 实参 = 32 字节实参缓冲。差量里同时含 fiber 栈（第三本账
+    // 的执行体栈项，F22 已归位）与主执行体的令牌槽，所以这里只断言**下界**；
+    // "缓冲没落在第二本账"由上面的 `storage_bytes == 0` 直接证明。
+    const auto delta = four.ran.stats.runtime_bytes - none.ran.stats.runtime_bytes;
+    CUPEL_CHECK(delta >= 4u * 2u * 8u);
+    std::println("§22.1 thread-spawn: graph={} storage={} runtime={} Δruntime={}",
+                 four.ran.stats.graph_bytes, four.ran.stats.storage_bytes,
+                 four.ran.stats.runtime_bytes, delta);
+}
+
+// ③④⑤ `std::error` 16 字节块 / fiber 实参缓冲 / select 等待表：同一条归位。
+// 三条脚本都"只做这件事"（没有容器、没有字符串拼接），所以 storage_bytes 必须是 0，
+// 且导入表里有 `alloc_runtime`、没有 `alloc`。
+CUPEL_TEST(gc, error_fiber_select_buffers_count_as_runtime_bytes) {
+    struct Case {
+        const char* name;
+        const char* src;
+        std::uint64_t min_runtime;
+    };
+    const Case cases[] = {
+        // std::error 的 16 字节块：一次构造。
+        {"error16",
+         R"(
+import std;
+main: () -> int = {
+    try {
+        throw(std::error{ .code = 7, .category = "io", .message = "boom" });
+    }
+    catch(e: std::error) {
+        std::println("err caught");
+    }
+    return 0;
+}
+)",
+         16u},
+        // fiber 的实参缓冲：2 个 i64 ⇒ nargs×8 = 16 字节。
+        {"fiber-args",
+         R"(
+import std;
+work: (a: i64, b: i64) = {
+    s: i64 = a + b;
+}
+main: () -> int = {
+    fiber work(3, 4);
+    return 0;
+}
+)",
+         16u},
+        // select 的等待表：2 个分支 ⇒ branches×8 = 16 字节。
+        {"select-table",
+         R"(
+import std;
+main: () -> int = {
+    a := chan<i64>(2);
+    b := chan<i64>(2);
+    a <- 1;
+    b <- 2;
+    select {
+        case x <- a: { std::println("branch a"); }
+        case y <- b: { std::println("branch b"); }
+    }
+    return 0;
+}
+)",
+         16u},
+    };
+
+    for (const auto& c : cases) {
+        const auto r = run_source_with_imports(c.src);
+        if (!r.ran.compiled) {
+            for (const auto& d : r.ran.diagnostics) {
+                std::println(std::cerr, "DIAG {}: {}", c.name, d.message);
+            }
+        }
+        CUPEL_CHECK(r.ran.compiled);
+        CUPEL_CHECK(r.ran.ran);
+        if (!r.ran.ran) {
+            for (const auto& d : r.ran.diagnostics) std::println(std::cerr, "DIAG {}", d.message);
+            continue;
+        }
+        CUPEL_CHECK(r.has_import("alloc_runtime"));
+        CUPEL_CHECK(!r.has_import("alloc"));
+        CUPEL_CHECK_EQ(r.ran.stats.storage_bytes, 0u);
+        CUPEL_CHECK(r.ran.stats.runtime_bytes >= c.min_runtime);
+        std::println("§22.1 {}: graph={} storage={} runtime={} (下界 {})", c.name,
+                     r.ran.stats.graph_bytes, r.ran.stats.storage_bytes,
+                     r.ran.stats.runtime_bytes, c.min_runtime);
+    }
 }

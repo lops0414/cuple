@@ -535,7 +535,9 @@ private:
             need(abi::Rt::chan_recv);
             need(abi::Rt::print_str);
             need(abi::Rt::trap);
-            need(abi::Rt::alloc);
+            // select 的等待缓冲（每分支 8 字节的 {chan, kind} 表）是运行时内部对象：
+            // 只交给 select_wait 读，脚本侧不持有 ⇒ 第三本账（alloc_runtime）。
+            need(abi::Rt::alloc_runtime);
             need(abi::Rt::select_wait);
         }
     }
@@ -867,7 +869,7 @@ private:
         return false;
     }
 
-    /// 程序里是否可能出现 `std::error` 对象（决定要不要登记 `alloc` 导入）。
+    /// 程序里是否可能出现 `std::error` 对象（决定要不要登记 `alloc_runtime` 导入）。
     /// 判据刻意保守：任何节点的类型是 error_（`std::error` 的声明/catch/expected 实参/
     /// 构造都会带这个 TypeId），或 `std::unexpected` 的载荷类型是 error_（旧 message 形态）。
     /// 多登记一个用不到的导入不改变语义；漏登记会在 `rt_index` 处报"导入在函数声明之后
@@ -1302,18 +1304,22 @@ private:
         if (seen(NodeKind::make_unique)) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
         }
-        // throw 用户类型载荷：箱子在宿主堆上（§23.4），要 alloc。
+        // throw 用户类型载荷：箱子在宿主堆上（§23.4），要 `alloc_runtime`。
+        // §22.1 口径：载荷箱是**运行时内部表示对象**（异常机制的一部分，脚本拿不到它的
+        // 地址、也不是容器存储），所以进第三本账 runtime_bytes。
         // 标量载荷直接进 tag 参数，不需要堆。
         if (uses_throw_object(ast_.root())) {
-            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
         }
-        // std::error（§10）：对象是宿主堆上的 16 字节块，构造点一律走 alloc。
+        // std::error（§10）：对象是宿主堆上的 16 字节块，构造点一律走 `alloc_runtime`。
         // 覆盖三条构造路径：用户 `std::error{...}`、旧 message-only（unexpected(string)）、
         // 以及 `--checked-bounds` 插桩在越界点插入的 bounds error。
         // 插桩模式不看具体节点：`s.at(i)` 也会走同一条边界检查，漏登记就会在 rt_index
         // 处炸成"导入在函数声明之后才登记"的内部错误。
+        // §22.1 口径：错误对象是运行时内部对象（16 字节三格 = 异常/错误通道的载荷），
+        // 不是容器/字符串存储 ⇒ 第三本账 runtime_bytes。
         if (uses_std_error_value(ast_.root()) || opt_.checked_bounds) {
-            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
         }
         // 只要程序里定义了 @managed 类型，构造点就需要 gc_alloc 这个导入。
         // 静态就能判定，不必等真正降级到构造点才发现"少了导入"。
@@ -1619,7 +1625,9 @@ private:
                 }
             }
             if (ast_.node(c).kind == NodeKind::fiber_stmt) {
-                needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                // `fiber f(args...)` 的**实参缓冲**（nargs×8）是运行时内部对象：
+                // 它由 fiber_new 接手、脚本侧看不到地址 ⇒ 第三本账（alloc_runtime）。
+                needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
                 needed_[static_cast<std::size_t>(abi::Rt::fiber_new)] = true;
             }
             if (ast_.node(c).kind == NodeKind::call) {
@@ -1781,7 +1789,9 @@ private:
                             needed_[static_cast<std::size_t>(abi::Rt::gc_collect)] = true;
                             break;
                         case sema::Builtin::thread_spawn:
-                            needed_[static_cast<std::size_t>(abi::Rt::alloc)] = true;
+                            // `thread::spawn(f, args...)` 的实参缓冲（nargs×8）同样是
+                            // fiber_new 接手的运行时内部对象 ⇒ 第三本账（alloc_runtime）。
+                            needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
                             needed_[static_cast<std::size_t>(abi::Rt::fiber_new)] = true;
                             break;
                         case sema::Builtin::thread_join:
@@ -2214,14 +2224,22 @@ private:
             } else if (cn.kind == NodeKind::fiber_stmt) {
                 out.push_back(ValType::i32);  // 执行体令牌（thread_begin 的返回值）
             } else if (cn.kind == NodeKind::select_stmt) {
-                // 每个非 default 分支 1 个 i32：该分支的通道句柄（只求值一次）
+                // 每个非 default 分支 1 个 i32：该分支的通道句柄（只求值一次）。
+                // 无 default 时 `lower_select` 还要多要 1 个 i32 存等待表地址
+                // （`{chan,kind}×n`，走 `alloc_runtime`）——缓冲本身换了账本，
+                // 但**槽位**仍必须在这里算够，否则报"select 需要 1 个缓冲临时局部"。
+                // （旧实现漏了这一格：只要分支体里恰好有插值串/赋值等其它 scratch 需求
+                //   就会被"白送"的槽掩盖，纯 select 脚本才暴露。）
+                bool has_default = false;
                 for (auto cc : ast_.children(c)) {
                     if (static_cast<SelectCaseKind>(ast_.node(cc).a) ==
                         SelectCaseKind::default_) {
+                        has_default = true;
                         continue;
                     }
                     out.push_back(ValType::i32);
                 }
+                if (!has_default) out.push_back(ValType::i32);
             } else if (cn.kind == NodeKind::inspect_stmt) {
                 // inspect：被检值暂存（按类型宽度）+ matched 标志
                 const auto subj = ast_.node(cn.first_child).type;
@@ -2359,12 +2377,11 @@ private:
     //
     // 为什么是句柄而不是帧内聚合：`throw` 的 tag 载荷只能是单个 wasm 值，而 error 要
     // 活着穿过栈帧（catch 到作用域外、塞进 expected 的 error 格）。16 字节按值传需要
-    // 多重返回值或隐式 sret，代价与风险都远大于一次 16 字节 alloc；
-    // 分配来自 `abi::Rt::alloc`（宿主堆 bump arena），计入 `stats_storage_bytes`
-    // （容器/字符串原始存储账），**不**计入 GC 的 live bytes，也不回收。
-    // 注意：这与 expected 箱的**记账口径不同**——expected 箱子已改走 `alloc_runtime`
-    // 进第三本账 `runtime_bytes`；std::error 的 16 字节块仍是第二本账（见
-    // docs/deviations.md 的登记）。
+    // 多重返回值或隐式 sret，代价与风险都远大于一次 16 字节分配；
+    // 分配来自 `abi::Rt::alloc_runtime`（宿主堆 bump arena，同一对齐），计入
+    // `stats_runtime_bytes` / `runtime_live_bytes`（§22.1 第三本账：运行时内部对象），
+    // **不**计入 GC 的 live bytes，也不回收。
+    // 记账口径与 expected 箱一致：两者都是异常/错误通道的运行时表示对象。
     static constexpr std::uint32_t kErrorBytes = 16;
     static constexpr std::uint32_t kErrorCodeOff = 0;
     static constexpr std::uint32_t kErrorCategoryOff = 8;
@@ -2396,7 +2413,7 @@ private:
             return;
         }
         cb_->i32_const(static_cast<std::int32_t>(kErrorBytes));
-        cb_->call(rt_index(abi::Rt::alloc));
+        cb_->call(rt_index(abi::Rt::alloc_runtime));
         cb_->local_set(slot);
         // code：i64 @ 0（8 字节对齐，alloc 保证 8 字节对齐）
         cb_->local_get(slot);
@@ -5451,6 +5468,8 @@ private:
                 if (ast_.type(t).prim == Prim::user) {
                     // 用户类型载荷按值装箱（§23.4 施工差异）：箱子留在堆上，
                     // 捕获方从箱里拷回自己的对象槽，tag 参数就是箱地址。
+                    // §22.1 口径：这是**运行时内部表示对象**（异常载荷箱，脚本拿不到
+                    // 它的地址），走 `alloc_runtime` 进第三本账 `runtime_bytes`。
                     const auto* ti = type_info(t);
                     const auto addr = scratch_local(ValType::i32);
                     const auto box = scratch_local(ValType::i32);
@@ -5458,7 +5477,7 @@ private:
                     coerce(*cb_, got, ValType::i32);
                     if (addr != kNoSlot) cb_->local_set(addr);
                     cb_->i32_const(static_cast<std::int32_t>(ti ? ti->size : 4u));
-                    cb_->call(rt_index(abi::Rt::alloc));
+                    cb_->call(rt_index(abi::Rt::alloc_runtime));
                     if (box != kNoSlot) cb_->local_set(box);
                     if (ti != nullptr && addr != kNoSlot) {
                         for (const auto& m : ti->members) {
@@ -5682,7 +5701,9 @@ private:
                     return false;
                 }
                 cb_->i32_const(static_cast<std::int32_t>(nargs * 8u));
-                cb_->call(rt_index(abi::Rt::alloc));
+                // §22.1 第三本账：实参缓冲交给 fiber_new 接手（脚本侧不持有地址），
+                // 属运行时内部对象 ⇒ `alloc_runtime`，不落进容器存储账。
+                cb_->call(rt_index(abi::Rt::alloc_runtime));
                 cb_->local_set(buf);
                 for (std::uint32_t i = 0; i < nargs; ++i) {
                     const auto arg = (i + 1 < ccs.size()) ? ccs[i + 1] : kNoNode;
@@ -6163,7 +6184,9 @@ private:
                       "内部错误：select 需要 1 个缓冲临时局部，预扫描没算够");
             } else {
                 cb_->i32_const(static_cast<std::int32_t>(branches.size() * 8u));
-                cb_->call(rt_index(abi::Rt::alloc));
+                // §22.1 第三本账：select 的等待表只交给 select_wait 读，脚本侧不持有
+                // 地址 ⇒ 运行时内部对象，走 `alloc_runtime`。
+                cb_->call(rt_index(abi::Rt::alloc_runtime));
                 cb_->local_set(sel);
                 for (std::size_t j = 0; j < branches.size(); ++j) {
                     const auto c = branches[j].first;
@@ -8471,7 +8494,9 @@ private:
                     return ValType::i32;
                 }
                 cb_->i32_const(static_cast<std::int32_t>(nargs * 8u));
-                cb_->call(rt_index(abi::Rt::alloc));
+                // §22.1 第三本账：thread::spawn 的实参缓冲由 fiber_new 接手，
+                // 脚本侧不持有地址 ⇒ 运行时内部对象，走 `alloc_runtime`。
+                cb_->call(rt_index(abi::Rt::alloc_runtime));
                 cb_->local_set(buf);
                 for (std::uint32_t i = 0; i < nargs; ++i) {
                     const auto arg = (i + 2 < cs.size()) ? cs[i + 2] : kNoNode;

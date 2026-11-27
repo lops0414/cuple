@@ -250,7 +250,11 @@ public:
     ///     ④ 线程任务的 `ThreadTask` 宿主对象（估算）；
     ///     ⑤ 宿主 mutex 对象与 cv / atomic.wait 的等待信号量（懒创建时计）；
     ///     ⑥ `optional<T>` 的 16 字节箱子（`optional_new` / find / min_element）；
-    ///     ⑦ `expected<T,E>` 的 24 字节箱子（`alloc_runtime`，lower 的 `emit_expected_box`）。
+    ///     ⑦ `alloc_runtime` 分配的一切**运行时内部表示对象**（全部在 lower 侧）：
+    ///        `expected<T,E>` 的 24 字节箱子（`emit_expected_box`）、`std::error` 的
+    ///        16 字节块（`emit_error_object`）、throw 用户类型载荷箱、fiber /
+    ///        `thread::spawn` 的实参缓冲（`nargs×8`）、`select` 的等待表（`branches×8`）。
+    ///        判据：脚本侧只拿到句柄（或完全不持有地址）、又不是容器/字符串存储。
     ///   三者互斥：运行时对象的分配不写入前两本账，容器存储也不写入第三本账。
     ///   `runtime_live_bytes` 是同一本账的**当前占用**：累计分配里尚未随执行体
     ///   销毁而释放的部分。v0.1 的闭包环境 / 通道 / 宿主表本来就不回收，所以它们

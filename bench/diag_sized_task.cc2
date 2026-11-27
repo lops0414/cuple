@@ -1,0 +1,19 @@
+// 诊断：任务规模可控（CUPEL_N），用于判断并行损失是否随工作量/工作集变化。
+import std;
+
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    return acc;
+}
+
+main: () -> int = {
+    n := std::to_i64(std::env_get("CUPEL_N"));
+    if n < 1 { n = 1; }
+    m0 := std::time_now_ms();
+    t := thread::spawn(work, n);
+    t.join();
+    m1 := std::time_now_ms();
+    std::println("n=(n)$ ms=(m1 - m0)$");
+    return 0;
+}

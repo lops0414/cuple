@@ -1,0 +1,17 @@
+// 诊断：单任务墙钟（毫秒）。用于把“进程间干扰”和“进程内共享”分开。
+import std;
+
+work: (n: i64) -> i64 = {
+    acc: i64 = 0;
+    for 0 ..< n do (i) { acc = (acc * 31 + i) % 1000003; }
+    return acc;
+}
+
+main: () -> int = {
+    m0 := std::time_now_ms();
+    t := thread::spawn(work, 200000);
+    t.join();
+    m1 := std::time_now_ms();
+    std::println("one_task_ms=(m1 - m0)$");
+    return 0;
+}

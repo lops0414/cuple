@@ -828,8 +828,10 @@ public:
             if (workers == 0) workers = 1;
         }
         queues_.reserve(workers);
+        wake_.reserve(workers);
         for (unsigned i = 0; i < workers; ++i) {
             queues_.push_back(std::make_unique<WorkerQueue>());
+            wake_.push_back(std::make_unique<std::counting_semaphore<>>(0));
         }
         threads_.reserve(workers);
         for (unsigned i = 0; i < workers; ++i) {
@@ -840,7 +842,7 @@ public:
     auto operator=(const WorkerPool&) -> WorkerPool& = delete;
     ~WorkerPool() {
         stop_.store(true, std::memory_order_release);
-        wake_.release(static_cast<std::ptrdiff_t>(threads_.size()));
+        for (auto& w : wake_) w->release();
         for (auto& t : threads_) {
             if (t.joinable()) t.join();
         }
@@ -859,7 +861,10 @@ public:
             q.tasks.push_back(std::move(fn));
             q.unlock();
         }
-        wake_.release();
+        // 唤醒必须与队列配对：用全局信号量时，被唤醒的 worker 可能不是队列主人，
+        // 它于是去偷别人**还没开始**的任务，导致一个 worker 连跑两个任务、makespan 翻倍
+        // （2026-11-27 实测：8 任务 makespan 在 85–449ms 之间乱跳，而 8 个独立进程稳定在 108–126ms）。
+        wake_[idx]->release();
     }
 
     /// 等所有已提交任务完成（单等待者语义；调度器只有一个消费者）。
@@ -942,7 +947,7 @@ private:
             // stop 后不再依赖 wake token：直接排空队列，空则退出。
             // 否则析构只释放 N 个 token，部分 worker 会在 acquire 上永久阻塞。
             if (!stop_.load(std::memory_order_acquire)) {
-                wake_.acquire();
+                wake_[me]->acquire();
             }
             auto fn = pop_local(me);
             if (!fn) fn = steal(me);
@@ -985,6 +990,9 @@ private:
             q.tasks.pop_front();
             q.unlock();
             stolen_.fetch_add(1, std::memory_order_relaxed);
+            if (std::getenv("CUPEL_SCHED_DEBUG") != nullptr) {
+                std::println(std::cerr, "[steal] worker={} victim={}", me, victim);
+            }
             return fn;
         }
         return std::nullopt;
@@ -1009,7 +1017,9 @@ private:
     std::atomic<unsigned> submitted_{0};
     std::atomic<unsigned> done_{0};
     std::atomic<std::uint64_t> stolen_{0};
-    std::counting_semaphore<> wake_{0};
+    /// 每 worker 一个唤醒信号量（下标 = worker 编号 = 它的本地队列下标）。
+    /// 全局信号量会让"唤醒"与"队列归属"脱钩，见 submit 里的说明。
+    std::vector<std::unique_ptr<std::counting_semaphore<>>> wake_{};
     std::binary_semaphore idle_{0};
 };
 
@@ -5313,9 +5323,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // 安全点（§5.1）：刚被判定不可达的托管对象的 finalizer 在这里执行。
         // 用"压一个普通调用帧"的方式跑，而不是重入 exec —— 解释器的状态只有一套，
         // 重入会让外层 exec 持有的 ctx_.frames 引用失效（曾经在别处踩过同样的坑）。
-        // GC 事件纪元快路径：常态只读一个 relaxed 原子；stop 请求 / deferred /
-        // finalizer 入队都会推进纪元，届时才进完整的安全点。正在跑 finalizer 时
-        // 每指令仍需检查（它的收尾条件是本地的帧深度）。
+        // GC 事件纪元快路径：常态只读一个 relaxed 原子（只读缓存行，各核各持副本），
+        // stop 请求 / deferred / finalizer 入队都会推进纪元，届时才进完整安全点。
+        // **必须每指令检查**：批量化会让 finalizer 在程序退出前得不到执行
+        // （2026-11-27 实测：docs 的 @managed 环示例因此丢掉两行 finalize 输出）。
         const auto gc_epoch_now = shared_->gc_epoch.load(std::memory_order_relaxed);
         if (gc_epoch_now != gc_seen_epoch_ || ctx_.finalizer_active) {
             gc_seen_epoch_ = gc_epoch_now;
@@ -5326,13 +5337,14 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         if (ctx_.host_callback_base == kNoCallback && !ctx_.pending_callbacks.empty()) {
             start_host_callback();
         }
-        // 异步 GC 的"mutator 进度"：标记线程用它判定本轮是否与执行重叠。
-        // 每 64 条指令发布一次：每条一次跨核 atomic RMW 在 8+ worker 时是主要争用点。
-        if ((++gc_tick_ & 63u) == 0) {
-            gc_thread_->steps.fetch_add(64, std::memory_order_relaxed);
+        // 每 32 条指令批量做两件**每 Vm 私有**的事：发布 mutator 进度、检查标记相位
+        // （assist）。这两个原子都在本 Vm 自己的缓存行上，且都不影响停车/终结的及时性，
+        // 批量做可少两条每指令访问（2026-11-27）。
+        if ((++gc_tick_ & 31u) == 0) {
+            gc_thread_->steps.fetch_add(32, std::memory_order_relaxed);
+            // 标记期的安全点 assist：mutator 顺带分摊对象（§5.2）。
+            if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);
         }
-        // 标记期的安全点 assist：mutator 每个指令顺带分摊 1 个对象（§5.2）。
-        if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);
         auto& fr = ctx_.frames.back();
 
         if (fr.pc >= fr.fn->code.size()) {

@@ -1,0 +1,5 @@
+import std;
+main: () -> int = {
+    std::println("x");
+    return 0;
+}

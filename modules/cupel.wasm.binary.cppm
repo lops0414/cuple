@@ -83,7 +83,8 @@ public:
         const auto type_idx = add_type(std::move(t));
         BuildFunc f{};
         f.type_index = type_idx;
-        f.type = types_[type_idx];
+        // 不再逐函数拷贝一份 FuncType（16001 个函数 = 32k 次小 vector 分配）：
+        // 编码阶段用 type_index 查 types_ 即可；解码路径（line ~1555）仍会自己填 f.type。
         funcs_.push_back(std::move(f));
         return static_cast<std::uint32_t>(imports_.size() + funcs_.size() - 1);
     }

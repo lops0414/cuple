@@ -1804,7 +1804,24 @@ auto Vm::acquire_reused() -> std::shared_ptr<Vm> {
 /// 这里清的是**跨程序残留**：执行体队列、宿主表、GC 线程标志（尤其 `leaving`——
 /// 上一个 VmScope 退出时置过它，不清就会让根扫描跳过这个 Vm）。
 void Vm::reset_for_reuse() {
-    ctx_ = ExecCtx{};
+    // 用 clear() 而不是 `ctx_ = ExecCtx{}`：后者会把复用对象的 vector 容量全部释放，
+    // 复用就白做了（实测 acquire 段 10µs 主要花在这里）。
+    ctx_.stack.clear();
+    ctx_.stack_tags.clear();
+    ctx_.locals.clear();
+    ctx_.local_tags.clear();
+    ctx_.ctrls.clear();
+    ctx_.frames.clear();
+    ctx_.handlers.clear();
+    ctx_.exns.clear();
+    ctx_.trap.reset();
+    ctx_.finalizer_active = false;
+    ctx_.finalizer_offset = 0;
+    ctx_.finalizer_base = 0;
+    ctx_.pending_callbacks.clear();
+    ctx_.host_callback_base = 0xFFFF'FFFFu;
+    ctx_.thread_globals.clear();
+    ctx_.yield_requested = false;
     fibers_.clear();
     outbound_.clear();
     files_.clear();

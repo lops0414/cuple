@@ -51,7 +51,7 @@
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
 - [x] §2.8 覆盖缺口清单（已交付部分）：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入
-- [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、一般 `virtual`（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付
+- [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、一般 `virtual`（普通类型虚派发）、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付。**普通类作为基类已确认为缺口**（2026-11-27 实测）：`Shape: type = { area: (virtual this) -> i64 = ... }` + `Circle: type = { this: Shape = (); ... }` 报 `E_SEMA_0201 基类 'Shape' 不是 @interface`——sema.cppm 的 `build_vtable` 只认 `is_interface` 的基类，但初稿 §22（v0.20 明文）要求"Base 是任意类"、含虚函数的类对象加 vptr 走 `call_indirect`。落地要点：sema 放行任意基类并在布局里放基类子对象 + vptr；lower 对"有虚函数的普通类"在构造时写 vptr、调用按 vptr 派发；vtable 构建覆盖普通基类
 - [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
 - [x] concept 的组合条件（`T is i32 || T is f64`，FEAT-CONCEPT-004）与 `sizeof(T)` 谓词（`sizeof(T)` 取实参类型尺寸、`sizeof(i32)` 取标量宽度，FEAT-CONCEPT-005/006，2026-11-26）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）

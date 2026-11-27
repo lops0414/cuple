@@ -868,6 +868,13 @@ struct PendingBr {
     std::uint32_t catch_clause{};
 };
 
+/// "落点未解析/不合法"哨兵。用于**标签深度越界**的 br/br_if：规范要求这种模块
+/// decode 成功、validate 拒绝（`test/core/br.wast:646` "unknown label"），所以解码期
+/// 不能直接失败。哨兵值不是任何合法 pc（函数体不可能有 4G 条指令）：
+/// 执行期的 `do_br_to` 先按**深度**判越界并 trap，绝不会拿它当 pc 去取指。
+/// validate 侧则按 `Instr.b`（原始深度）解析标签，解析不到即拒。
+inline constexpr std::uint32_t kUnresolvedJump = 0xFFFF'FFFFu;
+
 struct OpenStruct {
     std::uint32_t ctrl{};
     std::uint32_t start_pc{};
@@ -901,14 +908,20 @@ struct OpenStruct {
 
 /// 解码一个函数体：局部变量声明 + 指令序列 → 平坦化 code + ctrl 表。
 /// `why` 用于回传失败原因（例如非法 memidx），空表示无附加信息。
-[[nodiscard]] auto decode_body(Reader& r, Func& f, std::string& why) -> bool {
-    const auto local_run_count = r.u32();
-    if (!r.ok()) return false;
-    for (std::uint32_t i = 0; i < local_run_count; ++i) {
-        const auto count = r.u32();
-        const auto t = static_cast<ValType>(r.u8());
+/// `with_locals=false` 用于复用同一台解码器读**常量表达式**（global 初值）：语法上
+/// 它就是一个 `instr* end`，比函数体少一段局部声明。复用而不是另写一台，是为了
+/// 不重复 40 多条 opcode 的立即数读法（重复的那份迟早会漏一条，读飞整个 section）。
+[[nodiscard]] auto decode_body(Reader& r, Func& f, std::string& why,
+                               bool with_locals = true) -> bool {
+    if (with_locals) {
+        const auto local_run_count = r.u32();
         if (!r.ok()) return false;
-        for (std::uint32_t k = 0; k < count; ++k) f.locals.push_back(t);
+        for (std::uint32_t i = 0; i < local_run_count; ++i) {
+            const auto count = r.u32();
+            const auto t = static_cast<ValType>(r.u8());
+            if (!r.ok()) return false;
+            for (std::uint32_t k = 0; k < count; ++k) f.locals.push_back(t);
+        }
     }
 
     // 参数在前，局部在后（规范：索引空间 = params ++ locals）
@@ -1201,19 +1214,21 @@ struct OpenStruct {
             case Op::br_if: {
                 Instr ins{};
                 ins.op = op;
+                // `Instr.b` 恒为**原始深度**：校验器就是按它解析标签的，写别的会让
+                // "未知标签"变得不可判。
+                ins.b = raw.u1;
                 const auto* target = nth_label(open, raw.u1);
                 if (target == nullptr) {
-                    why = std::format(
-                        "br/br_if 的标签深度 {} 越界（当前标签栈 {} 层，位于 pc {}）", raw.u1,
-                        label_count(open), f.code.size());
-                    r.fail(ErrCode::wasm_bad_section);
-                    return false;
+                    // 标签深度越界 ⇒ 非法模块，但**不在解码期失败**：规范要求
+                    // "decode 成功、validate 拒绝"（br.wast / br_if.wast 的
+                    // "unknown label"）。落点打哨兵，交给 validate 按深度拒绝。
+                    ins.a = kUnresolvedJump;
+                    emit(ins);
+                    break;
                 }
-                const auto target_ctrl = target->ctrl;
                 ins.a = 0;  // 待回填
-                ins.b = raw.u1;  // 需要弹出的帧数
                 const auto pc = emit(ins);
-                pending.push_back(PendingBr{pc, target_ctrl, false, 0, 0});
+                pending.push_back(PendingBr{pc, target->ctrl, false, 0, 0});
                 break;
             }
             case Op::call:
@@ -1504,7 +1519,10 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                 if (n == 1) {
                     const auto flags = sub.u8();
                     mod.memory_min_pages = sub.u32();
-                    if (flags == 0x01 || flags == 0x03) mod.memory_max_pages = sub.u32();
+                    // bit0 = 声明了上限。必须单独记：`(memory 1 0)` 是"上限为 0"的
+                    // 非法内存，与"没有上限"（memory_max_pages 保持 0）不是一回事。
+                    mod.memory_has_max = (flags == 0x01 || flags == 0x03);
+                    if (mod.memory_has_max) mod.memory_max_pages = sub.u32();
                     mod.shared_memory = (flags == 0x03);
                     mod.has_memory = true;
                 }
@@ -1540,27 +1558,50 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     Global g{};
                     g.type = static_cast<ValType>(sub.u8());
                     g.mut = sub.u8() != 0;
-                    // init expr: i32/i64/f32/f64.const + end
-                    const auto opb = sub.u8();
-                    if (opb == static_cast<std::uint8_t>(Op::i32_const)) {
-                        g.init = static_cast<std::uint32_t>(sub.s64());
-                    } else if (opb == static_cast<std::uint8_t>(Op::i64_const)) {
-                        g.init = static_cast<std::uint64_t>(sub.s64());
-                    } else if (opb == static_cast<std::uint8_t>(Op::f32_const)) {
-                        std::uint32_t bits = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            bits |= static_cast<std::uint32_t>(sub.u8()) << (8 * k);
-                        }
-                        g.init = bits;
-                    } else if (opb == static_cast<std::uint8_t>(Op::f64_const)) {
-                        std::uint64_t bits = 0;
-                        for (int k = 0; k < 8; ++k) {
-                            bits |= static_cast<std::uint64_t>(sub.u8()) << (8 * k);
-                        }
-                        g.init = bits;
+                    if (!sub.ok()) return fail<WasmModule>(ErrCode::wasm_truncated, SourcePos{},
+                                                           "global 段被截断");
+                    // —— 初值表达式（`instr* end`，spec §3.3.7 常量表达式）——
+                    // 形态与函数体相同，直接复用函数体解码器（少读一段局部声明）。
+                    // **解码期不判合法性**：只把平坦化后的指令序列存进 Global，
+                    // 由 validate 判"是不是常量表达式/类型对不对/global.get 指向谁"。
+                    // 规范明确要求这类模块 decode 成功、validate 拒绝
+                    //（test/core/global.wast:298-341 的 assert_invalid）。
+                    Func iexpr{};
+                    iexpr.type = FuncType{{}, {g.type}};
+                    std::string why{};
+                    if (!decode_body(sub, iexpr, why, /*with_locals=*/false)) {
+                        return fail<WasmModule>(
+                            ErrCode::wasm_bad_opcode, SourcePos{},
+                            why.empty() ? std::string{"global 初值表达式解码失败"} : why);
                     }
-                    (void)sub.u8();  // end
-                    mod.globals.push_back(g);
+                    // 去掉收尾 `end`：它不是表达式的一部分。
+                    if (!iexpr.code.empty() && iexpr.code.back().op == Op::end) {
+                        iexpr.code.pop_back();
+                    }
+                    g.init_expr = std::move(iexpr.code);
+                    // 单条常量指令照旧把值落进 `init`（解释器/反汇编只看 init）。
+                    if (g.init_expr.size() == 1) {
+                        const auto& i0 = g.init_expr.front();
+                        switch (i0.op) {
+                            case Op::i32_const:
+                                g.init = static_cast<std::uint32_t>(iexpr.consts.get_i32(i0.a));
+                                break;
+                            case Op::i64_const:
+                                g.init = static_cast<std::uint64_t>(iexpr.consts.get_i64(i0.a));
+                                break;
+                            case Op::f32_const: g.init = iexpr.consts.get_f32_bits(i0.a); break;
+                            case Op::f64_const: g.init = iexpr.consts.get_f64_bits(i0.a); break;
+                            case Op::global_get:
+                                // 指向**前序不可变全局**时值等价于它的初值（不可变 ⇒ 已定型）。
+                                // 越界/可变的情况合法性由 validate 拒；这里不读越界。
+                                if (i0.a < mod.globals.size() && !mod.globals[i0.a].mut) {
+                                    g.init = mod.globals[i0.a].init;
+                                }
+                                break;
+                            default: break;
+                        }
+                    }
+                    mod.globals.push_back(std::move(g));
                 }
                 break;
             }

@@ -264,6 +264,97 @@ auto validate(const WasmModule& module) -> Status {
         }
     }
 
+    // —— 内存（§3.2.1 limits / §3.3.5）：页数上限 65536（= 4 GiB），且 min ≤ max ——
+    // 解码期只读数字，合法性在这里判：`(memory 1 0)`、`(memory 65537)` 这类
+    // assert_invalid（test/core/memory.wast:48-72）必须 decode 成功、validate 拒绝。
+    if (module.has_memory) {
+        constexpr std::uint32_t kMaxPages = 65536;
+        if (module.memory_min_pages > kMaxPages) {
+            return bad(std::format("memory 的初始页数 {} 超过上限 {} 页（4 GiB）",
+                                   module.memory_min_pages, kMaxPages));
+        }
+        if (module.memory_has_max) {
+            if (module.memory_max_pages > kMaxPages) {
+                return bad(std::format("memory 的最大页数 {} 超过上限 {} 页（4 GiB）",
+                                       module.memory_max_pages, kMaxPages));
+            }
+            if (module.memory_min_pages > module.memory_max_pages) {
+                return bad(std::format("memory 的 min {} 大于 max {}",
+                                       module.memory_min_pages, module.memory_max_pages));
+            }
+        }
+    }
+    // 数据段只能初始化某个已声明的内存（§3.4.10：C.mems 必须非空）。
+    // 解码期不拦（memory.wast:18-20 的 "unknown memory" 要求 decode 成功）。
+    if (!module.data.empty() && !module.has_memory) {
+        return bad(std::format("有 {} 个 data 段，但模块没有 memory", module.data.size()));
+    }
+
+    // —— 全局初值（§3.3.7 常量表达式）——
+    // 允许的指令：t.const、global.get（指向**不可变的、定义在前**的全局，或导入全局）、
+    // ref.null/ref.func（本仓库还不支持这两个 opcode），以及 extended-const 的
+    // i32/i64 的 add/sub/mul。表达式必须恰好产生 1 个值与声明类型一致。
+    for (std::uint32_t gi = 0; gi < module.globals.size(); ++gi) {
+        const auto& g = module.globals[gi];
+        std::vector<ValType> st{};
+        for (const auto& ins : g.init_expr) {
+            switch (ins.op) {
+                case Op::i32_const: st.push_back(ValType::i32); break;
+                case Op::i64_const: st.push_back(ValType::i64); break;
+                case Op::f32_const: st.push_back(ValType::f32); break;
+                case Op::f64_const: st.push_back(ValType::f64); break;
+                case Op::global_get: {
+                    if (ins.a >= gi) {
+                        return bad(std::format("全局 #{} 的初值引用了未知全局 #{}（unknown global）",
+                                               gi, ins.a));
+                    }
+                    if (module.globals[ins.a].mut) {
+                        return bad(std::format(
+                            "全局 #{} 的初值引用了可变全局 #{}（constant expression required）", gi,
+                            ins.a));
+                    }
+                    st.push_back(module.globals[ins.a].type);
+                    break;
+                }
+                // extended-const：常量折叠用的 6 条算术指令。
+                case Op::i32_add:
+                case Op::i32_sub:
+                case Op::i32_mul: {
+                    if (st.size() < 2 || st.back() != ValType::i32 ||
+                        st[st.size() - 2] != ValType::i32) {
+                        return bad(std::format("全局 #{} 的初值里 {} 的操作数类型不符", gi,
+                                               describe_op(ins.op)));
+                    }
+                    st.pop_back();
+                    break;
+                }
+                case Op::i64_add:
+                case Op::i64_sub:
+                case Op::i64_mul: {
+                    if (st.size() < 2 || st.back() != ValType::i64 ||
+                        st[st.size() - 2] != ValType::i64) {
+                        return bad(std::format("全局 #{} 的初值里 {} 的操作数类型不符", gi,
+                                               describe_op(ins.op)));
+                    }
+                    st.pop_back();
+                    break;
+                }
+                default:
+                    return bad(std::format(
+                        "全局 #{} 的初值不是常量表达式（出现指令 {}，constant expression required）",
+                        gi, describe_op(ins.op)));
+            }
+        }
+        if (st.size() != 1) {
+            return bad(std::format(
+                "全局 #{} 的初值表达式产生 {} 个值，需要恰好 1 个（type mismatch）", gi, st.size()));
+        }
+        if (st[0] != g.type) {
+            return bad(std::format("全局 #{} 的初值类型 {} 与声明类型 {} 不符（type mismatch）",
+                                   gi, valtype_name(st[0]), valtype_name(g.type)));
+        }
+    }
+
     // —— 函数级：类型栈 ——
     for (std::uint32_t fi = 0; fi < module.funcs.size(); ++fi) {
         const auto& f = module.funcs[fi];

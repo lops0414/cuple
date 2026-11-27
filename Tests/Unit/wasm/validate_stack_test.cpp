@@ -394,6 +394,83 @@ CUPEL_TEST(wasm_validate, branch_operand_depth_br_cannot_cross_inner_block) {
     }));
 }
 
+namespace {
+
+constexpr auto operator""_b(unsigned long long v) noexcept -> std::byte {
+    return static_cast<std::byte>(static_cast<std::uint8_t>(v));
+}
+
+/// 有符号 LEB128（i32/i64.const 的立即数）。
+void push_sleb(std::vector<std::byte>& out, std::int64_t v) {
+    bool more = true;
+    while (more) {
+        auto byte = static_cast<std::uint8_t>(v & 0x7F);
+        v >>= 7;
+        const bool sign = (byte & 0x40) != 0;
+        if ((v == 0 && !sign) || (v == -1 && sign)) more = false;
+        else byte |= 0x80;
+        out.push_back(static_cast<std::byte>(byte));
+    }
+}
+
+/// 无符号 LEB128（section 长度等）。
+void push_uleb(std::vector<std::byte>& out, std::uint32_t v) {
+    for (;;) {
+        auto byte = static_cast<std::uint8_t>(v & 0x7F);
+        v >>= 7;
+        if (v != 0) byte |= 0x80;
+        out.push_back(static_cast<std::byte>(byte));
+        if (v == 0) break;
+    }
+}
+
+/// 初值表达式片段：i32.const v。
+auto init_i32_const(std::int32_t v) -> std::vector<std::byte> {
+    std::vector<std::byte> out{0x41_b};
+    push_sleb(out, v);
+    return out;
+}
+
+/// 初值表达式片段：f32.const bits（位型直通，避免 NaN 干扰）。
+auto init_f32_const(std::uint32_t bits) -> std::vector<std::byte> {
+    std::vector<std::byte> out{0x43_b};
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::byte>((bits >> (8 * i)) & 0xFF));
+    }
+    return out;
+}
+
+/// 往 global 段体里追加一条 global（初值按原始字节给，本函数补收尾 end）。
+void append_raw_global(std::vector<std::byte>& body, ValType type, bool mut,
+                       const std::vector<std::byte>& init) {
+    body.push_back(static_cast<std::byte>(type));
+    body.push_back(mut ? 0x01_b : 0x00_b);
+    body.insert(body.end(), init.begin(), init.end());
+    body.push_back(0x0B_b);
+}
+
+/// 只有一个 global 段的模块。ModuleBuilder 做不到：它只编码单条 const 形式的初值，
+/// 而这里要测的恰好是"初值不是单条合法 const"的模块（§3.3.7）。
+auto module_with_globals(std::vector<std::byte> globals_body) -> std::vector<std::byte> {
+    std::vector<std::byte> out = cupel_test::wasm_header();
+    out.push_back(0x06_b);  // global section
+    push_uleb(out, static_cast<std::uint32_t>(globals_body.size()));
+    out.insert(out.end(), globals_body.begin(), globals_body.end());
+    return out;
+}
+
+/// 单条 global 的模块。
+auto module_with_global(ValType type, bool mut, const std::vector<std::byte>& init)
+    -> std::vector<std::byte> {
+    std::vector<std::byte> body{0x01_b};
+    append_raw_global(body, type, mut, init);
+    return module_with_globals(std::move(body));
+}
+
+
+
+}  // namespace
+
 // F22 上限 16：16 个结果的函数签名必须被接受（wasm-spec func.wast 的 16 返回值用例）。
 CUPEL_TEST(wasm_validate, sixteen_results_accepted) {
     check_valid(cupel_test::single_func_module(
@@ -404,21 +481,170 @@ CUPEL_TEST(wasm_validate, sixteen_results_accepted) {
         }));
 }
 
-// 负向：17 个结果必须在校验期被明确拒绝（E_WASM_0304），而不是截断/越界。
-CUPEL_TEST(wasm_validate, seventeen_results_rejected) {
-    constexpr std::uint32_t kTooMany = kMaxFuncResults + 1;
-    auto bytes = cupel_test::single_func_module(
-        {}, std::vector<ValType>(kTooMany, ValType::i32), {}, [](CodeBuilder& cb) {
-            for (std::uint32_t i = 0; i < kTooMany; ++i) {
-                cb.i32_const(static_cast<std::int32_t>(i));
-            }
-        });
+CUPEL_TEST(wasm_validate, strict_br_unbound_label_decodes_then_validate_rejects) {
+    // br.wast:646 (func (branch "unbound-label" (br 1))) "unknown label"：
+    // 函数最外层只有函数 label 一层，br 1 越界。**解码期不得失败**——规范要求
+    // decode 成功、validate 拒绝；落点必须打哨兵，不能留 0（会变成跳到函数开头）。
+    auto bytes = cupel_test::single_func_module({}, {}, {}, [](CodeBuilder& cb) { cb.br(1); });
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());  // 旧实现：这里就 ErrCode::wasm_bad_section/0303 失败
+    if (!m) return;
+    CUPEL_CHECK_EQ(m->funcs.size(), std::size_t{1});
+    if (m->funcs.empty()) return;
+    const auto& code = m->funcs[0].code;
+    CUPEL_CHECK_EQ(code.size(), std::size_t{2});  // br + end
+    if (code.size() >= 1) {
+        // 落点必须是"未解析"哨兵：不能指向 pc 0 之类的合法位置（否则执行期会静默跳错）。
+        CUPEL_CHECK_EQ(code[0].a, 0xFFFF'FFFFu);
+        CUPEL_CHECK_EQ(code[0].b, 1u);  // 原始深度原样保留给 validate
+    }
+    const auto st = validate(*m);
+    CUPEL_CHECK(st.has_value());
+    if (st) {
+        CUPEL_CHECK_EQ(st->code, ErrCode::wasm_validate_failed);
+        // 拒绝理由必须是"标签深度"本身，不能是别的检查凑巧先失败。
+        CUPEL_CHECK(st->message.contains("跳转深度越界"));
+    }
+}
+
+CUPEL_TEST(wasm_validate, strict_br_if_unbound_label_decodes_then_validate_rejects) {
+    // br_if.wast:653 (func (branch "unbound-label" (br_if 1 (i32.const 1)))) "unknown label"：
+    // 条件本身是 i32（不触发别的检查），被拒的理由必须是标签深度。
+    auto bytes = cupel_test::single_func_module({}, {}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(1);
+        cb.br_if(1);
+    });
     auto m = decode(bytes);
     CUPEL_CHECK(m.has_value());
     if (!m) return;
-    auto st = validate(*m);
+    const auto st = validate(*m);
     CUPEL_CHECK(st.has_value());
-    if (!st) return;
-    CUPEL_CHECK(st->code == ErrCode::wasm_validate_failed);
-    CUPEL_CHECK(st->message.find(std::to_string(kMaxFuncResults)) != std::string::npos);
+    if (st) {
+        CUPEL_CHECK_EQ(st->code, ErrCode::wasm_validate_failed);
+        CUPEL_CHECK(st->message.contains("跳转深度越界"));
+    }
+}
+
+CUPEL_TEST(wasm_validate, strict_br_unbound_label_huge_depth_rejected) {
+    // br.wast:654 (br 0x10000001)：深度是 u32，必须原样保留到校验期（不能截断成小数字，
+    // 否则会被误判成"某个合法深度")。
+    auto bytes = cupel_test::single_func_module({}, {}, {}, [](CodeBuilder& cb) {
+        cb.br(0x10000001u);
+    });
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    if (!m) return;
+    CUPEL_CHECK_EQ(m->funcs[0].code[0].b, 0x10000001u);
+    CUPEL_CHECK(validate(*m).has_value());
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_non_const_rejected) {
+    // global.wast:298 (global f32 (f32.neg (f32.const 0))) "constant expression required"：
+    // 初值只有 const / global.get / extended-const 算术是常量指令，f32.neg 不是。
+    auto init = init_f32_const(0);
+    init.push_back(static_cast<std::byte>(Op::f32_neg));
+    check_invalid(module_with_global(ValType::f32, false, init));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_type_mismatch_rejected) {
+    // global.wast:328 (global i32 (f32.const 0)) "type mismatch"
+    check_invalid(module_with_global(ValType::i32, false, init_f32_const(0)));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_empty_rejected) {
+    // global.wast:338 (global i32 (;empty instruction sequence;)) "type mismatch"：
+    // 初值表达式产生 0 个值。
+    check_invalid(module_with_global(ValType::i32, false, {}));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_two_values_rejected) {
+    // global.wast:333 (global i32 (i32.const 0) (i32.const 0)) "type mismatch"：
+    // 两条指令留 2 个值；解码期旧实现只读第一条，剩下的字节直接把 end 吃掉。
+    auto init = init_i32_const(0);
+    const auto second = init_i32_const(0);
+    init.insert(init.end(), second.begin(), second.end());
+    check_invalid(module_with_global(ValType::i32, false, init));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_unknown_global_rejected) {
+    // global.wast:358 (global i32 (global.get 0)) 且模块里没有别的全局 "unknown global"
+    std::vector<std::byte> init{0x23_b};  // global.get
+    push_uleb(init, 0);
+    check_invalid(module_with_global(ValType::i32, false, init));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_mutable_global_rejected) {
+    // global.wast:377 引用可变全局 ⇒ "constant expression required"（§3.3.7 要求不可变）。
+    std::vector<std::byte> body{0x02_b};  // 两个全局
+    append_raw_global(body, ValType::i32, true, init_i32_const(0));   // #0 可变
+    std::vector<std::byte> ref{0x23_b};
+    push_uleb(ref, 0);                                                // global.get 0
+    append_raw_global(body, ValType::i32, false, ref);                // #1 引用 #0
+    check_invalid(module_with_globals(std::move(body)));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_prior_immutable_global_passes) {
+    // global.wast:373 (module (global i32 (i32.const 0)) (global i32 (global.get 0)))：
+    // 引用**定义在前**的不可变全局是合法的（extended-const 放宽后的规则）——
+    // 严格化不能把这条一起打掉。
+    std::vector<std::byte> body{0x02_b};
+    append_raw_global(body, ValType::i32, false, init_i32_const(0));
+    std::vector<std::byte> ref{0x23_b};
+    push_uleb(ref, 0);
+    append_raw_global(body, ValType::i32, false, ref);
+    check_valid(module_with_globals(std::move(body)));
+}
+
+CUPEL_TEST(wasm_validate, strict_global_init_extended_const_passes) {
+    // global.wast:19 (global $z3 i32 (i32.add (i32.sub (i32.mul 20 2) 2) 4)))：
+    // extended-const 的 i32/i64 add/sub/mul 是常量指令，不能被"只允许单条 const"误杀。
+    // 编码顺序：20 2 mul 2 sub 4 add（= 42，与 global.wast 同形）。
+    auto init = init_i32_const(20);
+    for (const auto [v, op] : {std::pair{2, Op::i32_mul}, std::pair{2, Op::i32_sub},
+                               std::pair{4, Op::i32_add}}) {
+        const auto part = init_i32_const(v);
+        init.insert(init.end(), part.begin(), part.end());
+        init.push_back(static_cast<std::byte>(op));
+    }
+    check_valid(module_with_global(ValType::i32, false, init));
+}
+
+CUPEL_TEST(wasm_validate, strict_data_without_memory_rejected) {
+    // memory.wast:18-20 (module (data (i32.const 0))) "unknown memory"：
+    // data 段只能初始化已声明的内存。
+    ModuleBuilder mb{};
+    mb.add_data(0, std::vector<std::uint8_t>{0x78});
+    check_invalid(mb.finish());
+}
+
+CUPEL_TEST(wasm_validate, strict_memory_limits_min_gt_max_rejected) {
+    // memory.wast:48 (memory 1 0) "size minimum must not be greater than maximum"
+    ModuleBuilder mb{};
+    mb.set_memory(2, 1);
+    check_invalid(mb.finish());
+}
+
+CUPEL_TEST(wasm_validate, strict_memory_limits_min_over_65536_pages_rejected) {
+    // memory.wast:52-60 (memory 65537/2^31/2^32-1) "memory size must be at most 65536 pages"
+    for (const std::uint32_t pages : {65537u, 2147483648u, 4294967295u}) {
+        ModuleBuilder mb{};
+        mb.set_memory(pages, 0);
+        check_invalid(mb.finish());
+    }
+}
+
+CUPEL_TEST(wasm_validate, strict_memory_limits_max_over_65536_pages_rejected) {
+    // memory.wast:64-72 (memory 0 65537/2^31/2^32-1)
+    for (const std::uint32_t pages : {65537u, 2147483648u, 4294967295u}) {
+        ModuleBuilder mb{};
+        mb.set_memory(0, pages);
+        check_invalid(mb.finish());
+    }
+}
+
+CUPEL_TEST(wasm_validate, strict_memory_limits_65536_pages_passes) {
+    // 上限是**闭区间**：正好 65536 页（4 GiB）合法，min == max 也合法。
+    ModuleBuilder mb{};
+    mb.set_memory(65536, 65536);
+    check_valid(mb.finish());
 }

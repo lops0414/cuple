@@ -269,8 +269,20 @@ CUPEL_TEST(wasm_binary, implicit_function_label_counts_as_outermost_block) {
         cb.br(2);  // 只有 block + 函数 label 两层
         cb.end();
     });
+    // 越界深度**不在解码期失败**：规范的 assert_invalid 要求 decode 成功、validate 拒绝
+    //（test/core/br.wast:646 "unknown label"）。落点打"未解析"哨兵，不是合法 pc。
     auto rejected = decode(bad);
-    CUPEL_CHECK(!rejected.has_value());
+    CUPEL_CHECK(rejected.has_value());
+    if (rejected) {
+        const auto* bf = cupel_test::first_func(*rejected);
+        CUPEL_CHECK(bf != nullptr);
+        if (bf != nullptr) {
+            CUPEL_CHECK_EQ(bf->code[1].op, Op::br);
+            CUPEL_CHECK_EQ(bf->code[1].b, 2u);            // 原始深度原样保留
+            CUPEL_CHECK_EQ(bf->code[1].a, 0xFFFF'FFFFu);  // 未解析哨兵
+        }
+        CUPEL_CHECK(validate(*rejected).has_value());
+    }
 }
 
 CUPEL_TEST(wasm_binary, implicit_function_label_br_table_default) {

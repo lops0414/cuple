@@ -456,6 +456,12 @@ struct Global {
     ValType type{ValType::i32};
     bool mut{};
     std::uint64_t init{};
+    /// 初值表达式的**平坦化指令序列**（不含收尾 `end`），解码期填。
+    /// 解码器不判它合不合法：规范要求"decode 成功、validate 拒绝"（§3.3.7 常量表达式，
+    /// test/core/global.wast 的 assert_invalid 就是这样断言的），所以形状要交给
+    /// validate 判。空 = 初值表达式没有指令。
+    /// 编码器（ModuleBuilder）不看这个字段：它只产出单条 const 形式的初值。
+    std::vector<Instr> init_expr{};
 };
 
 /// 数据段：线性内存 [offset, offset+bytes)。
@@ -504,6 +510,9 @@ struct WasmModule {
     std::vector<DataSegment> data{};
     std::uint32_t memory_min_pages{0};
     std::uint32_t memory_max_pages{0};
+    /// 内存是否**声明了**上限（flags 的 bit0）。不能拿 `memory_max_pages != 0` 代替：
+    /// `(memory 1 0)` 是"上限声明为 0"的非法内存，不是"无上限"。
+    bool memory_has_max{false};
     bool has_memory{false};
     bool shared_memory{false};
     /// `cupel.threads` 自定义节：标了 `shared` 的全局索引（§6.3）。

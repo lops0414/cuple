@@ -595,4 +595,5 @@ FEAT-WAST-002	§16.3	解释器 `finish_frame` 取结果改为**栈顶**（`[size
 FEAT-WAST-003	§16.3	解码器规范符合：函数体自身是**隐式 label**（`br 0` 在函数最外层合法；`f.ctrl[0]` 为函数 label，落点=收尾 end 本身）与 `f32.const` signaling NaN **按位**往返（不再经 float 中转被 quiet）	done	Tests/Unit/wasm/binary_instr_test.cpp	5
 FEAT-WAST-004	§16.3	校验器多态栈与分支元数重写：每帧独立 `unreachable` + `kBot` 哨兵、`select` 不默认 i32、loop 用**参数**元数作分支元数、end 要求精确栈高、`br`/`return` 不能越过当前帧高度	done	Tests/Unit/wasm/validate_stack_test.cpp	19
 FEAT-WAST-005	§16.3	函数多值返回上限 4 → **16**：`wasm::kMaxFuncResults` 统一常量（校验器 `ControlFrame::results`、`br_if`/`br_table` 的 pop 缓冲、解释器 `finish_frame` 搬运数组），sema 的脚本多值/`out`+`inout` 结果上限同步；17 个结果明确拒绝	done	Tests/Unit/interp/call_test.cpp	1
+FEAT-WAST-006	§16.3	校验器收口：`global` 初值表达式（恒定指令/类型/元数/前序不可变 global/custom extended-const）、memory limits（min≤max 且两者 ≤65536 页，另加 `memory_has_max` 区分"无上限"）、data-without-memory；越界 `br` 深度改为"解码打哨兵、validate 拒绝"	done	Tests/Unit/wasm/validate_stack_test.cpp	13
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

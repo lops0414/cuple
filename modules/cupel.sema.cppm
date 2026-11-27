@@ -400,6 +400,10 @@ struct SemaResult {
 [[nodiscard]] auto is_numeric(const cupel::syntax::TypeRef& t) noexcept -> bool;
 [[nodiscard]] auto is_integer(const cupel::syntax::TypeRef& t) noexcept -> bool;
 [[nodiscard]] auto is_float(const cupel::syntax::TypeRef& t) noexcept -> bool;
+/// `std::optional<T>` 的载荷集合（与 lower 的 `is_optional_payload` 一一对应）：
+/// 能按「元素真实宽度 + 位型」装进 16 字节箱的标量 / 句柄
+/// （i8..u64 / bool / char8 / char16 / f32 / f64 / std::string / 指针）。
+[[nodiscard]] auto is_optional_payload(const cupel::syntax::TypeRef& t) noexcept -> bool;
 [[nodiscard]] auto to_valtype(const cupel::syntax::TypeRef& t) noexcept -> cupel::wasm::ValType;
 
 }  // namespace cupel::sema
@@ -434,6 +438,27 @@ auto is_integer(const TypeRef& t) noexcept -> bool {
 
 auto is_float(const TypeRef& t) noexcept -> bool {
     return t.prim == Prim::float32 || t.prim == Prim::float64;
+}
+
+auto is_optional_payload(const TypeRef& t) noexcept -> bool {
+    switch (t.prim) {
+        case Prim::int8:
+        case Prim::int16:
+        case Prim::int32:
+        case Prim::int64:
+        case Prim::uint8:
+        case Prim::uint16:
+        case Prim::uint32:
+        case Prim::uint64:
+        case Prim::float32:
+        case Prim::float64:
+        case Prim::bool_:
+        case Prim::char8:
+        case Prim::char16:
+        case Prim::string_:
+        case Prim::pointer: return true;
+        default: return false;
+    }
 }
 
 auto to_valtype(const TypeRef& t) noexcept -> cupel::wasm::ValType {
@@ -2327,8 +2352,13 @@ private:
             if (args.size() == 1 && f.prim == Prim::user && is_managed_type(args[0])) {
                 return args[0] == from;
             }
-            // 值类型 optional<标量>：允许从同宽度数值吸收（装箱由 lower 完成）。
+            // 值类型 optional<标量>：数值之间按隐式提升吸收；bool / char / 指针 /
+            // string 等要求**同型**（与语言其余位置的标量赋值规则一致）。
+            // 旧实现只放行 is_numeric，于是 `optional<bool>` 连初始化都被拒绝。
             if (args.size() == 1 && is_numeric(ast_.type(args[0])) && is_numeric(f)) {
+                return true;
+            }
+            if (args.size() == 1 && args[0] == from && is_optional_payload(ast_.type(args[0]))) {
                 return true;
             }
             // optional<string>：从 string 吸收。
@@ -6289,17 +6319,17 @@ private:
                 const auto elem = algo_vec_elem(call, cs[1], api);
                 if (elem != kInvalidTypeId) {
                     const auto ep = ast_.type(elem).prim;
-                    // 结果类型是 optional<T>：只有 i64 / f64 / std::string 的
-                    // optional 有完整的 value()/value_or() 降级通路（载荷在箱内 +8 处，
-                    // 其余宽度目前会退回"把句柄当值"的旧路径，给出垃圾值）。
-                    // f32 同理（optional<f32> 还没有完整通路），故这里一并拒绝。
-                    const bool ok = ep == Prim::int64 || ep == Prim::float64 ||
+                    // 结果类型是 optional<T>：载荷由 lower 按**元素真实宽度/位型**
+                    // 存取（见 is_optional_payload），所以标量全部放行。
+                    // 只拒绝没有 ABI 元素编码的类型（用户类型 / 嵌套容器 / unique_ptr）。
+                    const bool ok = is_numeric(ast_.type(elem)) || ep == Prim::bool_ ||
+                                    ep == Prim::char8 || ep == Prim::char16 ||
                                     ep == Prim::string_;
                     if (!ok) {
                         error_at(ErrCode::low_unsupported, call,
-                                 std::format("{} 返回 optional<T>，目前只支持 i64 / f64 / "
-                                             "std::string 元素（实际 {}）；其他宽度请先换成 "
-                                             "i64 容器或改用 v.index_of(v, x) 拿下标",
+                                 std::format("{} 返回 optional<T>，目前只支持标量元素"
+                                             "（i8..u64 / bool / char / f32 / f64）与 "
+                                             "std::string（实际 {}）",
                                              api, tname(elem)));
                         n.type = t_optional_of(t_prim(Prim::int64));
                         return n.type;

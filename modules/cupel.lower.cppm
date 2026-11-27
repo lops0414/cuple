@@ -1092,13 +1092,15 @@ private:
             }
         }
         // optional<标量> 的装箱需要 optional_new；扫描 AST 里的可选类型。
+        // 载荷集合与 emit_optional_box / is_optional_payload 同源（i8..u64 / bool /
+        // char / f32 / f64 / string / 指针）——旧实现只认 i64/f64/string，
+        // 于是 optional<i32> 的赋值/emplace 报“导入 optional_new 在函数声明之后才登记”。
         bool need_optional = false;
         const auto has_opt_scalar = [&](TypeId t) {
             if (t == 0 || ast_.type(t).prim != Prim::optional_) return false;
             const auto oa = ast_.type_args_at(ast_.type(t).args);
             if (oa.size() != 1) return false;
-            const auto ep = ast_.type(oa[0]).prim;
-            return ep == Prim::int64 || ep == Prim::string_ || ep == Prim::float64;
+            return is_optional_payload(ast_.type(oa[0]).prim);
         };
         std::function<void(NodeId)> scan_opt = [&](NodeId id) {
             if (id == kNoNode) return;
@@ -1963,7 +1965,9 @@ private:
                         cb2 == sema::Builtin::expected_error) {
                         out.push_back(ValType::i32);
                     }
-                    if (cb2 == sema::Builtin::optional_value) {
+                    if (cb2 == sema::Builtin::optional_value ||
+                        cb2 == sema::Builtin::optional_value_or) {
+                        // 接收者只求值一次（可能是带副作用的调用）：箱句柄先落一格。
                         out.push_back(ValType::i32);
                     }
                     if (cb2 == sema::Builtin::thread_spawn) {
@@ -2326,29 +2330,99 @@ private:
         return args.empty() ? kInvalidType : args[0];
     }
 
-    /// set 的元素值：i64 直接；f64 用**位型**（i64.reinterpret_f64）。
-    /// 旧实现走数值 coerce，`1.5`/`1.6` 都被截成 `1`——两个元素静默塌成一个
-    /// （2026-11-26 实测 `set<f64>` 插 1.5/1.6/2.5 后 size=2，是静默错误）。
-    /// 把值装箱进 optional（`optional_new` 收一个 i64 槽）：
-    /// string 传句柄、i64 传自身、f64 传**位型**。旧实现一律 coerce 到 i64，
-    /// f64 会被数值截断（`optional<f64> = 1.5` 读回来是 1，2026-11-26 实测）。
-    void emit_optional_box(NodeId v, Prim vt) {
-        if (vt == Prim::string_) {
-            const auto got = lower_expr(v, ValType::i32);
-            coerce(*cb_, got, ValType::i32);
-            cb_->op(WOp::i64_extend_i32_u);
-            return;
+    /// 装箱后的 optional 载荷格偏移（与 abi 的 `optional_new` 一致）：
+    /// 箱子 16 字节 = [flag:u32 @0][pad 4][payload:i64 @8]；句柄 0 = 空。
+    static constexpr std::uint32_t kOptionalPayloadOffset = 8;
+
+    /// optional<T> 的载荷集合：能按「元素真实宽度 + 位型」放进 8 字节载荷格的标量/句柄。
+    /// 整数 i8..u64、bool、char8/16、f32/f64、std::string 句柄、指针（4 字节承载）。
+    /// @managed 的 T 不在集合里——它不装箱（句柄本身即值，0 = 空）。
+    [[nodiscard]] static auto is_optional_payload(Prim p) noexcept -> bool {
+        switch (p) {
+            case Prim::int8:
+            case Prim::int16:
+            case Prim::int32:
+            case Prim::int64:
+            case Prim::uint8:
+            case Prim::uint16:
+            case Prim::uint32:
+            case Prim::uint64:
+            case Prim::float32:
+            case Prim::float64:
+            case Prim::bool_:
+            case Prim::char8:
+            case Prim::char16:
+            case Prim::string_:
+            case Prim::pointer: return true;
+            default: return false;
         }
-        if (vt == Prim::float64) {
+    }
+
+    /// 把值按元素的**真实宽度/位型**编码成 `optional_new` 的 i64 槽（结果留在栈上）。
+    /// 单一实现，按 `sema::to_valtype(elem)` 分宽度：
+    ///   8 字节整数 → i64 自身；f64 → IEEE 位型；f32 → 32 位位型零扩展；
+    ///   其余 4 字节承载（i8..u32 / bool / char / string 句柄 / 指针）→ 零扩展。
+    /// 旧实现只有 string/i64/f64 三条硬编码通路，其余一律 `lower_expr(v, i64)`：
+    /// f32/f64 被**数值截断**（1.5 → 1），i8..i32/bool 在声明处根本不装箱
+    /// （裸值被当箱句柄解引用：value() 读到内存垃圾，u32 大值直接线性内存越界）。
+    void emit_optional_box(NodeId v, TypeId elem) {
+        const auto vt = sema::to_valtype(ast_.type(elem));
+        if (vt == ValType::f64) {
             const auto got = lower_expr(v, ValType::f64);
             coerce(*cb_, got, ValType::f64);
             cb_->op(WOp::i64_reinterpret_f64);
             return;
         }
-        const auto got = lower_expr(v, ValType::i64);
-        coerce(*cb_, got, ValType::i64);
+        if (vt == ValType::f32) {
+            // f32 载荷按位存放：数值 coerce 到 i64 会把 1.5 截成 1（旧缺陷）。
+            const auto got = lower_expr(v, ValType::f32);
+            coerce(*cb_, got, ValType::f32);
+            cb_->op(WOp::i32_reinterpret_f32);
+            cb_->op(WOp::i64_extend_i32_u);
+            return;
+        }
+        if (vt == ValType::i64) {
+            const auto got = lower_expr(v, ValType::i64);
+            coerce(*cb_, got, ValType::i64);
+            return;
+        }
+        const auto got = lower_expr(v, ValType::i32);
+        coerce(*cb_, got, ValType::i32);
+        cb_->op(WOp::i64_extend_i32_u);
     }
 
+    /// 装箱：`optional_new` 收 i64 载荷、返回箱句柄（结果留在栈上）。
+    void emit_optional_store(NodeId v, TypeId elem) {
+        emit_optional_box(v, elem);
+        cb_->call(rt_index(abi::Rt::optional_new));
+    }
+
+    /// 从装箱的 optional 读载荷：句柄在局部 h，按元素真实宽度/位型读 +8 格。
+    /// 返回的 ValType 就是元素类型（f32 → f32、f64 → f64、64 位整数 → i64、
+    /// 其余 4 字节承载 → i32）。与 `vector_elem_size` 的「非 64 位一律 4 字节承载」
+    /// 规则一致，所以 optional<T>.value() 与 v[i] 对同一元素给出同一个值。
+    auto emit_optional_load(std::uint32_t h, TypeId elem) -> ValType {
+        cb_->local_get(h);
+        const auto vt = sema::to_valtype(ast_.type(elem));
+        if (vt == ValType::i64) {
+            cb_->load(WOp::i64_load, 3, kOptionalPayloadOffset);
+            return vt;
+        }
+        if (vt == ValType::f64) {
+            cb_->load(WOp::f64_load, 3, kOptionalPayloadOffset);
+            return vt;
+        }
+        if (vt == ValType::f32) {
+            cb_->load(WOp::f32_load, 2, kOptionalPayloadOffset);
+            return vt;
+        }
+        cb_->load(WOp::i32_load, 2, kOptionalPayloadOffset);
+        return ValType::i32;
+    }
+
+    /// set 的元素值：i64 直接；f64 用**位型**（i64.reinterpret_f64）。
+    /// 旧实现走数值 coerce，`1.5`/`1.6` 都被截成 `1`——两个元素静默塌成一个
+    /// （2026-11-26 实测 `set<f64>` 插 1.5/1.6/2.5 后 size=2，是静默错误）。
     void lower_set_elem(NodeId e) {
         const auto t = ast_.node(e).type;
         if (t != kInvalidType && ast_.type(t).prim == Prim::float64) {
@@ -4869,23 +4943,12 @@ private:
                 if (init != kNoNode && dty.prim == Prim::optional_) {
                     const auto oa = ast_.type_args_at(dty.args);
                     const auto sp = ast_.type(ast_.node(init).type).prim;
-                    const bool src_str = sp == Prim::string_;
-                    const bool src_num = sp == Prim::int8 || sp == Prim::int16 ||
-                                         sp == Prim::int32 || sp == Prim::int64 ||
-                                         sp == Prim::uint8 || sp == Prim::uint16 ||
-                                         sp == Prim::uint32 || sp == Prim::uint64 ||
-                                         sp == Prim::float32 || sp == Prim::float64;
-                    const bool dst_str =
-                        oa.size() == 1 && ast_.type(oa[0]).prim == Prim::string_;
-                    const bool dst_num = oa.size() == 1 &&
-                                         (ast_.type(oa[0]).prim == Prim::int64 ||
-                                          ast_.type(oa[0]).prim == Prim::float64);
-                    if ((src_str && dst_str) || (src_num && dst_num)) {
-                        const auto dst_prim = dst_str ? Prim::string_
-                                             : (oa.size() == 1 ? ast_.type(oa[0]).prim
-                                                               : Prim::int64);
-                        emit_optional_box(init, dst_prim);
-                        cb_->call(rt_index(abi::Rt::optional_new));
+                    // 载荷按元素真实宽度/位型装箱（不只是 i64/f64/string）。
+                    // 同型 optional / 默认初始化 `()`/`{}` / optional<@managed> 不装箱：
+                    // 前两者走下面的通用标量初值（0 或现成句柄），后者句柄本身即值。
+                    if (oa.size() == 1 && is_optional_payload(ast_.type(oa[0]).prim) &&
+                        is_optional_payload(sp)) {
+                        emit_optional_store(init, oa[0]);
                         cb_->local_set(sym.index);
                         return false;
                     }
@@ -4943,6 +5006,18 @@ private:
                             emit_expected_box(false, et.pointee, e);
                         } else {
                             emit_expected_box(true, ast_.node(e).type, e);
+                        }
+                    } else if (rt.prim == Prim::optional_) {
+                        // optional<T> 的返回值与声明/赋值走同一条装箱通路（按元素真实
+                        // 宽度/位型）；同型 optional 句柄与 optional<@managed> 直接转发。
+                        const auto oa = ast_.type_args_at(rt.args);
+                        const auto et = ast_.type(ast_.node(e).type);
+                        if (oa.size() == 1 && is_optional_payload(ast_.type(oa[0]).prim) &&
+                            is_optional_payload(et.prim)) {
+                            emit_optional_store(e, oa[0]);
+                        } else {
+                            const auto got = lower_expr(e, ValType::i32);
+                            coerce(*cb_, got, ValType::i32);
                         }
                     } else if (sret_slot_ != kNoSlot) {
                         // 按值返回用户类型：把对象整体拷到调用者给的地址（§15.4）
@@ -6814,20 +6889,11 @@ private:
             ast_.node(lhs).kind == NodeKind::name &&
             sema_.symbols[lhs].kind == sema::SymKind::local) {
             const auto oargs = ast_.type_args_at(lty.args);
-            const auto is_num = [&](TypeId id) {
-                const auto p = ast_.type(id).prim;
-                return p == Prim::int8 || p == Prim::int16 || p == Prim::int32 ||
-                       p == Prim::int64 || p == Prim::uint8 || p == Prim::uint16 ||
-                       p == Prim::uint32 || p == Prim::uint64 || p == Prim::float32 ||
-                       p == Prim::float64;
-            };
-            if (oargs.size() == 1 &&
-                (is_num(oargs[0]) || ast_.type(oargs[0]).prim == Prim::string_) &&
-                (is_num(ast_.node(rhs).type) ||
-                 ast_.type(ast_.node(rhs).type).prim == Prim::string_)) {
-                emit_optional_box(rhs, oargs.size() == 1 ? ast_.type(oargs[0]).prim
-                                                         : Prim::int64);
-                cb_->call(rt_index(abi::Rt::optional_new));
+            // 与声明处同一条规则：载荷集合来自 is_optional_payload（单一来源），
+            // 不再是「数值白名单 + string 特例」。
+            if (oargs.size() == 1 && is_optional_payload(ast_.type(oargs[0]).prim) &&
+                is_optional_payload(ast_.type(ast_.node(rhs).type).prim)) {
+                emit_optional_store(rhs, oargs[0]);
                 cb_->local_set(sema_.symbols[lhs].index);
                 cb_->local_get(sema_.symbols[lhs].index);
                 return ValType::i32;
@@ -9401,35 +9467,13 @@ private:
                 return payload_vt;
             }
             case sema::Builtin::optional_has_value: {
+                // 所有 optional 的值表示都是句柄：装箱标量/string 的**箱句柄**、
+                // 或 optional<@managed> 的 GC 句柄；0 = 空。接收者只求值一次
+                //（旧实现按 i64/string/其余分两套，且 scalar 分支会把接收者求值两次）。
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
-                TypeId ot = 0;
-                bool scalar = false;
                 if (recv != kNoNode) {
-                    ot = ast_.node(recv).type;
-                    if (ast_.type(ot).prim == Prim::optional_) {
-                        const auto oa = ast_.type_args_at(ast_.type(ot).args);
-                        scalar = oa.size() == 1 && (ast_.type(oa[0]).prim == Prim::int64 ||
-                                                    ast_.type(oa[0]).prim == Prim::string_);
-                    }
-                }
-                if (scalar) {
-                    // handle != 0 && box.flag != 0
-                    (void)lower_expr(recv, ValType::i32);
-                    cb_->i32_const(0);
-                    cb_->op(WOp::i32_ne);
-                    cb_->if_(ValType::i32);
-                    push_ctrl();
-                    (void)lower_expr(recv, ValType::i32);
-                    cb_->load(WOp::i32_load, 2, 0);
-                    cb_->else_();
-                    cb_->i32_const(0);
-                    cb_->end();
-                    pop_ctrl();
-                    return ValType::i32;
-                }
-                if (cal.kind == NodeKind::member) {
-                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    const auto got = lower_expr(recv, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                 } else {
                     cb_->i32_const(0);
@@ -9469,132 +9513,82 @@ private:
                 pop_ctrl();
                 const auto oa = ot != 0 ? ast_.type_args_at(ast_.type(ot).args)
                                         : std::vector<TypeId>{};
-                const auto vt = oa.size() == 1 ? sema::to_valtype(ast_.type(oa[0]))
-                                               : ValType::i32;
-                if (oa.size() == 1 && is_managed(oa[0])) {
+                if (oa.size() != 1) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：optional.value() 缺少元素类型实参");
                     cb_->local_get(h);
                     return ValType::i32;
                 }
-                cb_->local_get(h);
-                if (vt == ValType::i64) {
-                    cb_->load(WOp::i64_load, 3, 8);
-                    return ValType::i64;
+                const auto elem = oa[0];
+                if (is_managed(elem)) {
+                    // optional<@managed>：不装箱，句柄本身就是值（0 = 空，上面已 trap）。
+                    cb_->local_get(h);
+                    return ValType::i32;
                 }
-                if (vt == ValType::f64) {
-                    // f64 载荷按位存放：必须按 f64 读，不能 i32_load 再数值转换
-                    // （否则 1.5 读成 1，2026-11-26 实测）。
-                    cb_->load(WOp::f64_load, 3, 8);
-                    return ValType::f64;
+                if (!is_optional_payload(ast_.type(elem).prim)) {
+                    error(ErrCode::low_unsupported, e,
+                          "optional<T>.value() 目前只支持标量 / std::string 载荷");
+                    cb_->local_get(h);
+                    return ValType::i32;
                 }
-                cb_->load(WOp::i32_load, 2, 8);
-                return ValType::i32;
+                // 按元素真实宽度/位型读 +8 载荷格（i8..u64 / bool / f32 / f64 / string）。
+                return emit_optional_load(h, elem);
             }
             case sema::Builtin::optional_value_or: {
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
                 TypeId ot = 0;
                 if (recv != kNoNode) ot = ast_.node(recv).type;
-                if (ot != 0 && ast_.type(ot).prim == Prim::optional_) {
-                    const auto oa = ast_.type_args_at(ast_.type(ot).args);
-                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::int64) {
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->i32_const(0);
-                        cb_->op(WOp::i32_eq);// 空 → 默认
-                        cb_->if_(ValType::i64);
-                        push_ctrl();
-                        if (cs.size() > 1) {
-                            const auto got = lower_expr(cs[1], ValType::i64);
-                            coerce(*cb_, got, ValType::i64);
-                        } else {
-                            cb_->i64_const(0);
-                        }
-                        cb_->else_();
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->load(WOp::i64_load, 3, 8);
-                        cb_->end();
-                        pop_ctrl();
-                        return ValType::i64;
-                    }
-                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::float64) {
-                        // f64 载荷按位存放：空取默认、非空按 f64 读（不能 i64 读再数值转换）。
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->i32_const(0);
-                        cb_->op(WOp::i32_eq);  // 空 → 默认
-                        cb_->if_(ValType::f64);
-                        push_ctrl();
-                        if (cs.size() > 1) {
-                            const auto got = lower_expr(cs[1], ValType::f64);
-                            coerce(*cb_, got, ValType::f64);
-                        } else {
-                            cb_->f64_const(0.0);
-                        }
-                        cb_->else_();
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->load(WOp::f64_load, 3, 8);
-                        cb_->end();
-                        pop_ctrl();
-                        return ValType::f64;
-                    }
-                    if (oa.size() == 1 && ast_.type(oa[0]).prim == Prim::string_) {
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->i32_const(0);
-                        cb_->op(WOp::i32_eq);  // 空 → 默认
-                        cb_->if_(ValType::i32);
-                        push_ctrl();
-                        if (cs.size() > 1) {
-                            const auto got = lower_expr(cs[1], ValType::i32);
-                            coerce(*cb_, got, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->else_();
-                        if (recv != kNoNode) {
-                            (void)lower_expr(recv, ValType::i32);
-                        } else {
-                            cb_->i32_const(0);
-                        }
-                        cb_->load(WOp::i32_load, 2, 8);
-                        cb_->end();
-                        pop_ctrl();
-                        return ValType::i32;
-                    }
+                const auto h = scratch_local(ValType::i32);
+                if (h == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：optional.value_or() 需要 1 个临时局部");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
                 }
+                // 接收者只求值一次：箱句柄先落一格（旧实现三条专门通路都把
+                // `recv` 求值两次——带副作用的接收者会执行两遍）。
                 if (recv != kNoNode) {
                     const auto got = lower_expr(recv, ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                 } else {
                     cb_->i32_const(0);
                 }
+                cb_->local_set(h);
+                const auto oa = (ot != 0 && ast_.type(ot).prim == Prim::optional_)
+                                    ? ast_.type_args_at(ast_.type(ot).args)
+                                    : std::vector<TypeId>{};
+                const auto elem = oa.size() == 1 ? oa[0] : kInvalidType;
+                // 装箱载荷（标量 / string）：空箱（句柄 0）→ 默认值；非空按元素
+                // 真实宽度/位型读 +8。i64/f64/string 不再各写一条通路。
+                if (elem != kInvalidType && !is_managed(elem) &&
+                    is_optional_payload(ast_.type(elem).prim)) {
+                    const auto vt = sema::to_valtype(ast_.type(elem));
+                    cb_->local_get(h);
+                    cb_->i32_const(0);
+                    cb_->op(WOp::i32_eq);  // 空 → 默认
+                    cb_->if_(vt);
+                    push_ctrl();
+                    if (cs.size() > 1) {
+                        const auto got = lower_expr(cs[1], vt);
+                        coerce(*cb_, got, vt);
+                    } else {
+                        emit_default(vt);
+                    }
+                    cb_->else_();
+                    (void)emit_optional_load(h, elem);
+                    cb_->end();
+                    pop_ctrl();
+                    return vt;
+                }
+                // 未装箱的 optional<@managed>（句柄本身即值）与防御性回退：
+                // handle != 0 ? handle : 默认。
+                cb_->local_get(h);
                 cb_->i32_const(0);
                 cb_->op(WOp::i32_ne);
                 cb_->if_(ValType::i32);
                 push_ctrl();
-                if (recv != kNoNode) {
-                    const auto got = lower_expr(recv, ValType::i32);
-                    coerce(*cb_, got, ValType::i32);
-                } else {
-                    cb_->i32_const(0);
-                }
+                cb_->local_get(h);
                 cb_->else_();
                 if (cs.size() > 1) {
                     const auto got = lower_expr(cs[1], ValType::i32);
@@ -9618,19 +9612,27 @@ private:
                     error(ErrCode::low_unsupported, e, "optional.emplace 目前只支持局部变量");
                     return ValType::empty;
                 }
+                TypeId elem = kInvalidType;
+                const auto ot = ast_.node(recv).type;
+                if (ot != kInvalidType && ast_.type(ot).prim == Prim::optional_) {
+                    const auto oa = ast_.type_args_at(ast_.type(ot).args);
+                    if (oa.size() == 1) elem = oa[0];  // 以 optional 的元素类型为准
+                }
+                if (cs.size() > 1 && elem != kInvalidType && is_managed(elem)) {
+                    // optional<@managed>：不装箱，句柄直接存（与赋值同语义）。
+                    const auto got = lower_expr(cs[1], ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->local_set(sym.index);
+                    return ValType::empty;
+                }
                 if (cs.size() > 1) {
-                    auto vt = ast_.type(ast_.node(cs[1]).type).prim;
-                    // 以 optional 的元素类型为准（数值提升时 rhs 可能更窄）。
-                    const auto ot = ast_.node(recv).type;
-                    if (ot != kInvalidType && ast_.type(ot).prim == Prim::optional_) {
-                        const auto oa = ast_.type_args_at(ast_.type(ot).args);
-                        if (oa.size() == 1) vt = ast_.type(oa[0]).prim;
-                    }
-                    emit_optional_box(cs[1], vt);
+                    // 元素类型决定载荷宽度/位型（数值提升时 rhs 可能更窄）。
+                    emit_optional_store(cs[1],
+                                        elem != kInvalidType ? elem : ast_.node(cs[1]).type);
                 } else {
                     cb_->i64_const(0);
+                    cb_->call(rt_index(abi::Rt::optional_new));
                 }
-                cb_->call(rt_index(abi::Rt::optional_new));
                 cb_->local_set(sym.index);
                 return ValType::empty;
             }

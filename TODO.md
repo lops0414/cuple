@@ -198,6 +198,7 @@
 - [x] `vector.sort()` 无比较器默认升序（整数/布尔/浮点）
 - [x] `vector.fill(value)` 全区间填充
 - [x] **迭代器/views/ranges 其余算法**（FEAT-STD-ALGO-001）：`std::sort`/`stable_sort`/`reverse`/`unique`/`fill`/`find`/`count`/`sum`/`min_element`/`max_element`/`take`/`skip`/`for_each` 的自由函数形态。**边界**：`take/skip` 是拷贝不是零拷贝视图、sort 仍是 O(n²) 冒泡、`min/max_element` 当前只支持 i64/f64/string 元素（其它宽度是 `optional::value_or` 的既有缺口，sema 显式拒绝而不是给垃圾值）、`for_each` 不接受带捕获闭包。顺带修掉 `v.sort()` 空容器时 `len-1` 回绕导致的越界
+- [x] **`optional<T>` 通用载荷通路**（FEAT-STD-OPT-001，2026-11-27）：修掉“只有 i64/f64/string 能用”的既有缺陷——`optional<i32/f32/bool/u32/…>` 按真实宽度装箱与读回（f32 不再被截断、裸值不再被当句柄），`value()`/`value_or()`/`emplace()`/赋值/返回统一；顺带放开 `min/max_element` 的标量元素。**既有边界**（不在本次范围）：裸标量传给 `optional<T>` 形参仍不装箱、`optional<T>` 结构体成员赋值因 `gc_barrier` 导入预扫描缺口仍编译失败、`optional<@managed>` 不装箱、每次装箱 16 字节且不回收
 - [x] `std::fs_exists` / `fs_is_directory` / `fs_current_path` / `fs_file_size` / `fs_create_directory` / `fs_remove` / `fs_read_text` / `fs_write_text` / `fs_rename` / `fs_copy_file`
 - [x] 文件系统 stdlib 映射（exists / is_directory / current_path / file_size / create_directory / remove / read_text / write_text / rename / copy_file）
 - [x] `std::fs_read_dir(path)` -> `vector<string>`

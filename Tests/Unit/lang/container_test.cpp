@@ -5258,6 +5258,66 @@ main: () -> int = {
                                  "3.75" + nl);
 }
 
+// 通用载荷通路（2026-11-27）：`std::optional<T>` 的声明/赋值/emplace/return 与
+// value()/value_or() 对**所有标量**按元素真实宽度/位型存取箱内 +8 载荷
+// （箱子布局 [flag @0][payload @8]，句柄 0 = 空）。
+// 旧缺陷：只有 i64/f64/string 三条装箱通路，其余 `optional<T> = v` 根本不装箱
+// （裸值被当箱句柄解引用）：`optional<i32>` 的 value() 读到线性内存垃圾、
+// u32 大值直接越界；`optional<f32>` 的 1.5 被数值截断成 1.0。
+CUPEL_TEST(container, optional_scalar_payload_generic) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    a: std::optional<i32> = 42;
+    std::println("(a.value())$ (a.has_value())$ (a.value_or(-1))$");
+    b: std::optional<i32> = ();
+    std::println("(b.has_value())$ (b.value_or(-1))$");
+    c: std::optional<f32> = 1.5;
+    std::println("(c.value():.2f)$ (c.has_value())$ (c.value_or(9.5):.2f)$");
+    d: std::optional<f32> = ();
+    std::println("(d.has_value())$ (d.value_or(9.5):.2f)$");
+    e: std::optional<bool> = true;
+    std::println("(e.value())$ (e.has_value())$ (e.value_or(false))$");
+    f: std::optional<bool> = ();
+    std::println("(f.has_value())$ (f.value_or(false))$");
+    g: std::optional<i32> = ();
+    g.emplace(-7);
+    std::println("(g.value())$ (g.has_value())$");
+    h: std::optional<f32> = ();
+    h.emplace(3.25);
+    std::println("(h.value():.2f)$");
+    i: std::optional<i32> = ();
+    i = -3;
+    std::println("(i.value())$ (i.has_value())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 true 42\nfalse -1\n1.50 true 1.50\nfalse 9.50\n"
+                                         "true true true\nfalse false\n-7 true\n3.25\n-3 true\n"});
+}
+
+// 同一个通用通路也覆盖"返回 optional<T> 的函数"：`return 标量` 在 return 处装箱，
+// 调用方拿到的是箱句柄（旧实现直接把裸值当 optional 返回）。
+CUPEL_TEST(container, optional_scalar_return_value) {
+    auto r = run_source(R"(
+import std;
+pick: (x: i32) -> std::optional<i32> = { return x; }
+main: () -> int = {
+    a := pick(5);
+    b := pick(0);
+    std::println("(a.value())$ (a.has_value())$ (b.value())$");
+    std::println("(a.value_or(-1))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"5 true 0\n5\n"});
+}
 // FEAT-STD-150：`for m do (kv)` 支持 `map<f64, V>`：键按文本存表，迭代时解析回 f64
 // 并写进 pair 快照的 8 字节字段（按文本顺序迭代）。
 CUPEL_TEST(container, map_f64_iteration) {
@@ -5752,6 +5812,40 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"1 5 -1.5 3.5\nfalse z\n"});
 }
 
+// std::min_element / std::max_element 的元素类型放开到所有标量（2026-11-27）：
+// 运行时把元素**位型**写进 optional 箱的 +8 载荷格，value()/value_or() 按元素
+// 真实宽度读回（旧实现只认 i64/f64/string，i32/f32/bool 在 sema 被显式拒绝）。
+// 空容器仍然是空 optional（has_value=false、value_or 给默认值）。
+CUPEL_TEST(container, algo_min_max_element_scalar_elems) {
+    auto r = run_source(R"(
+import std;
+main: () -> int = {
+    v := std::vector<i32>{ 3, 1, 4, 1, 5 };
+    a := std::min_element(v);
+    b := std::max_element(v);
+    f := std::vector<f32>{ 2.5, -1.5, 3.5 };
+    c := std::min_element(f);
+    d := std::max_element(f);
+    bv := std::vector<bool>{ true, false };
+    e := std::min_element(bv);
+    g := std::max_element(bv);
+    em := std::vector<i32>{};
+    h := std::min_element(em);
+    i := std::max_element(em);
+    std::println("(a.value())$ (b.value())$ (a.value_or(-1))$ (b.value_or(-1))$");
+    std::println("(c.value():.2f)$ (d.value():.2f)$ (c.value_or(0.0):.2f)$");
+    std::println("(e.value())$ (g.value())$");
+    std::println("(h.has_value())$ (h.value_or(-7))$ (i.has_value())$ (i.value_or(-7))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"1 5 1 5\n-1.50 3.50 -1.50\nfalse true\n"
+                                         "false -7 false -7\n"});
+}
+
 // std::take(v, n) / std::skip(v, n) -> std::vector<T>：**新 vector 的拷贝**
 // （新缓冲 + 帧内 12 字节头），不是零拷贝视图。n 钳位：负数当 0、超长当 len。
 // 拷贝语义：改结果不影响源容器。
@@ -5843,16 +5937,24 @@ main: () -> int = {
     CUPEL_CHECK(sig.has_code(ErrCode::sema_type_mismatch));
 }
 
-// std::min_element / std::max_element 的结果是 optional<T>：只有 i64 / f64 / string
-// 的 optional 有完整的 value()/value_or() 通路，其他元素宽度必须**编译期**拒绝
-// （而不是给一个越界读出来的垃圾值）。
+// std::min_element / std::max_element 的结果是 optional<T>：标量（i8..u64 / bool /
+// char / f32 / f64）与 std::string 都有通用载荷通路，**没有** ABI 元素编码的类型
+// （用户类型本体、嵌套容器、unique_ptr）仍然必须**编译期**拒绝，
+// 而不是给一个越界读出来的垃圾值。
 CUPEL_TEST(container, algo_min_max_element_rejects_unsupported_elem) {
     auto r = run_source(R"(
 import std;
+Box: type = {
+    id: i64 = 0;
+    operator=: (out this, that) = { id = that.id; }
+}
 main: () -> int = {
-    v := std::vector<i32>{ 3, 1 };
+    v := std::vector<Box>{};
+    b := Box();
+    b.id = 1;
+    v.push_back(b);
     m := std::min_element(v);
-    std::println("(m.value_or(0))$");
+    std::println("(m.has_value())$");
     return 0;
 }
 )");

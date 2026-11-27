@@ -3521,7 +3521,21 @@ private:
         // §22：基类子对象在 offset 0，它的字段默认值也要写（旧实现只写派生自己的成员，
         // 基类字段永远是零——基类一旦带数据，继承出来的对象就是错的）。
         if (ti->base != sema::kNoType) {
-            emit_member_defaults(o, type_info(ti->base));
+            const auto* bti = type_info(ti->base);
+            emit_member_defaults(o, bti);
+            // §22：派生构造要先构造**基类子对象**——基类若有零参构造函数，必须在这里调用
+            // （否则只写了字段默认值，基类构造函数里的逻辑全被跳过）。
+            // 放在 emit_member_defaults 里是因为它是所有构造点（声明/临时/{} 初始化）的公共路径。
+            if (bti != nullptr) {
+                for (auto c : bti->ctors) {
+                    if (!ctor_params(c).empty()) continue;
+                    if (auto f = func_index_.find(c); f != func_index_.end()) {
+                        cb_->local_get(o.ptr_slot);
+                        cb_->call(f->second);
+                    }
+                    break;
+                }
+            }
         }
         for (const auto& m : ti->members) {
             if (m.inherited) continue;  // 继承来的字段由上面的基类递归处理

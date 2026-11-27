@@ -387,3 +387,28 @@ main: () -> int = {
     CUPEL_CHECK(poly.ran);
     CUPEL_CHECK_EQ(poly.output, std::string{"9 12"} + char(10) + "12" + char(10));
 }
+
+// FEAT-IFACE-012（§22）：派生构造要先构造**基类子对象**——基类的零参构造函数必须被调用，
+// 否则只写了字段默认值，基类构造函数里的逻辑全被跳过。
+CUPEL_TEST(iface, base_ctor_runs_before_derived) {
+    auto r = run_source(R"(
+import std;
+Base: type = {
+    tag: i64 = 0;
+    operator=: (out this) = { tag = 42; }
+}
+Derived: type = {
+    this: Base = ();
+    extra: i64 = 7;
+}
+main: () -> int = {
+    d := Derived();
+    std::println("(d.tag)$ (d.extra)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"42 7"} + char(10));
+}

@@ -51,7 +51,7 @@
 - [x] 初稿明确不提供 `defer`（cppfront 无此语法）；误加的实现已移除，源码恢复报错
 - [x] §2.8 `ref/cppfront/docs/cpp2` 十个文档逐项覆盖核对（`docs/reference/cppfront-coverage.md`：✅/◐/❌ 逐项带证据）
 - [x] §2.8 覆盖缺口清单（已交付部分）：raw string `R"(...)"`/`r""`、数字分隔符 `'`、`x..f()`、UFCS 自由函数回退、类型别名/对象别名、inspect（字面量/`is _`/`is 类型` 静态与运行时）、namespace 最小形态（限定名声明 + 块）、requires 约束（编译期常量）、final this、变长值参数 `xs...: T`、`new T()`（映射 make_unique）、`delete p`（提前析构）、`unchecked_narrow<T>`/`unchecked_cast<T>`、`implicit` 语法、`using n::f` 名字导入
-- [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、普通数据继承（见下）、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付。**普通类虚派发已交付**（2026-11-27，FEAT-IFACE-010）：`virtual this` + `override this` + vptr/call_indirect、基类实现可继承、按值切片语义与 C++ 一致、`unique_ptr<Base>` 上转型可用。**带数据成员的基类也已交付**（2026-11-27，FEAT-IFACE-011）：基类子对象占 offset 0 起的 base.size 字节、字段默认值由构造路径递归写入、虚派发与 `unique_ptr<Base>` 上转型可用；纯数据基类（无虚函数）同样可继承。**仍缺**：基类的**自定义构造函数**（`operator=(out this, ...)` 带参）在派生构造时不会被调用——目前只写基类的字段默认值
+- [ ] §2.8 覆盖缺口清单（剩余部分）：泛型 lambda、`using namespace`（cupel 模型下不适用）、其余元函数 —— 类型参数包/函数类型/特化均已交付。**普通类虚派发已交付**（2026-11-27，FEAT-IFACE-010）：`virtual this` + `override this` + vptr/call_indirect、基类实现可继承、按值切片语义与 C++ 一致、`unique_ptr<Base>` 上转型可用。**带数据成员的基类也已交付**（2026-11-27，FEAT-IFACE-011）：基类子对象占 offset 0 起的 base.size 字节、字段默认值由构造路径递归写入、虚派发与 `unique_ptr<Base>` 上转型可用；纯数据基类（无虚函数）同样可继承。**基类零参构造函数已接通**（FEAT-IFACE-012）；**仍缺**：基类的**带参**构造函数（`this: Base = (...)` 传参尚未实现）
 - [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
 - [x] concept 的组合条件（`T is i32 || T is f64`，FEAT-CONCEPT-004）与 `sizeof(T)` 谓词（`sizeof(T)` 取实参类型尺寸、`sizeof(i32)` 取标量宽度，FEAT-CONCEPT-005/006，2026-11-26）
 - [ ] 编译期反射/元函数（`@value`/`@interface`/`@managed` 之外）

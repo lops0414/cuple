@@ -22,12 +22,21 @@
 
 | 预设 | Windows 本机 | 依据 |
 |---|---|---|
+| `dev`（Release） | ✅ 27/27 | 2026-11-28 实测 |
+| `debug`（Debug） | ✅ 27/27 | 2026-11-28 实测 |
+| `ci`（Release + `/WX`） | ✅ 27/27 | 2026-11-28 实测（**此前连编译都过不去**，见下） |
 | `asan` | ✅ 27/27 | MSVC ASan |
 | `asan-strict` | ✅ 27/27 | MSVC ASan + 严格选项（`abort_on_error`/`detect_stack_use_after_return` 等）|
 | `asan-strict`（**预设** `ctest --preset asan-strict`） | ✅ 27/27 | 预设自带 `CUPEL_GC_STRESS=1`；CI 里只在 nightly 跑 |
 | `ubsan` / `tsan` / `coverage` | ⛔ 预设不适用 | `CMakePresets.json` 里带 `hostSystemName != Windows` 条件：MSVC 没有 TSan、UBSan 与 gcov 那套工具链 |
 
-所以"全预设门禁绿灯"在 Windows 上能核对的只有 `asan` 与 `asan-strict`（后者此前**连 test preset 都没有**，
+**关于 `ci` 预设**：它带 `CUPEL_WERROR=ON`，而这条线长期是红的（`getenv` 的 C4996 ×18、`_putenv` 的 C4273、
+嵌套类型访问的 C4240、参数遮蔽的 C4457、u64→u32 的 C4244、`if constexpr` 的 C4702），
+外加一条**只在 Debug 下成立**的 GC 压力用例（300 节点在 Release 下跑完时异步回收还没完成）。
+2026-11-28 已全部修掉：环境变量读取统一到 `env_get`/`env_flag` 两个入口（豁免只维护一处）、
+前向声明移进 private 区、`typed_span` 先判 u32 上限、压力用例改用 20000 节点（Release 实测 26 轮 vs 2 轮）。
+
+所以"全预设门禁绿灯"在 Windows 上能核对的是 `dev`/`debug`/`ci`/`asan`/`asan-strict` 五个（后者此前**连 test preset 都没有**，
 `ctest --preset asan-strict` 直接报错——已补上并本机跑通 27/27）；另外三个只能由 Linux CI 给出证据，
 这一点写进 TODO 对应条目，避免下一次又用"本机跑不了"当结论而没记录。
 

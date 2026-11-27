@@ -24,7 +24,7 @@
 - [x] CI 流水线落仓库（`.github/workflows/ci.yml`）与 `cmake --preset ci` 本机绿灯
 - [x] ASan CI 绿灯（主/ci/asan + O1/O2 均 22/22）
 - [ ] TSan/UBSan/覆盖率门槛（Linux CI）
-- [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（21/21）
+- [x] `CMakePresets` 的 `ci` / `asan` 在 Windows 本机实测绿灯（**2026-11-28 复测：`dev`/`debug`/`ci`/`asan`/`asan-strict` 五个预设全部 27/27**；`ci` 此前因 `/WX` 告警**连编译都过不去**，已修）
 - [x] `asan` 预设实测锁定（Windows 本机 22/22）
 - [x] **`asan-strict` 预设实测锁定**（Windows 本机 **27/27**，2026-11-28；并且补上了**缺失的 test preset**——此前只有 configure/build preset，`ctest --preset asan-strict` 直接报"找不到预设"，等于这个严格预设从来没被端到端跑过。CI 侧加了 nightly job（`schedule` + 手动触发）
 - [ ] `ubsan` / `tsan` / `coverage` 预设（Linux CI）实测锁定——**本机无法验证**：这三个预设在 `CMakePresets.json` 里带 `hostSystemName != Windows` 条件（MSVC 没有 TSan/UBSan/gcov），只能在 Linux CI 上跑。**本机已验证的是 `asan` 与 `asan-strict` 两个预设**（均为 27/27，2026-11-28 复测）

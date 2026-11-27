@@ -570,6 +570,23 @@ steal_push 的调用者：0 个
 
 **池一直是空的**。所以「能接手」不等于「真的接手」——还需要一个**把执行体放进池**的策略。
 
+### 12.9 worker Vm 的延迟销毁（2026-11-27）
+
+GC 的根扫描持有 `Vm*` 快照、标记线程还会去偷其它 Vm 的灰色队列。worker Vm 若在任务结束
+时立刻析构，这两条路径都可能读到已释放内存（ASan 实测 `gc_start_async` 里读 `v->gc_thread_`
+→ heap-use-after-free，约两次跑一次红）。
+
+修法是**运行期不析构**：worker Vm 任务结束、`VmScope` 注销之后，被退役进
+`SharedState::vm_graveyard`（`Vm::retire_into`，`graveyard_lock` 保护，每个 thread 任务一次）；
+只有"无活跃 worker、无 STW、标记 `phase == 0`"时，才在安全点（每 64 tick）或一次 `run()`
+结束时真正销毁（`Vm::drain_graveyard`）。可观测计数：`vm_retired` / `vm_reaped`（FEAT-GC-028）。
+
+先试过三种"缩小窗口"的做法（等 `phase` 归零再注销 / 注销与拍快照同持 `vm_lock` /
+新增 `gc_snapshot_active` 标志），都只是把窗口变小、关不死，已全部回退。
+
+**残留**：墓地里的 Vm 各持一份模块副本，峰值内存随"同时退役的 worker 数"增长。
+等 worker 池改成常驻 Vm（F4 下一步），这条延迟销毁可以整个删掉。
+
 ### 13.0 交接已打通（2026-11-27），但默认关闭：与"协作式顺序"存在语义冲突
 
 `fiber f(args)` 创建的执行体现在会**包装成池任务**交给 worker 池（不再只躺在本地

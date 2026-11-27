@@ -1203,3 +1203,39 @@ main: () -> int = {
     // 图 > 1 MiB：确认真的长过了旧上限（20 万 × 32B ≈ 6.4 MiB）。
     CUPEL_CHECK(r.stats.graph_bytes > 3u * 1024 * 1024);
 }
+
+// FEAT-GC-028（§14）：worker Vm 延迟销毁。worker Vm 若在任务结束时立刻析构，GC 的
+// 根扫描/偷取可能还持有它的裸指针（ASan: heap-use-after-free）。现在退役进墓地，
+// 只在"无 worker / 无 STW / 标记 phase==0"时销毁。
+CUPEL_TEST(gc, worker_vms_are_retired_not_freed_inline) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) { x := Node(i); s = s + x.v % 5; }
+    return s;
+}
+Node: type = {
+    v: i64 = 0;
+    operator=: (out this, i: i64) = { v = i; }
+}
+main: () -> int = {
+    t1 := thread::spawn(work, 20000);
+    t2 := thread::spawn(work, 20000);
+    t3 := thread::spawn(work, 20000);
+    t1.join(); t2.join(); t3.join();
+    // 结束后再做点分配：安全点会把墓地里的 Vm 真正销毁
+    acc: i64 = 0;
+    for 0 ..< 50000 do (i) { y := Node(i); acc = acc + y.v % 3; }
+    std::println("acc=(acc % 7)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 三个 thread 任务的 worker Vm 都退役了
+    CUPEL_CHECK(r.stats.vm_retired >= 3u);
+    // 且至少有一部分已经在安全点被销毁（否则就是"只退役不清理"的泄漏）
+    CUPEL_CHECK(r.stats.vm_reaped > 0u);
+}

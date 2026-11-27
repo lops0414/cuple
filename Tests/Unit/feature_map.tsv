@@ -449,6 +449,7 @@ FEAT-FUTEX-004	§6.4	wait 地址未按宽度对齐即 trap	done	Tests/Unit/inter
 FEAT-FUTEX-005	§6.4	0xFE 前缀的平坦解码/反汇编名/立即数（align+offset）	done	Tests/Unit/interp/futex_test.cpp	1
 FEAT-GC-STW-001	§5.4	停止世界：停车即通知（信号量唤醒，非轮询），等待耗时有界且可观测	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-027	§3.4	线性内存上限是 wasm 规范上限 65536 页而不是 `min+16`（旧实现 1.06 MiB 上限导致稍大的图直接堆耗尽）	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-028	§14	worker Vm 延迟销毁（退役到墓地 + 安全点清理）：修掉"快照裸指针读到已释放 Vm"的 ASan heap-use-after-free	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-CLI-ARGV-001	§24.1	`main(args: std::vector<std::string>)`：CLI 把脚本路径之后的参数注入 argv	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-001	§2.4	`x is T` 静态类型判断（标量/精确用户类型/接口向上）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IS-002	§2.4	`is` 的运行时向下判断：对象 vptr 与目标类型方法表地址比较	done	Tests/Unit/lang/container_test.cpp	1

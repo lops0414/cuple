@@ -216,6 +216,18 @@ enum class Op : std::uint16_t {
     i64_extend16_s = 0xC3,
     i64_extend32_s = 0xC4,
 
+    // —— 非陷阱饱和转换：0xFC 前缀 + 子操作码（§3.3.1.8，encoding 0xFC 0x00..0x07）——
+    // 内部枚举值 = 0xFC00 | 子操作码，与 0xFE 前缀的表示法一致；`CodeBuilder::op`
+    // 按高字节选前缀，所以调用方只需写 `Op::i32_trunc_sat_f32_s`。
+    i32_trunc_sat_f32_s = 0xFC00,
+    i32_trunc_sat_f32_u = 0xFC01,
+    i32_trunc_sat_f64_s = 0xFC02,
+    i32_trunc_sat_f64_u = 0xFC03,
+    i64_trunc_sat_f32_s = 0xFC04,
+    i64_trunc_sat_f32_u = 0xFC05,
+    i64_trunc_sat_f64_s = 0xFC06,
+    i64_trunc_sat_f64_u = 0xFC07,
+
     // —— threads 提案：0xFE 前缀的线性内存原子/等待指令（§6.4）——
     memory_atomic_notify = 0xFE00,
     memory_atomic_wait32 = 0xFE01,
@@ -436,6 +448,10 @@ struct Func {
     std::vector<std::vector<std::uint32_t>> br_tables{};
     ConstPool consts{};
     std::vector<ValType> local_types_flat{};  // 参数 + 局部，便于运行期建帧
+    /// 访存指令的 offset 立即数在二进制里是 u64；32 位线性内存要求 offset < 2^32，
+    /// 超出者是**合法解码、非法校验**的模块（spec test/core/align.wast 的
+    /// "offset out of range"）。解码器只置位，由 validator 拒绝；执行期看不到这种模块。
+    bool memarg_offset_overflow{};
 
     [[nodiscard]] auto total_locals() const noexcept -> std::uint32_t {
         return static_cast<std::uint32_t>(type.params.size() + locals.size());
@@ -468,6 +484,15 @@ struct Global {
 struct DataSegment {
     std::uint32_t offset{};
     std::vector<std::uint8_t> bytes{};
+    /// 目标内存下标（active 段）。v0.2 只有 0 号内存，非 0 由 validate 拒绝
+    /// （data.wast:336-409 的 "unknown memory 1"）。
+    std::uint32_t memory_index{};
+    /// passive 段（flags=1）：实例化**不写入**内存，只供 memory.init 使用。
+    bool passive{};
+    /// 偏移表达式的平坦化指令（不含收尾 end）。解码器不判合法性，交给 validate
+    /// 按 §3.3.7 常量表达式判（data.wast:412-500 的 assert_invalid 依赖这点）。
+    /// `offset` 只是"单条 i32.const"时的便捷值，**不是**合法性依据。
+    std::vector<Instr> offset_expr{};
 };
 
 /// 函数表（table section，id 4）：call_indirect 的间接调用目标。
@@ -478,11 +503,17 @@ struct Table {
 };
 
 /// 元素段（elem section，id 9）：把函数索引写进表的连续槽位。
-/// v0.1 只支持 MVP 形态（tableidx = 0、i32.const 偏移、显式函数索引列表）。
+/// v0.2 支持 MVP 形态（tableidx + i32.const 偏移 + 显式函数索引列表）以及
+/// passive / declarative 形态（只为"能解码、实例化时不写入"；table.init 仍未实现）。
 struct ElemSegment {
     std::uint32_t table_index{};  // 目标表（0 = vtable；1 = 函数值表）
     std::uint32_t offset{};
     std::vector<std::uint32_t> funcs{};
+    /// passive（flags=1）/ declarative（flags=3）：实例化时不写表。
+    bool passive{};
+    bool declarative{};
+    /// 偏移表达式的平坦化指令（不含收尾 end）；合法性由 validate 判（§3.3.7）。
+    std::vector<Instr> offset_expr{};
 };
 
 /// 解码后的完整模块（运行期与校验器共用同一表示）。
@@ -752,6 +783,14 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::i64_extend8_s: return "i64.extend8_s";
         case Op::i64_extend16_s: return "i64.extend16_s";
         case Op::i64_extend32_s: return "i64.extend32_s";
+        case Op::i32_trunc_sat_f32_s: return "i32.trunc_sat_f32_s";
+        case Op::i32_trunc_sat_f32_u: return "i32.trunc_sat_f32_u";
+        case Op::i32_trunc_sat_f64_s: return "i32.trunc_sat_f64_s";
+        case Op::i32_trunc_sat_f64_u: return "i32.trunc_sat_f64_u";
+        case Op::i64_trunc_sat_f32_s: return "i64.trunc_sat_f32_s";
+        case Op::i64_trunc_sat_f32_u: return "i64.trunc_sat_f32_u";
+        case Op::i64_trunc_sat_f64_s: return "i64.trunc_sat_f64_s";
+        case Op::i64_trunc_sat_f64_u: return "i64.trunc_sat_f64_u";
         case Op::memory_atomic_notify: return "memory.atomic.notify";
         case Op::memory_atomic_wait32: return "memory.atomic.wait32";
         case Op::memory_atomic_wait64: return "memory.atomic.wait64";
@@ -803,7 +842,7 @@ auto op_is_known(std::uint8_t byte) noexcept -> bool {
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, true , false,   // 0xFE：原子前缀
+    false, false, false, false, true , false, true , false,   // 0xFC：饱和转换前缀；0xFE：原子前缀
 };
     return kKnown[byte];
 }

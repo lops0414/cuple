@@ -163,6 +163,14 @@ struct TypeSig {
         case Op::i64_extend8_s:
         case Op::i64_extend16_s:
         case Op::i64_extend32_s: return unary(V::i64, V::i64);
+        case Op::i32_trunc_sat_f32_s:
+        case Op::i32_trunc_sat_f32_u: return unary(V::f32, V::i32);
+        case Op::i32_trunc_sat_f64_s:
+        case Op::i32_trunc_sat_f64_u: return unary(V::f64, V::i32);
+        case Op::i64_trunc_sat_f32_s:
+        case Op::i64_trunc_sat_f32_u: return unary(V::f32, V::i64);
+        case Op::i64_trunc_sat_f64_s:
+        case Op::i64_trunc_sat_f64_u: return unary(V::f64, V::i64);
         default: break;
     }
     return TypeSig{};
@@ -205,6 +213,39 @@ struct TypeSig {
     }
 }
 
+/// 访存指令的**自然对齐**指数：`align` 立即数只是个提示，但规范要求
+/// `2^align ≤ 访问宽度`（validation: "alignment must not be larger than natural"）。
+/// 注意这与"地址必须对齐"无关——非对齐地址照样合法执行，只有这里提示的上界要校验。
+/// 原子指令在 threads 提案里另有更严的规则（必须恰好自然对齐），本表暂不覆盖。
+[[nodiscard]] constexpr auto natural_align(Op op) noexcept -> std::optional<std::uint32_t> {
+    switch (op) {
+        case Op::i32_load8_s:
+        case Op::i32_load8_u:
+        case Op::i64_load8_s:
+        case Op::i64_load8_u:
+        case Op::i32_store8:
+        case Op::i64_store8: return 0;
+        case Op::i32_load16_s:
+        case Op::i32_load16_u:
+        case Op::i64_load16_s:
+        case Op::i64_load16_u:
+        case Op::i32_store16:
+        case Op::i64_store16: return 1;
+        case Op::i32_load:
+        case Op::i32_store:
+        case Op::f32_load:
+        case Op::f32_store:
+        case Op::i64_load32_s:
+        case Op::i64_load32_u:
+        case Op::i64_store32: return 2;
+        case Op::i64_load:
+        case Op::i64_store:
+        case Op::f64_load:
+        case Op::f64_store: return 3;
+        default: return std::nullopt;
+    }
+}
+
 /// 多态栈上的"未知类型"（规范 §3.3 附录里的 Bot）。ValType 的底层类型是 uint8_t，
 /// 0xFF 不对应任何合法 valtype 编码，所以拿来当哨兵；它只在 validator 内部流通，
 /// 不会被写回模块（执行期看到它之前，end 已经把声明结果类型补回栈上）。
@@ -238,6 +279,68 @@ struct ControlFrame {
 
 [[nodiscard]] auto describe_op(Op op) -> std::string { return std::string{op_name(op)}; }
 
+/// 常量表达式校验（§3.3.7）：必须**恰好**产生 1 个 `want` 类型的值，允许的指令只有
+/// t.const、global.get（不可变、下标 < global_limit）、extended-const 的
+/// i32/i64 add/sub/mul。返回空串 = 合法，否则是原因（调用方加前缀）。
+///
+/// 为什么单独抽出来：全局初值、元素段偏移、数据段偏移三处的规则**完全一样**，
+/// 而 wasm 规范测试对这三处各有一组 assert_invalid（global.wast:298-380、
+/// elem.wast:748-807、data.wast:412-500：空表达式 / 两条 const / nop / f32.neg…）。
+[[nodiscard]] auto check_const_expr(const WasmModule& module, const std::vector<Instr>& expr,
+                                    ValType want, std::uint32_t global_limit) -> std::string {
+    std::vector<ValType> st{};
+    const auto pop2 = [&](ValType t) -> bool {
+        if (st.size() < 2 || st.back() != t || st[st.size() - 2] != t) return false;
+        st.pop_back();
+        return true;
+    };
+    for (const auto& ins : expr) {
+        switch (ins.op) {
+            case Op::i32_const: st.push_back(ValType::i32); break;
+            case Op::i64_const: st.push_back(ValType::i64); break;
+            case Op::f32_const: st.push_back(ValType::f32); break;
+            case Op::f64_const: st.push_back(ValType::f64); break;
+            case Op::global_get:
+                if (ins.a >= global_limit) {
+                    return std::format("引用了未知全局 #{}（unknown global）", ins.a);
+                }
+                if (module.globals[ins.a].mut) {
+                    return std::format("引用了可变全局 #{}（constant expression required）",
+                                       ins.a);
+                }
+                st.push_back(module.globals[ins.a].type);
+                break;
+            case Op::i32_add:
+            case Op::i32_sub:
+            case Op::i32_mul:
+                if (!pop2(ValType::i32)) {
+                    return std::format("{} 的操作数类型不符（type mismatch）",
+                                       describe_op(ins.op));
+                }
+                break;
+            case Op::i64_add:
+            case Op::i64_sub:
+            case Op::i64_mul:
+                if (!pop2(ValType::i64)) {
+                    return std::format("{} 的操作数类型不符（type mismatch）",
+                                       describe_op(ins.op));
+                }
+                break;
+            default:
+                return std::format("出现指令 {}（constant expression required）",
+                                   describe_op(ins.op));
+        }
+    }
+    if (st.size() != 1) {
+        return std::format("产生 {} 个值，需要恰好 1 个（type mismatch）", st.size());
+    }
+    if (st[0] != want) {
+        return std::format("值类型 {} 与要求的 {} 不符（type mismatch）",
+                           valtype_name(st[0]), valtype_name(want));
+    }
+    return {};
+}
+
 }  // namespace
 
 auto validate(const WasmModule& module) -> Status {
@@ -256,11 +359,53 @@ auto validate(const WasmModule& module) -> Status {
         if (f.local_types_flat.size() != f.type.params.size() + f.locals.size()) {
             return bad("局部索引空间与声明不一致");
         }
+        // 32 位线性内存的 memarg offset 必须 < 2^32（alignment/offset 都是提示以外的
+        // **硬约束**；offset 超界是 invalid，不是 malformed：test/core/align.wast:1004）。
+        if (f.memarg_offset_overflow) {
+            return bad("memarg offset 超出 32 位线性内存范围（offset out of range）");
+        }
     }
-    for (const auto& e : module.exports) {
-        if (e.kind == ExternKind::func &&
-            e.index >= module.imports.size() + module.funcs.size()) {
-            return bad(std::format("导出 '{}' 的函数索引越界", e.name));
+    // —— 导出（§3.4.5）：名字必须互不相同，索引必须落在各自的索引空间内 ——
+    // exports.wast 的 29 条 assert_invalid 全部靠这里拒绝：
+    //   · "duplicate export name"：同一名字导出两次（哪怕指向同一索引 / 不同种类）；
+    //   · "unknown function/table/memory/global"：导出索引越界（含空模块里的 0 号）。
+    {
+        std::unordered_set<std::string_view> names;
+        names.reserve(module.exports.size());
+        const auto func_count =
+            static_cast<std::uint32_t>(module.imports.size() + module.funcs.size());
+        for (const auto& e : module.exports) {
+            if (!names.insert(e.name).second) {
+                return bad(std::format("导出名 '{}' 重复（duplicate export name）", e.name));
+            }
+            switch (e.kind) {
+                case ExternKind::func:
+                    if (e.index >= func_count) {
+                        return bad(std::format("导出 '{}' 的函数索引 #{} 越界（unknown function）",
+                                               e.name, e.index));
+                    }
+                    break;
+                case ExternKind::table:
+                    if (e.index >= module.tables.size()) {
+                        return bad(std::format("导出 '{}' 的表索引 #{} 越界（unknown table）",
+                                               e.name, e.index));
+                    }
+                    break;
+                case ExternKind::memory:
+                    // v0.2 最多 1 个内存；没有内存时任何索引都越界。
+                    if (!module.has_memory || e.index != 0) {
+                        return bad(std::format("导出 '{}' 的内存索引 #{} 越界（unknown memory）",
+                                               e.name, e.index));
+                    }
+                    break;
+                case ExternKind::global:
+                    if (e.index >= module.globals.size()) {
+                        return bad(
+                            std::format("导出 '{}' 的全局索引 #{} 越界（unknown global）", e.name,
+                                        e.index));
+                    }
+                    break;
+            }
         }
     }
 
@@ -284,10 +429,56 @@ auto validate(const WasmModule& module) -> Status {
             }
         }
     }
-    // 数据段只能初始化某个已声明的内存（§3.4.10：C.mems 必须非空）。
-    // 解码期不拦（memory.wast:18-20 的 "unknown memory" 要求 decode 成功）。
-    if (!module.data.empty() && !module.has_memory) {
-        return bad(std::format("有 {} 个 data 段，但模块没有 memory", module.data.size()));
+    // —— 表（§3.2.1 limits）：min ≤ max（table.wast:26-33）——
+    for (std::uint32_t ti = 0; ti < module.tables.size(); ++ti) {
+        const auto& t = module.tables[ti];
+        if (t.min > t.max) {
+            return bad(std::format(
+                "表 #{} 的下限 {} 大于上限 {}（size minimum must not be greater than maximum）", ti,
+                t.min, t.max));
+        }
+    }
+
+    // —— 元素段 / 数据段（§3.4.9 / §3.4.10）——
+    // 目标索引空间必须存在（`(elem (i32.const 0))` 没有表 ⇒ "unknown table"），
+    // 偏移必须是 i32 型常量表达式（§3.3.7）。passive/declarative 段不写表也就要表。
+    for (std::uint32_t ei = 0; ei < module.elems.size(); ++ei) {
+        const auto& e = module.elems[ei];
+        // 元素段里的函数索引必须存在（call_indirect.wast:1037 的
+        // `(module (table funcref (elem 0 0)))` "unknown function"）。
+        // passive/declarative 段也要查：它们只是"不写表"，元素本身仍要合法。
+        const auto func_count =
+            static_cast<std::uint32_t>(module.imports.size() + module.funcs.size());
+        for (const auto fi : e.funcs) {
+            if (fi >= func_count) {
+                return bad(std::format("元素段 #{} 引用了不存在的函数 #{}（unknown function）", ei,
+                                       fi));
+            }
+        }
+        if (e.passive || e.declarative) continue;
+        if (e.table_index >= module.tables.size()) {
+            return bad(std::format("元素段 #{} 指向不存在的表 #{}（unknown table）", ei,
+                                   e.table_index));
+        }
+        if (auto why = check_const_expr(module, e.offset_expr, ValType::i32,
+                                        static_cast<std::uint32_t>(module.globals.size()));
+            !why.empty()) {
+            return bad(std::format("元素段 #{} 的偏移：{}", ei, why));
+        }
+    }
+    for (std::uint32_t di = 0; di < module.data.size(); ++di) {
+        const auto& d = module.data[di];
+        if (d.passive) continue;
+        // 解码期不拦（data.wast:327-409 的 "unknown memory" 要求 decode 成功）。
+        if (!module.has_memory || d.memory_index != 0) {
+            return bad(std::format("数据段 #{} 指向不存在的内存 #{}（unknown memory）", di,
+                                   d.memory_index));
+        }
+        if (auto why = check_const_expr(module, d.offset_expr, ValType::i32,
+                                        static_cast<std::uint32_t>(module.globals.size()));
+            !why.empty()) {
+            return bad(std::format("数据段 #{} 的偏移：{}", di, why));
+        }
     }
 
     // —— 全局初值（§3.3.7 常量表达式）——
@@ -296,62 +487,9 @@ auto validate(const WasmModule& module) -> Status {
     // i32/i64 的 add/sub/mul。表达式必须恰好产生 1 个值与声明类型一致。
     for (std::uint32_t gi = 0; gi < module.globals.size(); ++gi) {
         const auto& g = module.globals[gi];
-        std::vector<ValType> st{};
-        for (const auto& ins : g.init_expr) {
-            switch (ins.op) {
-                case Op::i32_const: st.push_back(ValType::i32); break;
-                case Op::i64_const: st.push_back(ValType::i64); break;
-                case Op::f32_const: st.push_back(ValType::f32); break;
-                case Op::f64_const: st.push_back(ValType::f64); break;
-                case Op::global_get: {
-                    if (ins.a >= gi) {
-                        return bad(std::format("全局 #{} 的初值引用了未知全局 #{}（unknown global）",
-                                               gi, ins.a));
-                    }
-                    if (module.globals[ins.a].mut) {
-                        return bad(std::format(
-                            "全局 #{} 的初值引用了可变全局 #{}（constant expression required）", gi,
-                            ins.a));
-                    }
-                    st.push_back(module.globals[ins.a].type);
-                    break;
-                }
-                // extended-const：常量折叠用的 6 条算术指令。
-                case Op::i32_add:
-                case Op::i32_sub:
-                case Op::i32_mul: {
-                    if (st.size() < 2 || st.back() != ValType::i32 ||
-                        st[st.size() - 2] != ValType::i32) {
-                        return bad(std::format("全局 #{} 的初值里 {} 的操作数类型不符", gi,
-                                               describe_op(ins.op)));
-                    }
-                    st.pop_back();
-                    break;
-                }
-                case Op::i64_add:
-                case Op::i64_sub:
-                case Op::i64_mul: {
-                    if (st.size() < 2 || st.back() != ValType::i64 ||
-                        st[st.size() - 2] != ValType::i64) {
-                        return bad(std::format("全局 #{} 的初值里 {} 的操作数类型不符", gi,
-                                               describe_op(ins.op)));
-                    }
-                    st.pop_back();
-                    break;
-                }
-                default:
-                    return bad(std::format(
-                        "全局 #{} 的初值不是常量表达式（出现指令 {}，constant expression required）",
-                        gi, describe_op(ins.op)));
-            }
-        }
-        if (st.size() != 1) {
-            return bad(std::format(
-                "全局 #{} 的初值表达式产生 {} 个值，需要恰好 1 个（type mismatch）", gi, st.size()));
-        }
-        if (st[0] != g.type) {
-            return bad(std::format("全局 #{} 的初值类型 {} 与声明类型 {} 不符（type mismatch）",
-                                   gi, valtype_name(st[0]), valtype_name(g.type)));
+        // global.get 只能引用**定义在本条之前**的不可变全局（§3.3.7：gi 是上界）。
+        if (auto why = check_const_expr(module, g.init_expr, g.type, gi); !why.empty()) {
+            return bad(std::format("全局 #{} 的初值：{}", gi, why));
         }
     }
 
@@ -719,6 +857,15 @@ auto validate(const WasmModule& module) -> Status {
                 case Op::f32_const: stack.push_back(ValType::f32); break;
                 case Op::f64_const: stack.push_back(ValType::f64); break;
                 default: {
+                    if (const auto nat = natural_align(op); nat.has_value()) {
+                        // align 只是提示，未对齐的**地址**合法；但提示本身不能大于自然对齐。
+                        if (ins.b > *nat) {
+                            return fail_at(
+                                pc, std::format("{} 的 align=2^{} 超过自然对齐 2^{}"
+                                                "（alignment must not be larger than natural）",
+                                                op_name(op), ins.b, *nat));
+                        }
+                    }
                     if (auto lt = load_result(op); lt) {
                         if (!module.has_memory) return fail_at(pc, "内存指令但没有 memory 段");
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "地址不是 i32");

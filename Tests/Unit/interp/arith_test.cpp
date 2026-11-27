@@ -497,3 +497,247 @@ CUPEL_TEST(interp_atomic, atomic_fence_xchg_cmpxchg) {
     CUPEL_CHECK(r.has_value());
     if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{123});
 }
+
+// ————————————————————————————————————————————————————————————————
+// 内存对齐语义（spec test/core/align.wast / float_memory.wast）
+//
+// 规范：memarg 的 align 只是**提示**。地址不对齐的 load/store 必须正常执行；
+// 只有 ["addr, addr+宽度) 越界] 才 trap。曾经的 44 条 align 失败全部在**校验器**
+// （接受了对齐提示大于自然对齐的模块），执行期的未对齐访存本来就是对的。
+// ————————————————————————————————————————————————————————————————
+
+CUPEL_TEST(interp_arith, unaligned_load_store_roundtrip) {
+    // addr=1 存 i32（自然对齐提示 align=2），addr=5 存 i64（align=3）：
+    // 均为未对齐地址，必须按小端逐字节正常读写，不得 trap。
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            cb.i32_const(1);
+            cb.i32_const(static_cast<std::int32_t>(0xAABB'CCDDu));
+            cb.load(Op::i32_store, 2, 0);  // 提示 align=4，地址 1 未对齐
+            cb.i32_const(1);
+            cb.load(Op::i32_load, 2, 0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.i32_const(5);
+            cb.i64_const(0x0102'0304'0506'0708ll);
+            cb.load(Op::i64_store, 3, 0);  // 提示 align=8，地址 5 未对齐
+            cb.i32_const(5);
+            cb.load(Op::i64_load, 3, 0);
+            cb.op(Op::i64_xor);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) {
+        constexpr std::uint64_t expected =
+            0x0102'0304'0506'0708ull ^ 0x0000'0000'AABB'CCDDull;
+        CUPEL_CHECK_EQ(*r, expected);
+    }
+    // 未对齐地址上的字节布局仍必须是标准的低字节在前。
+    auto bytes2 = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            cb.i32_const(1);
+            cb.i32_const(static_cast<std::int32_t>(0xAABB'CCDDu));
+            cb.load(Op::i32_store, 2, 0);
+            cb.i32_const(1);
+            cb.load(Op::i32_load8_u, 0, 0);
+        });
+    auto vm2 = Vm::load(std::move(bytes2));
+    CUPEL_CHECK(vm2.has_value());
+    if (!vm2) return;
+    auto r2 = vm2->invoke(0, {});
+    CUPEL_CHECK(r2.has_value());
+    if (r2) CUPEL_CHECK_EQ(*r2, std::uint64_t{0xDD});
+}
+
+CUPEL_TEST(interp_arith, unaligned_out_of_bounds_traps) {
+    // 1 页 = 65536 字节。65532 起的 4 字节仍在界内（未对齐提示也合法）；
+    // 65533 起越界 1 字节 → 必须 trap（不能因为"地址未对齐"而提前/延后判断）。
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {ValType::i32}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            cb.local_get(0);
+            cb.load(Op::i32_load, 2, 0);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    std::array<std::uint64_t, 1> ok_addr{65532};
+    auto ok = vm->invoke(0, ok_addr);
+    CUPEL_CHECK(ok.has_value());
+    std::array<std::uint64_t, 1> bad_addr{65533};
+    auto bad = vm->invoke(0, bad_addr);
+    CUPEL_CHECK(!bad.has_value());
+    if (!bad) CUPEL_CHECK(bad.error().code == ErrCode::rt_oob);
+
+    // 未对齐的 i64 store 跨尾部同样 trap（65531 + 8 = 65539 > 65536）。
+    auto bytes2 = cupel_test::single_func_module_with_memory(
+        {ValType::i32}, {}, {}, 1, [](CodeBuilder& cb) {
+            cb.local_get(0);
+            cb.i64_const(1);
+            cb.load(Op::i64_store, 3, 0);
+        });
+    auto vm2 = Vm::load(std::move(bytes2));
+    CUPEL_CHECK(vm2.has_value());
+    if (!vm2) return;
+    std::array<std::uint64_t, 1> bad_store{65531};
+    auto bad2 = vm2->invoke(0, bad_store);
+    CUPEL_CHECK(!bad2.has_value());
+    if (!bad2) CUPEL_CHECK(bad2.error().code == ErrCode::rt_oob);
+}
+
+CUPEL_TEST(interp_arith, validator_rejects_alignment_hint_above_natural) {
+    // `align` 只是提示，但提示的**上界**是自然对齐：i32.load 的 align=2^3（8 字节）
+    // 必须 decode 成功、validate 拒绝（align.wast:305 起 37 条 + 二进制 5 条）。
+    auto bad = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            cb.i32_const(0);
+            cb.load_unchecked(Op::i32_load, 3, 0);  // 2^3 = 8 > 4（构造非法模块用不钳制的入口）
+        });
+    auto decoded = cupel_test::expect_decode(bad);
+    CUPEL_CHECK(decoded.has_value());
+    if (!decoded) return;
+    auto st = wasm::validate(*decoded);
+    CUPEL_CHECK(st.has_value());  // Status 的 has_value 表示"有诊断"= 校验失败
+    if (st) CUPEL_CHECK(st->code == ErrCode::wasm_validate_failed);
+
+    // 提示小于自然对齐（align=2^0=1 ≤ 4）是合法的，不能被误拒。
+    auto good = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            cb.i32_const(0);
+            cb.load(Op::i32_load, 0, 0);
+        });
+    auto decoded_good = cupel_test::expect_decode(good);
+    CUPEL_CHECK(decoded_good.has_value());
+    if (!decoded_good) return;
+    auto st_good = wasm::validate(*decoded_good);
+    CUPEL_CHECK(!st_good.has_value());  // 没有诊断 = 校验通过
+}
+
+// ————————————————————————————————————————————————————————————————
+// 数值转换语义（spec test/core/conversions.wast）
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+/// 无参数、返回 i64 的模块（trunc_sat_* 的 i64 变体与 extend 用）。
+[[nodiscard]] auto run_i64_const(std::vector<ValType> results, void (*emit)(CodeBuilder&))
+    -> std::optional<std::uint64_t> {
+    auto bytes = cupel_test::single_func_module({}, std::move(results), {}, emit);
+    auto vm = Vm::load(std::move(bytes));
+    if (!vm) return std::nullopt;
+    auto r = vm->invoke(0, {});
+    if (!r) return std::nullopt;
+    return *r;
+}
+
+}  // namespace
+
+CUPEL_TEST(interp_arith, trunc_sat_nan_inf_out_of_range) {
+    // i32.trunc_sat_f32_s：+inf → INT32_MAX，-inf → INT32_MIN，NaN → 0。
+    auto sat_pos_inf = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(std::numeric_limits<float>::infinity());
+        cb.op(Op::i32_trunc_sat_f32_s);
+    });
+    CUPEL_CHECK(sat_pos_inf.has_value());
+    if (sat_pos_inf) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_pos_inf), 0x7FFF'FFFFu);
+
+    auto sat_neg_inf = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(-std::numeric_limits<float>::infinity());
+        cb.op(Op::i32_trunc_sat_f32_s);
+    });
+    CUPEL_CHECK(sat_neg_inf.has_value());
+    if (sat_neg_inf) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_neg_inf), 0x8000'0000u);
+
+    auto sat_nan = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(std::numeric_limits<float>::quiet_NaN());
+        cb.op(Op::i32_trunc_sat_f32_s);
+    });
+    CUPEL_CHECK(sat_nan.has_value());
+    if (sat_nan) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_nan), 0u);
+
+    // 刚跨过上界（f32 只能表示 2^31）：饱和到 MAX，而不是回绕。
+    auto sat_over = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(2147483648.0F);
+        cb.op(Op::i32_trunc_sat_f32_s);
+    });
+    CUPEL_CHECK(sat_over.has_value());
+    if (sat_over) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_over), 0x7FFF'FFFFu);
+
+    // i32.trunc_sat_f32_u：2^32 饱和到 0xFFFFFFFF，-1.0 饱和到 0。
+    auto sat_u_over = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(4294967296.0F);
+        cb.op(Op::i32_trunc_sat_f32_u);
+    });
+    CUPEL_CHECK(sat_u_over.has_value());
+    if (sat_u_over) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_u_over), 0xFFFF'FFFFu);
+
+    auto sat_u_neg = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(-1.0F);
+        cb.op(Op::i32_trunc_sat_f32_u);
+    });
+    CUPEL_CHECK(sat_u_neg.has_value());
+    if (sat_u_neg) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*sat_u_neg), 0u);
+
+    // i64：2^63（f32 可精确表示）饱和到 INT64_MAX；2^64 饱和到 UINT64_MAX。
+    auto sat_i64 = run_i64_const({ValType::i64}, [](CodeBuilder& cb) {
+        cb.f32_const(9223372036854775808.0F);
+        cb.op(Op::i64_trunc_sat_f32_s);
+    });
+    CUPEL_CHECK(sat_i64.has_value());
+    if (sat_i64) CUPEL_CHECK_EQ(*sat_i64, std::uint64_t{0x7FFF'FFFF'FFFF'FFFFull});
+
+    auto sat_u64 = run_i64_const({ValType::i64}, [](CodeBuilder& cb) {
+        cb.f64_const(18446744073709551616.0);
+        cb.op(Op::i64_trunc_sat_f64_u);
+    });
+    CUPEL_CHECK(sat_u64.has_value());
+    if (sat_u64) CUPEL_CHECK_EQ(*sat_u64, std::uint64_t{0xFFFF'FFFF'FFFF'FFFFull});
+
+    // 非饱和 trunc 必须对同样的边界 trap（而不是回绕/返回 0）。
+    auto nonsat_u = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.f32_const(4294967296.0F);
+        cb.op(Op::i32_trunc_f32_u);
+    });
+    CUPEL_CHECK(!nonsat_u.has_value());
+
+    auto nonsat_i64 = run_i64_const({ValType::i64}, [](CodeBuilder& cb) {
+        cb.f64_const(9223372036854775808.0);
+        cb.op(Op::i64_trunc_f64_s);
+    });
+    CUPEL_CHECK(!nonsat_i64.has_value());
+}
+
+CUPEL_TEST(interp_arith, extend8_16_sign_extension) {
+    // i32.extend8_s(0x80) = -128 = 0xFFFFFF80
+    auto e8 = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(0x80);
+        cb.op(Op::i32_extend8_s);
+    });
+    CUPEL_CHECK(e8.has_value());
+    if (e8) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*e8), 0xFFFF'FF80u);
+
+    // i32.extend16_s(0x8000) = -32768 = 0xFFFF8000
+    auto e16 = run_i32({}, {}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(0x8000);
+        cb.op(Op::i32_extend16_s);
+    });
+    CUPEL_CHECK(e16.has_value());
+    if (e16) CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*e16), 0xFFFF'8000u);
+
+    // i64.extend8_s(0x80) = 0xFFFFFFFFFFFFFF80
+    auto e8_64 = run_i64_const({ValType::i64}, [](CodeBuilder& cb) {
+        cb.i64_const(0x80);
+        cb.op(Op::i64_extend8_s);
+    });
+    CUPEL_CHECK(e8_64.has_value());
+    if (e8_64) CUPEL_CHECK_EQ(*e8_64, std::uint64_t{0xFFFF'FFFF'FFFF'FF80ull});
+
+    // i64.extend16_s(0x8000) = 0xFFFFFFFFFFFF8000
+    auto e16_64 = run_i64_const({ValType::i64}, [](CodeBuilder& cb) {
+        cb.i64_const(0x8000);
+        cb.op(Op::i64_extend16_s);
+    });
+    CUPEL_CHECK(e16_64.has_value());
+    if (e16_64) CUPEL_CHECK_EQ(*e16_64, std::uint64_t{0xFFFF'FFFF'FFFF'8000ull});
+}

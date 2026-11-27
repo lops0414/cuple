@@ -637,6 +637,17 @@ namespace detail {
             if (form.items.size() < 2) {
                 c.well_formed = false;
                 c.note = "缺少 action";
+            } else if (form.items[1].is_list("module")) {
+                // `(assert_trap (module ...) "msg")`：模块**实例化**时 trap（elem/data 段越界）。
+                // 以前把这种形态当"action 不可解析"整条 skip；现在结构上认下来，
+                // 由执行器真去实例化并比对 trap 原因。
+                c.module = detail::module_node(form.items[1]);
+                if (form.items.size() >= 3 && form.items[2].kind == Node::Kind::str) {
+                    c.expect_msg = form.items[2].text;
+                } else {
+                    c.well_formed = false;
+                    c.note = "缺少期望 trap 消息字符串";
+                }
             } else {
                 c.action = detail::parse_action(form.items[1]);
                 if (!c.action.valid) {
@@ -670,6 +681,10 @@ namespace detail {
             }
         } else {
             c.kind = CaseKind::other;
+            // 顶层 `(invoke ...)` 也是脚本动作：它会改变模块状态（data.wast:542 用
+            // memory.init 写内存后再断言 load）。结构上先认下来，由执行器决定
+            // "真去执行"还是"因为含未实现指令而把该模块标成不可验证"。
+            if (form.is_list("invoke")) c.action = detail::parse_action(form);
         }
         if (form.begin < form.end && form.end <= text.size()) {
             c.raw = std::string{text.substr(form.begin, form.end - form.begin)};

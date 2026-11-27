@@ -2,6 +2,7 @@
 import std;
 import cupel.core;
 import cupel.wasm;
+import cupel.interp;
 import cupel.test;
 #include "framework.hpp"
 #include "wasm/helper.hpp"
@@ -647,4 +648,312 @@ CUPEL_TEST(wasm_validate, strict_memory_limits_65536_pages_passes) {
     ModuleBuilder mb{};
     mb.set_memory(65536, 65536);
     check_valid(mb.finish());
+}
+
+// ————————————————————————————————————————————————————————————————
+// 导出与段语义（spec: exports.wast / elem.wast / data.wast / table.wast）
+//
+// 这组用例覆盖的是"模块级"规则，不是函数体内的类型栈：
+//   · 导出（§3.4.5）：名字唯一 + 索引落在各自索引空间；
+//   · 段（§3.4.9 / §3.4.10）：目标表/内存必须存在、偏移必须是 i32 常量表达式；
+//   · 实例化（§4.5.4）：段越界是**实例化期 trap**，不是模块非法。
+// 每条都带"逆向验证"：把违规点改回合法后，同一形状必须通过——证明拒绝/生效的
+// 确实是被测那条规则，而不是别的检查凑巧先挂。
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+/// 一条空函数（无参无结果），给导出/元素段当索引用。
+auto add_empty_func(ModuleBuilder& mb) -> std::uint32_t {
+    const auto f = mb.declare_func(FuncType{});
+    CodeBuilder cb{};
+    cb.end();
+    mb.define_func(f, {}, std::move(cb).take());
+    return f;
+}
+
+/// 断言"解码成功、校验失败，且理由里出现 substr"。
+void check_invalid_reason(const std::vector<std::byte>& bytes, std::string_view substr) {
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    if (!m) return;
+    const auto st = validate(*m);
+    CUPEL_CHECK(st.has_value());
+    if (!st) return;
+    CUPEL_CHECK(st->code == ErrCode::wasm_validate_failed);
+    CUPEL_CHECK(st->message.contains(substr));
+}
+
+/// 造一个"memory 段（可选）+ 一个 active data 段"的模块。
+/// data 段用 flags=2（显式 memory 索引）编码，偏移表达式按原始字节给：
+/// ModuleBuilder 只会写 flags=0 + 单条 i32.const，覆盖不到这两类非法形态。
+auto module_with_active_data(bool with_memory, std::uint32_t memory_index,
+                             const std::vector<std::byte>& offset_expr)
+    -> std::vector<std::byte> {
+    std::vector<std::byte> out = cupel_test::wasm_header();
+    if (with_memory) {
+        out.push_back(0x05_b);  // memory section
+        push_uleb(out, 3);
+        push_uleb(out, 1);      // 1 个内存
+        out.push_back(0x00_b);  // limits：只有 min
+        push_uleb(out, 1);      // 1 页
+    }
+    std::vector<std::byte> body{};
+    push_uleb(body, 1);   // 1 个 data 段
+    push_uleb(body, 2);   // flags=2：active + memoryidx
+    push_uleb(body, memory_index);
+    body.insert(body.end(), offset_expr.begin(), offset_expr.end());
+    body.push_back(0x0B_b);  // 偏移表达式收尾
+    push_uleb(body, 0);      // 空 vec(byte)
+    out.push_back(0x0B_b);   // data section
+    push_uleb(out, static_cast<std::uint32_t>(body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+/// 造一个"table 段 + 一个 active elem 段"的模块：elem 用 flags=2 显式给表下标，
+/// 偏移表达式按原始字节给（覆盖"偏移不是单条 i32.const"的非法形态）。
+auto module_with_active_elem(std::uint32_t table_index,
+                             const std::vector<std::byte>& offset_expr, std::uint32_t table_size)
+    -> std::vector<std::byte> {
+    std::vector<std::byte> out = cupel_test::wasm_header();
+    // table section：count=1，reftype=funcref，limits(min,max)
+    std::vector<std::byte> tables{};
+    push_uleb(tables, 1);
+    tables.push_back(0x70_b);  // funcref
+    tables.push_back(0x01_b);  // limits：min + max
+    push_uleb(tables, table_size);
+    push_uleb(tables, table_size);
+    out.push_back(0x04_b);
+    push_uleb(out, static_cast<std::uint32_t>(tables.size()));
+    out.insert(out.end(), tables.begin(), tables.end());
+    // elem section：count=1，flags=2，tableidx，offset expr，elemkind=0，vec(funcidx)=0
+    std::vector<std::byte> body{};
+    push_uleb(body, 1);
+    push_uleb(body, 2);
+    push_uleb(body, table_index);
+    body.insert(body.end(), offset_expr.begin(), offset_expr.end());
+    body.push_back(0x0B_b);  // 偏移表达式收尾
+    body.push_back(0x00_b);  // elemkind = funcref
+    push_uleb(body, 0);      // 空 vec(funcidx)
+    out.push_back(0x09_b);
+    push_uleb(out, static_cast<std::uint32_t>(body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+}  // namespace
+
+// exports.wast:57-93 "duplicate export name"：同一名字导出两次即非法，
+// 哪怕两次指向同一个索引（所以不能靠"索引去重"通过）。
+CUPEL_TEST(wasm_exports, duplicate_export_name_rejected) {
+    ModuleBuilder bad{};
+    const auto f = add_empty_func(bad);
+    bad.add_export("a", ExternKind::func, f);
+    bad.add_export("a", ExternKind::func, f);
+    check_invalid_reason(bad.finish(), "duplicate export name");
+
+    // 逆向验证：只把第二个名字改掉，同一形状必须通过。
+    ModuleBuilder ok{};
+    const auto g = add_empty_func(ok);
+    ok.add_export("a", ExternKind::func, g);
+    ok.add_export("b", ExternKind::func, g);
+    check_valid(ok.finish());
+}
+
+// exports.wast:150-162 "unknown table"：导出索引越界。
+CUPEL_TEST(wasm_exports, table_export_index_out_of_bounds_rejected) {
+    ModuleBuilder bad{};
+    (void)bad.add_table(Table{ValType::funcref, 0, 0});
+    bad.add_export("a", ExternKind::table, 1);
+    check_invalid_reason(bad.finish(), "unknown table");
+
+    ModuleBuilder ok{};
+    (void)ok.add_table(Table{ValType::funcref, 0, 0});
+    ok.add_export("a", ExternKind::table, 0);
+    check_valid(ok.finish());
+}
+
+// exports.wast:206-218 "unknown memory"：v0.2 只有 0 号内存，导出 1 号即越界。
+CUPEL_TEST(wasm_exports, memory_export_index_out_of_bounds_rejected) {
+    ModuleBuilder bad{};
+    bad.set_memory(0, 0);
+    bad.add_export("a", ExternKind::memory, 1);
+    check_invalid_reason(bad.finish(), "unknown memory");
+
+    ModuleBuilder ok{};
+    ok.set_memory(0, 0);
+    ok.add_export("a", ExternKind::memory, 0);
+    check_valid(ok.finish());
+}
+
+// exports.wast:190-200 "unknown global"：全局索引越界。
+CUPEL_TEST(wasm_exports, global_export_index_out_of_bounds_rejected) {
+    Global g{};
+    g.type = ValType::i32;
+    g.init = 0;
+    g.init_expr = {};
+
+    ModuleBuilder bad{};
+    (void)bad.add_global(g);
+    bad.add_export("a", ExternKind::global, 1);
+    check_invalid_reason(bad.finish(), "unknown global");
+
+    ModuleBuilder ok{};
+    (void)ok.add_global(g);
+    ok.add_export("a", ExternKind::global, 0);
+    check_valid(ok.finish());
+}
+
+// data.wast:336-348 "unknown memory 1"：active 段的 memory 索引必须是 0 号内存。
+CUPEL_TEST(wasm_segments, data_segment_memory_index_out_of_bounds_rejected) {
+    check_invalid_reason(module_with_active_data(true, 1, init_i32_const(0)), "unknown memory");
+    // 逆向验证：memory 索引改回 0，同一字节形状必须通过。
+    check_valid(module_with_active_data(true, 0, init_i32_const(0)));
+}
+
+// data.wast:412-444：偏移必须是"恰好产生 1 个 i32 的常量表达式"。
+CUPEL_TEST(wasm_segments, data_offset_must_be_single_i32_const_expression) {
+    auto two_values = init_i32_const(0);
+    const auto second = init_i32_const(0);
+    two_values.insert(two_values.end(), second.begin(), second.end());
+    check_invalid_reason(module_with_active_data(true, 0, two_values), "产生 2 个值");
+
+    // 空表达式（只有收尾 end）同样非法。
+    check_invalid_reason(module_with_active_data(true, 0, {}), "产生 0 个值");
+}
+
+// data.wast:446-478 "constant expression required"：nop 不是常量指令。
+CUPEL_TEST(wasm_segments, data_offset_nop_rejected) {
+    std::vector<std::byte> expr{0x01_b};  // nop
+    const auto c = init_i32_const(0);
+    expr.insert(expr.end(), c.begin(), c.end());
+    check_invalid_reason(module_with_active_data(true, 0, expr), "constant expression required");
+}
+
+// table.wast:23-24 / elem.wast:721 "unknown table"：没有表却有主动元素段。
+CUPEL_TEST(wasm_segments, elem_segment_without_table_rejected) {
+    ModuleBuilder bad{};
+    const auto f = add_empty_func(bad);
+    bad.add_elem(ElemSegment{0, 0, {f}});
+    check_invalid_reason(bad.finish(), "unknown table");
+
+    // 逆向验证：补一张表就合法。
+    ModuleBuilder ok{};
+    const auto g = add_empty_func(ok);
+    (void)ok.add_table(Table{ValType::funcref, 1, 1});
+    ok.add_elem(ElemSegment{0, 0, {g}});
+    check_valid(ok.finish());
+}
+
+// elem.wast:748-756 "type mismatch" / 786-808 "constant expression required"：
+// 元素段偏移也必须是"恰好 1 个 i32 的常量表达式"。
+CUPEL_TEST(wasm_segments, elem_offset_must_be_single_i32_const_expression) {
+    auto two_values = init_i32_const(0);
+    const auto second = init_i32_const(0);
+    two_values.insert(two_values.end(), second.begin(), second.end());
+    check_invalid_reason(module_with_active_elem(0, two_values, 1), "产生 2 个值");
+    check_invalid_reason(module_with_active_elem(0, {}, 1), "产生 0 个值");
+
+    std::vector<std::byte> nop_expr{0x01_b};  // nop
+    const auto c = init_i32_const(0);
+    nop_expr.insert(nop_expr.end(), c.begin(), c.end());
+    check_invalid_reason(module_with_active_elem(0, nop_expr, 1), "constant expression required");
+
+    // 逆向验证：同一形状配单条 i32.const 必须通过。
+    check_valid(module_with_active_elem(0, init_i32_const(0), 1));
+}
+
+// elem.wast:721 / table.wast:23 "unknown table"：元素段指向不存在的表。
+CUPEL_TEST(wasm_segments, elem_segment_table_index_out_of_bounds_rejected) {
+    ModuleBuilder bad{};
+    const auto f = add_empty_func(bad);
+    (void)bad.add_table(Table{ValType::funcref, 1, 1});
+    bad.add_elem(ElemSegment{1, 0, {f}});  // 只有 0 号表
+    check_invalid_reason(bad.finish(), "unknown table");
+
+    // 逆向验证：两张表时指向 1 号表是合法的。
+    ModuleBuilder ok{};
+    const auto g = add_empty_func(ok);
+    (void)ok.add_table(Table{ValType::funcref, 1, 1});
+    (void)ok.add_table(Table{ValType::funcref, 1, 1});
+    ok.add_elem(ElemSegment{1, 0, {g}});
+    check_valid(ok.finish());
+}
+
+// table.wast:26-33 "size minimum must not be greater than maximum"。
+CUPEL_TEST(wasm_segments, table_limits_min_gt_max_rejected) {
+    ModuleBuilder bad{};
+    (void)bad.add_table(Table{ValType::funcref, 1, 0});
+    check_invalid_reason(bad.finish(), "minimum must not be greater");
+
+    // 逆向验证：min == max 是合法的（闭区间）。
+    ModuleBuilder ok{};
+    (void)ok.add_table(Table{ValType::funcref, 1, 1});
+    check_valid(ok.finish());
+}
+
+// elem.wast（"out of bounds table access"）：元素段越出表范围是**实例化期 trap**，
+// 不是模块非法——validate 必须放行，Vm::load 必须失败且错误码是 rt_oob。
+CUPEL_TEST(wasm_segments, elem_out_of_bounds_traps_at_instantiation) {
+    ModuleBuilder bad{};
+    const auto f = add_empty_func(bad);
+    (void)bad.add_table(Table{ValType::funcref, 0, 0});  // 表容量 0
+    bad.add_elem(ElemSegment{0, 0, {f}});                 // 却写 1 项
+    const auto bad_bytes = bad.finish();
+    // 先证明 validate 放行（trap 属于实例化阶段，不属于校验阶段）。
+    check_valid(bad_bytes);
+    auto vm = interp::Vm::load(bad_bytes);
+    CUPEL_CHECK(!vm.has_value());
+    if (!vm) {
+        CUPEL_CHECK_EQ(vm.error().code, ErrCode::rt_oob);
+        CUPEL_CHECK(vm.error().message.contains("表"));
+    }
+
+    // 逆向验证：表容量够时同一模块必须装得进去，且槽位真的被填上。
+    ModuleBuilder ok{};
+    const auto g = add_empty_func(ok);
+    (void)ok.add_table(Table{ValType::funcref, 1, 1});
+    ok.add_elem(ElemSegment{0, 0, {g}});
+    CUPEL_CHECK(interp::Vm::load(ok.finish()).has_value());
+}
+
+// data.wast:270-325 "out of bounds memory access"：数据段越界同样是实例化期 trap。
+CUPEL_TEST(wasm_segments, data_out_of_bounds_traps_at_instantiation) {
+    ModuleBuilder bad{};
+    bad.set_memory(1, 0);
+    bad.add_data(65536, {0x61});  // 1 页 = 65536 字节，偏移 65536 已越界
+    const auto bad_bytes = bad.finish();
+    check_valid(bad_bytes);  // 校验期不看运行期大小
+    auto vm = interp::Vm::load(bad_bytes);
+    CUPEL_CHECK(!vm.has_value());
+    if (!vm) {
+        CUPEL_CHECK_EQ(vm.error().code, ErrCode::rt_oob);
+        CUPEL_CHECK(vm.error().message.contains("内存"));
+    }
+
+    // 逆向验证：偏移 65535 是最后一个合法字节，必须装得进去。
+    ModuleBuilder ok{};
+    ok.set_memory(1, 0);
+    ok.add_data(65535, {0x61});
+    auto good = interp::Vm::load(ok.finish());
+    CUPEL_CHECK(good.has_value());
+}
+
+// data.wast（多段重叠）：段按**声明顺序**写入，后面的覆盖前面的。
+// 这条钉住"多 data 段重叠"的语义：不是合并、不是报错，而是后者胜。
+CUPEL_TEST(wasm_segments, overlapping_data_segments_last_wins) {
+    ModuleBuilder mb{};
+    mb.set_memory(1, 0);
+    mb.add_data(0, {0x41, 0x42});        // "AB" → memory[0]=A memory[1]=B
+    mb.add_data(1, {0x43, 0x44});        // "CD" → memory[1]=C memory[2]=D（覆盖 B）
+    auto vm = interp::Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    const auto mem = vm->memory();
+    CUPEL_CHECK(!mem.empty());
+    if (mem.size() < 3) return;
+    CUPEL_CHECK_EQ(mem[0], std::uint8_t{0x41});
+    CUPEL_CHECK_EQ(mem[1], std::uint8_t{0x43});  // 后声明的段覆盖前一段
+    CUPEL_CHECK_EQ(mem[2], std::uint8_t{0x44});
 }

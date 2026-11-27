@@ -37,7 +37,31 @@ constexpr std::uint32_t kPageSize = 65536;
 
 void put_u8(Bytes& out, std::uint8_t v) { out.push_back(static_cast<std::byte>(v)); }
 
+/// 编码一条指令：≤0xFF 单字节；0xFC/0xFE 前缀段按"前缀 + 低字节"发。
+void put_op(Bytes& out, wasm::Op op) {
+    const auto raw = static_cast<std::uint16_t>(op);
+    if (raw >= 0xFC00 && raw <= 0xFCFF) {
+        put_u8(out, 0xFC);
+        put_u8(out, static_cast<std::uint8_t>(raw & 0xFFu));
+    } else if (raw > 0xFF) {
+        put_u8(out, 0xFE);
+        put_u8(out, static_cast<std::uint8_t>(raw & 0xFFu));
+    } else {
+        put_u8(out, static_cast<std::uint8_t>(raw));
+    }
+}
+
 void put_u32(Bytes& out, std::uint32_t v) {
+    do {
+        auto b = static_cast<std::uint8_t>(v & 0x7Fu);
+        v >>= 7;
+        if (v != 0) b |= 0x80u;
+        put_u8(out, b);
+    } while (v != 0);
+}
+
+/// 无符号 LEB128（u64）：memarg 的 offset 在 wasm 3.0 二进制里是 u64。
+void put_u64(Bytes& out, std::uint64_t v) {
     do {
         auto b = static_cast<std::uint8_t>(v & 0x7Fu);
         v >>= 7;
@@ -116,6 +140,15 @@ auto wat_ops() -> const std::unordered_map<std::string, wasm::Op>& {
             }
             m.emplace(std::move(s), static_cast<wasm::Op>(b));
         }
+        // 0xFC 前缀段（饱和转换）不在 0..255 的扫描范围里，单独登记。
+        m.emplace("i32.trunc_sat_f32_s", wasm::Op::i32_trunc_sat_f32_s);
+        m.emplace("i32.trunc_sat_f32_u", wasm::Op::i32_trunc_sat_f32_u);
+        m.emplace("i32.trunc_sat_f64_s", wasm::Op::i32_trunc_sat_f64_s);
+        m.emplace("i32.trunc_sat_f64_u", wasm::Op::i32_trunc_sat_f64_u);
+        m.emplace("i64.trunc_sat_f32_s", wasm::Op::i64_trunc_sat_f32_s);
+        m.emplace("i64.trunc_sat_f32_u", wasm::Op::i64_trunc_sat_f32_u);
+        m.emplace("i64.trunc_sat_f64_s", wasm::Op::i64_trunc_sat_f64_s);
+        m.emplace("i64.trunc_sat_f64_u", wasm::Op::i64_trunc_sat_f64_u);
         return m;
     }();
     return map;
@@ -185,11 +218,22 @@ struct ElemDef {
     std::uint32_t table{0};
     std::uint32_t offset{0};
     std::vector<std::uint32_t> funcs{};
+    bool passive{false};      ///< 没有偏移表达式 ⇒ 被动段，只供 table.init
+    bool declarative{false};  ///< `(elem declare ...)`
+    /// strict 模式（assert_invalid）：按**原表达式字节**编码偏移，不做常量折叠。
+    /// 这样"空表达式 / 两条 i32.const / nop"这类非法偏移才能到达 validator
+    /// （§3.3.7 要求 decode 成功、validate 拒绝）。非 strict 模式仍折叠成 i32.const。
+    Bytes raw_offset{};
+    bool has_raw_offset{false};
 };
 
 struct DataDef {
     std::uint32_t offset{0};
     Bytes bytes{};
+    std::uint32_t memory{0};  ///< active 段的目标内存下标（`(data (memory 1) ...)`）
+    bool passive{false};      ///< 没有偏移表达式 ⇒ 被动段，只供 memory.init
+    Bytes raw_offset{};       ///< 语义同 ElemDef::raw_offset
+    bool has_raw_offset{false};
 };
 
 struct ExportDef {
@@ -304,6 +348,11 @@ public:
         : mod_(mod), file_(std::move(file)), strict_(strict) {}
 
     [[nodiscard]] auto compile() -> bool;
+    /// binary 形态（`(module binary "...")`）：字节直接给定，跳过文本编译。
+    auto use_prebuilt(Bytes b) -> void {
+        prebuilt_ = std::move(b);
+        has_prebuilt_ = true;
+    }
     [[nodiscard]] auto bytes() const -> const Bytes& { return out_; }
     [[nodiscard]] auto error() const -> const std::string& { return err_; }
     [[nodiscard]] auto unsupported() const noexcept -> bool { return unsupported_; }
@@ -313,11 +362,18 @@ public:
         return export_funcs_;
     }
     [[nodiscard]] auto memory_min_pages() const noexcept -> std::uint32_t { return mem_min_; }
+    /// 跨模块导入的"可被写入"依赖（table/memory/global 的 module 名）。
+    /// 本驱动不实现链接：这类导入一律让编译失败（skip），同时调用方要把**导出方**模块
+    /// 标记成"状态可能被别的模块改写"，之后对它的断言只能 skip——多模块链接不在 v0.2。
+    [[nodiscard]] auto mutating_import_deps() const -> const std::vector<std::string>& {
+        return mutating_deps_;
+    }
 
     friend class BodyCompiler;
 
 private:
     auto fields() -> std::vector<const Node*>;
+    auto scan_linking_deps() -> void;
     auto parse_types() -> void;
     auto parse_imports() -> void;
     auto parse_func_headers() -> void;
@@ -372,9 +428,71 @@ private:
     std::uint32_t global_imports_{0};
     std::size_t module_name_pos_{0};
     bool has_start_{false};
+    bool has_prebuilt_{false};
+    Bytes prebuilt_{};
+    std::vector<std::string> mutating_deps_{};
     Bytes out_{};
 };
 
+// ————————————————————————————————————————————————————————————————
+// `(module binary ...)` / `(module quote ...)` 展开
+// ————————————————————————————————————————————————————————————————
+
+/// 规范测试用 `(module binary "...")` / `(module quote "...")` 表达"原始字节"与
+/// "引号里的 WAT"。驱动器以前把这两种形态当成**空 module** 编译，于是
+/// assert_invalid 全部误报 accepted-invalid（data.wast:336-409、table.wast:35-46、
+/// elem.wast:524-...）。这里如实展开：
+///   · binary：把字符串拼成字节，直接送 decode/validate；
+///   · quote ：把引号里的 WAT 重新解析成字段列表，当普通 module 编译。
+struct PreparedModule {
+    const Node* node{nullptr};  ///< 交给 ModuleCompiler 的模块节点
+    Bytes raw{};                ///< binary 形态的字节
+    bool prebuilt{false};
+    std::string error{};  ///< 非空 = 形态不合法（调用方按 driver-unsupported 处理）
+};
+
+auto prepare_module(const Node& mod, Node& storage) -> PreparedModule {
+    PreparedModule out{};
+    out.node = &mod;
+    if (mod.kind != Node::Kind::list || mod.items.size() < 2) return out;
+    const auto& tag = mod.items[1];
+    if (tag.kind != Node::Kind::atom) return out;
+    if (tag.text == "binary") {
+        for (std::size_t i = 2; i < mod.items.size(); ++i) {
+            if (mod.items[i].kind != Node::Kind::str) continue;
+            for (char c : mod.items[i].text) {
+                out.raw.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+            }
+        }
+        out.prebuilt = true;
+        if (out.raw.size() < 8) out.error = "binary 模块不足 8 字节（缺魔数/版本）";
+        return out;
+    }
+    if (tag.text == "quote") {
+        std::string text;
+        for (std::size_t i = 2; i < mod.items.size(); ++i) {
+            if (mod.items[i].kind != Node::Kind::str) continue;
+            if (!text.empty()) text.push_back('\n');
+            text += mod.items[i].text;
+        }
+        std::vector<Node> forms;
+        std::string err;
+        if (!wast::parse_sexprs(text, forms, err)) {
+            out.error = "quote 里的 WAT 解析失败: " + err;
+            return out;
+        }
+        storage.kind = Node::Kind::list;
+        storage.text = "module";
+        Node head{};
+        head.kind = Node::Kind::atom;
+        head.text = "module";
+        storage.items.push_back(std::move(head));
+        for (auto& fm : forms) storage.items.push_back(std::move(fm));
+        out.node = &storage;
+        return out;
+    }
+    return out;
+}
 auto ModuleCompiler::fields() -> std::vector<const Node*> {
     std::vector<const Node*> out;
     if (mod_.kind != Node::Kind::list || mod_.items.empty()) return out;
@@ -599,8 +717,55 @@ auto ModuleCompiler::parse_global_type(const Node& n, wasm::ValType& t, bool& mu
 
 // ——— 解析各 section ———
 
+/// 预扫描"可被写入的跨模块导入"（table / memory / 可变 global）。
+/// 必须在所有 parse_* 之前跑：编译在第一个不支持项就 early-return，
+/// 否则 `(module $Ot (func $h (import "Mt" "h") ...) (table (import "Mt" "tab") ...))`
+/// 会因为函数导入先失败而漏记 table 依赖，导出方 $Mt 就不会被标成 tainted。
+auto ModuleCompiler::scan_linking_deps() -> void {
+    const auto note = [&](const std::string& mod) {
+        if (!mod.empty() && mod != "spectest") mutating_deps_.push_back(mod);
+    };
+    const auto note_field = [&](const Node& field) {
+        for (const auto& it : field.items) {
+            if (!it.is_list("import") || it.items.size() < 3) continue;
+            note(it.items[1].text);
+        }
+    };
+    for (const Node* f : fields()) {
+        const auto head = f->head();
+        if (head == "import") {
+            if (f->items.size() < 4 || f->items[3].kind != Node::Kind::list) continue;
+            const Node& desc = f->items[3];
+            if (desc.is_list("func")) continue;  // 函数导入不改写导出方状态
+            if (desc.is_list("global")) {
+                // 只有**可变**全局的导入才可能反向写回导出方。
+                bool mut = false;
+                for (const auto& it : desc.items) {
+                    if (it.is_list("mut")) mut = true;
+                }
+                if (!mut) continue;
+            }
+            note(f->items[1].text);
+        } else if (head == "table" || head == "memory") {
+            note_field(*f);
+        } else if (head == "global") {
+            bool mut = false;
+            for (const auto& it : f->items) {
+                if (it.is_list("mut")) mut = true;
+            }
+            if (mut) note_field(*f);
+        }
+    }
+}
+
 auto ModuleCompiler::parse_types() -> void {
     for (const Node* f : fields()) {
+        if (f->is_list("tag")) {
+            // 异常 tag：解码器/校验器支持 tag 段，但本仓库的 ExternKind 没有 tag 导出种类，
+            // 导出 tag 无从表达；统一按"驱动不支持"skip（exports.wast:70 的重复 tag 导出名）。
+            fail("tag 段不支持（ExternKind 没有 tag 导出种类）");
+            continue;
+        }
         if (!f->is_list("type")) continue;
         std::size_t i = 1;
         std::string name;
@@ -1069,7 +1234,7 @@ auto ModuleCompiler::emit_init(const Node& n, Bytes& out) -> bool {
     const auto head_op = wat_op(head);
     if (head_op && is_const_op(*head_op) && n.items.size() >= 2) {
         const auto op = *head_op;
-        put_u8(out, static_cast<std::uint8_t>(op));
+        put_op(out, op);
         if (op == wasm::Op::i32_const) {
             std::uint64_t bits = 0;
             if (!wast::detail::parse_i32_bits(n.items[1].text, bits)) return false;
@@ -1231,11 +1396,35 @@ auto ModuleCompiler::parse_globals() -> void {
 }
 
 auto ModuleCompiler::parse_memories_tables() -> void {
+    // inline 导入（`(memory (import "m" "n") 1)` / `(table (import "m" "n") 1 funcref)`）：
+    // 以前这里静默 continue，模块就"凭空少了这张表/这块内存"，再被 validate / 执行期
+    // 按错误形状解读（linking.wast:364-385 就靠这一点）。现在如实处理：
+    // spectest 的导入合成为本地定义，其余一律算"需要链接"→skip。
+    const auto inline_import_of = [&](const Node& field) -> const Node* {
+        for (const auto& it : field.items) {
+            if (it.is_list("import")) return &it;
+        }
+        return nullptr;
+    };
     for (const Node* f : fields()) {
         if (f->is_list("memory")) {
-            bool inline_import = false;
-            for (const auto& it : f->items) inline_import = inline_import || it.is_list("import");
-            if (inline_import) continue;
+            if (const Node* imp = inline_import_of(*f); imp != nullptr) {
+                const std::string mod = imp->items.size() >= 3 ? imp->items[1].text : std::string{};
+                const std::string nm = imp->items.size() >= 3 ? imp->items[2].text : std::string{};
+                if (mod != "spectest" || nm != "memory") {
+                    fail(std::format("需要非 spectest 内存导入 {}.{}", mod, nm));
+                    return;
+                }
+                if (has_memory_) {
+                    fail("多于 1 个内存");
+                    return;
+                }
+                has_memory_ = true;
+                mem_min_ = 1;
+                mem_max_ = 2;
+                mem_has_max_ = true;
+                continue;
+            }
             if (has_memory_) {
                 fail("多于 1 个内存");
                 return;
@@ -1298,9 +1487,24 @@ auto ModuleCompiler::parse_memories_tables() -> void {
                 return;
             }
         } else if (f->is_list("table")) {
-            bool inline_import = false;
-            for (const auto& it : f->items) inline_import = inline_import || it.is_list("import");
-            if (inline_import) continue;
+            if (const Node* imp = inline_import_of(*f); imp != nullptr) {
+                const std::string mod = imp->items.size() >= 3 ? imp->items[1].text : std::string{};
+                const std::string nm = imp->items.size() >= 3 ? imp->items[2].text : std::string{};
+                if (mod != "spectest" || nm != "table") {
+                    fail(std::format("需要非 spectest 表导入 {}.{}", mod, nm));
+                    return;
+                }
+                if (tables_.size() >= 2) {
+                    fail("多于 2 张表");
+                    return;
+                }
+                TableDef t{};
+                t.min = 10;
+                t.max = 20;
+                t.has_max = true;
+                tables_.push_back(t);
+                continue;
+            }
             if (tables_.size() >= 2) {
                 fail("多于 2 张表");
                 return;
@@ -1390,36 +1594,84 @@ auto ModuleCompiler::parse_memories_tables() -> void {
 }
 
 auto ModuleCompiler::parse_elems_data() -> void {
+    // 偏移表达式按**原字节**编码，不做常量折叠：§3.3.7 要求"decode 成功、validate 拒绝"，
+    // 空表达式 / 两条 i32.const / nop / f32.neg 这类非法偏移只有原样编码到字节里，
+    // validator 才有机会拒绝（elem.wast:748-807 / data.wast:412-500）。
+    // 合法偏移（单条 i32.const、global.get、extended-const）照样能解出静态偏移。
+    auto encode_offset = [&](const Node& it, Bytes& raw, std::uint32_t& folded) -> bool {
+        const Node* single = nullptr;
+        if (it.is_list("offset")) {
+            for (std::size_t k = 1; k < it.items.size(); ++k) {
+                if (!emit_init(it.items[k], raw)) return false;
+            }
+            if (it.items.size() == 2) single = &it.items[1];
+        } else {
+            if (!emit_init(it, raw)) return false;
+            single = &it;
+        }
+        if (single != nullptr && single->is_list("i32.const") && single->items.size() >= 2) {
+            std::uint64_t v = 0;
+            if (wast::detail::parse_u64(single->items[1].text, v)) {
+                folded = static_cast<std::uint32_t>(v);
+            }
+        }
+        return true;
+    };
+
     for (const Node* f : fields()) {
         if (f->is_list("elem")) {
             ElemDef e{};
             std::size_t i = 1;
+            // 段名（`(elem $e (i32.const 0) func $f)`）：table.init 用，本驱动不支持
+            // table.init，但名字本身不能当成元素。
+            if (i < f->items.size() && f->items[i].kind == Node::Kind::atom &&
+                f->items[i].text.starts_with("$")) {
+                ++i;
+            }
             if (i < f->items.size() && f->items[i].is_list("table")) {
                 const auto& tn = f->items[i];
                 if (tn.items.size() >= 2) {
                     std::uint32_t idx = 0;
                     std::string nm;
-                    parse_ref(tn.items[1], nm, idx);
-                    e.table = idx;
+                    if (parse_ref(tn.items[1], nm, idx) && idx == 0) {
+                        // 表名 → 下标：v0.2 的表没有名字，只认 0 号表。
+                        e.table = 0;
+                    } else {
+                        e.table = idx;
+                    }
                 }
                 ++i;
             }
             if (i < f->items.size() && f->items[i].is_atom("declare")) {
-                // declarative element segment 只服务于 ref.func 的声明性检查；
-                // 本驱动不支持 ref.func，因此忽略它对运行时/校验没有影响
-                //（select.wast 的主模块就带这一行）。
-                continue;
+                // declarative 段只服务于 ref.func 的声明性检查（select.wast 的主模块带这一行）。
+                e.declarative = true;
+                ++i;
+            } else if (i < f->items.size() && f->items[i].is_atom("passive")) {
+                e.passive = true;
+                ++i;
             }
             if (i < f->items.size() && f->items[i].is_atom("func")) ++i;
-            if (i < f->items.size() &&
-                (f->items[i].is_list("i32.const") || f->items[i].is_list("offset"))) {
-                const auto& off = f->items[i];
-                if (off.items.size() >= 2) {
-                    std::uint64_t v = 0;
-                    (void)wast::detail::parse_u64(off.items[1].text, v);
-                    e.offset = static_cast<std::uint32_t>(v);
+            if (!e.passive && !e.declarative) {
+                if (i < f->items.size() && f->items[i].kind == Node::Kind::list) {
+                    if (!encode_offset(f->items[i], e.raw_offset, e.offset)) {
+                        fail("elem 的偏移表达式不支持");
+                        return;
+                    }
+                    e.has_raw_offset = true;
+                    ++i;
+                } else {
+                    // 没有偏移表达式 ⇒ 文本格式里的被动段（`(elem func $f)`）。
+                    e.passive = true;
                 }
-                ++i;
+            }
+            // 主动段的 `func` 关键字在偏移表达式**之后**（`(elem (i32.const 0) func $f)`）。
+            if (i < f->items.size() && f->items[i].is_atom("func")) ++i;
+            if (i < f->items.size() && f->items[i].kind == Node::Kind::atom &&
+                (f->items[i].text == "funcref" || f->items[i].text == "externref" ||
+                 f->items[i].text == "anyref")) {
+                // 元素是常量表达式（`funcref (ref.func $f)`）的形态：v0.2 不支持引用类型。
+                fail("elem 的元素表达式形态不支持");
+                return;
             }
             for (; i < f->items.size(); ++i) {
                 std::uint32_t idx = 0;
@@ -1442,20 +1694,36 @@ auto ModuleCompiler::parse_elems_data() -> void {
         } else if (f->is_list("data")) {
             DataDef d{};
             std::size_t i = 1;
-            if (i < f->items.size() && f->items[i].is_list("memory")) ++i;
-            if (i < f->items.size() && f->items[i].is_atom("passive")) {
-                fail("passive data 不支持");
-                continue;
+            if (i < f->items.size() && f->items[i].kind == Node::Kind::atom &&
+                f->items[i].text.starts_with("$")) {
+                ++i;  // 段名（`(data $d ...)`）
             }
-            if (i < f->items.size() &&
-                (f->items[i].is_list("i32.const") || f->items[i].is_list("offset"))) {
-                const auto& off = f->items[i];
-                if (off.items.size() >= 2) {
+            if (i < f->items.size() && f->items[i].is_list("memory")) {
+                const auto& mn = f->items[i];
+                if (mn.items.size() >= 2) {
                     std::uint64_t v = 0;
-                    (void)wast::detail::parse_u64(off.items[1].text, v);
-                    d.offset = static_cast<std::uint32_t>(v);
+                    if (wast::detail::parse_u64(mn.items[1].text, v)) {
+                        d.memory = static_cast<std::uint32_t>(v);
+                    }
                 }
                 ++i;
+            }
+            if (i < f->items.size() && f->items[i].is_atom("passive")) {
+                d.passive = true;
+                ++i;
+            }
+            if (!d.passive) {
+                if (i < f->items.size() && f->items[i].kind == Node::Kind::list) {
+                    if (!encode_offset(f->items[i], d.raw_offset, d.offset)) {
+                        fail("data 的偏移表达式不支持");
+                        return;
+                    }
+                    d.has_raw_offset = true;
+                    ++i;
+                } else {
+                    // 没有偏移表达式 ⇒ 被动段（`(data "abc")` 是 memory.init 的数据源）。
+                    d.passive = true;
+                }
             }
             for (; i < f->items.size(); ++i) {
                 if (f->items[i].kind != Node::Kind::str) {
@@ -1513,10 +1781,19 @@ auto ModuleCompiler::parse_exports() -> void {
                 idx = it->second;
             }
             exports_.push_back(ExportDef{name, wasm::ExternKind::global, idx});
-        } else if (desc.is_list("memory")) {
-            exports_.push_back(ExportDef{name, wasm::ExternKind::memory, 0});
-        } else if (desc.is_list("table")) {
-            exports_.push_back(ExportDef{name, wasm::ExternKind::table, 0});
+        } else if (desc.is_list("memory") || desc.is_list("table")) {
+            // 导出项的下标必须原样带上：`(export "a" (memory 1))` 是**越界**导出
+            //（exports.wast:206-240 "unknown memory"），当成 0 号会把它错误地合法化。
+            const bool is_memory = desc.is_list("memory");
+            std::uint32_t idx = 0;
+            if (desc.items.size() >= 2 && desc.items[1].kind == Node::Kind::atom) {
+                std::uint64_t v = 0;
+                if (wast::detail::parse_u64(desc.items[1].text, v)) {
+                    idx = static_cast<std::uint32_t>(v);
+                }
+            }
+            exports_.push_back(ExportDef{
+                name, is_memory ? wasm::ExternKind::memory : wasm::ExternKind::table, idx});
         } else {
             fail("export 描述不支持");
         }
@@ -1766,7 +2043,7 @@ private:
         std::uint32_t imm2 = 0;
         std::vector<std::uint32_t> labels;
         std::uint32_t align = 0;
-        std::uint32_t offset = 0;
+        std::uint64_t offset = 0;
         bool got_align = false;
         bool got_offset = false;
         bool typed_select = false;
@@ -1944,7 +2221,7 @@ private:
                                 why_ = "memarg offset 非法";
                                 return false;
                             }
-                            offset = static_cast<std::uint32_t>(v);
+                            offset = v;
                             got_offset = true;
                         } else if (a.starts_with("align=")) {
                             std::uint64_t v = 0;
@@ -1956,7 +2233,7 @@ private:
                                 why_ = "memarg align 不是 2 的幂";
                                 return false;
                             }
-                            while ((1ull << align) < v) ++align;
+                            while (align < 64 && (1ull << align) < v) ++align;  // ≥2^63 时 align=63..64，校验期必拒
                             got_align = true;
                         } else {
                             why_ = std::format("未知 memarg {}", a);
@@ -1971,7 +2248,7 @@ private:
             }
         }
 
-        put_u8(out_, static_cast<std::uint8_t>(op));
+        put_op(out_, op);
         switch (op) {
             case wasm::Op::br:
             case wasm::Op::br_if:
@@ -2012,7 +2289,7 @@ private:
             default:
                 if (is_memarg_op(op)) {
                     put_u32(out_, align);
-                    put_u32(out_, offset);
+                    put_u64(out_, offset);
                 }
                 break;
         }
@@ -2129,7 +2406,7 @@ private:
         std::uint32_t imm2 = 0;
         std::vector<std::uint32_t> labels;
         std::uint32_t align = 0;
-        std::uint32_t offset = 0;
+        std::uint64_t offset = 0;
         bool got_align = false;
         bool got_offset = false;
         bool typed_select = false;
@@ -2280,7 +2557,7 @@ private:
                                 why_ = "memarg offset 非法";
                                 return false;
                             }
-                            offset = static_cast<std::uint32_t>(v);
+                            offset = v;
                             got_offset = true;
                         } else if (a.starts_with("align=")) {
                             std::uint64_t v = 0;
@@ -2292,7 +2569,7 @@ private:
                                 why_ = "memarg align 不是 2 的幂";
                                 return false;
                             }
-                            while ((1ull << align) < v) ++align;
+                            while (align < 64 && (1ull << align) < v) ++align;  // ≥2^63 时 align=63..64，校验期必拒
                             got_align = true;
                         } else {
                             why_ = std::format("未知 memarg {}", a);
@@ -2320,7 +2597,7 @@ private:
             }
         }
 
-        put_u8(out_, static_cast<std::uint8_t>(op));
+        put_op(out_, op);
         switch (op) {
             case wasm::Op::br:
             case wasm::Op::br_if:
@@ -2361,7 +2638,7 @@ private:
             default:
                 if (is_memarg_op(op)) {
                     put_u32(out_, align);
-                    put_u32(out_, offset);
+                    put_u64(out_, offset);
                 }
                 break;
         }
@@ -2546,16 +2823,26 @@ auto ModuleCompiler::encode() -> void {
         Bytes body;
         put_u32(body, static_cast<std::uint32_t>(elems_.size()));
         for (const auto& e : elems_) {
-            if (e.table == 0) {
-                put_u32(body, 0);
+            if (e.passive || e.declarative) {
+                // flags=1（passive）/ flags=3（declarative）：elemkind + vec(funcidx)
+                put_u32(body, e.declarative ? 3 : 1);
+                put_u8(body, 0x00);  // elemkind = funcref
             } else {
-                put_u32(body, 2);
-                put_u32(body, e.table);
+                if (e.table == 0) {
+                    put_u32(body, 0);
+                } else {
+                    put_u32(body, 2);
+                    put_u32(body, e.table);
+                }
+                if (e.has_raw_offset) {
+                    body.insert(body.end(), e.raw_offset.begin(), e.raw_offset.end());
+                } else {
+                    put_u8(body, static_cast<std::uint8_t>(wasm::Op::i32_const));
+                    put_s32(body, static_cast<std::int32_t>(e.offset));
+                }
+                put_u8(body, 0x0B);
+                if (e.table != 0) put_u8(body, 0x00);  // elemkind = funcref
             }
-            put_u8(body, static_cast<std::uint8_t>(wasm::Op::i32_const));
-            put_s32(body, static_cast<std::int32_t>(e.offset));
-            put_u8(body, 0x0B);
-            if (e.table != 0) put_u8(body, 0x00);  // elemkind = funcref
             put_u32(body, static_cast<std::uint32_t>(e.funcs.size()));
             for (auto f : e.funcs) put_u32(body, f);
         }
@@ -2577,10 +2864,19 @@ auto ModuleCompiler::encode() -> void {
         Bytes body;
         put_u32(body, static_cast<std::uint32_t>(data_.size()));
         for (const auto& d : data_) {
-            put_u32(body, 0);
-            put_u8(body, static_cast<std::uint8_t>(wasm::Op::i32_const));
-            put_s32(body, static_cast<std::int32_t>(d.offset));
-            put_u8(body, 0x0B);
+            if (d.passive) {
+                put_u32(body, 1);  // flags=1：passive，实例化时不写内存
+            } else {
+                put_u32(body, d.memory == 0 ? 0 : 2);
+                if (d.memory != 0) put_u32(body, d.memory);
+                if (d.has_raw_offset) {
+                    body.insert(body.end(), d.raw_offset.begin(), d.raw_offset.end());
+                } else {
+                    put_u8(body, static_cast<std::uint8_t>(wasm::Op::i32_const));
+                    put_s32(body, static_cast<std::int32_t>(d.offset));
+                }
+                put_u8(body, 0x0B);
+            }
             put_u32(body, static_cast<std::uint32_t>(d.bytes.size()));
             body.insert(body.end(), d.bytes.begin(), d.bytes.end());
         }
@@ -2590,9 +2886,32 @@ auto ModuleCompiler::encode() -> void {
 }
 
 auto ModuleCompiler::compile() -> bool {
+    if (has_prebuilt_) {
+        out_ = std::move(prebuilt_);
+        return true;
+    }
+    scan_linking_deps();
     if (mod_.kind != Node::Kind::list || !mod_.is_list("module")) {
         fail("不是 (module ...)");
         return false;
+    }
+    // `(module binary "...")`：字节串原样就是模块，不能再走文本→二进制的重编码
+    // （assert_invalid 里的二进制边界用例只在字节层表达得出来，例如 align=2^31）。
+    if (mod_.items.size() >= 2 && mod_.items[1].kind == Node::Kind::atom &&
+        mod_.items[1].text == "binary") {
+        Bytes raw;
+        for (std::size_t i = 2; i < mod_.items.size(); ++i) {
+            const auto& it = mod_.items[i];
+            if (it.kind != Node::Kind::str) {
+                fail("(module binary ...) 里出现非字符串");
+                return false;
+            }
+            for (char ch : it.text) {
+                raw.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(ch)));
+            }
+        }
+        out_ = std::move(raw);
+        return true;
     }
     parse_types();
     if (unsupported_) return false;
@@ -2652,6 +2971,12 @@ struct ModuleState {
     // 避免在非模块 TU 里 odr-use Vm 的移动构造（MSVC 会在导入方重复发射默认化的
     // Vm::Vm(Vm&&)，与 cupel_interp 里的定义撞车）。
     std::unique_ptr<Result<interp::Vm>> vm{};
+    /// 这个模块 import 了哪些模块的 table/memory/global（编译失败时也要保留）。
+    std::vector<std::string> import_deps{};
+    /// 状态可能被"后来那些 import 了这个模块的 table/memory/global 的模块"改写。
+    /// 本驱动不实现链接，那个模块根本编译不过；此后对该模块的断言就不再可信，
+    /// 只能按 multi-module-linking skip（linking.wast 的 table/memory/global 共享用例）。
+    bool tainted{false};
 };
 
 auto is_canonical_nan(std::uint64_t bits, bool is32) -> bool {
@@ -2688,6 +3013,9 @@ private:
     auto check_trap(ModuleState& st, const wast::Case& c, Counts& counts, bool exhaustion)
         -> void;
     auto check_invalid(const wast::Case& c, Counts& counts) -> void;
+    auto check_module_trap(const wast::Case& c, Counts& counts) -> void;
+    auto consider_import_taint(const std::vector<std::string>& deps) -> void;
+    auto run_script_action(const wast::Case& c) -> void;
     auto fail_line(const std::string& path, const wast::Case& c, std::string_view detail,
                    Counts& counts) -> void;
     auto skip_line(const std::string& path, const wast::Case& c, std::string_view reason,
@@ -2741,11 +3069,21 @@ auto Runner::module_for(const std::string& module_name, ModuleState*& out) -> bo
 
 auto Runner::load_module_text(const std::string& path, ModuleState& st, const Node& mod,
                               bool strict) -> void {
-    ModuleCompiler mc{mod, path, strict};
+    Node storage{};
+    const auto prepared = prepare_module(mod, storage);
+    if (!prepared.error.empty()) {
+        st.compiled = false;
+        st.usable = false;
+        st.why = prepared.error;
+        return;
+    }
+    ModuleCompiler mc{*prepared.node, path, strict};
+    if (prepared.prebuilt) mc.use_prebuilt(prepared.raw);
     if (!mc.compile()) {
         st.compiled = false;
         st.usable = false;
         st.why = mc.error();
+        st.import_deps = mc.mutating_import_deps();
         return;
     }
     st.compiled = true;
@@ -2755,6 +3093,30 @@ auto Runner::load_module_text(const std::string& path, ModuleState& st, const No
     st.memory_pages = mc.memory_min_pages();
     st.func_supported.clear();
     for (const auto& f : mc.funcs()) st.func_supported.push_back(f.supported);
+    if (prepared.prebuilt) {
+        // 二进制模块没有文本来源：导出表 / 函数索引只能从解码结果里取。
+        // 解不出来就如实标成不可用（后续断言计 skip），不要让空导出表冒充"函数不存在"。
+        auto decoded = wasm::decode(st.bytes);
+        if (!decoded) {
+            st.compiled = false;
+            st.usable = false;
+            st.why = std::format("decode 失败 {}: {}", to_code_string(decoded.error().code),
+                                 decoded.error().message);
+            return;
+        }
+        if (auto v = wasm::validate(*decoded)) {
+            st.compiled = false;
+            st.usable = false;
+            st.why = std::format("validate 失败 {}: {}", to_code_string(v->code), v->message);
+            return;
+        }
+        st.exports.clear();
+        for (const auto& e : decoded->exports) {
+            if (e.kind == wasm::ExternKind::func) st.exports[e.name] = e.index;
+        }
+        st.memory_pages = decoded->memory_min_pages;
+        st.func_supported.assign(decoded->imports.size() + decoded->funcs.size(), true);
+    }
 }
 
 auto Runner::ensure_vm(ModuleState& st) -> bool {
@@ -2878,6 +3240,39 @@ auto Runner::check_return(ModuleState& st, const wast::Case& c, Counts& counts) 
     }
 }
 
+/// 规范测试的英文 trap 措辞 ↔ 驱动器错误码/中文消息。
+/// 返回 nullopt = 本驱动没建立对应关系，调用方只能计 skip（不能硬判 pass/fail）。
+[[nodiscard]] auto match_trap(std::string_view want, const Diagnostic& d) -> std::optional<bool> {
+    const std::string& msg = d.message;
+    if (want == "integer divide by zero") return d.code == ErrCode::rt_div_by_zero;
+    if (want == "integer overflow") return d.code == ErrCode::rt_trap && msg.contains("溢出");
+    if (want == "out of bounds memory access") {
+        // 数据段越界是"内存"；元素段越界是"表"（两者都用 rt_oob 表达）。
+        return d.code == ErrCode::rt_oob && !msg.contains("表");
+    }
+    if (want == "out of bounds table access") {
+        return d.code == ErrCode::rt_oob && msg.contains("表");
+    }
+    if (want == "unreachable") return d.code == ErrCode::rt_trap && msg.contains("unreachable");
+    if (want == "undefined element") {
+        return d.code == ErrCode::rt_trap && msg.contains("表槽") && msg.contains("越界");
+    }
+    if (want == "uninitialized element") {
+        return d.code == ErrCode::rt_trap && msg.contains("未初始化");
+    }
+    if (want == "indirect call type mismatch") {
+        return d.code == ErrCode::rt_trap && msg.contains("类型不匹配");
+    }
+    if (want == "call stack exhausted") return d.code == ErrCode::rt_stack_overflow;
+    // 数值转换的两类 trap 文案（规范原文）：NaN 是"invalid conversion to integer"，
+    // 超范围是"integer overflow"——我们内部消息是中文，所以按内部措辞匹配。
+    if (want == "invalid conversion to integer") {
+        return d.code == ErrCode::rt_trap &&
+               (msg.contains("invalid conversion to integer") || msg.contains("NaN"));
+    }
+    return std::nullopt;
+}
+
 auto Runner::check_trap(ModuleState& st, const wast::Case& c, Counts& counts, bool exhaustion)
     -> void {
     const auto& path = st.file;
@@ -2906,24 +3301,14 @@ auto Runner::check_trap(ModuleState& st, const wast::Case& c, Counts& counts, bo
         return;
     }
     const auto& d = r.error();
-    const std::string& msg = d.message;
     const std::string& want = c.expect_msg;
-    bool ok = false;
-    if (want == "integer divide by zero") ok = d.code == ErrCode::rt_div_by_zero;
-    else if (want == "integer overflow") ok = d.code == ErrCode::rt_trap && msg.contains("溢出");
-    else if (want == "out of bounds memory access") ok = d.code == ErrCode::rt_oob;
-    else if (want == "unreachable") ok = d.code == ErrCode::rt_trap && msg.contains("unreachable");
-    else if (want == "undefined element")
-        ok = d.code == ErrCode::rt_trap && msg.contains("表槽") && msg.contains("越界");
-    else if (want == "uninitialized element")
-        ok = d.code == ErrCode::rt_trap && msg.contains("未初始化");
-    else if (want == "indirect call type mismatch")
-        ok = d.code == ErrCode::rt_trap && msg.contains("类型不匹配");
-    else if (want == "call stack exhausted") ok = d.code == ErrCode::rt_stack_overflow;
-    else {
+    const auto mapped = match_trap(want, d);
+    if (!mapped.has_value()) {
         skip_line(path, c, "unmapped-trap-message", counts);
         return;
     }
+    const bool ok = *mapped;
+    const std::string& msg = d.message;
     (void)exhaustion;
     if (ok) counts.add_pass();
     else {
@@ -2934,7 +3319,14 @@ auto Runner::check_trap(ModuleState& st, const wast::Case& c, Counts& counts, bo
 }
 
 auto Runner::check_invalid(const wast::Case& c, Counts& counts) -> void {
-    ModuleCompiler mc{c.module, c.path, true};
+    Node storage{};
+    const auto prepared = prepare_module(c.module, storage);
+    if (!prepared.error.empty()) {
+        skip_line(c.path, c, "driver-unsupported: " + prepared.error, counts);
+        return;
+    }
+    ModuleCompiler mc{*prepared.node, c.path, true};
+    if (prepared.prebuilt) mc.use_prebuilt(prepared.raw);
     if (!mc.compile()) {
         skip_line(c.path, c, "driver-unsupported: " + mc.error(), counts);
         return;
@@ -2954,6 +3346,100 @@ auto Runner::check_invalid(const wast::Case& c, Counts& counts) -> void {
     fail_line(c.path, c, "accepted-invalid: validator 接受了应被拒绝的模块", counts);
 }
 
+/// `(assert_trap (module ...) "msg")`：模块**实例化**时 trap（elem/data 段越界、
+/// 起始段越界等）。以前这类形态整体计 skip；现在真去 decode+validate+实例化，
+/// 用 match_trap 比对原因，覆盖 data.wast / elem.wast 的 bounds 用例。
+auto Runner::check_module_trap(const wast::Case& c, Counts& counts) -> void {
+    Node storage{};
+    const auto prepared = prepare_module(c.module, storage);
+    if (!prepared.error.empty()) {
+        skip_line(c.path, c, "driver-unsupported: " + prepared.error, counts);
+        return;
+    }
+    ModuleCompiler mc{*prepared.node, c.path, false};
+    if (prepared.prebuilt) mc.use_prebuilt(prepared.raw);
+    const auto compiled = mc.compile();
+    // 这类模块按规范会在"trap 之前"先把自己的 elem/data 段写进导入的表/内存
+    //（linking.wast:592-610 就靠这一点）。我们没有链接，写不进去 ⇒ 导出方状态不可信。
+    consider_import_taint(mc.mutating_import_deps());
+    if (!compiled) {
+        skip_line(c.path, c, "driver-unsupported: " + mc.error(), counts);
+        return;
+    }
+    if (mc.memory_min_pages() > 4096) {
+        skip_line(c.path, c, "resource-limit: memory > 4096 pages", counts);
+        return;
+    }
+    auto decoded = wasm::decode(mc.bytes());
+    if (!decoded) {
+        // 期望的是"实例化 trap"，模块本身得先能解码；解不出来说明驱动编码超出实现范围。
+        skip_line(c.path, c,
+                  std::format("driver-unsupported: decode 失败 {}: {}",
+                              to_code_string(decoded.error().code), decoded.error().message),
+                  counts);
+        return;
+    }
+    if (auto v = wasm::validate(*decoded)) {
+        fail_line(c.path, c, "module-invalid: 期望实例化 trap，但模块未通过校验：" + v->message,
+                  counts);
+        return;
+    }
+    auto vm = interp::Vm::load_module(std::move(*decoded));
+    if (vm) {
+        fail_line(c.path, c, "期望实例化 trap，但实例化成功了", counts);
+        return;
+    }
+    const auto& d = vm.error();
+    const auto mapped = match_trap(c.expect_msg, d);
+    if (!mapped.has_value()) {
+        skip_line(c.path, c, "unmapped-trap-message", counts);
+        return;
+    }
+    if (*mapped) {
+        counts.add_pass();
+    } else {
+        fail_line(c.path, c,
+                  std::format("实例化 trap 不匹配：期望 \"{}\"，实际 {}: {}", c.expect_msg,
+                              to_code_string(d.code), d.message),
+                  counts);
+    }
+}
+
+/// 一个模块 import 了别的模块的 table/memory/global，说明"导出方的状态本来会被它改写"；
+/// 本驱动不实现链接（那个模块根本装不进去），因此把导出方标记成 tainted，
+/// 之后对导出方的断言只能 skip——宁可少判，也不能拿没被改写的状态硬判 pass/fail。
+auto Runner::consider_import_taint(const std::vector<std::string>& deps) -> void {
+    for (const auto& dep : deps) {
+        const auto it = named_.find(dep);
+        if (it != named_.end()) it->second->tainted = true;
+    }
+}
+/// 顶层 `(invoke ...)`（脚本动作，不计入 pass/fail）：它改变模块状态，后续断言依赖它。
+///   · 目标函数支持的：**真的执行**（和规范脚本一致）；
+///   · 目标函数含未实现指令 / 模块装不进去 / 执行 trap：状态无法复现 ⇒ 把模块标成
+///     tainted，后续对该模块的断言计 skip（宁可少判，不能拿错误状态硬判）。
+auto Runner::run_script_action(const wast::Case& c) -> void {
+    ModuleState* st = nullptr;
+    if (!module_for(c.action.module, st) || st == nullptr) return;
+    if (!st->compiled) {
+        st->tainted = true;
+        return;
+    }
+    const auto eit = st->exports.find(c.action.name);
+    if (eit == st->exports.end() || eit->second >= st->func_supported.size() ||
+        !st->func_supported[eit->second]) {
+        st->tainted = true;
+        return;
+    }
+    if (!ensure_vm(*st)) {
+        st->tainted = true;
+        return;
+    }
+    std::vector<std::uint64_t> args;
+    args.reserve(c.action.args.size());
+    for (const auto& a : c.action.args) args.push_back(a.bits);
+    if (!(*st->vm)->invoke(eit->second, args)) st->tainted = true;
+}
 auto Runner::run_file(const std::string& name) -> Counts {
     Counts counts{};
     std::string path = dir_;
@@ -2978,9 +3464,8 @@ auto Runner::run_file(const std::string& name) -> Counts {
     std::size_t module_count = 0;
     for (auto& c : parsed.cases) {
         c.path = path;
-        if (c.kind == CaseKind::other &&
-            (c.raw.starts_with("(register") || c.raw.starts_with("(invoke"))) {
-            continue;  // 不是断言：register / 顶层 invoke 不计数
+        if (c.kind == CaseKind::other && c.raw.starts_with("(register")) {
+            continue;  // register 不是断言，也不改模块状态
         }
         switch (c.kind) {
             case CaseKind::module: {
@@ -2997,6 +3482,7 @@ auto Runner::run_file(const std::string& name) -> Counts {
                 all_.push_back(std::move(st));
                 current_ = raw;
                 if (!raw->name.empty()) named_[raw->name] = raw;
+                if (!raw->compiled) consider_import_taint(raw->import_deps);
                 break;
             }
             case CaseKind::assert_return: {
@@ -3013,11 +3499,20 @@ auto Runner::run_file(const std::string& name) -> Counts {
                     skip_line(path, c, "driver-unsupported: " + st->why, counts);
                     break;
                 }
+                if (st->tainted) {
+                    skip_line(path, c, "multi-module-linking: 该模块的 table/memory/global 被后续模块 import（本驱动不实例化链接）", counts);
+                    break;
+                }
                 check_return(*st, c, counts);
                 break;
             }
             case CaseKind::assert_trap:
             case CaseKind::assert_exhaustion: {
+                // `(assert_trap (module ...) "msg")`：实例化期的 trap（段越界），action 为空。
+                if (c.well_formed && !c.action.valid && c.module.kind == Node::Kind::list) {
+                    check_module_trap(c, counts);
+                    break;
+                }
                 if (!c.well_formed || !c.action.valid) {
                     skip_line(path, c, "unsupported-assert", counts);
                     break;
@@ -3029,6 +3524,10 @@ auto Runner::run_file(const std::string& name) -> Counts {
                 }
                 if (!st->compiled) {
                     skip_line(path, c, "driver-unsupported: " + st->why, counts);
+                    break;
+                }
+                if (st->tainted) {
+                    skip_line(path, c, "multi-module-linking: 该模块的 table/memory/global 被后续模块 import（本驱动不实例化链接）", counts);
                     break;
                 }
                 check_trap(*st, c, counts, c.kind == CaseKind::assert_exhaustion);
@@ -3047,9 +3546,52 @@ auto Runner::run_file(const std::string& name) -> Counts {
             case CaseKind::assert_unlinkable:
                 skip_line(path, c, "needs-imports-or-multi-module", counts);
                 break;
-            case CaseKind::other:
-                skip_line(path, c, "unsupported-assert", counts);
+            case CaseKind::other: {
+                // 顶层 `(invoke ...)`：不是断言、不计 pass，但**必须执行**——测试文件用它
+                // 改模块状态（float_memory.wast 的 `(invoke "reset")`）。它 trap 才算失败。
+                if (!c.action.is_invoke) {
+                    skip_line(path, c, "unsupported-assert", counts);
+                    break;
+                }
+                if (!c.action.valid) {
+                    skip_line(path, c, "unsupported-assert", counts);
+                    break;
+                }
+                ModuleState* st = current_;
+                if (st == nullptr) {
+                    skip_line(path, c, "no-module-or-multi-module", counts);
+                    break;
+                }
+                const auto eit = st->exports.find(c.action.name);
+                if (eit == st->exports.end()) {
+                    // 导出函数被驱动丢弃（含不支持的指令时不会进导出表）：这是驱动边界，
+                    // 不能算实现失败。
+                    skip_line(path, c, "driver-unsupported-func", counts);
+                    break;
+                }
+                if (eit->second >= st->func_supported.size() ||
+                    !st->func_supported[eit->second]) {
+                    skip_line(path, c, "driver-unsupported-func", counts);
+                    break;
+                }
+                if (!ensure_vm(*st)) {
+                    skip_line(path, c, "driver-unsupported: " + st->why, counts);
+                    break;
+                }
+                {
+                    std::vector<std::uint64_t> args;
+                    args.reserve(c.action.args.size());
+                    for (const auto& a : c.action.args) args.push_back(a.bits);
+                    auto r = (*st->vm)->invoke(eit->second, args);
+                    if (!r) {
+                        fail_line(path, c,
+                                  std::format("顶层 invoke trap {}: {}",
+                                              to_code_string(r.error().code), r.error().message),
+                                  counts);
+                    }
+                }
                 break;
+            }
         }
     }
     std::println("== {}（module {}）", name + ".wast", module_count);

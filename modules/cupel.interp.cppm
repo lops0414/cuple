@@ -1760,18 +1760,52 @@ void net_close_socket(NativeSocket s) {
 }
 
 /// wasm 的整数截断：NaN 与超范围一律 trap（不是 saturating）。
+///
+/// 边界必须按**目标类型的位宽**算，不能统一用 `double(UINT64_MAX)`：
+///   · 有符号 I（bits = digits+1）：合法区间是 [-2^(bits-1), 2^(bits-1))；
+///     `double(INT64_MAX)` 会向上取整成 2^63，用它当上界会漏掉 2^63（该 trap）——这正是
+///     conversions.wast:178/223 曾经"该 trap 却成功"的根因；
+///   · 无符号 I：合法区间是 [0, 2^bits)；统一用 2^64 会让 i32.trunc_*_u 放行 2^32..2^64，
+///     随后 `static_cast<uint32_t>(double)` 是未定义行为（MSVC 上返回 0）——conversions.wast:100
+///     等 4 条就是这样漏掉的。
 template <class I, class F>
 [[nodiscard]] auto trunc_in_range(F v) noexcept -> bool {
     const auto d = static_cast<double>(v);
     if (!std::isfinite(d)) return false;
     const auto n = std::trunc(d);
+    const double limit = std::ldexp(1.0, std::numeric_limits<I>::digits);
     if constexpr (std::is_signed_v<I>) {
-        return n >= static_cast<double>(std::numeric_limits<I>::min()) &&
-               n <= static_cast<double>(std::numeric_limits<I>::max());
+        return n >= -limit && n < limit;
     } else {
-        // 无符号上限不能用 double(max) 比较：double(UINT64_MAX) 会向上取整到 2^64。
-        return n > -1.0 && n < 18446744073709551616.0;
+        return n >= 0.0 && n < limit;
     }
+}
+
+/// `trunc_sat_*` 的语义：NaN → 0，±inf / 超范围 → 目标类型的最小/最大值。
+/// 与 `trunc_in_range` 共用同一套位宽边界；落在区间内才做转换（此时 C++ 转换有定义）。
+template <class I, class F>
+[[nodiscard]] auto trunc_sat(F v) noexcept -> I {
+    if (std::isnan(static_cast<double>(v))) return I{0};
+    const auto d = std::trunc(static_cast<double>(v));
+    const double limit = std::ldexp(1.0, std::numeric_limits<I>::digits);
+    if constexpr (std::is_signed_v<I>) {
+        if (d <= -limit) return std::numeric_limits<I>::min();
+        if (d >= limit) return std::numeric_limits<I>::max();
+    } else {
+        if (d <= 0.0) return I{0};
+        if (d >= limit) return std::numeric_limits<I>::max();
+    }
+    return static_cast<I>(d);
+}
+
+/// 非饱和截断的 trap 消息：规范区分两种原因（NaN → "invalid conversion to integer"，
+/// 超范围 → "integer overflow"），消息里保留这两个关键词，驱动/宿主才能按规范文案区分。
+template <class F>
+[[nodiscard]] auto trunc_trap_message(std::string_view name, F v) -> std::string {
+    if (std::isnan(static_cast<double>(v))) {
+        return std::format("{} 的参数是 NaN（invalid conversion to integer）", name);
+    }
+    return std::format("{} 参数超出目标整数范围（整数溢出）", name);
 }
 
 /// wasm 的 min/max：NaN 传播，±0 取负零（fmin/fmax 语义不同，不能用 std::min）。
@@ -2244,8 +2278,10 @@ auto Vm::instantiate() -> Status {
     }
     shared_->memory = rt::LinearMemory{min_pages, max_pages};
 
-    // 2) 数据段（越界即实例化失败，规范要求 trap）
+    // 2) 数据段（越界即实例化失败，规范要求 trap）。passive 段只供 memory.init，
+    //    实例化时不写内存（§3.4.10 / bulk-memory）。
     for (const auto& seg : module_->data) {
+        if (seg.passive) continue;
         const auto begin = static_cast<std::uint64_t>(seg.offset);
         if (!shared_->memory.in_bounds(begin, static_cast<std::uint32_t>(seg.bytes.size()))) {
             return failure(ErrCode::rt_oob, SourcePos{},
@@ -2267,6 +2303,8 @@ auto Vm::instantiate() -> Status {
         table_funcs_.assign(module_->tables[0].min, kNoFunc);
         if (module_->tables.size() > 1) funcref_funcs_.assign(module_->tables[1].min, kNoFunc);
         for (const auto& seg : module_->elems) {
+            // passive / declarative 段不写表（declarative 只为 ref.func 的声明性检查）。
+            if (seg.passive || seg.declarative) continue;
             std::vector<std::uint32_t>* slots = nullptr;
             if (seg.table_index == 0) {
                 slots = &table_funcs_;
@@ -2277,8 +2315,12 @@ auto Vm::instantiate() -> Status {
                                std::format("元素段指向不存在的表 {}", seg.table_index));
             }
             if (static_cast<std::uint64_t>(seg.offset) + seg.funcs.size() > slots->size()) {
-                return failure(ErrCode::wasm_bad_section, SourcePos{},
-                               std::format("元素段越出函数表范围（表 {}，偏移 {}，{} 项，表大小 {}）",
+                // 规范 §4.5.4：元素段越出表范围是**实例化期 trap**（不是模块非法），
+                // 所以用 rt_oob 而不是 wasm_bad_section；elem.wast 的
+                // "(assert_trap (module ...) "out of bounds table access")" 依赖这一点。
+                return failure(ErrCode::rt_oob, SourcePos{},
+                               std::format("元素段越出函数表范围（out of bounds table access；"
+                                           "表 {}，偏移 {}，{} 项，表大小 {}）",
                                            seg.table_index, seg.offset, seg.funcs.size(),
                                            slots->size()));
             }
@@ -9555,7 +9597,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto v = pop_f32();
                 const auto is_s = ins.op == wasm::Op::i32_trunc_f32_s;
                 if (is_s ? !trunc_in_range<std::int32_t>(v) : !trunc_in_range<std::uint32_t>(v)) {
-                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    trap_now(ErrCode::rt_trap, trunc_trap_message(wasm::op_name(ins.op), v));
                     break;
                 }
                 push(zero_extend(is_s ? static_cast<std::uint32_t>(static_cast<std::int32_t>(v))
@@ -9568,7 +9610,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto v = pop_f64();
                 const auto is_s = ins.op == wasm::Op::i32_trunc_f64_s;
                 if (is_s ? !trunc_in_range<std::int32_t>(v) : !trunc_in_range<std::uint32_t>(v)) {
-                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    trap_now(ErrCode::rt_trap, trunc_trap_message(wasm::op_name(ins.op), v));
                     break;
                 }
                 push(zero_extend(is_s ? static_cast<std::uint32_t>(static_cast<std::int32_t>(v))
@@ -9581,7 +9623,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto v = static_cast<double>(pop_f32());
                 const auto is_s = ins.op == wasm::Op::i64_trunc_f32_s;
                 if (is_s ? !trunc_in_range<std::int64_t>(v) : !trunc_in_range<std::uint64_t>(v)) {
-                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    trap_now(ErrCode::rt_trap, trunc_trap_message(wasm::op_name(ins.op), v));
                     break;
                 }
                 push(is_s ? static_cast<std::uint64_t>(static_cast<std::int64_t>(v))
@@ -9594,11 +9636,60 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto v = pop_f64();
                 const auto is_s = ins.op == wasm::Op::i64_trunc_f64_s;
                 if (is_s ? !trunc_in_range<std::int64_t>(v) : !trunc_in_range<std::uint64_t>(v)) {
-                    trap_now(ErrCode::rt_trap, std::format("{} 参数超范围", wasm::op_name(ins.op)));
+                    trap_now(ErrCode::rt_trap, trunc_trap_message(wasm::op_name(ins.op), v));
                     break;
                 }
                 push(is_s ? static_cast<std::uint64_t>(static_cast<std::int64_t>(v))
                           : static_cast<std::uint64_t>(v));
+                ++fr.pc;
+                break;
+            }
+            // —— 非陷阱饱和转换（0xFC 0x00..0x07）：NaN→0，±inf/超范围→min/max ——
+            case wasm::Op::i32_trunc_sat_f32_s: {
+                const auto v = pop_f32();
+                push(zero_extend(static_cast<std::uint32_t>(trunc_sat<std::int32_t>(v))));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_trunc_sat_f32_u: {
+                const auto v = pop_f32();
+                push(zero_extend(trunc_sat<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_trunc_sat_f64_s: {
+                const auto v = pop_f64();
+                push(zero_extend(static_cast<std::uint32_t>(trunc_sat<std::int32_t>(v))));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_trunc_sat_f64_u: {
+                const auto v = pop_f64();
+                push(zero_extend(trunc_sat<std::uint32_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_sat_f32_s: {
+                const auto v = pop_f32();
+                push(static_cast<std::uint64_t>(trunc_sat<std::int64_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_sat_f32_u: {
+                const auto v = pop_f32();
+                push(trunc_sat<std::uint64_t>(v));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_sat_f64_s: {
+                const auto v = pop_f64();
+                push(static_cast<std::uint64_t>(trunc_sat<std::int64_t>(v)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i64_trunc_sat_f64_u: {
+                const auto v = pop_f64();
+                push(trunc_sat<std::uint64_t>(v));
                 ++fr.pc;
                 break;
             }

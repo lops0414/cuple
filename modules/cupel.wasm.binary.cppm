@@ -195,6 +195,52 @@ private:
     std::uint32_t start_{0};
 };
 
+/// 访存指令的自然对齐指数（align hint 的合法上界，见 spec validation
+/// "alignment must not be larger than natural"）。编码器用它钳制提示：
+/// lowering 里有按"逻辑槽尺寸"传提示的地方（8 字节用户值槽上发 i32.store），
+/// 提示会比 opcode 的访问宽度大——语义无害（提示只是提示），但那是非法模块。
+[[nodiscard]] constexpr auto memarg_natural_align(Op o) noexcept -> std::uint32_t {
+    switch (o) {
+        case Op::i32_load8_s:
+        case Op::i32_load8_u:
+        case Op::i64_load8_s:
+        case Op::i64_load8_u:
+        case Op::i32_store8:
+        case Op::i64_store8: return 0;
+        case Op::i32_load16_s:
+        case Op::i32_load16_u:
+        case Op::i64_load16_s:
+        case Op::i64_load16_u:
+        case Op::i32_store16:
+        case Op::i64_store16: return 1;
+        case Op::i32_load:
+        case Op::i32_store:
+        case Op::f32_load:
+        case Op::f32_store:
+        case Op::i64_load32_s:
+        case Op::i64_load32_u:
+        case Op::i64_store32:
+        case Op::i32_atomic_load:
+        case Op::i32_atomic_store:
+        case Op::i32_atomic_rmw_add:
+        case Op::i32_atomic_rmw_xchg:
+        case Op::i32_atomic_rmw_cmpxchg:
+        case Op::memory_atomic_notify:
+        case Op::memory_atomic_wait32: return 2;
+        case Op::i64_load:
+        case Op::i64_store:
+        case Op::f64_load:
+        case Op::f64_store:
+        case Op::i64_atomic_load:
+        case Op::i64_atomic_store:
+        case Op::i64_atomic_rmw_add:
+        case Op::i64_atomic_rmw_xchg:
+        case Op::i64_atomic_rmw_cmpxchg:
+        case Op::memory_atomic_wait64: return 3;
+        default: return 2;
+    }
+}
+
 /// 指令发射器：只负责把 opcode + 立即数写成字节。
 class CodeBuilder {
 public:
@@ -202,7 +248,11 @@ public:
 
     void op(Op o) {
         const auto raw = static_cast<std::uint16_t>(o);
-        if (raw > 0xFF) {
+        if (raw >= 0xFC00 && raw <= 0xFCFF) {
+            // 饱和转换：0xFC 前缀 + 子操作码（§3.3.1.8）。
+            raw_.push_back(std::byte{0xFC});
+            raw_.push_back(static_cast<std::byte>(raw & 0xFFu));
+        } else if (raw > 0xFF) {
             // threads 提案：0xFE 前缀 + 子操作码（§6.4）。内部枚举值 = 0xFE00 | sub。
             raw_.push_back(std::byte{0xFE});
             raw_.push_back(static_cast<std::byte>(raw & 0xFFu));
@@ -355,6 +405,13 @@ public:
         f64(v);
     }
     void load(Op o, std::uint32_t align, std::uint32_t offset) {
+        op(o);
+        // 提示不能大于自然对齐（§3.3 校验规则）；超过时钳制，保证产物合法。
+        u32(std::min(align, memarg_natural_align(o)));
+        u32(offset);
+    }
+    /// 不做自然对齐钳制：**只供测试**构造"align 提示非法"的模块，验证校验器拒绝。
+    void load_unchecked(Op o, std::uint32_t align, std::uint32_t offset) {
         op(o);
         u32(align);
         u32(offset);
@@ -701,6 +758,32 @@ struct Reader {
         return result;
     }
 
+    /// 无符号 LEB128（最多 10 字节）。访存 offset 在 wasm 3.0 二进制里是 u64：
+    /// 32 位内存的上限检查交给 validator（"offset out of range" 是 invalid 而非 malformed）。
+    auto u64() -> std::uint64_t {
+        std::uint64_t result = 0;
+        std::uint32_t shift = 0;
+        for (int i = 0; i < 10; ++i) {
+            const auto b = u8();
+            if (!ok()) return 0;
+            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                // 第 10 字节只允许低 1 位（64 位），高位非零是非法编码。
+                if (i == 9 && (b & 0x7E) != 0) {
+                    fail(ErrCode::wasm_bad_section);
+                    return 0;
+                }
+                return result;
+            }
+            shift += 7;
+            if (i == 9) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
+            }
+        }
+        return result;
+    }
+
     auto s64() -> std::int64_t {
         std::uint64_t result = 0;
         std::uint32_t shift = 0;
@@ -856,6 +939,8 @@ struct RawInstr {
     ValType blocktype{ValType::empty};
     /// `br_table` 的标签表（含末尾 default）；其它指令为空。
     std::vector<std::uint32_t> label_table{};
+    /// memarg 的 offset 超过了 u32（32 位内存的合法上限）；由 validator 拒绝。
+    bool offset_overflow{false};
 };
 
 /// 待回填的分支目标：br/br_if 的落点，或 try_table 里 catch 子句的落点。
@@ -967,7 +1052,26 @@ struct OpenStruct {
             return false;
         }
         auto op = static_cast<Op>(byte);
-        if (byte == 0xFE) {
+        if (byte == 0xFC) {
+            // 饱和转换前缀：紧跟一个子操作码（§3.3.1.8）。
+            const auto sub = r.u8();
+            if (!r.ok()) return false;
+            switch (sub) {
+                case 0x00: op = Op::i32_trunc_sat_f32_s; break;
+                case 0x01: op = Op::i32_trunc_sat_f32_u; break;
+                case 0x02: op = Op::i32_trunc_sat_f64_s; break;
+                case 0x03: op = Op::i32_trunc_sat_f64_u; break;
+                case 0x04: op = Op::i64_trunc_sat_f32_s; break;
+                case 0x05: op = Op::i64_trunc_sat_f32_u; break;
+                case 0x06: op = Op::i64_trunc_sat_f64_s; break;
+                case 0x07: op = Op::i64_trunc_sat_f64_u; break;
+                default:
+                    why = std::format("未知的 0xFC 子操作码 0x{:02X}（位于 pc {}）", sub,
+                                      f.code.size());
+                    r.fail(ErrCode::wasm_bad_opcode);
+                    return false;
+            }
+        } else if (byte == 0xFE) {
             // threads 提案的 0xFE 前缀：紧跟一个子操作码（§6.4）。
             const auto sub = r.u8();
             if (!r.ok()) return false;
@@ -1016,8 +1120,13 @@ struct OpenStruct {
             case Imm::localidx: raw.u1 = r.u32(); break;
             case Imm::globalidx: raw.u1 = r.u32(); break;
             case Imm::memarg:
-                raw.u1 = r.u32();  // align
-                raw.u2 = r.u32();  // offset
+                raw.u1 = r.u32();  // align（2 的幂的指数）
+                {
+                    // offset 在 wasm 3.0 是 u64；32 位内存要求 < 2^32（校验期判）。
+                    const auto off = r.u64();
+                    raw.u2 = static_cast<std::uint32_t>(off);
+                    raw.offset_overflow = off > 0xFFFF'FFFFull;
+                }
                 break;
             case Imm::memidx: raw.u1 = r.u32(); break;
             case Imm::tagidx: raw.u1 = r.u32(); break;
@@ -1294,6 +1403,7 @@ struct OpenStruct {
                     case Imm::memarg:
                         ins.a = raw.u2;  // offset
                         ins.b = raw.u1;  // align
+                        if (raw.offset_overflow) f.memarg_offset_overflow = true;
                         break;
                     case Imm::typeidx_table:
                         ins.a = raw.u1;  // typeidx
@@ -1306,6 +1416,77 @@ struct OpenStruct {
             }
         }
     }
+}
+
+/// 常量表达式（全局初值 / elem·data 段偏移）：读到配对的收尾 `end` 为止。
+///
+/// 只把指令**形状**记成 Instr 交给 validate 判（规范要求"decode 成功、validate 拒绝"：
+/// global.wast、elem.wast:748-807、data.wast:412-500 的 assert_invalid 都是这个形态，
+/// 例如空表达式、两条 i32.const、`nop`、`f32.neg`）。因此这里**不做**类型/元数判断，
+/// 但必须认识每条指令的立即数长度——否则会错位读出垃圾字节。
+/// 完全不认识的指令（引用类型、控制流等）在解码期就失败：常量表达式里它们本来也非法，
+/// 而让未校验的字节流入执行期更危险。
+[[nodiscard]] auto decode_const_expr(Reader& r, std::vector<Instr>& out, std::string& why)
+    -> bool {
+    while (r.ok()) {
+        const auto b = r.u8();
+        if (!r.ok()) break;
+        if (b == static_cast<std::uint8_t>(Op::end)) return true;
+        Instr ins{};
+        switch (b) {
+            case 0x41:  // i32.const
+                ins.op = Op::i32_const;
+                ins.a = static_cast<std::uint32_t>(r.s64());
+                break;
+            case 0x42: {  // i64.const
+                const auto v = static_cast<std::uint64_t>(r.s64());
+                ins.op = Op::i64_const;
+                ins.a = static_cast<std::uint32_t>(v & 0xFFFF'FFFFull);
+                ins.b = static_cast<std::uint32_t>(v >> 32);
+                break;
+            }
+            case 0x43:  // f32.const
+                ins.op = Op::f32_const;
+                ins.a = r.f32_bits();
+                break;
+            case 0x44: {  // f64.const
+                const auto v = r.f64_bits();
+                ins.op = Op::f64_const;
+                ins.a = static_cast<std::uint32_t>(v & 0xFFFF'FFFFull);
+                ins.b = static_cast<std::uint32_t>(v >> 32);
+                break;
+            }
+            case 0x23:  // global.get
+                ins.op = Op::global_get;
+                ins.a = r.u32();
+                break;
+            case 0x00:  // unreachable
+            case 0x01:  // nop
+                // 这些指令在常量表达式里**非法**，但按规范 decode 仍要成功、由 validate 拒绝
+                //（data.wast:472-494 / elem.wast:791-808 的 "constant expression required"）。
+                ins.op = static_cast<Op>(b);
+                break;
+            default:
+                // 0x45..0xC4 是无数值立即数的数值指令（i32.ctz / f32.neg / sign-ext…）：
+                // 解码器只需保留 opcode，类型/常量性留给 validate 判。
+                if (b >= 0x45 && b <= 0xC4) {
+                    ins.op = static_cast<Op>(b);
+                } else {
+                    why = std::format("常量表达式里出现不支持的指令 0x{:02x}", b);
+                    r.fail(ErrCode::wasm_bad_section);
+                    return false;
+                }
+                break;
+        }
+        out.push_back(ins);
+    }
+    why = "常量表达式缺少收尾 end";
+    return false;
+}
+
+/// 段偏移表达式的便捷值：只有"恰好一条 i32.const"时才有静态偏移。
+inline void capture_offset(const std::vector<Instr>& expr, std::uint32_t& offset) {
+    if (expr.size() == 1 && expr[0].op == Op::i32_const) offset = expr[0].a;
 }
 
 }  // namespace
@@ -1478,30 +1659,37 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             case kSectionElem: {
                 const auto n = sub.u32();
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
-                    // flags=0：active + 0 号表（MVP 形态）；flags=2：active + tableidx + elemkind。
+                    // flags 低 3 位：bit0 = passive/declarative 形态，bit1 = 显式 tableidx。
+                    //   0 = active, table 0       1 = passive
+                    //   2 = active + tableidx     3 = declarative
+                    //   4..7 = 表达式形态（元素是常量表达式而不是 funcidx）——v0.2 不支持。
                     ElemSegment e{};
                     const auto elem_flags = sub.u32();
-                    if (elem_flags == 0) {
-                        e.table_index = 0;
-                    } else if (elem_flags == 2) {
+                    if (elem_flags > 3) {
+                        return fail<WasmModule>(
+                            ErrCode::wasm_bad_section, SourcePos{},
+                            std::format("不支持的 elem 段形态 flags={}（表达式形态未实现）",
+                                        elem_flags));
+                    }
+                    e.passive = elem_flags == 1;
+                    e.declarative = elem_flags == 3;
+                    if (elem_flags == 2) {
                         e.table_index = sub.u32();
-                        // 注意顺序：elemkind 在偏移表达式**之后**（wasm：flags, tableidx, expr, elemkind, vec）
-                    } else {
-                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                                std::format("不支持的 elem 段形态 flags={}",
-                                                            elem_flags));
+                    }  // 其余形态的目标表固定是 0（passive/declarative 根本不写表）
+                    std::string why{};
+                    if (!e.passive && !e.declarative) {
+                        if (!decode_const_expr(sub, e.offset_expr, why)) {
+                            return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{}, why);
+                        }
+                        capture_offset(e.offset_expr, e.offset);
                     }
-                    const auto opb = sub.u8();
-                    if (opb != static_cast<std::uint8_t>(Op::i32_const)) {
-                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                                "元素段的偏移必须是 i32.const");
+                    // elemkind 紧跟在偏移表达式之后（flags 1/2/3 才有）。
+                    if (elem_flags == 1 || elem_flags == 2 || elem_flags == 3) {
+                        if (sub.u8() != 0x00) {
+                            return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                    "elemkind 只支持 funcref(0)");
+                        }
                     }
-                    e.offset = static_cast<std::uint32_t>(sub.s64());
-                    if (sub.u8() != static_cast<std::uint8_t>(Op::end)) {
-                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                                "元素段偏移表达式缺少 end");
-                    }
-                    if (elem_flags == 2) (void)sub.u8();  // elemkind（0 = funcref）
                     const auto cnt = sub.u32();
                     for (std::uint32_t k = 0; k < cnt && sub.ok(); ++k) {
                         e.funcs.push_back(sub.u32());
@@ -1651,14 +1839,24 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             case kSectionData: {
                 const auto n = sub.u32();
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
+                    // flags：0 = active + 0 号内存，1 = passive，2 = active + memoryidx。
+                    // 语义（是否越界 / 目标内存是否存在）交给 validate 判：
+                    // data.wast:336-409 要求 decode 成功、validate 拒绝。
                     const auto flags = sub.u32();
                     DataSegment d{};
-                    if (flags == 0) {
-                        const auto opb = sub.u8();
-                        if (opb == static_cast<std::uint8_t>(Op::i32_const)) {
-                            d.offset = static_cast<std::uint32_t>(sub.s64());
+                    std::string why{};
+                    if (flags == 0 || flags == 2) {
+                        if (flags == 2) d.memory_index = sub.u32();
+                        if (!decode_const_expr(sub, d.offset_expr, why)) {
+                            return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{}, why);
                         }
-                        (void)sub.u8();  // end
+                        capture_offset(d.offset_expr, d.offset);
+                    } else if (flags == 1) {
+                        d.passive = true;
+                    } else {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                std::format("不支持的 data 段形态 flags={}",
+                                                            flags));
                     }
                     const auto len = sub.u32();
                     d.bytes = sub.raw(len);

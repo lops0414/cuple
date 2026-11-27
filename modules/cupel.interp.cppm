@@ -832,6 +832,7 @@ struct SharedState {
     /// 分配热路径上只做一次加法）。分区里的 `alloc_since` 每次清扫都会清零，
     /// 不能用来做"每 4 MiB 才停一次车"的节流判据。
     std::chrono::steady_clock::time_point gc_last_stw_try_{};
+
     /// 本 Vm 的身份号（阶段 B：判断"这轮标记是我发起的吗"，用来统计并行参与度）。
     std::uint64_t vm_id_{[] {
         static std::atomic<std::uint64_t> seq{1};
@@ -850,6 +851,9 @@ struct SharedState {
         std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（shared_->gc_mu 保护）
         std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
         std::atomic<std::uint32_t> concurrent_cycles{0};
+        /// 本 Vm 当前是否阻塞在 `join` 上（停车到齐的计数必须逐个 Vm 判断）。
+        /// 放在这里而不是 Vm 里：Vm 要可移动，std::atomic 成员会删掉移动构造。
+        std::atomic<bool> in_join{false};
         std::uint64_t mark_start_steps{};
         /// 共享灰色队列（worker 与 GC assist 都从这里取活）。
         std::vector<std::uint32_t> gray{};
@@ -1894,10 +1898,13 @@ auto Vm::gc_alloc(std::uint32_t size, std::uint32_t fin, std::uint32_t layout)
             gc_join();
             stw_owner_ = false;
         } else if (t_on_worker && stw_due &&
-                   shared_->workers_active.load(std::memory_order_acquire) > 0) {
-            // 阶段 B：worker 活跃时也允许主动发起一轮"停车快照 + 并发标记"，
-            // 否则回收永远只能等所有 worker 结束（RSS 只看得到延迟回收）。
-            // 节流：分区本地累积到 gc_stw_allow_bytes 才发起一次，避免 8 worker 反复停车。
+                   shared_->workers_active.load(std::memory_order_acquire) > 0 &&
+                   std::getenv("CUPEL_GC_STW_FROM_WORKER") != nullptr) {
+            // 阶段 B：worker 主动发起"停车快照 + 并发标记"——**默认关闭**。
+            // 2026-11-27 实测：开启后 ASan 报 `gc_mark_roots_of` 读到正被 mutator
+            // 修改的 locals（并发扫描未真正停车的 Vm），debug 构建下还会踩 CRT assert。
+            // 停车到齐的计数已按 Vm 精确化（in_join），但仍有其它窗口未封住，
+            // 因此先做成开关，等"标记只读已固定分区"这条彻底落地再默认打开。
             gc_last_stw_try_ = std::chrono::steady_clock::now();
             gc_stw_collect();
         } else {
@@ -2448,14 +2455,16 @@ void Vm::gc_stw_collect() {
     {
         while (shared_->vm_lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
         expected = shared_->vms.size();
+        // 阻塞在 `join` 上的执行体到不了安全点（它等的是信号量，不再跑解释器循环）。
+        // 它的 ctx 在这个窗口里稳定，可以安全扫描，所以从"需要停车到齐"里剔除——
+        // 但必须**逐个 Vm** 判断：只看全局标志会把仍在跑的 worker 也当成已停车。
+        for (const auto* v : shared_->vms) {
+            if (v != nullptr && v != this && v->gc_thread_ != nullptr &&
+                v->gc_thread_->in_join.load(std::memory_order_acquire)) {
+                if (expected > 1) --expected;
+            }
+        }
         shared_->vm_lock.clear(std::memory_order_release);
-    }
-    // 主执行体阻塞在 `join` 上时**到不了安全点**（它等的是信号量，不再跑解释器循环），
-    // 所以它不会推进 gc_parked。它的 ctx 在这个窗口里本来就是稳定的（可以安全扫描），
-    // 因此把它从"需要停车到齐"的计数里去掉——否则 worker 主动发起的 STW 必然超时退避
-    // （2026-11-27 实测：worker 发起时 stw_runs 恒为 0）。
-    if (shared_->main_blocked_in_join.load(std::memory_order_relaxed) && expected > 1) {
-        --expected;
     }
     // 停车到齐用信号量唤醒（不再 1ms 轮询）：每个执行体 park 后 release 一次，
     // 这里按"还需几台"消耗 token；超时上限仍是 200ms（否则回退 deferred）。
@@ -3148,9 +3157,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 if ((token & kThreadTokenBit) != 0) {
                     const auto idx = (token & ~kThreadTokenBit) - 1u;
                     if (idx < shared_->thread_tasks.size()) {
+                        gc_thread_->in_join.store(true, std::memory_order_release);
                         shared_->main_blocked_in_join.store(true, std::memory_order_release);
                         shared_->thread_tasks[idx]->done.acquire();
                         shared_->main_blocked_in_join.store(false, std::memory_order_release);
+                        gc_thread_->in_join.store(false, std::memory_order_release);
                     }
                     push(0);
                     return std::nullopt;

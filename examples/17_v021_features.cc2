@@ -1,0 +1,59 @@
+// ===========================================================================
+// 17_v021_features.cc2 —— v0.21 语言/运行时增量（见 TODO.md 的 P7/P8 收口）
+// 特性：FEAT-ENUM-001（@enum 枚举）/ FEAT-SEMA-016（static 局部一次性初始化）
+//       FEAT-FUNC-010（脚本函数真多值返回）/ FEAT-FUNC-011（标量 out 参数）
+//       FEAT-GENERIC-008（concept 约束）/ FEAT-STD-OPT-001（optional 通用载荷）
+//       FEAT-STD-ALGO-001（容器算法自由函数形态）/ FEAT-ERR-CODE-001（std::error 码/分类）
+// 运行：cupel examples/17_v021_features.cc2
+// 期望输出：
+//   enum=blue code=2
+//   static=1 2
+//   multi=2 1
+//   out=4 1
+//   generic=7
+//   opt=42 -1
+//   algo=3 sum=11 find=2
+//   error=42 parse bad token
+//   exit code = 0
+// ===========================================================================
+
+Color: @enum type = { red; green; blue; };
+Small: concept = (T) -> bool = { return T is integer; };
+
+identity: <T: Small>(x: T) -> T = { return x; }
+divmod: (a: i64, b: i64) -> (q: i64, r: i64) = { return (a / b, a % b); }
+split: (x: i64, out half: i64, out rem: i64) = { half = x / 2; rem = x % 2; }
+counter: () -> i64 = { static n: i64 = 0; n += 1; return n; }
+
+main: () -> int = {
+    c: Color = Color::blue;
+    std::println("enum=(c)$ code=(c as int)$");
+
+    std::println("static=(counter())$ (counter())$");
+
+    (q, r) := divmod(9, 4);
+    std::println("multi=(q)$ (r)$");
+
+    a: i64 = 0;
+    b: i64 = 0;
+    split(9, a, b);
+    std::println("out=(a)$ (b)$");
+
+    code := identity(7);
+    std::println("generic=(code)$");
+
+    o: std::optional<i32> = 42;
+    e: std::optional<i32> = ();
+    std::println("opt=(o.value())$ (e.value_or(-1))$");
+
+    v := std::vector<i64>();
+    v.push_back(3); v.push_back(1); v.push_back(3); v.push_back(7);
+    std::sort(v);
+    std::println("algo=(std::unique(v))$ sum=(std::sum(v))$ find=(std::find(v, 7).value_or(-1))$");
+
+    try { throw(std::error{ .code = 42, .category = "parse", .message = "bad token" }); }
+    catch(err: std::error) {
+        std::println("error=(err.code())$ (err.category())$ (err.message())$");
+    }
+    return 0;
+}

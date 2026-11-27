@@ -35,12 +35,13 @@
 | `14_concurrency_stress.cc2` | **并发压力**：2 生产者/2 消费者跨线程通道、4 线程原子累加、GC 短命对象压力、select 超时 | FEAT-THR-001/002/005/009, FEAT-CHAN-001..003, FEAT-GC-001 | 否 |
 | `15_interop_advanced.cc2` | 互操作组合用法：多参数 i64、bool 返回、浮点常量、宿主对象字段/方法、回调多次触发 | FEAT-INT-001..003, FEAT-INT-010 | **是**（`host_demo`）|
 | `16_stdlib_extras.cc2` | 标准库常用内建：`std::to_string`、`std::min/max/abs`、string 成员（大小写/替换/去空白/重复） | FEAT-STD-138, FEAT-STD-139 | 否 |
+| `17_v021_features.cc2` | **v0.21 增量**：`@enum`、`static` 局部一次性初始化、脚本函数真多值返回、标量 `out` 参数、concept 约束、`optional` 通用载荷、容器算法自由函数、`std::error` 码/分类 | FEAT-ENUM-001, FEAT-SEMA-016, FEAT-FUNC-010/011, FEAT-GENERIC-008, FEAT-STD-OPT-001, FEAT-STD-ALGO-001, FEAT-ERR-CODE-001 | 否 |
 
 手工运行（等价于 CI 的两条门禁）：
 
 ```bash
 # ① 01–09、11–14：纯脚本，进程内解释器直接跑（= ctest -R cupel_examples）
-for f in examples/0*.cc2 examples/1[1234]_*.cc2; do
+for f in examples/0*.cc2 examples/1[12347]_*.cc2; do
   cupel "$f" || echo "FAILED: $f"
 done
 

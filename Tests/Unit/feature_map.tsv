@@ -177,11 +177,13 @@ FEAT-STD-002	§2.1	容器 for（元素语义按类别：用户类型引用、uni
 FEAT-CONTRACT-001	§2.1	pre/post 契约：pre 体前求值；post 在 return 路径检查（post(r: 条件) 绑定返回值，sret 时别名目的地址）；违反打印消息后陷阱	done	Tests/Unit/lang/container_test.cpp	5
 FEAT-LAMBDA-001	§2.1	无捕获 lambda：语法层 λ-lifting 成合成函数（_lambda_N），表达式处留函数名；作为 sort 比较器使用；捕获列表随 §17.2 交付	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-SORT	§8	vector.sort(cmp)：标量元素冒泡排序（O(n²) 为 v0.1 诚实边界），比较器必须 (T,T)->bool	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-GC-001	§5	`@managed`：引用语义、4 字节句柄、句柄拷贝不复制对象（与 @value 互斥）	done	Tests/Unit/lang/gc_test.cpp	3
+FEAT-GC-001	§5	图类型的引用语义：自引用类型自动成为图类型，句柄拷贝不复制对象；`this` 在方法里是 4 字节句柄	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-002	§5	环可回收：标记-清除能回收互相引用的对象团，保守根扫描（局部清零防假根）	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-003	§22.6	托管对象的析构降级为 finalizer：时机在回收时、只对不可达对象、安全点执行	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-004	§5	GC 统计经 C++ Vm::gc_stats() 只读访问器（脚本侧无 GC API）；分配压力自动触发	done	Tests/Unit/lang/gc_test.cpp	2
-FEAT-GC-005	§8	`std::optional<T>`（T 限 @managed，4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-005	§8	`std::optional<T>`（T 为图类型时是 4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-015	§22.2	图类型由类型引用图自动判定（自环/SCC>1）：无引用边的类型零 GC 分配，自引用类型走 GC 堆并按句柄访问	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-016	§22.2	`@managed` 已在 v0.21 删除：写旧标注报 E_SEMA_0201 并提示改用自引用字段	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-006	§5.1	异步 GC：分配超阈值自动启动后台标记/清扫（SATB 写屏障 + 快照根，与 mutator 并行）（统计经 C++ 访问器）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-007	§5.1	高压下的循环引用回收：300 个环（9000 节点）+ 3 万垃圾，自动并发回收后 live=0	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-008	§5.1	SATB 插入屏障压力：标记期间持续把新节点挂到链尾，2 万节点链遍历完整	done	Tests/Unit/lang/gc_test.cpp	1

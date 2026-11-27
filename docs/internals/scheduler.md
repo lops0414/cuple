@@ -95,9 +95,9 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 - 主构建 / `ctest --preset asan` 均 25/25（2026-11-24）；ASan 预设带 `CUPEL_GC_STRESS=1`。
 
 
-**2026-11-24 新证据：多 worker 下的 `@managed` 分配会堆损坏（0xC0000374）—— 已于 2026-11-25 修复**
+**2026-11-24 新证据：多 worker 下的 图类型 分配会堆损坏（0xC0000374）—— 已于 2026-11-25 修复**
 
-写 STW 基准时发现的：4 个 `thread::spawn` 各自循环 `Node()`（`@managed` 类型）+ 主线程也分配，
+写 STW 基准时发现的：4 个 `thread::spawn` 各自循环 `Node()`（图类型 类型）+ 主线程也分配，
 程序直接以 **0xC0000374（堆损坏）** 退出；把规模降到 4×400 次仍然复现。字符串分配走线性内存堆，
 不触发该问题（所以早期的并发基准没暴露它）。
 
@@ -113,12 +113,12 @@ F4-b2 会把它们收拢到 `SharedState`，由多个 worker 的 `Vm`/`ExecCtx` 
 所以 worker 不会自行开标记线程——真正需要多线程 GC（每线程根、并行标记、原子屏障）的
 部分仍是 TODO §6.7 的剩余项。
 
-**编译期防呆已撤销**：`E_SEMA_0201`（线程体里分配 `@managed`）与其调用链检查（原 GUARD-001/002
+**编译期防呆已撤销**：`E_SEMA_0201`（线程体里分配 图类型）与其调用链检查（原 GUARD-001/002
 用例，已删除）不再需要；取而代之的是回归用例 **FEAT-F4-GC-001**
 （4 worker × 400 次分配）与 **FEAT-F4-GC-002**（线程体 + 调用链分配后 join），
 位于 `Tests/Unit/lang/scheduler_test.cpp`。
 
-另外，`shared` 全局**无法**持有 `@managed` 引用：模块级变量的初值只允许标量字面量
+另外，`shared` 全局**无法**持有 图类型 引用：模块级变量的初值只允许标量字面量
 （`E_SEMA_0201 模块级变量初值必须是整型/浮点/布尔字面量`），所以「主线程与 worker 共享托管句柄」
 这条路径从一开始就不存在。**F4 的 GC 跨线程入口因此只剩「线程体内分配」**——现在它是合法的。
 
@@ -489,7 +489,7 @@ gc_join();
 `SharedState` 里的 GC 数据面（对象表/索引/自由表/finalizer 队列）是共享容器，原先由**每 Vm 一份**的
 `gc_thread_->mu` 保护——等于没有保护：两个 worker 并发分配就是两把不同的锁改同一个 vector，
 实测堆损坏（§"2026-11-24 新证据"）。现已改为 `SharedState::gc_mu` 唯一锁（`gc_thread_->mu` 删除），
-并删除「线程体禁止分配 `@managed`」的编译期拒绝（原 GUARD-001/002），改用正向回归
+并删除「线程体禁止分配 图类型」的编译期拒绝（原 GUARD-001/002），改用正向回归
 FEAT-F4-GC-001/002（`Tests/Unit/lang/scheduler_test.cpp`）。
 
 仍存的边界：多线程 GC 协同（每线程根/并行标记/原子屏障）未落地，worker 活跃期间 GC 只记 deferred；
@@ -522,7 +522,7 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 
 **硬约束（用户要求）**：不允许出现"一把全局锁保护分配/回收"的设计；真·多线程性能对标 Go。
 验收（可复现、已入 `bench/`）：
-- `bench/thread_alloc_scaling.cc2`（8×100k 次 `@managed` 分配）4 worker **≥2.5×**（当前 1.15×，因为一把全局锁）；
+- `bench/thread_alloc_scaling.cc2`（8×100k 次 图类型 分配）4 worker **≥2.5×**（当前 1.15×，因为一把全局锁）；
 - `bench/thread_scaling_independent.cc2`（8×200k 局部计算）在同构核 8 核 **≥6.5×**（§6.10）；
 - 分配热路径（`host_alloc`/`gc_alloc` 快路径）上**不出现**任何全局同步原语；worker 数增加时分配吞吐应近线性。
 

@@ -473,7 +473,8 @@ CUPEL_TEST(interop, host_root_keeps_script_object_alive) {
     auto r = run_source(R"(
 import std;
 
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -524,7 +525,8 @@ CUPEL_TEST(interop, host_root_pin_needed_under_stress) {
     auto r = run_source(R"(
 import std;
 
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }

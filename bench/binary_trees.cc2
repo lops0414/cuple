@@ -1,7 +1,7 @@
 // 基准：托管树（分配 + 递归 + 字段访问；配合 GC 压力）。
 import std;
 
-Node: @managed type = {
+Node: type = {
     left: std::optional<Node> = ();
     right: std::optional<Node> = ();
     value: i64 = 0;

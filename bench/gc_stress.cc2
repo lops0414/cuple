@@ -1,7 +1,7 @@
 // 基准：GC 压力（循环分配托管对象 + 周期回收）。
 import std;
 
-Node: @managed type = {
+Node: type = {
     next: std::optional<Node> = ();
     value: i64 = 0;
 }

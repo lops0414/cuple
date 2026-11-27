@@ -17,7 +17,7 @@
 | `STD-VECTOR-003` | 容器整体拷贝被拒绝（`w := v` 报 E_LOW_0300，不给空容器） | done | `Tests/Unit/lang/exception_test.cpp` |
 | `FEAT-STD-001` | std::vector<T> 子集：标量元素（i64/f64 等，8 字节宽度）初始化列表 / push_back / size / 下标读写；map/string/pair 元素随 §17.2 交付 | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-SORT` | vector.sort(cmp)：标量元素冒泡排序（O(n²) 为 v0.1 诚实边界），比较器必须 (T,T)->bool | done | `Tests/Unit/lang/container_test.cpp` |
-| `FEAT-GC-005` | `std::optional<T>`（T 限 @managed，4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构 | done | `Tests/Unit/lang/gc_test.cpp` |
+| `FEAT-GC-005` | `std::optional<T>`（T 为图类型时是 4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构 | done | `Tests/Unit/lang/gc_test.cpp` |
 | `STD-VECTOR-004` | 用户类型元素的下标访问给出元素地址（`vs[0].x` 不再恒为 0） | done | `Tests/Unit/lang/container_test.cpp` |
 | `STD-VECTOR-005` | 聚合元素整体赋值按 sizeof(T) 位搬（不写坏 f64 后半截） | done | `Tests/Unit/lang/container_test.cpp` |
 | `STD-VECTOR-006` | `c := vs[0]` 按 @value 值语义拷贝构造，改副本不影响元素 | done | `Tests/Unit/lang/container_test.cpp` |

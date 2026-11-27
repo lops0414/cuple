@@ -41,7 +41,8 @@ worker: (n: i64) = {
 }
 
 // GC 压力：短命 @managed 对象，触发多轮并发标记/清扫。
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }

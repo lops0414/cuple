@@ -263,6 +263,9 @@ struct TypeInfo {
     /// `size/align` 仍然是**对象载荷**尺寸（分配器要用），但 `size_align_of` 对
     /// 托管类型的引用返回 {4,4}——两者必须分开看，否则帧会为句柄留出整个对象。
     bool is_managed{false};
+    /// §22.2 图类型：引用图含自环/SCC>1，由编译器自动判定（v0.21 起用户不标注）。
+    /// 与 `is_managed` 同时为真——后者继续驱动"4 字节句柄"的既有布局/降级通路。
+    bool is_graph{false};
     bool laid_out{false};
     bool laying_out{false};
     std::vector<MemberLayout> members{};
@@ -713,6 +716,7 @@ private:
     // —— 类型表（§2.1 类型定义；§4 布局）——
     void collect_types() {
         collect_types_in(ast_.root());
+        classify_graph_types();  // §22.2：图类型由类型引用图自动判定（v0.21 起没有 @managed）
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) build_vtable(i);
     }
@@ -795,16 +799,13 @@ private:
                 ti.name = n.a;
                 ti.is_value = (n.flags & kFlagValueType) != 0;
                 ti.is_interface = (n.flags & kFlagInterface) != 0;
-                ti.is_managed = (n.flags & kFlagManaged) != 0;
-                if (ti.is_managed) {
-                    if (ti.is_value) {
-                        error_at(ErrCode::sema_type_mismatch, c,
-                                 "@managed 与 @value 互斥（值语义 vs 引用语义，§22.5）");
-                    }
-                    if (ti.is_interface) {
-                        error_at(ErrCode::sema_type_mismatch, c,
-                                 "@managed 与 @interface 互斥（托管对象携带 finalizer，不做派发）");
-                    }
+                // §22.2（v0.21）：`@managed` 已删除——图类型由类型引用图自动判定
+                // （自环 / SCC > 1），用户不标注。保留报错而不是静默忽略：旧写法看起来
+                // "还在生效"会让人误判语义（真判定已改为形状驱动）。
+                if ((n.flags & kFlagManaged) != 0) {
+                    error_at(ErrCode::sema_type_mismatch, c,
+                             "@managed 已在 v0.21 删除：图类型由类型引用图自动判定（§22.2），"
+                             "写成自引用字段即可（例如 next: std::optional<T>）");
                 }
                 const auto idx = static_cast<std::uint32_t>(result_.types.size());
                 types_by_name_.emplace(n.a, idx);
@@ -885,6 +886,116 @@ private:
         const auto sz = prim_size(r.prim);
         const auto al = std::max<std::uint32_t>(sz, 1);
         return {sz, al};
+    }
+
+    /// 把 `TypeId` 里出现的用户类型收集进 `out`（穿过容器/optional/pair/unique_ptr/指针）。
+    void collect_ref_users(TypeId t, std::vector<std::uint32_t>& out) {
+        const auto r = ast_.type(t);
+        if (r.prim == Prim::user) {
+            if (auto it = types_by_name_.find(r.pointee); it != types_by_name_.end()) {
+                out.push_back(it->second);
+            }
+            return;
+        }
+        if (r.pointee != 0 && r.pointee != kNoNode) {
+            // `*T` / `unique_ptr<T>`：pointee 里存的是元素/被指类型
+            collect_ref_users(r.pointee, out);
+        }
+        for (const auto a : ast_.type_args_at(r.args)) collect_ref_users(a, out);
+    }
+
+    /// §22.2：按**类型引用图**自动判定图类型（v0.21 删除了 `@managed`）。
+    ///
+    /// 规则：内联字段（值类型成员、容器元素、optional 元素）与 `*T` 字段都算边；
+    /// 若类型 `T` 在图中可达自身（自环或所在 SCC > 1），则整条 SCC 都是**图类型**：
+    /// 引用语义、4 字节句柄、由 GC 回收。其余是值类型（字段图含资源则为资源类型）。
+    ///
+    /// 这一步必须在 `layout_type` 之前跑：布局靠 `is_managed` 决定字段是 4 字节句柄
+    /// 还是内联本体，否则自引用类型会按内联布局无限展开（曾经表现为 0xC0000005）。
+    void classify_graph_types() {
+        const auto n = static_cast<std::uint32_t>(result_.types.size());
+        if (n == 0) return;
+        std::vector<std::vector<std::uint32_t>> adj(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto& ti = result_.types[i];
+            if (ti.is_interface) continue;  // 接口无数据成员
+            for (auto m : ast_.children(ti.decl)) {
+                const auto& mn = ast_.node(m);
+                if (mn.kind != NodeKind::decl || mn.b == kInvalidType) continue;
+                collect_ref_users(mn.b, adj[i]);
+            }
+            if (ti.base != kNoType) {
+                if (const auto bi = type_index_of(ti.base); bi != kNoType) adj[i].push_back(bi);
+            }
+            // 去重 + 去自环（自环单独记，用作"SCC 大小为 1 但成环"的判据）
+            std::sort(adj[i].begin(), adj[i].end());
+            adj[i].erase(std::unique(adj[i].begin(), adj[i].end()), adj[i].end());
+        }
+
+        // Tarjan SCC（迭代式，避免深递归）
+        std::vector<std::int32_t> index(n, -1), low(n, 0), comp(n, -1);
+        std::vector<bool> on_stack(n, false);
+        std::vector<std::uint32_t> stack{}, visit{};
+        std::int32_t next_index = 0, comp_count = 0;
+        for (std::uint32_t root = 0; root < n; ++root) {
+            if (index[root] != -1) continue;
+            visit.clear();
+            visit.push_back(root);
+            while (!visit.empty()) {
+                const auto v = visit.back();
+                if (index[v] == -1) {
+                    index[v] = low[v] = next_index++;
+                    stack.push_back(v);
+                    on_stack[v] = true;
+                }
+                bool pushed_child = false;
+                for (const auto w : adj[v]) {
+                    if (index[w] == -1) {
+                        visit.push_back(w);
+                        pushed_child = true;
+                        break;
+                    }
+                    if (on_stack[w]) low[v] = std::min(low[v], index[w]);
+                }
+                if (pushed_child) continue;
+                if (low[v] == index[v]) {
+                    while (true) {
+                        const auto w = stack.back();
+                        stack.pop_back();
+                        on_stack[w] = false;
+                        comp[w] = comp_count;
+                        low[w] = index[v];
+                        if (w == v) break;
+                    }
+                    ++comp_count;
+                }
+                visit.pop_back();
+                if (!visit.empty()) {
+                    const auto parent = visit.back();
+                    low[parent] = std::min(low[parent], low[v]);
+                }
+            }
+        }
+
+        std::vector<std::uint32_t> comp_size(static_cast<std::size_t>(comp_count), 0);
+        for (std::uint32_t i = 0; i < n; ++i) ++comp_size[static_cast<std::size_t>(comp[i])];
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const auto c = static_cast<std::size_t>(comp[i]);
+            bool cyclic = comp_size[c] > 1;
+            if (!cyclic) {
+                for (const auto w : adj[i]) {
+                    if (w == i) {
+                        cyclic = true;
+                        break;
+                    }
+                }
+            }
+            if (!cyclic) continue;
+            auto& ti = result_.types[i];
+            if (ti.is_interface) continue;
+            ti.is_graph = true;
+            ti.is_managed = true;  // 布局/降级沿用 @managed 的既有通路（4 字节句柄）
+        }
     }
 
     void layout_type(std::uint32_t idx) {

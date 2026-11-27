@@ -25,7 +25,7 @@ cache line 争用；它不能回答"调度器能不能扩展"，也不能回答"
 | 基准 | 每个线程做的事 | 共享写 |
 |---|---|---|
 | `thread_scaling_independent.cc2` | 8 × 200,000 次局部整数循环（`acc = (acc*31+i) % 1000003`）| 只写 1 次 `sink` |
-| `thread_alloc_scaling.cc2` | 8 × 100,000 次 `Node()`（`@managed`，含字段写）| 只写 1 次 `sink` |
+| `thread_alloc_scaling.cc2` | 8 × 100,000 次 `Node()`（图类型，含字段写）| 只写 1 次 `sink` |
 
 测量（`build/bench/tools/cupel.exe`，Release 无插桩；`CUPEL_WORKERS` 控制池大小；取 2 次最好值）：
 
@@ -326,7 +326,7 @@ lower 是下一阶段优化的重点（每函数固定开销：帧槽/scratch �
 - 该基准运行 **20.84 ms** → 锁占比 **~0.3%**。
 
 **单线程下锁不是瓶颈**。TLAB（每线程本地分配缓冲）只在**多线程同时分配**时才有意义——
-2026-11-25 起多 worker 分配 `@managed` 已经合法（FEAT-F4-GC-001，锁已收拢到
+2026-11-25 起多 worker 分配 图类型 已经合法（FEAT-F4-GC-001，锁已收拢到
 `SharedState::gc_mu`），这条收益路径从「走不通」变成「可测但还没测」：需要先有
 worker 各自高强度分配的基准（`bench/thread_scaling` 目前主要压原子与计算），再谈 TLAB。
 
@@ -461,7 +461,7 @@ cupelc build/bench_1mb.cc2 -o build/bench_out.wasm
 2. **每指令的共享/原子访问**：`steps` 发布与标记相位检查改成每 32 条指令一次
    （这两个原子都是每 Vm 私有的，不影响停车/终结及时性）。
    **不能**把 `gc_epoch` 的读也批量化：批量化会让 finalizer 在程序退出前得不到执行
-   （docs 的 `@managed` 环示例立刻丢掉两行 `finalize` 输出）。
+   （docs 的 图类型 环示例立刻丢掉两行 `finalize` 输出）。
 
 ### 扩展比随 worker 数的曲线（钉 2..9 的 E 核子集，`--iterations=21`）
 

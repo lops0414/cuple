@@ -6,7 +6,8 @@
 // 反复越过 GOGC 目标 → 每次触发都会请求停车、等所有执行体到齐。
 import std;
 
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     value: i64 = 0;
 }
 

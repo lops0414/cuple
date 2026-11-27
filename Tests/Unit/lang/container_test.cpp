@@ -756,7 +756,8 @@ main: () -> int = {
 CUPEL_TEST(container, optional_has_value_and_value_or) {
     auto r = run_source(R"(
 import std;
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }

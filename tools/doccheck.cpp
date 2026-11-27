@@ -64,8 +64,46 @@ struct Example {
         }
         i = j;  // 跳过代码块
 
-        // 期望输出：块之后第一个 <!-- output: ... -->（允许中间有空行）
+        // 期望输出，两种写法都认：
+        //   ① 旧：`<!-- output: ... -->`（单行或多行，直到 `-->`）
+        //   ② v0.21 起的新写法：`**预期输出**：` 之后一个 ```text 围栏块
+        //      （v0.21 文档把输出改成可见代码块；只认旧写法会让整章输出比对静默失效）
+        {
+            std::size_t k = j + 1;
+            while (k < lines.size() && trim_right(lines[k]).empty()) ++k;
+            if (k < lines.size()) {
+                std::string head{trim_right(lines[k])};
+                while (!head.empty() && (head.back() == ' ' || head.back() == '	')) {
+                    head.pop_back();
+                }
+                const bool marker = head == "**预期输出**：" || head == "**预期输出**:" ||
+                                    head == "**预期输出**" || head == "预期输出：";
+                if (marker) {
+                    std::size_t m = k + 1;
+                    while (m < lines.size() && trim_right(lines[m]).empty()) ++m;
+                    if (m < lines.size() && trim_right(lines[m]).starts_with("```")) {
+                        std::string joined{};
+                        bool closed = false;
+                        for (std::size_t q = m + 1; q < lines.size(); ++q) {
+                            const auto ml = trim_right(lines[q]);
+                            if (ml == "```") {
+                                closed = true;
+                                break;
+                            }
+                            joined += std::string{ml};
+                            joined += static_cast<char>(10);
+                        }
+                        if (closed) {
+                            ex.expected = joined;
+                            ex.has_expected = true;
+                        }
+                    }
+                }
+            }
+        }
+        // 旧写法：块之后第一个 <!-- output: ... -->（允许中间有空行）
         for (std::size_t k = j + 1; k < lines.size(); ++k) {
+            if (ex.has_expected) break;
             const auto l = trim_right(lines[k]);
             if (l.empty()) continue;
             if (!l.starts_with("<!-- output:")) break;

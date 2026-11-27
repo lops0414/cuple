@@ -63,7 +63,8 @@ struct Ran {
 CUPEL_TEST(scheduler, concurrent_managed_alloc_across_workers) {
     auto r = run_source(R"(
 import std;
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     value: i64 = 0;
 }
 worker: (n: i64) -> i64 = {
@@ -98,7 +99,8 @@ main: () -> int = {
 CUPEL_TEST(scheduler, thread_body_managed_alloc_and_call_chain) {
     auto r = run_source(R"(
 import std;
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     value: i64 = 0;
 }
 make_node: (v: i64) -> i64 = {
@@ -129,7 +131,7 @@ CUPEL_TEST(scheduler, gc_serviced_while_joining) {
     auto c = driver::compile_text(R"(
 import std;
 
-Node: @managed type = { v: i64 = 0; }
+Node: type = { v: i64 = 0; next: std::optional<Node> = {}; }  // 自引用 ⇒ 图类型
 
 busy: (n: i64) -> i64 = {
     s: i64 = 0;

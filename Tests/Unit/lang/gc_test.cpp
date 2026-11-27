@@ -62,7 +62,8 @@ struct Ran {
 // 这正是"值语义的 RAII 做不到、而图结构需要"的那一半。
 CUPEL_TEST(gc, managed_is_reference_semantics) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -82,7 +83,7 @@ main: () -> int = {
 // FEAT-GC-002：环（a ⇄ b）在整体不可达后必须被回收——引用计数做不到这件事。
 CUPEL_TEST(gc, cycle_is_collected) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     next: Node = ();
     operator=: (out this, i: i64) = { id = i; }
@@ -108,7 +109,8 @@ main: () -> int = {
 // FEAT-GC-003：析构降级为 finalizer —— 时机是"某次回收"，不是作用域出口。
 CUPEL_TEST(gc, destructor_becomes_finalizer) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
     operator=: (move this) = { std::println("finalize (id)$"); }
@@ -131,7 +133,8 @@ main: () -> int = {
 // finalizer 只在对象不可达时跑：可达对象即使显式 collect 也不许 finalize。
 CUPEL_TEST(gc, live_object_is_not_finalized) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
     operator=: (move this) = { std::println("finalize (id)$"); }
@@ -151,7 +154,8 @@ main: () -> int = {
 // FEAT-GC-004：统计口径——allocated 只增、live 随回收回落、runs 数回收次数。
 CUPEL_TEST(gc, stats_are_monotonic_and_consistent) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -166,7 +170,8 @@ main: () -> int = {
 )");
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
-    CUPEL_CHECK_EQ(r.stats.total_bytes, 16u);
+    // 每个对象 = 载荷 8（id）+ 4（next 句柄）按 8 对齐 = 16 字节载荷 + 16 字节对象头。
+    CUPEL_CHECK_EQ(r.stats.total_bytes, 32u);
     CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
     CUPEL_CHECK(r.stats.runs >= 1u);
 }
@@ -174,7 +179,8 @@ main: () -> int = {
 // 托管对象可以按值返回：返回的是句柄，不复制对象；成员写入对调用者可见。
 CUPEL_TEST(gc, return_handle_not_copy) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -195,10 +201,11 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"a=111 b=12\n"});
 }
 
-// @managed 与 @value 互斥：一个是引用语义、一个是值语义，混用没有意义（§22.5）。
-CUPEL_TEST(gc, managed_and_value_are_exclusive) {
+// v0.21 §22.2：`@managed` 已删除——图类型由类型引用图自动判定，用户不再标注。
+// 写了旧标注必须报错（否则用户会以为标注还有作用，而实际判定已改为形状驱动）。
+CUPEL_TEST(gc, managed_annotation_is_gone) {
     auto r = run_source(R"(
-Bad: @managed @value type = { id: i64 = 0; }
+Bad: @managed type = { id: i64 = 0; }
 main: () -> int = { return 0; }
 )");
     CUPEL_CHECK(!r.compiled);
@@ -208,7 +215,7 @@ main: () -> int = { return 0; }
 // 托管成员在对象载荷里只占 4 字节（句柄）：布局宽度错了，GC 扫描就会读到假引用。
 CUPEL_TEST(gc, managed_member_is_handle_sized) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     parent: Node = ();
     next: Node = ();
@@ -229,7 +236,8 @@ main: () -> int = {
 // 自动触发：分配量超过阈值时不必显式 collect 也会回收（否则长跑程序会无界增长）。
 CUPEL_TEST(gc, automatic_collection_on_pressure) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     pad: i64 = 0;
     operator=: (out this, i: i64) = { pad = i; }
 }
@@ -253,7 +261,7 @@ CUPEL_TEST(gc, managed_elements_in_vector_and_optional) {
     auto r = run_source(R"(
 import std;
 
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     parent: std::optional<Node> = {};
     kids: std::vector<Node> = {};
@@ -281,7 +289,8 @@ main: () -> int = {
 // 新写入的引用不被漏标；统计通过 C++ 层 Vm::gc_stats() 观测（脚本侧无 GC API）。
 CUPEL_TEST(gc, async_mark_overlaps_mutator) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     a: i64 = 0;
     b: i64 = 0;
     operator=: (out this, i: i64) = { a = i; b = i; }
@@ -311,7 +320,7 @@ main: () -> int = {
 // 9000 个环节点形成 300 个环，再灌 3 万个垃圾触发自动并发回收，最后 live 必须归零。
 CUPEL_TEST(gc, many_cycles_reclaimed_under_pressure) {
     auto r = run_source(R"(
-Ring: @managed type = {
+Ring: type = {
     id: i64 = 0;
     next: Ring = ();
     operator=: (out this, i: i64) = { id = i; }
@@ -344,7 +353,7 @@ main: () -> int = {
 // 任何一个新节点被误扫掉，遍历就会断（越界/错 id），不是只靠 live 计数。
 CUPEL_TEST(gc, write_barrier_keeps_chain_under_marking) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     next: Node = ();
     operator=: (out this, i: i64) = { id = i; }
@@ -375,7 +384,7 @@ main: () -> int = {
 CUPEL_TEST(gc, high_pressure_throughput_smoke) {
     const auto begin = std::chrono::steady_clock::now();
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     a: i64 = 0;
     b: i64 = 0;
     next: Node = ();
@@ -406,7 +415,7 @@ main: () -> int = {
 // FEAT-GC-010：GOGC 触发公式——每轮结束后 goal = max(64 KiB, live × 2)。
 CUPEL_TEST(gc, gogc_goal_tracks_live) {
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     next: Node = ();
     operator=: (out this, i: i64) = { id = i; }
@@ -437,7 +446,7 @@ CUPEL_TEST(gc, assist_marks_during_marking) {
     interp::RunOptions opt{};
     opt.gc_goal_bytes = 256 * 1024;  // 先把 1.5 万节点链建完再触发，让标记有真实工作量
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     next: Node = ();
     operator=: (out this, i: i64) = { id = i; }
@@ -470,7 +479,7 @@ CUPEL_TEST(gc, vector_elements_survive_collect) {
     auto r = run_source(R"(
 import std;
 
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     kids: std::vector<Node> = {};
     operator=: (out this, i: i64) = { id = i; }
@@ -496,7 +505,8 @@ main: () -> int = {
 CUPEL_TEST(gc, gcmap_layout_metadata_is_emitted) {
     auto c = driver::compile_text(R"(
 import std;
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     kids: std::vector<Node> = {};
     operator=: (out this, i: i64) = { id = i; }
@@ -519,7 +529,8 @@ main: () -> int = { return 0; }
 // gcmap 也携带全局根位图（present 标志）；即使当前没有 managed 全局，也要显式编码。
 CUPEL_TEST(gc, gcmap_global_map_is_emitted) {
     auto c = driver::compile_text(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -539,7 +550,8 @@ main: () -> int = {
 // gcmap 函数局部位图：@managed 局部槽必须登记为句柄根。
 CUPEL_TEST(gc, gcmap_function_local_roots_are_emitted) {
     auto c = driver::compile_text(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -567,7 +579,8 @@ CUPEL_TEST(gc, stack_handle_survives_collect) {
     auto r = run_source(R"(
 import std;
 
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -607,7 +620,7 @@ CUPEL_TEST(gc, stress_mode_forces_collections) {
     setenv("CUPEL_GC_STRESS", "1", 1);
 #endif
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
     id: i64 = 0;
     next: Node = ();
 }
@@ -649,7 +662,8 @@ CUPEL_TEST(gc, escaped_return_survives_stress) {
     setenv("CUPEL_GC_STRESS", "1", 1);
 #endif
     auto r = run_source(R"(
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
 }
 make: () -> Node = {
@@ -678,7 +692,8 @@ main: () -> int = {
 CUPEL_TEST(gc, suspended_fiber_locals_are_roots) {
     auto r = run_source(R"(
 import std;
-Box: @managed type = {
+Box: type = {
+    next: std::optional<Box> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     v: i64 = 0;
     operator=: (out this, i: i64) = { v = i; }
 }
@@ -711,7 +726,8 @@ main: () -> int = {
 CUPEL_TEST(gc, stw_wait_is_bounded) {
     auto r = run_source(R"(
 import std;
-Node: @managed type = {
+Node: type = {
+    next: std::optional<Node> = {};   // 自引用 ⇒ 图类型（§22.2 自动判定）
     id: i64 = 0;
     operator=: (out this, i: i64) = { id = i; }
 }
@@ -736,4 +752,49 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK(r.stats.stw_runs > 0);
     CUPEL_CHECK(r.stats.stw_wait_us < 20000);
+}
+
+// FEAT-GC-005（v0.21 §22.2）：图类型由**类型引用图**自动判定，用户不标注。
+//   ① 无引用边 ⇒ 值类型：不进 GC 堆（total_bytes 为 0）；
+//   ② 自引用（next: std::optional<Node>）⇒ 图类型：进 GC 堆并按句柄访问；
+//   ③ 指向无字段类型的指针（p: *int）不成环 ⇒ 仍是值类型。
+CUPEL_TEST(gc, graph_type_inferred_from_shape) {
+    auto value_only = run_source(R"(
+import std;
+Vec2: type = { x: f64 = 0.0; y: f64 = 0.0; }
+main: () -> int = {
+    v := Vec2();
+    v.x = 1.5;
+    std::println("(v.x)$");
+    runtime.debug_gc();
+    return 0;
+}
+)");
+    CUPEL_CHECK(value_only.compiled);
+    CUPEL_CHECK(value_only.ran);
+    CUPEL_CHECK(value_only.stats.total_bytes == 0u);  // 值类型：零 GC 分配
+
+    auto graph = run_source(R"(
+import std;
+Node: type = {
+    id: i64 = 0;
+    next: std::optional<Node> = {};   // 自引用 ⇒ 自动图类型
+    operator=: (out this, i: i64) = { id = i; }
+}
+main: () -> int = {
+    {
+        a := Node(1);
+        b := Node(2);
+        a.next = b;
+        b.next = a;
+        std::println("(a.next.value().id)$");
+    }
+    runtime.debug_gc();
+    return 0;
+}
+)");
+    CUPEL_CHECK(graph.compiled);
+    CUPEL_CHECK(graph.ran);
+    CUPEL_CHECK(graph.stats.total_bytes > 0u);  // 图类型：走 GC 堆
+    CUPEL_CHECK_EQ(graph.stats.live_bytes, 0u);  // 环整体回收
 }

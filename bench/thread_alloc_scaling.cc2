@@ -6,9 +6,10 @@
 // 说明分配路径上有全局串行点——这正是要拆掉的东西。
 import std;
 
-Node: @managed type = {
+Node: type = {
     value: i64 = 0;
     next: i64 = 0;
+    self_ref: std::optional<Node> = {};  // 自引用 ⇒ 图类型（§22.2 自动判定）
 }
 
 shared sink: std::atomic<i64> = 0;

@@ -6267,6 +6267,14 @@ private:
                 return ValType::empty;
             }
             if (n.op == Op::assign) {
+                // §5.1 SATB：容器元素里存的也可能是 GC 句柄（`v[i] = node`）。
+                // 覆盖前先让屏障记录旧句柄，否则"旧值被覆盖 + 新值写进已扫描对象"
+                // 这条组合会让标记漏掉仍被引用的对象。
+                if ((eprim == Prim::user && is_managed(elem)) || eprim == Prim::optional_) {
+                    cb_->local_get(ad);
+                    cb_->i32_const(static_cast<std::int32_t>(esize));
+                    cb_->call(rt_index(abi::Rt::gc_barrier));
+                }
                 // [addr, value] → store
                 cb_->local_get(ad);
                 const auto got = lower_expr(rhs, t);

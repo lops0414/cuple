@@ -1135,3 +1135,36 @@ main: () -> int = {
         CUPEL_CHECK(r.stats.satb_flushes * 4u <= r.stats.satb_items + 4u);
     }
 }
+
+// FEAT-GC-026（§5.1）：写屏障覆盖三类句柄槽里的两类——
+//  ① 句柄**成员**（`cur.next = nxt`，FEAT-GC-025 已覆盖）；
+//  ② 容器**元素**（`vs[i] = node`）：覆盖前记录旧句柄。
+// 局部变量槽在 wasm 局部里、没有线性内存地址，无法过屏障；但根快照在停车时已经把
+// 所有局部扫进灰色队列，所以"旧值被覆盖"只会让该对象变为不可达（回收它是正确行为）。
+CUPEL_TEST(gc, barrier_covers_member_and_element_slots) {
+    auto r = run_source(R"(
+import std;
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+main: () -> int = {
+    a := Node(1);
+    b := Node(2);
+    a.next = b;            // 成员写 → 屏障
+    vs: std::vector<Node> = {};
+    vs.push_back(a);
+    vs[0] = b;             // 元素写 → 屏障
+    std::println("(vs[0].v)$ (a.next.value().v)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    const auto nl = static_cast<char>(10);
+    CUPEL_CHECK_EQ(r.output, std::string{"2 2"} + nl);
+    // 成员写 + 元素写都要过屏障（两次调用）。
+    CUPEL_CHECK(r.stats.barrier_calls >= 2u);
+}

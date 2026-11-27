@@ -102,7 +102,7 @@
 - [x] 每指令安全点快路径：finalizer 队列原子长度（空队列不碰锁）、deferred 懒 exchange、steps 每 64 条批量发布
 - [x] Mark/Sweep termination 的 STW 硬目标复测（< 0.5ms）：专用基准 `bench/stw_park.cc2`（worker 长跑分配 + 主线程高频触发回收）实测 48 轮 STW，`gc_stw_wait_us` 与新增的历史最大值 `gc_stw_max_us` 均 **0 µs**（2026-11-26，纳入 `cupel_bench_smoke`）
 - [x] 并发 `std::println` 逐行原子：`out_begin`/`out_end` 输出事务（FEAT-THR-015，2026-11-26；压测 200 次零交错，修复前 150 次错 5 次）
-- [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）。**阶段 B 已启用**（2026-11-27）：根快照按 Vm 分片、灰色队列跨 Vm 偷取、按轮次停车握手、STW 扫 Vm 快照、`leaving` 跳过退出中的 Vm、**SATB 屏障接线 + 本地批量发布**（旧实现 lower 里零发射点，并发标记其实没有屏障保护）、停车只用于拍快照（标记期先放开停车者再 join，才真正并发）。证据：`concurrent_starts` / `mark_steals` / `barrier_calls`（FEAT-GC-024/025）。**仍缺**：① `mark_by_others > 0`（标记窗口太短，需更长活集）；② 局部变量槽与容器元素的写还没接屏障（目前只接了句柄**成员**写）
+- [ ] 多线程 GC：每线程根、并行标记、原子屏障（§6.7）。**阶段 B 已启用**（2026-11-27）：根快照按 Vm 分片、灰色队列跨 Vm 偷取、按轮次停车握手、STW 扫 Vm 快照、`leaving` 跳过退出中的 Vm、**SATB 屏障接线 + 本地批量发布**（旧实现 lower 里零发射点，并发标记其实没有屏障保护）、停车只用于拍快照（标记期先放开停车者再 join，才真正并发）。证据：`concurrent_starts` / `mark_steals` / `barrier_calls`（FEAT-GC-024/025）。**仍缺**：① `mark_by_others > 0`（标记窗口太短，需更长活集）；② 局部变量槽没有接屏障——它们在 wasm 局部里没有线性内存地址；靠停车时的根快照兜底（覆盖旧值只会让该对象不可达，回收它是对的）；容器元素槽已接（FEAT-GC-026）
 - [x] `runtime.debug_gc()`（替代脚本侧手动 API 的调试入口；FEAT-GC-002 测试）
 - [x] GC stress 模式 `CUPEL_GC_STRESS`（每 64 次分配异步回收；ASan 套件验证）
 - [x] pinned/escape 反证测试（宿主 root 释放后死亡 + 返回值逃逸 stress 存活）

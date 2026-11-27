@@ -5975,3 +5975,110 @@ main: () -> int = {
     CUPEL_CHECK(!r.compiled);
     CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
 }
+
+// 缺口一（2026-11-27）：裸标量传给 `optional<T>` 形参必须在**调用点装箱**。
+// 旧实现只做 `lower_expr(arg, i32)`，把 7 当箱句柄传进去，被调用方
+// `has_value()` 读到 0（空箱）。装箱走与局部声明 / return 同源的
+// `emit_optional_store`（按 T 的真实宽度/位型写 +8 载荷），不是 i64 专属补丁：
+// 这里同时覆盖 i32，并覆盖自由函数 / 成员方法 / 契约表达式（pre 里的
+// `has_value()`）三条调用路径——它们都走同一个 `lower_value_as`。
+CUPEL_TEST(container, optional_bare_scalar_argument) {
+    auto r = run_source(R"(
+import std;
+
+show64: (o: std::optional<i64>) pre(o.has_value()) -> void = {
+    std::println("i64 (o.has_value())$ (o.value())$ (o.value_or(-1))$");
+}
+
+show32: (o: std::optional<i32>) -> void = {
+    std::println("i32 (o.has_value())$ (o.value())$");
+}
+
+Holder: type = {
+    tag: i64 = 0;
+    mark: (this, o: std::optional<i64>) -> void = {
+        std::println("method (o.has_value())$ (o.value())$");
+    }
+}
+
+main: () -> int = {
+    show64(7);
+    show64(0);
+    show32(42);
+    show32(-5);
+    h := Holder();
+    h.mark(11);
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"i64 true 7 7\ni64 true 0 0\ni32 true 42\n"
+                                         "i32 true -5\nmethod true 11\n"});
+}
+
+// 缺口一的另一面：`()` 与现成空箱传给 `optional<T>` 形参时**不装箱**，
+// 句柄 0 = 空（不能把 0 当载荷再包一层）。`f(())` 的 `()` 由形参类型定型
+// （重载决议阶段先留作未知，见 sema 的 analyze_overload_arg）。
+CUPEL_TEST(container, optional_empty_argument) {
+    auto r = run_source(R"(
+import std;
+
+show: (o: std::optional<i64>) -> void = {
+    std::println("(o.has_value())$ (o.value_or(-1))$");
+}
+
+main: () -> int = {
+    e: std::optional<i64> = ();
+    show(());
+    show(e);
+    show(std::optional<i64>());
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"false -1\nfalse -1\nfalse -1\n"});
+}
+
+// 缺口二（2026-11-27）：`optional<T>` 作为**结构体成员**赋值。旧实现在
+// `lower_member_assign` 里对 optional 槽发 gc_barrier，但导入预扫描只在
+// "定义了 @managed 类型"时登记 gc_barrier，于是纯值类型里的 `b.o = 5`
+// 报"导入 'gc_barrier' 在函数声明之后才登记"。修好后值还必须真的装箱
+// （成员槽写与实参走同一个 `lower_value_as`），否则读回仍是空的。
+// 覆盖 i64 / f64 / string 三种载荷与重置成空箱。
+CUPEL_TEST(container, optional_member_assign) {
+    auto r = run_source(R"(
+import std;
+
+Box: type = {
+    o: std::optional<i64> = ();
+    f: std::optional<f64> = ();
+    s: std::optional<std::string> = ();
+}
+
+main: () -> int = {
+    b := Box();
+    std::println("init (b.o.has_value())$ (b.f.has_value())$ (b.s.has_value())$");
+    b.o = 5;
+    b.f = 1.75;
+    b.s = "hi";
+    std::println("i64 (b.o.has_value())$ (b.o.value())$ (b.o.value_or(-1))$");
+    std::println("f64 (b.f.has_value())$ (b.f.value():.2f)$ (b.f.value_or(0.0):.2f)$");
+    std::println("str (b.s.has_value())$ (b.s.value())$ (b.s.value_or("?"))$");
+    b.o = ();
+    std::println("reset (b.o.has_value())$ (b.o.value_or(-7))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"init false false false\n"
+                                         "i64 true 5 5\n"
+                                         "f64 true 1.75 1.75\n"
+                                         "str true hi hi\n"
+                                         "reset false -7\n"});
+}

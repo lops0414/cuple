@@ -1096,11 +1096,21 @@ private:
         // char / f32 / f64 / string / 指针）——旧实现只认 i64/f64/string，
         // 于是 optional<i32> 的赋值/emplace 报“导入 optional_new 在函数声明之后才登记”。
         bool need_optional = false;
+        // 程序里只要出现 optional<T>，成员槽/元素槽的覆盖写就可能发 gc_barrier
+        // （`lower_member_assign` 与下标赋值对 prim == optional_ 的槽一律先屏障，
+        // 箱子句柄按保守根处理）。旧实现只在"定义了 @managed 类型"时才登记这个
+        // 导入，于是纯值类型里的 `h.o = 5` 会在 rt_index 处炸成
+        // "导入 'gc_barrier' 在函数声明之后才登记"。必须在声明内部函数之前
+        // 静态判定完（funcidx 空间不可变），不能等降级到赋值点才发现。
+        bool need_optional_slot = false;
         const auto has_opt_scalar = [&](TypeId t) {
             if (t == 0 || ast_.type(t).prim != Prim::optional_) return false;
             const auto oa = ast_.type_args_at(ast_.type(t).args);
             if (oa.size() != 1) return false;
             return is_optional_payload(ast_.type(oa[0]).prim);
+        };
+        const auto is_optional_type = [&](TypeId t) {
+            return t != kInvalidType && ast_.type(t).prim == Prim::optional_;
         };
         std::function<void(NodeId)> scan_opt = [&](NodeId id) {
             if (id == kNoNode) return;
@@ -1108,11 +1118,19 @@ private:
             if (has_opt_scalar(nd.type) || (nd.kind == NodeKind::decl && has_opt_scalar(nd.b))) {
                 need_optional = true;
             }
+            if (is_optional_type(nd.type) ||
+                ((nd.kind == NodeKind::decl || nd.kind == NodeKind::param) &&
+                 is_optional_type(nd.b))) {
+                need_optional_slot = true;
+            }
             for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) scan_opt(c);
         };
         scan_opt(ast_.root());
         if (need_optional) {
             needed_[static_cast<std::size_t>(abi::Rt::optional_new)] = true;
+        }
+        if (need_optional_slot) {
+            needed_[static_cast<std::size_t>(abi::Rt::gc_barrier)] = true;
         }
         // copy 参数在序言里按字节复制实参对象。
         for (const auto& info : sema_.funcs) {
@@ -1302,18 +1320,17 @@ private:
                 continue;
             }
             host_func_of_ref_[i] = mb_.import_func(abi::HostSchema::import_module(ref.module),
-                                                   ref.name, host_func_type(*sym));
+                                                   std::string{abi::link_name_of(*sym)},
+                                                   host_func_type(*sym));
         }
     }
 
+    /// 按**链接名**取回 schema 符号（重载时脚本名不唯一，不能再按名字找第一条）。
     [[nodiscard]] auto find_host_symbol(const sema::HostRef& ref) const -> const abi::HostSymbol* {
         if (opt_.host == nullptr) return nullptr;
-        const auto* m = opt_.host->find_module(ref.module);
-        if (m == nullptr) return nullptr;
-        for (const auto& s : m->symbols) {
-            if (s.name == ref.name) return &s;
-        }
-        return nullptr;
+        const auto link = ref.link_name.empty() ? std::string_view{ref.name}
+                                                : std::string_view{ref.link_name};
+        return opt_.host->find_link(ref.module, link);
     }
 
     /// 该调用是否是"宿主多返回值"（schema 里 2 个结果 ⇒ 脚本侧 `std::pair<A,B>` 载体）。
@@ -2411,6 +2428,38 @@ private:
     void emit_optional_store(NodeId v, TypeId elem) {
         emit_optional_box(v, elem);
         cb_->call(rt_index(abi::Rt::optional_new));
+    }
+
+    /// 「值 → 目标类型」的唯一转换通道：调用点实参与 optional 槽写入都走这里。
+    ///
+    /// `f(7)` 传给 `o: std::optional<i64>`、`h.o = 5` 写 optional 成员时，
+    /// 右侧都是裸 `T`，必须在这里装箱：旧实现只做 `lower_expr(v, i32)`，
+    /// 把 7 当箱句柄传/存进去，被调用方 `has_value()` 读到 0（空箱）。
+    /// 这与局部声明 / `return` 两条既有装箱通路同源，走同一个
+    /// `emit_optional_store`（按 T 的真实宽度/位型写 +8 载荷格），
+    /// 不是给某个标量类型打的补丁。
+    ///
+    /// 三类值**不装箱**：
+    ///   * 值本身已是 `optional<T>`（空箱/现成箱）：句柄直接传，0 = 空；
+    ///   * T 不在 ABI 载荷集合里（`is_optional_payload`）：sema 已拒绝；
+    ///   * `inout` / `out` 形参：借用的是存储地址，不是值。
+    void lower_value_as(NodeId arg, TypeId target_type, ValType want,
+                        Pass pass = Pass::in) {
+        if (arg != kNoNode && pass != Pass::inout && pass != Pass::out &&
+            target_type != kInvalidType && ast_.node(arg).type != kInvalidType) {
+            const auto tt = ast_.type(target_type);
+            if (tt.prim == Prim::optional_) {
+                const auto oa = ast_.type_args_at(tt.args);
+                const auto ap = ast_.type(ast_.node(arg).type).prim;
+                if (oa.size() == 1 && is_optional_payload(ast_.type(oa[0]).prim) &&
+                    is_optional_payload(ap)) {
+                    emit_optional_store(arg, oa[0]);
+                    return;
+                }
+            }
+        }
+        const auto got = lower_expr(arg, want);
+        coerce(*cb_, got, want);
     }
 
     /// 从装箱的 optional 读载荷：句柄在局部 h，按元素真实宽度/位型读 +8 格。
@@ -4266,8 +4315,8 @@ private:
                 cb_->local_get(slot);
                 for (std::size_t i = 0; i < params.size(); ++i) {
                     const auto want = sema::to_valtype(ast_.type(ast_.node(params[i]).b));
-                    const auto got = lower_expr(args[i], want);
-                    coerce(*cb_, got, want);
+                    lower_value_as(args[i], ast_.node(params[i]).b, want,
+                                   ast_.node(params[i]).pass);
                 }
                 cb_->call(f->second);
                 break;
@@ -4346,8 +4395,7 @@ private:
                 continue;
             }
             cb_->local_get(o.ptr_slot);
-            const auto got = lower_expr(cs[i + 1], want);
-            coerce(*cb_, got, want);
+            lower_value_as(cs[i + 1], m->type, want);
             cb_->load(store_op(m->size, prim), log2_align(m->size), m->offset);
         }
         cb_->i32_const(1);
@@ -4456,8 +4504,12 @@ private:
                             const auto want =
                                 i < params.size() ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
                                                   : ValType::i32;
-                            const auto got = lower_expr(cs[i + 1], want);
-                            coerce(*cb_, got, want);
+                            lower_value_as(cs[i + 1],
+                                           i < params.size() ? ast_.node(params[i]).b
+                                                             : kInvalidType,
+                                           want,
+                                           i < params.size() ? ast_.node(params[i]).pass
+                                                             : Pass::in);
                         }
                         cb_->call(f->second);
                     }
@@ -5102,6 +5154,7 @@ private:
                 }
                 const auto& ft = func_types_[fsym.index];
                 const auto nargs = static_cast<std::uint32_t>(ft.params.size());
+                const auto fparams = ctor_params(fsym.index);
                 const auto buf = scratch_local(ValType::i32);
                 if (buf == kNoSlot) {
                     error(ErrCode::low_unsupported, s,
@@ -5114,8 +5167,11 @@ private:
                 for (std::uint32_t i = 0; i < nargs; ++i) {
                     const auto arg = (i + 1 < ccs.size()) ? ccs[i + 1] : kNoNode;
                     cb_->local_get(buf);
-                    const auto got = lower_expr(arg, ft.params[i]);
-                    coerce(*cb_, got, ft.params[i]);
+                    lower_value_as(arg,
+                                   i < fparams.size() ? ast_.node(fparams[i]).b
+                                                      : kInvalidType,
+                                   ft.params[i],
+                                   i < fparams.size() ? ast_.node(fparams[i]).pass : Pass::in);
                     if (ft.params[i] == ValType::i32) {
                         cb_->op(WOp::i64_extend_i32_u);
                     }
@@ -7057,10 +7113,10 @@ private:
                     cb_->i32_const(static_cast<std::int32_t>(esize));
                     cb_->call(rt_index(abi::Rt::gc_barrier));
                 }
-                // [addr, value] → store
+                // [addr, value] → store。`v[i] = 5` 且元素是 optional<T> 时同样要装箱
+                // （与调用点同一条 `lower_value_as` 通路，不另写一份）。
                 cb_->local_get(ad);
-                const auto got = lower_expr(rhs, t);
-                coerce(*cb_, got, t);
+                lower_value_as(rhs, elem, t);
                 cb_->load(store_op(esize, eprim), log2_align(esize), 0);
             } else {
                 // [addr, addr] → load 吃掉一个 addr 留旧值 → rhs → 运算
@@ -7097,8 +7153,7 @@ private:
             }
             const auto gi = user_globals_[sym.index];
             if (n.op == Op::assign) {
-                const auto got = lower_expr(rhs, t);
-                coerce(*cb_, got, t);
+                lower_value_as(rhs, ast_.node(lhs).type, t);
             } else {
                 cb_->global_get(gi);
                 const auto got = lower_expr(rhs, t);
@@ -7324,8 +7379,8 @@ private:
                 cb_->call(rt_index(abi::Rt::gc_barrier));
             }
             push_addr();
-            const auto got = lower_expr(rhs, t);
-            coerce(*cb_, got, t);
+            // `h.o = 5`：成员槽是 optional<T> 时按同一条实参通路装箱（先屏障旧值）。
+            lower_value_as(rhs, ln.type, t);
             cb_->load(store_op(size, prim), log2_align(size), offset);
         } else {
             // 复合赋值：地址算两次（左值表达式在 v0.1 里无副作用，见 docs/deviations.md）
@@ -7592,8 +7647,11 @@ private:
                             i < params.size()
                                 ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
                                 : ValType::i32;
-                        const auto got = lower_expr(cs[i + 1], arg_vt);
-                        coerce(*cb_, got, arg_vt);
+                        lower_value_as(cs[i + 1],
+                                       i < params.size() ? ast_.node(params[i]).b
+                                                         : kInvalidType,
+                                       arg_vt,
+                                       i < params.size() ? ast_.node(params[i]).pass : Pass::in);
                     }
                     cb_->call(f->second);
                 }
@@ -7630,8 +7688,10 @@ private:
                 const auto want_vt = i < params.size()
                                          ? sema::to_valtype(ast_.type(ast_.node(params[i]).b))
                                          : ValType::i32;
-                const auto got = lower_expr(cs[i + 1], want_vt);
-                coerce(*cb_, got, want_vt);
+                lower_value_as(cs[i + 1],
+                               i < params.size() ? ast_.node(params[i]).b : kInvalidType,
+                               want_vt,
+                               i < params.size() ? ast_.node(params[i]).pass : Pass::in);
             }
             cb_->call(f->second);
             cb_->i32_const(1);
@@ -7653,8 +7713,7 @@ private:
             }
             for (std::size_t i = 0; i + 1 < cs.size(); ++i) {
                 const auto want_vt = sema::to_valtype(ast_.type(sig[i]));
-                const auto got = lower_expr(cs[i + 1], want_vt);
-                coerce(*cb_, got, want_vt);
+                lower_value_as(cs[i + 1], sig[i], want_vt);
             }
             if (sym.kind == sema::SymKind::capture) {
                 // 捕获的函数值：从闭包环境里读出（4 字节句柄/表槽）。
@@ -7756,8 +7815,10 @@ private:
                 if (a == kNoNode && i < formal.size()) a = ast_.node(formal[i]).first_child;
                 return a;
             }();
-            auto got = lower_expr(arg, ft.params[i]);
-            coerce(*cb_, got, ft.params[i]);
+            lower_value_as(arg,
+                           i < formal.size() ? ast_.node(formal[i]).b : kInvalidType,
+                           ft.params[i],
+                           i < formal.size() ? ast_.node(formal[i]).pass : Pass::in);
             // `move` 形参：所有权转交，调用返回后源对象不再有析构责任
             //（cpp2 的 definite last use：此后使用源对象本身即错误）。
             if (i < formal.size() && ast_.node(formal[i]).pass == Pass::move_ &&
@@ -7819,8 +7880,8 @@ private:
                     auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
                     if (arg == kNoNode) arg = ast_.node(vparams[i]).first_child;
                     const auto want = sema::to_valtype(ast_.type(ast_.node(vparams[i]).b));
-                    const auto got = lower_expr(arg, want);
-                    coerce(*cb_, got, want);
+                    lower_value_as(arg, ast_.node(vparams[i]).b, want,
+                                   ast_.node(vparams[i]).pass);
                 }
                 cb_->local_get(obj);
                 cb_->load(WOp::i32_load, 2, 0);  // vptr
@@ -7850,8 +7911,7 @@ private:
             auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
             if (arg == kNoNode) arg = ast_.node(params[i]).first_child;
             const auto want = sema::to_valtype(ast_.type(ast_.node(params[i]).b));
-            const auto got = lower_expr(arg, want);
-            coerce(*cb_, got, want);
+            lower_value_as(arg, ast_.node(params[i]).b, want, ast_.node(params[i]).pass);
         }
         cb_->call(fit->second);
         const auto ret = ast_.node(decl).b;
@@ -7878,6 +7938,7 @@ private:
                 }
                 const auto& ft = func_types_[fsym.index];
                 const auto nargs = static_cast<std::uint32_t>(ft.params.size());
+                const auto fparams = ctor_params(fsym.index);
                 const auto buf = scratch_local(ValType::i32);
                 if (buf == kNoSlot) {
                     error(ErrCode::low_unsupported, e,
@@ -7891,8 +7952,11 @@ private:
                 for (std::uint32_t i = 0; i < nargs; ++i) {
                     const auto arg = (i + 2 < cs.size()) ? cs[i + 2] : kNoNode;
                     cb_->local_get(buf);
-                    const auto got = lower_expr(arg, ft.params[i]);
-                    coerce(*cb_, got, ft.params[i]);
+                    lower_value_as(arg,
+                                   i < fparams.size() ? ast_.node(fparams[i]).b
+                                                      : kInvalidType,
+                                   ft.params[i],
+                                   i < fparams.size() ? ast_.node(fparams[i]).pass : Pass::in);
                     if (ft.params[i] == ValType::i32) {
                         cb_->op(WOp::i64_extend_i32_u);
                     }

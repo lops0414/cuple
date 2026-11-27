@@ -37,6 +37,16 @@ int host_negate(int v) { return -v; }
 int host_enum_code(int v) { return v * 10; }
 int host_enum_next(int v) { return (v + 1) % 3; }
 
+// —— 宿主重载（§9）：同一个脚本名注册多个形参签名 ——
+// 脚本侧按实参类型/个数据在**编译期**选唯一一条；调用点没有反射、没有运行期分派。
+// 三个名字各演示一类分辨率：fmt（按类型）、pick（按个数）、amb（故意歧义）。
+std::string host_fmt_i64(long long v) { return "i64:" + std::to_string(v); }
+std::string host_fmt_str(std::string s) { return "str:" + s; }
+long long host_pick_one(long long a) { return a + 100; }
+long long host_pick_two(long long a, long long b) { return a + b + 200; }
+long long host_amb_i64(long long v) { return v; }
+double host_amb_f64(double v) { return v; }
+
 // —— std::span<const T> 跨边界（§9.5）——
 // 宿主函数的 C++ 签名就是 std::span<const T>；线上表示由 span_function 拆成
 // (ptr,len) 两个 i64，thunk 再零拷贝地拼回视图。
@@ -125,6 +135,14 @@ struct test_host {
         m.function<&host_negate>("negate");
         m.function<&host_enum_code>("enum_code");
         m.function<&host_enum_next>("enum_next");
+        // §9 宿主重载：同名、不同形参签名 —— 脚本侧按实参类型/个数据决议。
+        // 链接名由注册表生成（`fmt$(i64)` / `fmt$(string)`），脚本侧看不到。
+        m.function<&host_fmt_i64>("fmt");
+        m.function<&host_fmt_str>("fmt");
+        m.function<&host_pick_one>("pick");
+        m.function<&host_pick_two>("pick");
+        m.function<&host_amb_i64>("amb");
+        m.function<&host_amb_f64>("amb");
         // §9.5：宿主形参写成 std::span<const T>，脚本侧传 (ptr,len)。
         m.span_function<&host_span_sum>("span_sum");
         m.span_function<&host_span_sum_i32>("span_sum_i32");
@@ -1184,4 +1202,138 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK(r.output.find("next=green") != std::string::npos);
     CUPEL_CHECK(r.output.find("hit=true") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// §9 宿主重载：同一脚本名注册多个签名，调用点按实参**类型**选唯一一条。
+//
+// 解析发生在 sema（编译期）：实参各分析一次 → 逐候选打分（同型 2 / 可转换 1）
+// → 唯一最高分胜出。lower 只按选中的导入索引发 call，运行期没有任何反射。
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, overload_select_by_param_type) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    a := host_demo::fmt(21);            // i32 实参 → i64 形参（隐式加宽）
+    b := host_demo::fmt("cupel");       // string 实参 → string 形参（精确）
+    std::println("a=(a)$ b=(b)$");
+    check(a == "i64:21", "fmt 的 i64 重载选错");
+    check(b == "str:cupel", "fmt 的 string 重载选错");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"a=i64:21 b=str:cupel\n"});
+}
+
+// 同一个名字的两个重载只差参数个数：按实参个数选，不靠注册顺序。
+CUPEL_TEST(interop, overload_select_by_arity) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    one := host_demo::pick(5);
+    two := host_demo::pick(5, 7);
+    std::println("one=(one)$ two=(two)$");
+    check(one == 105, "pick 的 1 参重载选错");
+    check(two == 212, "pick 的 2 参重载选错");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"one=105 two=212\n"});
+}
+
+// i32 实参同时可隐式转换到 i64 与 f64：两个候选同分 ⇒ 歧义诊断（不静默取第一个）。
+CUPEL_TEST(interop, overload_ambiguous_rejected) {
+    auto r = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::amb(1);
+    return 0;
+}
+)");
+    CUPEL_CHECK(!r.compiled);
+    CUPEL_CHECK(r.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(r.message_contains("歧义"));
+    CUPEL_CHECK(r.message_contains("amb(i64)"));
+    CUPEL_CHECK(r.message_contains("amb(f64)"));
+}
+
+// 没有任何候选接受实参类型 / 个数：错误码 + 可用重载列表，绝不落到第一个。
+CUPEL_TEST(interop, overload_no_match_rejected) {
+    auto by_type = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::fmt(true);          // bool 既不是 i64 也不是 string
+    return 0;
+}
+)");
+    CUPEL_CHECK(!by_type.compiled);
+    CUPEL_CHECK(by_type.has_code(ErrCode::sema_type_mismatch));
+    CUPEL_CHECK(by_type.message_contains("没有匹配实参类型"));
+    CUPEL_CHECK(by_type.message_contains("fmt(i64)"));
+    CUPEL_CHECK(by_type.message_contains("fmt(string)"));
+
+    auto by_arity = analyze_with_host(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    x := host_demo::fmt();
+    return 0;
+}
+)");
+    CUPEL_CHECK(!by_arity.compiled);
+    CUPEL_CHECK(by_arity.has_code(ErrCode::sema_arity_mismatch));
+    CUPEL_CHECK(by_arity.message_contains("可用重载"));
+    CUPEL_CHECK(by_arity.message_contains("fmt(string)"));
+}
+
+// 同名 + 同形参签名在注册期就拒绝：脚本侧无法区分，静默覆盖/不可达都是坑。
+CUPEL_TEST(interop, overload_duplicate_signature_rejected) {
+    interop::HostRegistry reg{};
+    bool threw = false;
+    try {
+        interop::ModuleBuilder m{reg, "dup"};
+        m.function<&host_fmt_i64>("fmt");
+        m.function<&host_fmt_i64>("fmt");
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    CUPEL_CHECK(threw);
+}
+
+// schema 层：同名符号各自拿到唯一链接名；非重载符号保持原名（既有 import 不变）。
+// thunk 表以链接名为键；用重载的**脚本名**查不猜（返回 nullptr，而不是第一条）。
+CUPEL_TEST(interop, overload_link_names_are_unique) {
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+
+    const auto fmt = reg.schema().find_all("host_demo::fmt");
+    CUPEL_CHECK_EQ(fmt.size(), std::size_t{2});
+    if (fmt.size() == 2) {
+        CUPEL_CHECK_EQ(fmt[0]->name, std::string{"fmt"});
+        CUPEL_CHECK_EQ(fmt[1]->name, std::string{"fmt"});
+        CUPEL_CHECK_EQ(abi::link_name_of(*fmt[0]), std::string_view{"fmt$(i64)"});
+        CUPEL_CHECK_EQ(abi::link_name_of(*fmt[1]), std::string_view{"fmt$(string)"});
+    }
+
+    const auto* add = reg.schema().find("host_demo::add");
+    CUPEL_CHECK(add != nullptr);
+    if (add != nullptr) CUPEL_CHECK_EQ(abi::link_name_of(*add), std::string_view{"add"});
+
+    CUPEL_CHECK(reg.thunk_of("host_demo", "fmt$(i64)") != nullptr);
+    CUPEL_CHECK(reg.thunk_of("host_demo", "fmt$(string)") != nullptr);
+    CUPEL_CHECK(reg.thunk_of("host_demo", "fmt") == nullptr);  // 重载脚本名不唯一
+    CUPEL_CHECK(reg.thunk_of("host_demo", "add") != nullptr);  // 非重载仍按原名可达
 }

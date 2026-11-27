@@ -582,6 +582,8 @@ public:
     }
 
     /// 预解析全部 `cpp.*` 导入：限定名与符号指针缓存到导入下标上。
+    /// **按链接名查**（重载时脚本名不唯一）：import field 就是 `HostSymbol::link_name`，
+    /// 非重载符号的链接名等于脚本名，所以既有产物走同一条路径。
     void resolve_host_imports() {
         import_qualified_.assign(module_->imports.size(), std::string{});
         import_syms_.assign(module_->imports.size(), nullptr);
@@ -592,7 +594,7 @@ public:
             if (!imp.module.starts_with(kHostPrefix)) continue;
             const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
             import_qualified_[i] = std::format("{}::{}", mod, imp.name);
-            import_syms_[i] = host_schema_->find(import_qualified_[i]);
+            import_syms_[i] = host_schema_->find_link(mod, imp.name);
         }
     }
 

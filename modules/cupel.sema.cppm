@@ -379,7 +379,10 @@ struct GlobalInfo {
 /// 不在这里复制签名，是为了让 `abi::HostSchema` 保持唯一事实来源。
 struct HostRef {
     std::string module{};
+    /// 脚本侧名字（重载时同一个名字会对应多条 HostRef）。
     std::string name{};
+    /// 模块内唯一链接名（`HostSymbol::link_name`）：lower 发 import 与 thunk 查表都用它。
+    std::string link_name{};
     bool is_constant{false};
 };
 
@@ -620,35 +623,176 @@ private:
         return hs.results.empty() ? t_void() : scalar_type(hs.results[0]);
     }
 
-    /// 宿主符号 → host_refs 下标（同一符号只记一条：lower 按它发 import）。
+    /// 宿主符号 → host_refs 下标（同一**链接名**只记一条：lower 按它发 import）。
+    /// 同名重载是不同的链接名，因此各自占一条（否则两个重载会塌成同一个 import）。
     [[nodiscard]] auto host_index(const abi::HostSymbol& sym, std::string_view qualified)
         -> std::uint32_t {
         const auto pos = qualified.find("::");
         std::string mod{qualified.substr(0, pos)};
+        const std::string link{abi::link_name_of(sym)};
         for (std::uint32_t i = 0; i < result_.host_refs.size(); ++i) {
-            if (result_.host_refs[i].module == mod && result_.host_refs[i].name == sym.name) {
+            if (result_.host_refs[i].module == mod && result_.host_refs[i].link_name == link) {
                 return i;
             }
         }
-        result_.host_refs.push_back(HostRef{mod, sym.name, sym.is_constant});
+        result_.host_refs.push_back(HostRef{mod, sym.name, link, sym.is_constant});
         return static_cast<std::uint32_t>(result_.host_refs.size() - 1);
     }
 
-    /// 宿主注册的调用：实参逐个按注册签名检查，返回值类型取自 `result`。
-    auto analyze_host_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
-                           const abi::HostSymbol& hs, std::string_view qualified) -> TypeId {
-        const auto argc = cs.size() - 1;
-        if (argc != hs.params.size()) {
-            error_at(ErrCode::sema_arity_mismatch, call,
-                     std::format("宿主函数 '{}' 需要 {} 个实参，实际 {}", qualified,
-                                 hs.params.size(), argc));
+    /// 该调用点的同名宿主符号候选（注册顺序）。
+    [[nodiscard]] auto host_candidates(std::string_view qualified) const
+        -> std::vector<const abi::HostSymbol*> {
+        if (host_ == nullptr) return {};
+        return host_->find_all(qualified);
+    }
+
+    /// 一个宿主符号的可读签名：`fmt(i64) -> i64` / `fmt() -> void`。
+    /// `drop_head` 用于方法：跳过隐藏的对象句柄（脚本侧看不到它）。
+    [[nodiscard]] static auto host_signature(const abi::HostSymbol& hs,
+                                             std::size_t drop_head = 0) -> std::string {
+        std::string out = hs.name;
+        out += '(';
+        for (std::size_t i = drop_head; i < hs.params.size(); ++i) {
+            if (i != drop_head) out += ", ";
+            out += abi::scalar_name(hs.params[i]);
         }
-        for (std::size_t i = 1; i < cs.size(); ++i) {
-            const auto kind = (i - 1 < hs.params.size()) ? hs.params[i - 1]
-                                                          : abi::Scalar::i32;
+        out += ')';
+        if (!hs.results.empty()) {
+            out += " -> ";
+            if (hs.results.size() == 1) {
+                out += abi::scalar_name(hs.results[0]);
+            } else {
+                out += '(';
+                for (std::size_t i = 0; i < hs.results.size(); ++i) {
+                    if (i != 0) out += ", ";
+                    out += abi::scalar_name(hs.results[i]);
+                }
+                out += ')';
+            }
+        }
+        return out;
+    }
+
+    /// 诊断里的「可用重载」列表（注册顺序，最多 8 条，避免刷屏）。
+    [[nodiscard]] static auto host_overload_list(
+        const std::vector<const abi::HostSymbol*>& cands, std::size_t drop_head) -> std::string {
+        std::string out{};
+        std::size_t shown = 0;
+        for (const auto* hs : cands) {
+            if (hs->is_constant) continue;
+            if (shown != 0) out += "、";
+            out += host_signature(*hs, drop_head);
+            if (++shown == 8) break;
+        }
+        return out.empty() ? std::string{"（无）"} : out;
+    }
+
+    /// 宿主重载决议（§9）：编译期按实参类型/个数选唯一最佳，调用点零反射。
+    ///
+    /// 打分（每个实参）：类型完全相同 2 分，可隐式转换 1 分；`handle` / `callback`
+    /// 形参在脚本侧没有更细的类型信息，记 1 分。总分唯一最高者胜出；并列即歧义。
+    /// 选不出来时**不静默取第一个**：
+    /// - 有候选接受这个个数但类型都不匹配 → `E_SEMA_0201` + 可用重载列表；
+    /// - 没有任何候选接受这个个数 → `E_SEMA_0202` + 可用重载列表；
+    /// - 并列 → `E_SEMA_0201` 歧义 + 可用重载列表。
+    ///
+    /// `cs` 是调用结点的子结点（`cs[0]` 被调者，实参从 `cs[1]` 开始）；
+    /// `ats[i]` 是 `cs[i + 1]` 的**已分析**类型（调用者只分析一次，避免重复副作用）；
+    /// `drop_head` 跳过方法隐藏的对象句柄形参。
+    ///
+    /// 返回 nullptr 表示"已报错且个数完全不匹配"，调用点不要再做逐实参检查
+    /// （否则会叠加错位的误导诊断）。
+    [[nodiscard]] auto choose_host_overload(NodeId call, const std::vector<NodeId>& cs,
+                                            const std::vector<TypeId>& ats, std::size_t drop_head,
+                                            std::string_view qualified)
+        -> const abi::HostSymbol* {
+        const auto cands = host_candidates(qualified);
+        if (cands.empty()) return nullptr;
+        const auto argc = ats.size();
+        const abi::HostSymbol* best = nullptr;
+        const abi::HostSymbol* arity_fallback = nullptr;  // 个数对、类型不对的第一条
+        int best_score = -1;
+        bool ambiguous = false;
+        bool has_unknown_arg = false;
+        for (const auto at : ats) {
+            if (at == kInvalidTypeId) has_unknown_arg = true;
+        }
+        for (const auto* hs : cands) {
+            if (hs->is_constant) continue;  // 常量在调用点另行报错
+            if (hs->params.size() < drop_head) continue;
+            if (hs->params.size() - drop_head != argc) continue;
+            if (arity_fallback == nullptr) arity_fallback = hs;
+            bool ok = true;
+            int score = 0;
+            for (std::size_t i = 0; i < argc && ok; ++i) {
+                const auto kind = hs->params[i + drop_head];
+                if (kind == abi::Scalar::handle) {
+                    ++score;  // 具体是否 @managed 由 check_host_args 判定
+                    continue;
+                }
+                if (kind == abi::Scalar::callback) {
+                    const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+                    const bool is_fn = arg != kNoNode && ast_.node(arg).kind == NodeKind::name &&
+                                       result_.symbols[arg].kind == SymKind::func;
+                    if (!is_fn) {
+                        ok = false;
+                        break;
+                    }
+                    ++score;
+                    continue;
+                }
+                const auto got = ats[i];
+                if (got == kInvalidTypeId) continue;  // 之前已报过错，不连锁
+                const auto want = scalar_type(kind);
+                if (want == kInvalidTypeId || !assignable(want, got)) {
+                    ok = false;
+                    break;
+                }
+                score += (want == got) ? 2 : 1;
+            }
+            if (!ok) continue;
+            if (score > best_score) {
+                best = hs;
+                best_score = score;
+                ambiguous = false;
+            } else if (score == best_score) {
+                ambiguous = true;
+            }
+        }
+        if (best != nullptr) {
+            if (ambiguous && !has_unknown_arg) {
+                error_at(ErrCode::sema_type_mismatch, call,
+                         std::format("宿主函数 '{}' 的重载决议有歧义；可用重载：{}", qualified,
+                                     host_overload_list(cands, drop_head)));
+            }
+            return best;
+        }
+        if (arity_fallback != nullptr) {
+            error_at(ErrCode::sema_type_mismatch, call,
+                     std::format("宿主函数 '{}' 没有匹配实参类型的重载；可用重载：{}", qualified,
+                                 host_overload_list(cands, drop_head)));
+            return arity_fallback;
+        }
+        error_at(ErrCode::sema_arity_mismatch, call,
+                 std::format("宿主函数 '{}' 没有接受 {} 个实参的重载；可用重载：{}", qualified,
+                             argc, host_overload_list(cands, drop_head)));
+        return nullptr;
+    }
+
+    /// 按选中的宿主签名逐个检查实参（`ats[i]` 是 `cs[i + 1]` 的已分析类型）。
+    /// `drop_head` 跳过方法隐藏的对象句柄形参。
+    auto check_host_args(NodeId call, const std::vector<NodeId>& cs, const abi::HostSymbol& hs,
+                         std::string_view qualified, const std::vector<TypeId>& ats,
+                         std::size_t drop_head) -> void {
+        (void)call;
+        for (std::size_t i = 0; i < ats.size(); ++i) {
+            const auto p = i + drop_head;
+            if (p >= hs.params.size()) break;
+            const auto kind = hs.params[p];
+            const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
+            const auto got = ats[i];
             if (kind == abi::Scalar::handle) {
                 // 宿主持有的脚本对象句柄：实参必须是 @managed / optional<@managed>。
-                const auto got = analyze_expr(cs[i], kInvalidTypeId);
                 const auto gt = ast_.type(got);
                 bool ok = false;
                 if (gt.prim == Prim::user) {
@@ -658,20 +802,19 @@ private:
                     ok = args.size() == 1 && is_managed_type(args[0]);
                 }
                 if (got != kInvalidTypeId && !ok) {
-                    error_at(ErrCode::sema_type_mismatch, cs[i],
+                    error_at(ErrCode::sema_type_mismatch, arg,
                              "宿主 handle 形参需要 @managed 对象实参");
                 }
                 continue;
             }
             if (kind == abi::Scalar::callback) {
                 // 宿主→脚本回调形参：实参必须是无捕获 lambda / 函数名。
-                const auto arg = cs[i];
-                if (ast_.node(arg).kind != NodeKind::name) {
+                // 实参已在决议前分析过，这里只看符号表（lambda 已提升成函数声明）。
+                if (arg == kNoNode || ast_.node(arg).kind != NodeKind::name) {
                     error_at(ErrCode::sema_type_mismatch, arg,
                              "宿主回调实参必须是无捕获 lambda 或函数名");
                     continue;
                 }
-                (void)analyze_expr(arg, kInvalidTypeId);
                 if (result_.symbols[arg].kind != SymKind::func) {
                     error_at(ErrCode::sema_type_mismatch, arg,
                              "宿主回调实参必须是已声明的函数（v0.3 只支持无捕获 lambda）");
@@ -682,14 +825,21 @@ private:
                 }
                 continue;
             }
-            const auto want = (i - 1 < hs.params.size()) ? scalar_type(kind) : kInvalidTypeId;
-            const auto got = analyze_expr(cs[i], want);
+            const auto want = scalar_type(kind);
             if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
-                error_at(ErrCode::sema_type_mismatch, cs[i],
-                         std::format("宿主函数 '{}' 的第 {} 个实参应为 {}，实际 {}", qualified, i,
-                                     tname(want), tname(got)));
+                error_at(ErrCode::sema_type_mismatch, arg,
+                         std::format("宿主函数 '{}' 的第 {} 个实参应为 {}，实际 {}", qualified,
+                                     i + 1, tname(want), tname(got)));
             }
         }
+    }
+
+    /// 宿主注册的调用：选中的签名已由 `choose_host_overload` 决定，
+    /// 这里只做逐实参检查并登记 import 引用。
+    auto analyze_host_call(NodeId call, NodeId callee, const std::vector<NodeId>& cs,
+                           const abi::HostSymbol& hs, std::string_view qualified,
+                           const std::vector<TypeId>& ats) -> TypeId {
+        check_host_args(call, cs, hs, qualified, ats, 0);
         result_.symbols[callee] = Symbol{SymKind::host, host_index(hs, qualified)};
         const auto t = host_result_type(hs, call, qualified);
         ast_.node(call).type = (t == kInvalidTypeId && hs.results.empty()) ? t_void() : t;
@@ -3937,15 +4087,23 @@ private:
                 // 宿主注册的常量 / 函数（§9）：`import cpp.mod;` 之后的 `mod::NAME`
                 if (host_ != nullptr) {
                     const auto text = ast_.name_text(name);
-                    if (const auto* hs = host_->find(text); hs != nullptr) {
-                        if (!hs->is_constant) {
-                            error_at(ErrCode::sema_call_non_function, e,
-                                     std::format("'{}' 是宿主函数，只能调用", text));
-                            return kInvalidTypeId;
+                    const auto cands = host_candidates(text);
+                    const abi::HostSymbol* constant = nullptr;
+                    for (const auto* c : cands) {
+                        if (c->is_constant) {
+                            constant = c;
+                            break;
                         }
-                        result_.symbols[e] = Symbol{SymKind::host, host_index(*hs, text)};
-                        n.type = single_host_result(*hs);
+                    }
+                    if (constant != nullptr) {
+                        result_.symbols[e] = Symbol{SymKind::host, host_index(*constant, text)};
+                        n.type = single_host_result(*constant);
                         return n.type;
+                    }
+                    if (!cands.empty()) {
+                        error_at(ErrCode::sema_call_non_function, e,
+                                 std::format("'{}' 是宿主函数，只能调用", text));
+                        return kInvalidTypeId;
                     }
                 }
                 error_at(ErrCode::sema_unknown_identifier, e,
@@ -4334,16 +4492,32 @@ private:
                     }
                 }
 
-                // 宿主注册的自由函数（§9）
+                // 宿主注册的自由函数（§9）：同名多签名按实参类型/个数决议
                 if (host_ != nullptr) {
                     const auto text = ast_.name_text(name);
-                    if (const auto* hs = host_->find(text); hs != nullptr) {
-                        if (hs->is_constant) {
+                    const auto cands = host_candidates(text);
+                    if (!cands.empty()) {
+                        bool any_callable = false;
+                        for (const auto* c : cands) {
+                            if (!c->is_constant) {
+                                any_callable = true;
+                                break;
+                            }
+                        }
+                        if (!any_callable) {
                             error_at(ErrCode::sema_call_non_function, callee,
                                      std::format("'{}' 是宿主常量，不能调用", text));
                             return kInvalidTypeId;
                         }
-                        const auto ret = analyze_host_call(e, callee, cs, *hs, text);
+                        // 实参只分析一次（重载没有唯一期望类型）；决议与检查共用这份类型。
+                        std::vector<TypeId> ats{};
+                        ats.reserve(cs.size() - 1);
+                        for (std::size_t i = 1; i < cs.size(); ++i) {
+                            ats.push_back(analyze_expr(cs[i], kInvalidTypeId));
+                        }
+                        const auto* hs = choose_host_overload(e, cs, ats, 0, text);
+                        if (hs == nullptr) return kInvalidTypeId;  // 个数不符，诊断已给
+                        const auto ret = analyze_host_call(e, callee, cs, *hs, text, ats);
                         if (hs->is_constructor) {
                             // `mod::Point(3.0, 4.0)` → 宿主对象句柄（§9.3）
                             const auto pos = text.find("::");
@@ -4698,13 +4872,25 @@ private:
     }
 
     // —— 调用检查（自由函数 / 成员函数 / 构造函数共用）——
+    /// 重载决议阶段的实参预分析：裸 `()`（`NodeKind::default_init`）没有自带的
+    /// 目标类型，不能在这里报"缺少目标类型"——它的类型由**选中的形参**在
+    /// `check_call_args` 里给出（`f(())` 传给 `std::optional<T>` 就是空箱）。
+    /// 已带类型的 `T()` 仍按普通表达式参与打分。
+    auto analyze_overload_arg(NodeId a) -> TypeId {
+        const auto& n = ast_.node(a);
+        if (n.kind == NodeKind::default_init && n.type == kInvalidTypeId) {
+            return kInvalidTypeId;
+        }
+        return analyze_expr(a, kInvalidTypeId);
+    }
+
     /// 自由函数重载决议：按实参类型选唯一最佳；同分即报歧义。
     auto choose_overload(NodeId call, const std::vector<NodeId>& cands,
                          const std::vector<NodeId>& cs) -> NodeId {
         const auto argc = cs.size() - 1;
         std::vector<TypeId> ats{};
         ats.reserve(argc);
-        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
+        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_overload_arg(cs[i + 1]));
         NodeId arity_fallback = kNoNode;
         NodeId best = kNoNode;
         int best_score = -1;
@@ -4779,7 +4965,7 @@ private:
         const auto argc = cs.size() - 1;
         std::vector<TypeId> ats{};
         ats.reserve(argc);
-        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
+        for (std::size_t i = 0; i < argc; ++i) ats.push_back(analyze_overload_arg(cs[i + 1]));
         NodeId best = kNoNode;
         NodeId fallback = kNoNode;
         int best_score = -1;
@@ -5474,31 +5660,24 @@ private:
 
         const auto lt = receiver_type(callee, analyze_expr(lhs, kInvalidTypeId));
         if (ast_.type(lt).prim == Prim::host_object_) {
-            // 宿主对象方法：`p.norm()` → 宿主侧 thunk（句柄作为隐藏的第一个实参）
+            // 宿主对象方法：`p.norm()` → 宿主侧 thunk（句柄作为隐藏的第一个实参）。
+            // 同名方法可以有多个签名：按实参类型/个数据决议（drop_head = 1 跳过句柄）。
             const auto cls = std::string{ast_.name_text(ast_.type(lt).pointee)};
             const auto method = std::string{ast_.name_text(mname)};
             const auto qual = cls + "." + method;
-            const auto* hs = host_ != nullptr ? host_->find(qual) : nullptr;
-            if (hs == nullptr) {
+            if (host_candidates(qual).empty()) {
                 error_at(ErrCode::sema_unknown_identifier, callee,
                          std::format("宿主类型 '{}' 没有方法 '{}'", cls, method));
                 return kInvalidTypeId;
             }
-            const auto want_args = hs->params.empty() ? 0 : hs->params.size() - 1;
-            if (argc != want_args) {
-                error_at(ErrCode::sema_arity_mismatch, call,
-                         std::format("宿主方法 '{}' 需要 {} 个实参，实际 {}", qual, want_args, argc));
-            }
+            std::vector<TypeId> ats{};
+            ats.reserve(argc);
             for (std::size_t i = 0; i < argc; ++i) {
-                const auto want = (i + 1 < hs->params.size()) ? scalar_type(hs->params[i + 1])
-                                                              : kInvalidTypeId;
-                const auto got = analyze_expr(cs[i + 1], want);
-                if (want != kInvalidTypeId && got != kInvalidTypeId && !assignable(want, got)) {
-                    error_at(ErrCode::sema_type_mismatch, cs[i + 1],
-                             std::format("宿主方法 '{}' 的第 {} 个实参应为 {}，实际 {}", qual, i + 1,
-                                         tname(want), tname(got)));
-                }
+                ats.push_back(analyze_expr(cs[i + 1], kInvalidTypeId));
             }
+            const auto* hs = choose_host_overload(call, cs, ats, 1, qual);
+            if (hs == nullptr) return kInvalidTypeId;  // 个数不符，诊断已给
+            check_host_args(call, cs, *hs, qual, ats, 1);
             result_.symbols[callee] = Symbol{SymKind::host, host_index(*hs, qual)};
             const auto t = host_result_type(*hs, call, qual);
             ast_.node(call).type = (t == kInvalidTypeId && hs->results.empty()) ? t_void() : t;

@@ -249,6 +249,22 @@ template <class Fn>
     }};
 }
 
+/// 重载符号的模块内唯一链接名：`名字$(形参签名)`，零形参写 `名字$()`。
+/// 例：`fmt$(i64)`、`fmt$(f64,i64)`、`Point.norm$(f64)`。
+/// 只依赖 schema 形状（与注册顺序无关），所以同一份宿主代码跨进程稳定。
+[[nodiscard]] inline auto overload_link_name(std::string_view name,
+                                             std::span<const abi::Scalar> params)
+    -> std::string {
+    std::string out{name};
+    out += "$(";
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        if (i != 0) out += ',';
+        out += abi::scalar_name(params[i]);
+    }
+    out += ')';
+    return out;
+}
+
 }  // namespace detail
 
 /// 宿主侧便利入口（§9.5）：从脚本传来的 `(ptr,len)` 重建零拷贝 span。
@@ -319,7 +335,7 @@ public:
         sym.name = std::string{name};
         if constexpr (!std::is_void_v<Ret>) sym.results.push_back(detail::scalar_of<Ret>);
         add_params<typename Tr::args>(sym);
-        desc_.symbols.push_back(std::move(sym));
+        push_symbol(std::move(sym));
 
         auto* self = this;
         impl_.push_back(Impl{desc_.name, std::string{name},
@@ -357,7 +373,7 @@ public:
         // 线上表示是 (ptr,len) 两个 i64；脚本侧据此把 span 拆成两格传出来。
         sym.params.push_back(abi::Scalar::i64);
         sym.params.push_back(abi::Scalar::i64);
-        desc_.symbols.push_back(std::move(sym));
+        push_symbol(std::move(sym));
 
         const auto fn = F;
         impl_.push_back(Impl{desc_.name, std::string{name},
@@ -417,7 +433,7 @@ public:
         sym.results.push_back(detail::scalar_of<First>);
         sym.results.push_back(detail::scalar_of<Second>);
         add_params<typename Tr::args>(sym);
-        desc_.symbols.push_back(std::move(sym));
+        push_symbol(std::move(sym));
 
         auto* self = this;
         impl_.push_back(Impl{desc_.name, std::string{name},
@@ -436,7 +452,7 @@ public:
         sym.is_constant = true;
         sym.results.push_back(detail::scalar_of<T>);
         sym.const_bits = detail::to_bits<T>(value);
-        desc_.symbols.push_back(std::move(sym));
+        push_symbol(std::move(sym));
     }
 
     /// v0.19 Facade：`m.global<T>("NAME", value)`（等价于 constant，宿主更自然的叫法）。
@@ -623,11 +639,33 @@ public:
     /// 内部：ClassBuilder 逐项添加符号（描述与实现按同一顺序追加）。
     void add_symbol(abi::HostSymbol sym, HostThunk thunk) {
         const auto name = sym.name;
-        desc_.symbols.push_back(std::move(sym));
+        push_symbol(std::move(sym));
         impl_.push_back(Impl{desc_.name, name, std::move(thunk)});
     }
 
 private:
+    /// 登记一个符号。同名重载只允许「形参签名互不相同」的可调用符号：
+    /// - 常量与函数不能同名（脚本侧 `mod::x` 与 `mod::x()` 会指向不同候选）；
+    /// - 形参签名重复的同名函数直接拒绝，而不是让后注册的静默覆盖/不可达。
+    void push_symbol(abi::HostSymbol sym) {
+        for (const auto& old : desc_.symbols) {
+            if (old.name != sym.name) continue;
+            if (old.is_constant || sym.is_constant) {
+                throw std::logic_error(std::format(
+                    "宿主模块 '{}'：符号 '{}' 已经注册为{}，不能同时注册为{}（脚本侧无法区分）",
+                    desc_.name, sym.name, old.is_constant ? "常量" : "函数",
+                    sym.is_constant ? "常量" : "函数"));
+            }
+            if (old.params == sym.params) {
+                throw std::logic_error(std::format(
+                    "宿主模块 '{}'：宿主函数 '{}' 的形参签名重复注册（脚本侧无法区分）；"
+                    "同名重载必须形参类型不同",
+                    desc_.name, sym.name));
+            }
+        }
+        desc_.symbols.push_back(std::move(sym));
+    }
+
     struct Impl {
         std::string module{};
         std::string name{};
@@ -714,12 +752,21 @@ public:
 
     [[nodiscard]] auto schema() const noexcept -> const abi::HostSchema& { return schema_; }
 
+    /// 按链接名取实现。名字还可以是脚本名：只有在**不重载**（该名字只对应一条
+    /// 实现）时才回退匹配，重载名回退会静默选第一条，因此这里明确返回 nullptr。
     [[nodiscard]] auto thunk_of(std::string_view module, std::string_view symbol) const
         -> const HostThunk* {
+        const Bound* by_script = nullptr;
+        bool script_ambiguous = false;
         for (const auto& t : thunks_) {
-            if (t.module == module && t.symbol == symbol) return &t.thunk;
+            if (t.module != module) continue;
+            if (t.symbol == symbol) return &t.thunk;
+            if (t.script == symbol) {
+                if (by_script != nullptr) script_ambiguous = true;
+                by_script = &t;
+            }
         }
-        return nullptr;
+        return (!script_ambiguous) && by_script != nullptr ? &by_script->thunk : nullptr;
     }
 
     [[nodiscard]] auto symbol_count() const noexcept -> std::size_t { return thunks_.size(); }
@@ -731,7 +778,8 @@ private:
     friend class ModuleBuilder;
     struct Bound {
         std::string module{};
-        std::string symbol{};
+        std::string symbol{};   ///< 模块内唯一链接名（import field / thunk 键）
+        std::string script{};   ///< 脚本侧名字（重载时同一个名字对应多条 Bound）
         HostThunk thunk{};
     };
     abi::HostSchema schema_{};
@@ -757,13 +805,25 @@ inline ModuleBuilder::~ModuleBuilder() {
 }
 
 inline void HostRegistry::add(abi::HostModuleDesc desc, std::vector<HostThunk> thunks) {
+    // 宿主重载（§9）：同名符号在线上必须有不同的 import field，thunk 表也按它做键。
+    // 这里在提交前统一分配链接名——没重名的符号保持原名（既有 wasm 产物逐字节
+    // 不变），重名的按形参签名生成 `名字$(签名)`。手写 `HostModuleDesc` 直接调
+    // `add` 的宿主也走同一条规则。
+    for (auto& s : desc.symbols) {
+        std::size_t same = 0;
+        for (const auto& o : desc.symbols) {
+            if (o.name == s.name) ++same;
+        }
+        s.link_name = same > 1 ? detail::overload_link_name(s.name, s.params) : s.name;
+    }
     // 实现按 desc.symbols 里"非常量"的顺序排（常量没有实现），注册期就对一遍。
     std::size_t k = 0;
     for (const auto& s : desc.symbols) {
         if (s.is_constant) continue;
         Bound b{};
         b.module = desc.name;
-        b.symbol = s.name;
+        b.symbol = std::string{abi::link_name_of(s)};
+        b.script = s.name;
         b.thunk = k < thunks.size() ? std::move(thunks[k]) : HostThunk{};
         ++k;
         thunks_.push_back(std::move(b));

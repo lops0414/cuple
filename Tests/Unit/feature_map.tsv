@@ -564,4 +564,6 @@ FEAT-INTEROP-MULTI-001	§9.4	宿主一次调用交回两个类型正确的值：
 FEAT-STD-ALGO-001	§17.2	容器算法自由函数形态：`std::sort/stable_sort/reverse/unique/fill/find/count/sum/min_element/max_element/take/skip/for_each`（含空容器边界与元素类型拒绝）	done	Tests/Unit/lang/container_test.cpp	14
 FEAT-STD-OPT-001	§17.2	`optional<T>` 通用载荷通路：所有标量（i8..u64/bool/char/f32/f64/string/指针）按真实宽度装箱与读回，`value()`/`value_or()`/`emplace()`/赋值/返回统一；顺带放开 min/max_element 的标量元素	done	Tests/Unit/lang/container_test.cpp	3
 FEAT-ENUM-001	§2.1	脚本侧 `@enum` 类型：成员按声明序号取值、`Color::red` 常量折叠、`==`/`!=`、整数↔枚举显式 `as`、打印成员名（未知值退化为整数）、结构体字段/全局/闭包捕获	done	Tests/Unit/lang/interop_test.cpp	12
+FEAT-INTEROP-OVERLOAD-001	§9.2	宿主同名函数按签名重载：`HostSymbol::link_name`（`名字$(签名)`）+ `find_all` 候选，sema 编译期按「精确匹配数」选；歧义/无匹配给稳定诊断并列出可用重载	done	Tests/Unit/lang/interop_test.cpp	6
+FEAT-STD-OPT-002	§17.2	`optional<T>` 形参接收裸标量（统一走 `lower_value_as` 装箱通道，覆盖自由函数/方法/虚派发/构造/间接调用/fiber/thread）与 `optional` 成员/下标/全局槽赋值（补 `gc_barrier` 预扫描）；`f(())` 合法为空箱	done	Tests/Unit/lang/container_test.cpp	3
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

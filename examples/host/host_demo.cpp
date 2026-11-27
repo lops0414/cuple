@@ -37,6 +37,16 @@ inline int enum_code(int v) { return v * 10; }
 inline int enum_next(int v) { return (v + 1) % 3; }
 
 // ---------------------------------------------------------------------------
+// 宿主重载（§9）：**同一个脚本名**注册多个形参签名。
+//   fmt_i64(42)      → i64 形参那条
+//   fmt_string("x")  → string 形参那条
+// 脚本侧按实参类型在 sema（编译期）选唯一一条；线上是两条不同的 import
+// （链接名 `fmt$(i64)` / `fmt$(string)`），调用点零反射。
+// ---------------------------------------------------------------------------
+inline std::string fmt_i64(long long v) { return "i64:" + std::to_string(v); }
+inline std::string fmt_string(std::string s) { return "str:" + s; }
+
+// ---------------------------------------------------------------------------
 // 类型式模块注册（Facade 形态 A）：lambda 参数必须写具体类型 cupel::Module&，
 // 不能 auto& —— 依赖类型的 m.function<...> 会把 < 解析成小于号。
 // builder 成员全部返回 Module&，链式/分号写法任选。
@@ -58,6 +68,10 @@ inline constexpr auto kRegisterHost = [](cupel::Module& m) {
     // 脚本自定义枚举 ↔ 宿主：按底层整数进出（见上面的 enum_code / enum_next 注释）
     m.function<&enum_code>("enum_code");
     m.function<&enum_next>("enum_next");
+
+    // 宿主重载：同名、不同形参类型。脚本调 host_demo::fmt(42) / fmt("x") 各选一条。
+    m.function<&fmt_i64>("fmt");
+    m.function<&fmt_string>("fmt");
 
     // 宿主→脚本回调（std::function<void(std::string)>）
     m.function<&host_set_logger>("set_logger");

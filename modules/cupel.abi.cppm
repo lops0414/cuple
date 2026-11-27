@@ -809,8 +809,18 @@ enum class Scalar : std::uint8_t { i32 = 0, i64, f64, boolean, string, callback,
 }
 
 /// 一个被注册的宿主符号：自由函数或常量。
+///
+/// **同名重载**（§9）：同一模块内 `name` 可以重复出现，只要形参签名不同。
+/// 脚本侧按实参类型/个数据在编译期选出唯一一条，调用点因此不需要任何反射。
 struct HostSymbol {
+    /// 脚本侧可见的名字（`mod::fmt` 里的 `fmt`）。可以重复 = 重载。
     std::string name{};
+    /// 模块内**唯一**的链接名：wasm import 的 field，也是宿主 thunk 表的键。
+    /// - 非重载符号：等于 `name`（既有宿主代码与 wasm 产物逐字节不变）；
+    /// - 重载符号：注册结束时由 `ModuleBuilder` 生成为 `名字$(形参签名)`，例如
+    ///   `fmt$(i64)` / `fmt$(string)`。脚本侧**看不到**这个名字。
+    /// 手写 schema 可以留空，消费者会退回 `name`（见 `link_name_of`）。
+    std::string link_name{};
     bool is_constant{false};
     /// 宿主类型构造：脚本侧 `mod::Point(...)` 的结果是 `host_object` 句柄。
     bool is_constructor{false};
@@ -825,6 +835,11 @@ struct HostSymbol {
     /// 常量的位模式（按 `results[0]` 解释；i64/f64 用满 64 位）。
     std::uint64_t const_bits{0};
 };
+
+/// 符号实际使用的链接名：手写 schema 没填 `link_name` 时退回 `name`。
+[[nodiscard]] inline auto link_name_of(const HostSymbol& sym) noexcept -> std::string_view {
+    return sym.link_name.empty() ? std::string_view{sym.name} : std::string_view{sym.link_name};
+}
 
 struct HostClassField {
     std::string name{};
@@ -855,7 +870,11 @@ struct HostSchema {
         return nullptr;
     }
 
-    /// `"mod::name"` → 符号（没有 `::` 或找不到都返回 nullptr）。
+    /// `"mod::name"` → 第一条同名符号（没有 `::` 或找不到都返回 nullptr）。
+    ///
+    /// 只适用于「唯一名字」的上下文（常量、字段 getter/setter、类名）。
+    /// **调用点必须用 `find_all`**：同名重载时这里只返回注册顺序中的第一条，
+    /// 直接拿它做决议就是"静默选第一个"。
     [[nodiscard]] auto find(std::string_view qualified) const -> const HostSymbol* {
         const auto pos = qualified.find("::");
         if (pos == std::string_view::npos) return nullptr;
@@ -864,6 +883,33 @@ struct HostSchema {
         const auto sym = qualified.substr(pos + 2);
         for (const auto& s : m->symbols) {
             if (s.name == sym) return &s;
+        }
+        return nullptr;
+    }
+
+    /// `"mod::name"` → **全部**同名符号（注册顺序）。宿主重载决议的入口（§9）。
+    [[nodiscard]] auto find_all(std::string_view qualified) const
+        -> std::vector<const HostSymbol*> {
+        std::vector<const HostSymbol*> out{};
+        const auto pos = qualified.find("::");
+        if (pos == std::string_view::npos) return out;
+        const auto* m = find_module(qualified.substr(0, pos));
+        if (m == nullptr) return out;
+        const auto sym = qualified.substr(pos + 2);
+        for (const auto& s : m->symbols) {
+            if (s.name == sym) out.push_back(&s);
+        }
+        return out;
+    }
+
+    /// 模块内唯一链接名 → 符号。wasm import 的 field 与宿主 thunk 表的键都用它；
+    /// 非重载符号的链接名等于脚本名，因此既有的 `find` 语义不受影响。
+    [[nodiscard]] auto find_link(std::string_view module, std::string_view link) const
+        -> const HostSymbol* {
+        const auto* m = find_module(module);
+        if (m == nullptr) return nullptr;
+        for (const auto& s : m->symbols) {
+            if (link_name_of(s) == link) return &s;
         }
         return nullptr;
     }

@@ -1004,7 +1004,127 @@ main: () -> int = {
     CUPEL_CHECK(runtime_only.compiled);
     CUPEL_CHECK(runtime_only.ran);
     CUPEL_CHECK_EQ(runtime_only.stats.graph_bytes, 0u);
-    CUPEL_CHECK(runtime_only.stats.runtime_bytes > 0u);
+    // F22：主执行体的栈容量也会计入第三本账，所以"runtime_bytes > 0"已不能证明
+    // 通道缓冲被记账；用 cap（64 格 × 8 字节）做下界，确保缓冲确实算进去了。
+    CUPEL_CHECK(runtime_only.stats.runtime_bytes >= 64u * 8u);
+}
+
+// F22 / §22.1 第三本账：**fiber 栈**必须计入 `runtime_bytes`。旧实现只统计闭包环境
+// 与通道缓冲，创建 fiber 在账上完全不可见——"三本账分开"就缺了一本。
+// 断言口径（不写死实现数字）：
+//   ① 创建 1 个 fiber 后 `runtime_bytes` 至少增加"一个执行体栈的下界"；
+//   ② 创建 8 个与 16 个两个采样点的增长近似线性（理论 2×，留上下余量）；
+//   ③ `runtime_live_bytes`（当前占用）同步增长，且不超过累计。
+// 注意：fiber 栈是 `ExecCtx` 的 vector **容量**估算，`work` 带局部变量保证栈非空。
+CUPEL_TEST(gc, fiber_stacks_count_as_runtime_bytes) {
+    const auto make_src = [](int n) {
+        std::string src = R"(
+import std;
+work: () = {
+    a: i64 = 1;
+    b: i64 = 2;
+    s: i64 = a + b;
+}
+main: () -> int = {
+)";
+        for (int i = 0; i < n; ++i) src += "    fiber work();\n";
+        src += "    return 0;\n}\n";
+        return src;
+    };
+
+    const auto none = run_source(make_src(0));
+    const auto one = run_source(make_src(1));
+    const auto eight = run_source(make_src(8));
+    const auto many = run_source(make_src(16));
+    CUPEL_CHECK(none.compiled);
+    CUPEL_CHECK(one.compiled);
+    CUPEL_CHECK(eight.compiled);
+    CUPEL_CHECK(many.compiled);
+    if (!none.ran || !one.ran || !eight.ran || !many.ran) {
+        // 编译/运行失败时把诊断带进断言信息，避免"只看到一个 false"。
+        CUPEL_CHECK(none.ran);
+        CUPEL_CHECK(one.ran);
+        CUPEL_CHECK(eight.ran);
+        CUPEL_CHECK(many.ran);
+        return;
+    }
+
+    std::println("F22 runtime_bytes: n=0 {} n=1 {} n=8 {} n=16 {}", none.stats.runtime_bytes,
+                 one.stats.runtime_bytes, eight.stats.runtime_bytes, many.stats.runtime_bytes);
+    std::println("F22 runtime_live_bytes: n=0 {} n=1 {} n=8 {} n=16 {}",
+                 none.stats.runtime_live_bytes, one.stats.runtime_live_bytes,
+                 eight.stats.runtime_live_bytes, many.stats.runtime_live_bytes);
+
+    // ① 创建 1 个 fiber 后账上必须至少多出"一个执行体栈的下界"（两个 64 位槽，
+    //    不绑定具体实现布局）。
+    const auto delta1 = one.stats.runtime_bytes - none.stats.runtime_bytes;
+    CUPEL_CHECK(one.stats.runtime_bytes >= none.stats.runtime_bytes);
+    CUPEL_CHECK(delta1 >= 2u * sizeof(std::uint64_t));
+    // ② 随 N 增长且近似线性：n=8 与 n=16 的主执行体代码形状相同（同一 main，
+    //    只是多几条 `fiber` 语句），所以差值只反映 fiber 的栈；理论比值 2，留余量。
+    const auto d8 = eight.stats.runtime_bytes - none.stats.runtime_bytes;
+    const auto d16 = many.stats.runtime_bytes - none.stats.runtime_bytes;
+    CUPEL_CHECK(eight.stats.runtime_bytes > one.stats.runtime_bytes);
+    CUPEL_CHECK(many.stats.runtime_bytes > eight.stats.runtime_bytes);
+    CUPEL_CHECK(d16 >= 3u * d8 / 2u);   // 至少 1.5×（理论 2×）
+    CUPEL_CHECK(d16 <= 5u * d8 / 2u);   // 不超过 2.5×，排除超线性重复记账
+
+    // ③ 当前占用同样随 N 增长，且累计账是"当前账"的上界（累计只增）。
+    const auto l8 = eight.stats.runtime_live_bytes - none.stats.runtime_live_bytes;
+    const auto l16 = many.stats.runtime_live_bytes - none.stats.runtime_live_bytes;
+    CUPEL_CHECK(one.stats.runtime_live_bytes >= none.stats.runtime_live_bytes);
+    CUPEL_CHECK(eight.stats.runtime_live_bytes > one.stats.runtime_live_bytes);
+    CUPEL_CHECK(many.stats.runtime_live_bytes > eight.stats.runtime_live_bytes);
+    CUPEL_CHECK(l16 >= 3u * l8 / 2u);
+    CUPEL_CHECK(many.stats.runtime_live_bytes <= many.stats.runtime_bytes);
+}
+
+// F22 / §22.1 第三本账（"当前占用"必须能回退）：同一个 Vm 连跑两次，第二次运行
+// 开始时上一轮的执行体队列被销毁——fiber 栈字节从 `runtime_live_bytes` 扣回，
+// 而 `runtime_bytes`（累计）会再记一遍新分配。若只增不减，两条账就会互相冒充。
+CUPEL_TEST(gc, runtime_live_bytes_drops_when_fibers_are_destroyed) {
+    auto c = driver::compile_text(R"(
+import std;
+work: () = {
+    a: i64 = 1;
+    b: i64 = 2;
+    s: i64 = a + b;
+}
+main: () -> int = {
+    fiber work();
+    fiber work();
+    fiber work();
+    fiber work();
+    fiber work();
+    fiber work();
+    fiber work();
+    fiber work();
+    return 0;
+}
+)",
+                                  "<gc>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(static_cast<bool>(vm));
+    if (!vm) return;
+
+    const auto r1 = vm->run("_start");
+    CUPEL_CHECK(static_cast<bool>(r1));
+    if (!r1) return;
+    const auto s1 = vm->gc_stats();
+
+    const auto r2 = vm->run("_start");
+    CUPEL_CHECK(static_cast<bool>(r2));
+    if (!r2) return;
+    const auto s2 = vm->gc_stats();
+
+    std::println("F22 two runs: run1 cum={} live={} run2 cum={} live={}", s1.runtime_bytes,
+                 s1.runtime_live_bytes, s2.runtime_bytes, s2.runtime_live_bytes);
+    // 累计：第二次运行又创建了一遍执行体，只增。
+    CUPEL_CHECK(s2.runtime_bytes > s1.runtime_bytes);
+    // 当前：第二次运行开始时旧执行体已销毁，占用没有随运行次数线性膨胀。
+    CUPEL_CHECK(s2.runtime_live_bytes <= s1.runtime_live_bytes);
 }
 
 // FEAT-GC-023（§22.3.1 第 6 条）：模块级**用户类型**变量。对象本体在静态槽里

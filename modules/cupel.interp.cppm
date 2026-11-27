@@ -148,8 +148,13 @@ public:
     /// F4 迁移：接管一个**已有状态**的执行体并继续跑，直到它让出或结束。
     /// 与 `invoke` 的区别：`invoke` 按函数索引新建执行体，这里沿用它的 `ctx`（pc/帧/栈）。
     auto resume_fiber(FiberState& f, RunOptions opt) -> Result<std::uint64_t> {
+        // §22.1 第三本账：旧 `ctx_` 若还挂着栈字节，随这次覆盖释放（只减当前账）；
+        // 接手执行体的栈容量随 vector 搬进 `ctx_`，当前占用不变。
+        note_runtime_release(ctx_stack_live_);
         ctx_ = std::move(f.ctx);
         f.ctx = ExecCtx{};
+        ctx_stack_live_ = f.stack_bytes;
+        f.stack_bytes = 0;
         if (f.id == 0) f.id = next_fiber_id_++;
         // 全局视图必须与执行体类型匹配：thread 执行体带自己的 globals 快照，
         // fiber/main 则共享 `base_globals_`（与 switch_to_runnable 的处理一致）。
@@ -230,18 +235,45 @@ public:
     [[nodiscard]] auto module() const noexcept -> const wasm::WasmModule& { return *module_; }
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
-    /// §22.1 **三本账**（分开计数，各自机器可查）：
+    /// §22.1 **三本账**（分开计数、各自机器可查、互不重叠）：
     ///   - `graph_bytes`：用户图类型对象的载荷（走 `gc_alloc`，带对象头、被 GC 扫描）——
-    ///     这是"用户选择了 GC 语义"的唯一来源；
+    ///     这是"用户选择了 GC 语义"的唯一来源。**累计分配（只增）**；
     ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc`，无对象头）——
-    ///     有容器就有它，与"用户选了 GC"正交；
-    ///   - `runtime_bytes`：运行时内部对象（闭包环境 / channel buffer / fiber 栈，
-    ///     走 `alloc_runtime`，不计入用户类型门禁）。
+    ///     有容器就有它，与"用户选了 GC"正交。**累计分配（只增）**；
+    ///   - `runtime_bytes`：运行时内部对象。**累计分配（只增）**，覆盖清单：
+    ///     ① 闭包环境记录（`closure_env_new`，线性内存）；
+    ///     ② channel 缓冲（`cap × 8`）与通道宿主对象（`ChanObj` + 两个信号量，估算）；
+    ///     ③ 执行体栈：fiber / 主执行体的 `ExecCtx` 各 vector **容量**（估算，
+    ///        见 `exec_ctx_bytes()`），在创建时与每次调度落盘时按增长累加；
+    ///     ④ 线程任务的 `ThreadTask` 宿主对象（估算）；
+    ///     ⑤ 宿主 mutex 对象与 cv / atomic.wait 的等待信号量（懒创建时计）；
+    ///     ⑥ `optional<T>` 的 16 字节箱子（`optional_new` / find / min_element）。
+    ///   三者互斥：运行时对象的分配不写入前两本账，容器存储也不写入第三本账。
+    ///   `runtime_live_bytes` 是同一本账的**当前占用**：累计分配里尚未随执行体
+    ///   销毁而释放的部分。v0.1 的闭包环境 / 通道 / 宿主表本来就不回收，所以它们
+    ///   同时出现在累计与当前里；只有 fiber 栈会在执行体队列清空 / FiberState 销毁
+    ///   时从当前账扣回。
+    ///   **两个字段语义不同，不得互相冒充**：累计可以只增，当前必须能减。
+    ///
+    /// **明确不计入第三本账**（宿主堆，无法可靠测量，或不属"运行时对象"）：
+    ///   - 宿主容器自身的节点分配（脚本 `std::map`/`std::set` 背后的 `maps_`/`sets_`）；
+    ///     注意 `ExecCtx` 的 vector **容量**已在第 ③ 项计入，这里指的是其它宿主容器
+    ///     与 vector 控制块（24 字节，内联在对象里）；
+    ///   - `std::thread` 的 OS 线程栈（通常 ~1 MiB，Windows 上不可移植地查询）；
+    ///   - GC 分区元数据（`GcObject` 表 / `index` / `free` / 页属主位图）：GC 簿记，
+    ///     不是脚本可见的运行时对象，计入会与线性内存 heap 的口径重叠；
+    ///   - `SharedState` 的固定成员（256 个 futex 桶、`park_ready` 信号量、通道 deque
+    ///     的块分配）——实例级固定开销，不随脚本对象数量增长；
+    ///   - 文件句柄的 `std::fstream`、线程名字符串、进程级 worker 池（队列与唤醒
+    ///     信号量）、GC 线程对象——宿主资源/实例元数据，不是 §22.1 的运行时对象；
+    ///   - 诊断消息里的 `std::string` 缓冲、宿主字符串 intern 缓冲；
+    ///   - 模块只读数据、`Vm`/`HostContext` 对象本身（实例/编译产物，不是运行时对象）。
     struct GcStats {
         std::uint64_t total_bytes{};
-        std::uint64_t graph_bytes{};    ///< 用户图类型对象的载荷字节（§22.1 第一本账）
-        std::uint64_t storage_bytes{};  ///< 容器/字符串存储字节（§22.1 第二本账）
-        std::uint64_t runtime_bytes{};  ///< 运行时内部对象字节（§22.1 第三本账）
+        std::uint64_t graph_bytes{};    ///< 用户图类型对象的载荷字节（§22.1 第一本账，累计）
+        std::uint64_t storage_bytes{};  ///< 容器/字符串存储字节（§22.1 第二本账，累计）
+        std::uint64_t runtime_bytes{};  ///< 运行时内部对象（§22.1 第三本账，累计分配）
+        std::uint64_t runtime_live_bytes{};  ///< 第三本账的当前占用（累计里尚未释放的部分）
         std::uint64_t live_bytes{};
         std::uint64_t goal_bytes{};  ///< 下一次自动回收的分配目标（GOGC）
         std::uint32_t runs{};
@@ -408,6 +440,12 @@ private:
         std::vector<std::vector<std::uint64_t>> thread_globals{};
         bool yield_requested{false};
     };
+    /// §22.1 第三本账（fiber 栈）：把 `ExecCtx` 里各 vector 的**容量**换算成宿主字节数。
+    /// 口径：`capacity() × sizeof(元素类型)`，不是 `size()`——宿主堆按容量分配。
+    /// 这是**估算**：allocator 的头部/对齐开销、`vector` 对象自身的 24 字节控制块
+    /// （在 `ExecCtx`/`FiberState` 对象内，随对象生命周期分配）都不可见。但执行体
+    /// 创建/销毁与容量变化能一一对应，账目因此可核对。
+    static auto exec_ctx_bytes(const ExecCtx& c) noexcept -> std::uint64_t;
     ExecCtx ctx_{};
     /// 协作式执行体（§6.3）：每个 fiber 一份 ExecCtx；current_fiber_ 是正在跑的下标。
     struct FiberState {
@@ -425,8 +463,26 @@ private:
         /// 迁移落地后，`worker_id` 会在换出/换入时更新，可用它验证「执行体真的换了 worker」。
         std::uint64_t id{0};
         std::uint32_t worker_id{0};
+        /// §22.1 第三本账：该执行体**当前**占用的栈容量字节（`exec_ctx_bytes(ctx)`）。
+        /// 执行体在跑时它的 ctx 被搬进 `Vm::ctx_`，这里为 0，字节记在 `ctx_stack_live_`
+        /// 名下；落盘（`save_current_fiber`）时再搬回来。销毁时从当前账扣回。
+        std::uint64_t stack_bytes{0};
+        /// 该执行体附带的固定宿主对象（完成信号 `finished`）字节；随 FiberState 释放。
+        std::uint64_t fixed_bytes{0};
     };
     std::vector<std::unique_ptr<FiberState>> fibers_{};
+    /// 当前 `ctx_` 中已经计入 `stats_runtime_live_bytes` 的栈容量字节。
+    /// 不变式：第三本账的当前占用 = `ctx_stack_live_` + 所有 `FiberState::stack_bytes`
+    /// + 不回收对象（闭包/通道/宿主表）的字节。
+    std::uint64_t ctx_stack_live_{0};
+    /// 第三本账：记一笔运行时对象分配（累计与当前同时加）。
+    void note_runtime_alloc(std::uint64_t n);
+    /// 第三本账：只从**当前占用**扣回（累计不回溯）。
+    void note_runtime_release(std::uint64_t n);
+    /// 把 `ctx_` 的栈容量变化记入第三本账：增长计累计+当前，收缩只减当前。
+    void account_ctx_stack();
+    /// 执行体销毁前把它占的栈/固定字节从当前账扣回（累计不回溯）。
+    void release_fiber_stack(FiberState& f);
     /// 已交出给别的 worker 的执行体：**本地槽位** → 它的完成信号。
     /// 交出时槽位保留（置空），所以 `token`（槽位+1）仍然有效，`join` 能据此找到它。
     std::unordered_map<std::uint32_t, std::shared_ptr<std::atomic<bool>>> outbound_{};
@@ -574,8 +630,11 @@ private:
     // —— 执行期状态（run 开始时清空）——
     std::vector<std::unique_ptr<std::fstream>> files_{};
     /// 宿主侧有序表（std::map<K,V> 的句柄是 1 起的下标；v0.3 键限 string、值限 i64）。
+    /// **§22.1 第三本账不计**：`std::map`/`std::set` 的节点由宿主分配器分配，标准库
+    /// 不暴露真实占用；把它们按容量硬估会与容器存储账混淆。所以只在 `GcStats`
+    /// 的"不计入"清单里登记，不假装统计。
     std::vector<std::map<std::string, std::int64_t>> maps_{};
-    /// 宿主侧有序集合（std::set<i64> 的句柄是 1 起的下标）。
+    /// 宿主侧有序集合（std::set<i64> 的句柄是 1 起的下标）。同样不计入第三本账（见上）。
     std::vector<std::set<std::int64_t>> sets_{};
     /// 命令行参数（main(args) 用）。
     std::vector<std::string> argv_{};
@@ -665,6 +724,11 @@ private:
         std::shared_ptr<std::counting_semaphore<1000000>> data_sem{};
         std::shared_ptr<std::counting_semaphore<1000000>> space_sem{};
     };
+    /// §22.1 第三本账估算：一个通道的**宿主对象**（`ChanObj` + 两个信号量）。
+    /// 只数对象本身；`std::deque` 的块分配、`shared_ptr` 控制块、通道表的扩容
+    /// 都不可见（见 `GcStats` 的"不计入"清单），所以这是下界估算。
+    static constexpr std::uint64_t kChanHostBytes =
+        sizeof(ChanObj) + 2 * sizeof(std::counting_semaphore<1000000>);
 
     /// 多个执行体/worker 共享的状态（F4-b2a）：线性内存、堆、宿主同步表、通道表。
 #if defined(_MSC_VER)
@@ -921,8 +985,14 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_stw_allow_bytes{4 * 1024 * 1024};
         /// §22.1 第二本账：容器/字符串存储的累计字节（`cupel.alloc`）。
         std::atomic<std::uint64_t> stats_storage_bytes{0};
-        /// §22.1 第三本账：运行时内部对象的累计字节（闭包环境 / channel buffer / fiber 栈）。
+        /// §22.1 第三本账：运行时内部对象的**累计分配**字节（只增）。
+        /// 覆盖：闭包环境 / channel 缓冲与宿主对象 / fiber 栈容量 / ThreadTask /
+        /// 宿主 mutex 与信号量 / optional 箱子。口径见 `GcStats` 的注释。
         std::atomic<std::uint64_t> stats_runtime_bytes{0};
+        /// §22.1 第三本账的**当前占用**字节：累计分配里尚未释放的部分。
+        /// 不回收的对象（闭包环境/通道/宿主表）同时计入累计与当前；fiber 栈在
+        /// `FiberState` 销毁或执行体队列清空时从这里扣回，因此本值可以下降。
+        std::atomic<std::uint64_t> stats_runtime_live_bytes{0};
         std::atomic<std::uint32_t> gc_runs{0};
         std::unordered_set<std::uint32_t> gc_roots{};
     };
@@ -975,7 +1045,11 @@ struct SharedState {
         -> std::shared_ptr<std::counting_semaphore<1000000>> {
         shared_->lock_chan();
         auto& slot = shared_->cv_sems[handle];
-        if (!slot) slot = std::make_shared<std::counting_semaphore<1000000>>(0);
+        if (!slot) {
+            slot = std::make_shared<std::counting_semaphore<1000000>>(0);
+            // §22.1 第三本账：cv / atomic.wait 的等待信号量（懒创建，每句柄一个）。
+            note_runtime_alloc(sizeof(std::counting_semaphore<1000000>));
+        }
         auto sem = slot;
         shared_->unlock_chan();
         return sem;
@@ -1771,6 +1845,72 @@ auto Vm::finish_frame(std::uint64_t& result) -> bool {
     return false;
 }
 
+/// §22.1 第三本账（fiber 栈）估算器：只数各 vector 的**容量**，不数已用长度。
+/// `pending_callbacks` / `thread_globals` 是"容器套容器"，内外两层容量都要算。
+/// 不计：`vector` 控制块自身（24 字节，随 `ExecCtx`/`FiberState` 对象分配）、
+/// `optional<Diagnostic>` 里 `std::string` 的堆缓冲（宿主堆，大小不可靠测量）。
+auto Vm::exec_ctx_bytes(const ExecCtx& c) noexcept -> std::uint64_t {
+    std::uint64_t n = 0;
+    n += static_cast<std::uint64_t>(c.stack.capacity()) * sizeof(std::uint64_t);
+    n += static_cast<std::uint64_t>(c.stack_tags.capacity()) * sizeof(std::uint8_t);
+    n += static_cast<std::uint64_t>(c.locals.capacity()) * sizeof(std::uint64_t);
+    n += static_cast<std::uint64_t>(c.local_tags.capacity()) * sizeof(std::uint8_t);
+    n += static_cast<std::uint64_t>(c.ctrls.capacity()) * sizeof(CtrlFrame);
+    n += static_cast<std::uint64_t>(c.frames.capacity()) * sizeof(Frame);
+    n += static_cast<std::uint64_t>(c.handlers.capacity()) * sizeof(Handler);
+    n += static_cast<std::uint64_t>(c.exns.capacity()) * sizeof(ExnObject);
+    n += static_cast<std::uint64_t>(c.pending_callbacks.capacity()) *
+         sizeof(PendingCallback);
+    for (const auto& cb : c.pending_callbacks) {
+        n += static_cast<std::uint64_t>(cb.args.capacity()) * sizeof(std::uint64_t);
+    }
+    n += static_cast<std::uint64_t>(c.thread_globals.capacity()) *
+         sizeof(std::vector<std::uint64_t>);
+    for (const auto& g : c.thread_globals) {
+        n += static_cast<std::uint64_t>(g.capacity()) * sizeof(std::uint64_t);
+    }
+    return n;
+}
+
+void Vm::note_runtime_alloc(std::uint64_t n) {
+    if (n == 0) return;
+    shared_->stats_runtime_bytes.fetch_add(n, std::memory_order_relaxed);
+    shared_->stats_runtime_live_bytes.fetch_add(n, std::memory_order_relaxed);
+}
+
+void Vm::note_runtime_release(std::uint64_t n) {
+    if (n == 0) return;
+    // 只回退"当前占用"；累计分配按定义不回溯。
+    // 用饱和减法而不是裸 fetch_sub：当前账是"活着的字节数"，任何记账路径重复释放
+    // 都不该把它回绕成 18 EB（那会让所有依赖该账的门禁静默失效）。饱和到 0 至少
+    // 保持"当前 ≤ 累计"这一不变量可核对。
+    auto& live = shared_->stats_runtime_live_bytes;
+    auto cur = live.load(std::memory_order_relaxed);
+    while (true) {
+        const auto next = cur > n ? cur - n : std::uint64_t{0};
+        if (live.compare_exchange_weak(cur, next, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+void Vm::account_ctx_stack() {
+    const auto now = exec_ctx_bytes(ctx_);
+    if (now >= ctx_stack_live_) {
+        note_runtime_alloc(now - ctx_stack_live_);
+    } else {
+        note_runtime_release(ctx_stack_live_ - now);
+    }
+    ctx_stack_live_ = now;
+}
+
+void Vm::release_fiber_stack(FiberState& f) {
+    note_runtime_release(f.stack_bytes + f.fixed_bytes);
+    f.stack_bytes = 0;
+    f.fixed_bytes = 0;
+}
+
 void Vm::save_current_fiber() {
     if (current_fiber_ < fibers_.size()) {
         if (fibers_[current_fiber_]->is_thread) {
@@ -1778,7 +1918,14 @@ void Vm::save_current_fiber() {
         } else {
             base_globals_ = globals_;
         }
-        fibers_[current_fiber_]->ctx = std::move(ctx_);
+        auto& f = *fibers_[current_fiber_];
+        // §22.1 第三本账：先把 `ctx_` 的栈增长记进账（创建后脚本继续用栈会扩容），
+        // 再把 vector 搬进执行体名下。**所有权转移不改变当前占用**：字节已经记过，
+        // 只是记账位置从 `ctx_stack_live_` 换成 `FiberState::stack_bytes`。
+        account_ctx_stack();
+        f.ctx = std::move(ctx_);
+        f.stack_bytes = ctx_stack_live_;
+        ctx_stack_live_ = 0;
     }
 }
 
@@ -1818,6 +1965,9 @@ auto Vm::switch_to_runnable() -> bool {
     current_fiber_ = static_cast<std::uint32_t>(target);
     ctx_ = std::move(f.ctx);
     f.ctx = ExecCtx{};
+    // §22.1：执行体栈的字节随 vector 一起搬进 `ctx_`，当前占用不变。
+    ctx_stack_live_ = f.stack_bytes;
+    f.stack_bytes = 0;
     if (f.is_thread) {
         globals_ = std::move(f.globals);
     } else {
@@ -1859,6 +2009,11 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         // §6.1 park/unpark：许可信号量与槽位同寿命，创建时建好——park/unpark 就能无锁查找。
         task->park_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
         shared_->thread_tasks.push_back(task);
+        // §22.1 第三本账：线程任务的宿主对象（ThreadTask + park 信号量）。
+        // **不计** OS 线程栈（通常 ~1 MiB）：那是宿主分配、不可移植地测量，
+        // 而且不是运行时"对象"（见 GcStats 的"不计入"清单）。
+        note_runtime_alloc(sizeof(SharedState::ThreadTask) +
+                           sizeof(std::counting_semaphore<1000000>));
         // §6.1：优先复用退役的 Vm（省掉构造 + 一堆 vector 分配），取不到再 fork。
         auto worker = acquire_reused();
         if (!worker) worker = std::make_shared<Vm>(fork_for_thread());
@@ -1937,6 +2092,11 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
     f.ctx.frames.push_back(Frame{&callee, 0, 0, 0, 0});
     f.id = next_fiber_id_++;
     f.worker_id = 0;
+    // §22.1 第三本账：新执行体的栈容量（locals/frames 已就绪）与完成信号是运行时
+    // 内部对象。栈容量按 vector capacity 估算，固定字节算 `finished` 的原子量。
+    f.stack_bytes = exec_ctx_bytes(f.ctx);
+    f.fixed_bytes = sizeof(std::atomic<bool>);
+    note_runtime_alloc(f.stack_bytes + f.fixed_bytes);
     // §13 交接策略：主执行体创建的 fiber 直接放进**待取池**，由空闲 worker 接手执行。
     // 这样 worker 的 steal_and_resume 才有活可干（旧实现从不 push，池永远是空的，
     // "能接手"等于"永远不接手"）。
@@ -2028,7 +2188,14 @@ void Vm::reset_for_reuse() {
     ctx_.host_callback_base = 0xFFFF'FFFFu;
     ctx_.thread_globals.clear();
     ctx_.yield_requested = false;
+    // §22.1 第三本账：执行体队列被销毁 → 各执行体占的栈字节从**当前占用**扣回
+    // （累计分配按定义保留）；`ctx_` 的 vector 容量被刻意保留（复用目的），
+    // 所以随后用 `account_ctx_stack()` 只对内层容器被清掉的部分做收缩记账。
+    for (auto& up : fibers_) {
+        if (up) release_fiber_stack(*up);
+    }
     fibers_.clear();
+    account_ctx_stack();
     outbound_.clear();
     files_.clear();
     maps_.clear();
@@ -2258,7 +2425,11 @@ auto Vm::mutex_for(std::uint32_t handle) -> std::mutex* {
     if (handle == 0) return nullptr;
     if (is_global_handle(handle)) {
         auto& slot = shared_->global_mutexes[handle_index(handle)];
-        if (!slot) slot = std::make_unique<std::mutex>();
+        if (!slot) {
+            slot = std::make_unique<std::mutex>();
+            // §22.1 第三本账：全局 mutex 懒创建（乱序 map 的节点开销不可见）。
+            note_runtime_alloc(sizeof(std::mutex));
+        }
         return slot.get();
     }
     if (handle > shared_->mutexes.size()) return nullptr;
@@ -2317,7 +2488,19 @@ auto Vm::alloc_new_slab(std::uint32_t need) -> std::uint32_t {
 // 并发 GC（§5.1）：SATB 屏障 + 快照根 + 后台标记 + 并发清扫
 // ============================================================================
 
-Vm::~Vm() { gc_join(); }
+Vm::~Vm() {
+    gc_join();
+    // §22.1 第三本账：销毁前把本实例仍持有的运行时对象从**当前占用**里扣回；
+    // 累计分配不回溯（它记的是"曾经分配过多少"）。`shared_` 是成员，
+    // 在函数体执行期间仍然有效。
+    if (shared_) {
+        for (auto& up : fibers_) {
+            if (up) release_fiber_stack(*up);
+        }
+        note_runtime_release(ctx_stack_live_);
+        ctx_stack_live_ = 0;
+    }
+}
 Vm::Vm(Vm&& other) noexcept = default;
 auto Vm::operator=(Vm&& other) noexcept -> Vm& = default;
 
@@ -2649,11 +2832,14 @@ auto Vm::gc_stats() -> GcStats {
     }
     std::lock_guard lk(shared_->gc_mu);
     // §22.1 三本账：graph_bytes 就是 GC 累计分配（用户图类型对象的载荷+对象头），
-    // storage/runtime 各自由对应导入累加，三者互不重叠。
+    // storage/runtime 各自由对应导入/记账点累加，三者互不重叠。
+    // `runtime_bytes` 是**累计**、`runtime_live_bytes` 是**当前**；两者语义不同，
+    // 不得互换（累计只增，当前可因执行体销毁而下降）。
     return GcStats{total,
                    total,
                    shared_->stats_storage_bytes.load(std::memory_order_relaxed),
                    shared_->stats_runtime_bytes.load(std::memory_order_relaxed),
+                   shared_->stats_runtime_live_bytes.load(std::memory_order_relaxed),
                    live,
                    gc_thread_->goal_bytes,
                    shared_->gc_runs.load(std::memory_order_relaxed),
@@ -3730,7 +3916,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     push(0);
                     return std::nullopt;
                 }
-                shared_->stats_runtime_bytes.fetch_add(n, std::memory_order_relaxed);
+                // §22.1 第三本账（累计 + 当前）：闭包环境 v0.1 不回收，两本都记。
+                note_runtime_alloc(n);
                 push(host_alloc(n));
                 return std::nullopt;
             }
@@ -4130,6 +4317,9 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto value = as_i64(pop());
                 const auto ptr = host_alloc(16);
                 if (ctx_.trap) return ctx_.trap;
+                // §22.1 第三本账：optional<T> 的 16 字节箱子是**运行时表示对象**
+                // （不是容器/字符串存储，也不是用户图类型），v0.1 不回收，累计与当前都记。
+                note_runtime_alloc(16);
                 store_mem(ptr, 0, 4, 1);
                 store_mem(ptr, 8, 8, static_cast<std::uint64_t>(value));
                 push(ptr);
@@ -4458,6 +4648,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                     if (c != 0) continue;
                     const auto box = host_alloc(16);
                     if (ctx_.trap) return ctx_.trap;
+                    // §22.1 第三本账：find 命中的 optional 箱子（16 字节，宿主堆）。
+                    note_runtime_alloc(16);
                     store_mem(box, 0, 4, 1);
                     store_mem(box, 8, 8, i);
                     if (ctx_.trap) return ctx_.trap;
@@ -4549,6 +4741,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 }
                 const auto box = host_alloc(16);
                 if (ctx_.trap) return ctx_.trap;
+                // §22.1 第三本账：min/max_element 返回的 optional 箱子（16 字节）。
+                note_runtime_alloc(16);
                 store_mem(box, 0, 4, 1);
                 store_mem(box, 8, 8, best);
                 if (ctx_.trap) return ctx_.trap;
@@ -6065,6 +6259,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::mutex_new: {
                 shared_->mutexes.push_back(std::make_unique<std::mutex>());
+                // §22.1 第三本账：每个 mutex 句柄对应一个宿主 `std::mutex` 对象。
+                note_runtime_alloc(sizeof(std::mutex));
                 push(static_cast<std::uint64_t>(shared_->mutexes.size()));
                 return std::nullopt;
             }
@@ -6153,10 +6349,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 cnew.data_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
                 cnew.space_sem = std::make_shared<std::counting_semaphore<1000000>>(0);
                 cnew.cap = static_cast<std::size_t>(cap);
-                // §22.1 第三本账：通道缓冲是运行时内部对象（不是用户类型、也不是容器存储）。
-                shared_->stats_runtime_bytes.fetch_add(
-                    static_cast<std::uint64_t>(cap) * abi::kChanElemBytes,
-                    std::memory_order_relaxed);
+                // §22.1 第三本账：通道缓冲（cap × 8，deque 实际节点开销不可见，
+                // 按容量估算）**加上**宿主对象（ChanObj + 两个信号量）。
+                note_runtime_alloc(static_cast<std::uint64_t>(cap) * abi::kChanElemBytes +
+                                   kChanHostBytes);
                 push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
@@ -6332,6 +6528,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 c.cap = 1;
                 c.timer = true;
                 c.deadline_ms = now_ms() + (ms > 0 ? ms : 0);
+                // §22.1 第三本账：定时通道同样占一份宿主通道对象（无缓冲，cap 只是语义）。
+                note_runtime_alloc(kChanHostBytes);
                 push(shared_->chans.size());  // 句柄 = 1 起的下标
                 return std::nullopt;
             }
@@ -6486,6 +6684,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
 
     auto result = std::uint64_t{0};
     if (!ctx_ready) {
+    // §22.1 第三本账：上一轮的执行体队列要销毁，它们的栈字节先从当前占用扣回。
+    for (auto& up : fibers_) {
+        if (up) release_fiber_stack(*up);
+    }
     fibers_.clear();
     {
         FiberState main_fiber{};
@@ -6495,6 +6697,9 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
     }
     current_fiber_ = 0;
     }  // !ctx_ready：接手别人的执行体时不能清空队列
+    // §22.1 第三本账：主执行体（或接手的执行体）已就绪，把活动 `ctx_` 的栈容量
+    // 记入账（`ctx_ready` 时 resume_fiber 已把字节转过来，这里通常只差增量）。
+    account_ctx_stack();
     main_finished_ = false;
     main_result_ = 0;
     quantum_left_ = quantum_;
@@ -7832,6 +8037,10 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
             std::max(stats_.peak_stack, static_cast<std::uint32_t>(ctx_.stack.size()));
     }
 
+    // §22.1 第三本账：收尾补记**活动**执行体的栈容量变化。长执行期间若一次都没换出，
+    // 只在创建/换出点记过账；这里保证 `run()`/`invoke()` 返回后 `gc_stats()` 的
+    // 当前占用与真实容量一致（累计账只会因这一笔增长）。
+    account_ctx_stack();
     if (ctx_.trap) return std::unexpected(*ctx_.trap);
     return main_finished_ ? main_result_ : result;
 }

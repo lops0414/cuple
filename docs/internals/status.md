@@ -5,18 +5,19 @@
 > `docs/internals/performance.md`，调度器设计看 `docs/internals/scheduler.md`。
 > 本文件不替代上述任何一份，也不构成对 FAIL 项的豁免。
 
-## 门禁现状（最后一次全量运行）
+## 门禁现状（最后一次全量运行，2026-11-27）
 
 | 门禁 | 结果 |
 |---|---|
 | `cmake --build build` | 通过 |
-| `ctest --test-dir build` | **27/27**（~92–97s），含 Unit / Golden / Integration / 示例 / 基准冒烟 |
-| `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`） | **27/27，0 条 ASan 报告**（~59s） |
-| `check_feature_map.py` | **529 条特性 / 49 个测试文件 / 776 个实际用例**全部有归属 |
+| `ctest --test-dir build` | **27/27**（~92s），含 Unit / Golden / Integration / 示例 / 基准冒烟 |
+| `ctest --test-dir build/asan`（`CUPEL_GC_STRESS=1`） | **27/27，0 条 ASan 报告**（~60s） |
+| `check_feature_map.py` | **541 条特性 / 49 个测试文件 / 787 个实际用例**全部有归属 |
 | `check_include.py` / `check_deps.py` / `check_hygiene.py` / 错误码门禁 | 全过（pre-commit 每次提交都跑） |
-| `bench` preset 配置 + `cupel-bench cupel` 构建 | 通过（CI `perf-scaling` job 的本地预演） |
+| 1MB 编译预算（§19.6） | **-O1 中位 117.9ms（预算 120ms）**、`--fast` 99.0ms；-O2 远达标 |
+| 线程扩展比（§6.10，8 个 E 核） | 独立计算 **5.7×**、并发分配 **7.9×**；`T(2N)/T(N)` 2.04/1.84 |
 
-**FAIL 区仍 2 项：F4（真 M:N 调度器）、F5（快速路径）**。见 `TODO.md` 的 FAIL 表。
+**FAIL 区仍是 3 条：F4（真 M:N 调度器）、F5（快速路径）、F22（§22 剩余项）**。见 `TODO.md` 的 FAIL 表。
 
 ## 本轮交付期内新增/修复（2026-11-26，按提交顺序）
 
@@ -71,6 +72,22 @@
   并记录了「扩展比只能同预设内横向比」与「任务数必须等于 worker 数」两条口径。
 - `docs/internals/performance.md`、`testing.md`、`deviations.md`、`TODO.md` 的 FAIL 区
   均按实测重写（旧的 “2 worker 1.52×” 之类过时证据已清除）。
+
+## 本轮新增（2026-11-27，v0.21 §22 与性能）
+
+**v0.21 §22（GC 与 RAII 收敛为一条析构函数）**：
+- 图类型由类型引用图自动判定（SCC），`@managed` 已删除并报错（FEAT-GC-015/016）；
+- §22.5 图类型不得持有资源字段（编译期错误，FEAT-GC-017）；
+- §22.4 `--dump-object-kinds` 判定语料（FEAT-GC-018）；
+- §22.3.1 六条销毁时机：局部/成员/`out` 参数/move 参数/模块级对象（FEAT-GC-019/020/021/023）；
+- §22.1 三本账分离：`graph_bytes` / `storage_bytes` / `runtime_bytes`（FEAT-GC-022）。
+
+**§14 阶段 B（并行标记）**：根快照分片 + 跨 Vm 偷取 + 按轮次停车握手 + `leaving` 跳过 +
+SATB 屏障接线（成员槽与容器元素槽）+ 本地批量发布（FEAT-GC-024/025/026）。
+worker 主动发起并发回收**默认开启**。
+
+**§19.6 编译预算**：1MB 源码 -O1 中位 117.9ms（预算 120ms）。三处改动：prescan 的 4 次
+全树遍历合成一次、去掉每函数一份 FuncType 拷贝、`func_index_` 改为按 NodeId 直接下标。
 
 ## 仍缺（必须由用户决策或另排期）
 

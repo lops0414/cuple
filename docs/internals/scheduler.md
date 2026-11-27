@@ -535,7 +535,7 @@ while (worker->steal_and_resume(interp::RunOptions{})) {
 |---|---|---|
 | A（下一步）| **分区堆**：每个 worker 一个 `GcPartition`（bump arena + 分块对象表 + 自由表 + 统计）；线性内存先在容量内增长、**不搬移**（阶段 A 的第一个前置；本轮试做后发现会破坏接口对象构造，已回退，见 deviations 2026-11-25）| 分配路径无全局锁；4 worker alloc 扩展 ≥2.5× |
 | B | **并行标记**：每 worker 一个 mark stack + work stealing，SATB 屏障写**本地**缓冲、批量发布；标记只读已被安全点固定的分区 | 标记吞吐随 worker 数增长；GC 高压测试全绿 |
-| B（**并行标记已启用**，2026-11-27）| 根快照按 Vm **分片**、灰色队列跨 Vm **偷取**、全局 STW 归属（CAS）、**停车按轮次握手**（每轮一个 `gc_stw_seq`，Vm 记录 `parked_seq`，STW 只认本轮）、STW 扫 **Vm 快照**（快照外新注册的 Vm 不扫）、退出中的 Vm 用 `leaving` 标记跳过（避免扫到已销毁对象）、`join` 期间用轮询参与停车、停车等待改为**按轮次自旋**（原先每 Vm 一个二进制信号量，会被上一轮的收尾误放）| 已证：`concurrent_starts > 0`（worker 活跃期发起并发标记，常见 140+ 轮）、`mark_steals > 0`（跨 Vm 取活，最高上千次）、ctest 与 build/asan 各 27/27 两次；未证：`mark_by_others > 0`（assist 参与标记量）——需要更长的标记窗口 |
+| B（**并行标记已启用**，2026-11-27）| 根快照按 Vm **分片**、灰色队列跨 Vm **偷取**、全局 STW 归属（CAS）、停车按轮次握手（`gc_stw_seq`/`parked_seq`）、STW 扫 Vm 快照、退出中的 Vm 用 `leaving` 跳过、**SATB 屏障接线**（句柄成员写前调 `gc_barrier`；原先 lower 零发射点）、屏障**本地批量发布**（每 Vm 64 条一批，不再逐次取 `gc_mu`）、停车只用于拍快照——标记阶段先放开停车者再 join，才能真正与 mutator 并发 | 已证：`concurrent_starts > 0`、`mark_steals > 0`、`barrier_calls > 0`（FEAT-GC-024/025）；ctest 与 build/asan 各 27/27；未证：`mark_by_others > 0`（标记窗口仍太短）|
 | C | **并发清扫**：各分区自行清扫，释放的块先回本地自由表（有界跨线程回收，参考 Go mcentral 的批量化）| 清扫不停顿 mutator；RSS 不随 worker 数膨胀 |
 | D | **TLAB**：per-P 分配缓冲，把 bump 游标放进线程局部，跨分区回收走批次 | 分配 ns/op 与单线程持平 |
 

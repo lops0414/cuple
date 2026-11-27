@@ -257,12 +257,15 @@ enum class Rt : std::uint8_t {
     // 多 worker 并发打印时，逐片段 print 会交错到单词内部（实测 "worker worker 21"）。
     out_begin = 193,           // () -> ()  取得输出锁（本线程持有期间的 append 直写）
     out_end = 194,             // () -> ()  释放输出锁
+    // §5.1 SATB 写屏障：在覆盖一个"可能是 GC 句柄"的槽**之前**调用，
+    // 把旧值记进屏障缓冲（并发标记据此保证不丢对象）。参数 = 槽地址 + 字节数。
+    gc_barrier = 195,          // (i32 addr, i32 n) -> ()
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**最后一个**枚举值的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::out_end) + 1;
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::gc_barrier) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -471,6 +474,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_to_f64: return "str_to_f64";
         case Rt::out_begin: return "out_begin";
         case Rt::out_end: return "out_end";
+        case Rt::gc_barrier: return "gc_barrier";
         case Rt::env_remove: return "env_remove";
         case Rt::env_has: return "env_has";
     }
@@ -664,6 +668,7 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::str_to_f64: return cupel::wasm::FuncType{{V::i32}, {V::f64}};
         case Rt::out_begin:
         case Rt::out_end: return cupel::wasm::FuncType{{}, {}};
+        case Rt::gc_barrier: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         case Rt::env_remove: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::env_has: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本

@@ -252,6 +252,9 @@ public:
         std::uint64_t mark_steals{};    ///< 阶段 B：跨 Vm 偷取灰色任务的次数
         std::uint64_t mark_by_others{};  ///< 阶段 B：非发起者完成的标记数（并行标记直接证据）
         std::uint64_t concurrent_starts{};  ///< 阶段 B：worker 活跃期发起的并发标记轮数
+        std::uint64_t barrier_calls{}; ///< 阶段 B：屏障被调用次数（接线证据）
+        std::uint64_t satb_items{};    ///< 阶段 B：SATB 屏障记录的条目总数
+        std::uint64_t satb_flushes{};  ///< 阶段 B：SATB 批量发布次数（远小于条目数即说明在批量）
         int phase{};  ///< 0 idle / 1 marking / 2 sweeping
     };
     [[nodiscard]] auto gc_stats() -> GcStats;
@@ -352,6 +355,9 @@ private:
     void gc_mark_roots_of(Vm& v);
     /// 停止世界：在解释器安全点检查 GC 请求并停车。
     void gc_poll_stop();
+    /// 阶段 B：本地 SATB 批大小与发布函数。
+    static constexpr std::size_t kSatbBatch = 64;
+    void flush_satb();
     /// 线性内存 futex（§6.4）：0=ok / 1=not-equal / 2=timed-out；notify 返回唤醒数。
     auto futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
                     std::int64_t timeout_ns) -> std::uint32_t;
@@ -746,6 +752,13 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_starter_id{0};
         /// 阶段 B：非发起者完成的标记对象数——>0 就是"标记真的并行"的直接证据。
         std::atomic<std::uint64_t> gc_mark_by_others{0};
+        /// 阶段 B：共享 SATB 屏障队列（各 Vm 按批发布到这里，标记线程统一取）。
+        std::vector<std::uint32_t> gc_satb_shared{};
+        /// 阶段 B：屏障被调用的总次数（不管是否在标记期）——验证"代码生成确实接线了"。
+        std::atomic<std::uint64_t> gc_barrier_calls{0};
+        /// 阶段 B：SATB 屏障批量发布的观测（条目数 / 发布次数）。
+        std::atomic<std::uint64_t> gc_satb_items{0};
+        std::atomic<std::uint64_t> gc_satb_flushes{0};
         /// 阶段 B：worker 活跃期启动的并发标记轮数。
         std::atomic<std::uint64_t> gc_concurrent_starts{0};
         /// 阶段 B：**全局** STW 归属。原先 `stw_owner_` 是每 Vm 的局部标记，两个 worker
@@ -859,6 +872,8 @@ struct SharedState {
         std::vector<std::uint32_t> barrier{};  ///< SATB 屏障缓冲（shared_->gc_mu 保护）
         std::atomic<std::uint64_t> steps{0};   ///< mutator 已执行指令数（重叠判定）
         std::atomic<std::uint32_t> concurrent_cycles{0};
+        /// 阶段 B：本 Vm 的 SATB 本地批次缓冲（只有本 Vm 写，因此无需加锁）。
+        std::vector<std::uint32_t> satb_local{};
         /// 阶段 B：本 Vm 当前"为第几轮 STW"停着（0 = 没停）。停车到齐按它逐 Vm 判定。
         std::atomic<std::uint64_t> parked_seq{0};
         /// 阶段 B：本 Vm 正在退出（已解注册、即将销毁）。
@@ -1971,16 +1986,33 @@ auto Vm::gc_steal_gray() -> std::uint32_t {
 }
 
 void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
+    shared_->gc_barrier_calls.fetch_add(1, std::memory_order_relaxed);
     if (gc_thread_->phase.load(std::memory_order_acquire) != 1) return;
-    std::lock_guard lk(shared_->gc_mu);
-    if (gc_thread_->phase.load(std::memory_order_relaxed) != 1) return;
     // SATB：覆盖前把旧字记下来（新值由调用方在写后再次调用本函数记录）。
     const auto base = static_cast<std::uint64_t>(addr);
     if (!shared_->memory.in_bounds(base, n)) return;
+    // 阶段 B：先写**本 Vm 的**本地缓冲（无锁），攒够一批再发布到共享屏障。
+    // 旧实现在每次屏障调用上都取 `gc_mu`——标记期间这等于给 mutator 的每条
+    // 句柄写操作加了一把全局锁，是"并发标记反而更慢"的主因。
+    auto& local = gc_thread_->satb_local;
     for (std::uint32_t k = 0; k + 4 <= n; k += 4) {
         const auto w = static_cast<std::uint32_t>(shared_->memory.read(base + k, 4));
-        if (w != 0) gc_thread_->barrier.push_back(w);
+        if (w != 0) local.push_back(w);
     }
+    if (local.size() >= kSatbBatch) flush_satb();
+}
+
+/// 把本地 SATB 缓冲发布到**共享**屏障队列（唯一需要 gc_mu 的地方，且按批）。
+/// 注意：必须发到共享队列——发到本 Vm 自己的 `barrier` 只有本 Vm 的标记线程会取，
+/// 而标记线程通常不是这一台（会漏标，活对象被回收）。
+void Vm::flush_satb() {
+    auto& local = gc_thread_->satb_local;
+    if (local.empty()) return;
+    shared_->gc_satb_items.fetch_add(local.size(), std::memory_order_relaxed);
+    shared_->gc_satb_flushes.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lk(shared_->gc_mu);
+    shared_->gc_satb_shared.insert(shared_->gc_satb_shared.end(), local.begin(), local.end());
+    local.clear();
 }
 
 void Vm::gc_mark_roots_of(Vm& v) {
@@ -2080,6 +2112,8 @@ void Vm::gc_start_async() {
         std::lock_guard lk(shared_->gc_mu);
         if (gc_thread_->phase.load(std::memory_order_relaxed) != 0) return;
         gc_thread_->barrier.clear();
+        gc_thread_->satb_local.clear();
+        shared_->gc_satb_shared.clear();
         gc_thread_->gray.clear();
         gc_thread_->assist_active = 0;
         if (snapshot_valid_) {
@@ -2144,6 +2178,9 @@ auto Vm::gc_stats() -> GcStats {
                    shared_->gc_mark_steals.load(std::memory_order_relaxed),
                    shared_->gc_mark_by_others.load(std::memory_order_relaxed),
                    shared_->gc_concurrent_starts.load(std::memory_order_relaxed),
+                   shared_->gc_barrier_calls.load(std::memory_order_relaxed),
+                   shared_->gc_satb_items.load(std::memory_order_relaxed),
+                   shared_->gc_satb_flushes.load(std::memory_order_relaxed),
                    gc_thread_->phase.load(std::memory_order_relaxed)};
 }
 
@@ -2226,7 +2263,11 @@ void Vm::gc_assist(std::uint32_t size) {
             std::lock_guard lk(shared_->gc_mu);
             if (ts.phase.load(std::memory_order_relaxed) != 1) break;
             if (ts.gray.empty()) {
-                if (!ts.barrier.empty()) ts.gray.swap(ts.barrier);
+                if (!ts.barrier.empty()) {
+                    ts.gray.swap(ts.barrier);
+                } else if (!shared_->gc_satb_shared.empty()) {
+                    ts.gray.swap(shared_->gc_satb_shared);
+                }
             }
             if (ts.gray.empty()) {
                 // 阶段 B：本 Vm 的队列空了就去偷别人的（并行标记的关键）。
@@ -2270,6 +2311,8 @@ void Vm::gc_mark_worker() {
                 have = true;
             } else if (!ts.barrier.empty()) {
                 ts.gray.swap(ts.barrier);
+            } else if (!shared_->gc_satb_shared.empty()) {
+                ts.gray.swap(shared_->gc_satb_shared);
             } else {
                 // 阶段 B：自己的队列与屏障都空了，先去别的 Vm 偷（并行标记），
                 // 全局都空了、且没有 assist 在跑，才切清扫。
@@ -2550,6 +2593,9 @@ void Vm::gc_stw_collect() {
     shared_->gc_stw_runs.fetch_add(1, std::memory_order_relaxed);
     if (stopped) {
         gc_start_async();  // stw_owner_ 为真：绕开 deferred，正常标记
+        // **先放开停车者再等标记结束**：停车只用于拍根快照，标记本身必须与 mutator
+        // 并发（否则"并发标记"实际等于 stop-the-world —— 实测屏障一条记录都没有）。
+        shared_->gc_stop_request.store(false, std::memory_order_release);
         gc_join();
     } else {
         shared_->gc_deferred.store(true, std::memory_order_release);
@@ -2686,7 +2732,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
-                          abi::Rt::out_begin, abi::Rt::out_end,
+                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -2783,6 +2829,13 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             }
             case abi::Rt::print_nl: {
                 append_output('\n');
+                return std::nullopt;
+            }
+            case abi::Rt::gc_barrier: {
+                // §5.1 SATB：覆盖前记录旧句柄。**只在标记期**真正记账（其它时候直接返回）。
+                const auto n = as_u32(pop());
+                const auto addr = as_u32(pop());
+                gc_barrier_range(addr, n);
                 return std::nullopt;
             }
             case abi::Rt::out_begin: {
@@ -5569,6 +5622,8 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // （assist）。这两个原子都在本 Vm 自己的缓存行上，且都不影响停车/终结的及时性，
         // 批量做可少两条每指令访问（2026-11-27）。
         if ((++gc_tick_ & 31u) == 0) {
+            // 标记期：把攒下的 SATB 条目发布出去（低频、批量）。
+            if (!gc_thread_->satb_local.empty()) flush_satb();
             gc_thread_->steps.fetch_add(32, std::memory_order_relaxed);
             // 标记期的安全点 assist：mutator 顺带分摊对象（§5.2）。
             if (gc_thread_->phase.load(std::memory_order_relaxed) == 1) gc_assist(0);

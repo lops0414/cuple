@@ -1103,6 +1103,8 @@ private:
         for (const auto& ti : sema_.types) {
             if (!ti.is_managed) continue;
             needed_[static_cast<std::size_t>(abi::Rt::gc_alloc)] = true;
+            // 句柄字段的写要过 SATB 屏障（并发标记期间记录旧值），同样静态可判定。
+            needed_[static_cast<std::size_t>(abi::Rt::gc_barrier)] = true;
             // 句柄字段/元素 load 后要打标（动态栈位图）。
             needed_[static_cast<std::size_t>(abi::Rt::gc_tag_handle)] = true;
             break;
@@ -6505,6 +6507,18 @@ private:
             return ValType::empty;
         }
         if (n.op == Op::assign) {
+            // §5.1 SATB：写一个"可能是 GC 句柄"的成员槽之前，先让屏障记录旧值。
+            // 旧实现根本没有这条通路（lower 里零发射点），并发标记期间 mutator 的写
+            // 完全不记账——"不丢对象"靠的是标记跑得够快，不是屏障。
+            const bool handle_slot =
+                (prim == Prim::user && is_managed(ln.type)) || prim == Prim::optional_;
+            if (handle_slot) {
+                push_addr();
+                cb_->i32_const(static_cast<std::int32_t>(offset));
+                cb_->op(WOp::i32_add);
+                cb_->i32_const(static_cast<std::int32_t>(size));
+                cb_->call(rt_index(abi::Rt::gc_barrier));
+            }
             push_addr();
             const auto got = lower_expr(rhs, t);
             coerce(*cb_, got, t);

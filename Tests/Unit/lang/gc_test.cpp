@@ -1087,3 +1087,51 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.concurrent_starts > 0u);
     CUPEL_CHECK(r.stats.mark_steals > 0u);
 }
+
+// FEAT-GC-025（§14 阶段 B 最后一块）：SATB 屏障**本地批量发布**。
+// 旧实现每次屏障调用都取 `gc_mu`——标记期间等于给 mutator 的每条句柄写加一把全局锁。
+// 现在先写本 Vm 的本地批（无锁），攒够 kSatbBatch 条或到安全点才发布。
+//
+// 为了让"标记与 mutator 写操作重叠"稳定发生：worker 一边写句柄一边跑，主执行体反复
+// 触发回收（每次停车快照后标记继续，worker 恢复后继续写，就会打到屏障）。
+CUPEL_TEST(gc, satb_barrier_publishes_in_batches) {
+    auto r = run_source(R"(
+import std;
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+work: (n: i64) -> i64 = {
+    head := Node(0);
+    cur := head;
+    i: i64 = 0;
+    while i < n {
+        nxt := Node(i);
+        cur.next = nxt;    // 每轮都写一个句柄字段：标记期就是屏障的入口
+        cur = nxt;
+        i += 1;
+    }
+    return head.v;
+}
+main: () -> int = {
+    t := thread::spawn(work, 20000);
+    k: i64 = 0;
+    while k < 200 {
+        runtime.debug_gc();
+        k += 1;
+    }
+    t.join();
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 接线证据：句柄字段的写确实调到了屏障。
+    CUPEL_CHECK(r.stats.barrier_calls > 0u);
+    // 批量证据：发布次数远小于条目数（逐条上锁的话两者会相等）。
+    if (r.stats.satb_items > 0u) {
+        CUPEL_CHECK(r.stats.satb_flushes * 4u <= r.stats.satb_items + 4u);
+    }
+}

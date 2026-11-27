@@ -157,6 +157,50 @@ template <class T>
     }
 }
 
+/// 脚本线性内存 + (ptr,len) → 只读 std::span（§9.5）。零拷贝：
+/// 直接指向脚本缓冲，不复制元素。地址/长度/对齐不合法时返回空 span（不 trap）。
+template <class T>
+[[nodiscard]] auto script_span(std::uint64_t addr, std::uint64_t len) -> std::span<const T> {
+    static_assert(std::is_trivially_copyable_v<T>, "span 元素必须可平凡复制");
+    if (abi::tls_host_ctx == nullptr || !abi::tls_host_ctx->memory) return {};
+    auto mem = abi::tls_host_ctx->memory();
+    const auto elem_bytes = static_cast<std::uint64_t>(sizeof(T));
+    if (len != 0 && len > std::numeric_limits<std::uint64_t>::max() / elem_bytes) return {};
+    const auto bytes = len * elem_bytes;
+    if (addr > mem.size() || bytes > mem.size() - addr) return {};
+    if (alignof(T) > 1 && (addr % alignof(T)) != 0) return {};
+    return std::span<const T>{reinterpret_cast<const T*>(mem.data() + addr),
+                              static_cast<std::size_t>(len)};
+}
+
+/// 可写版本（宿主写回脚本缓冲；生命周期约束同上）。
+template <class T>
+[[nodiscard]] auto script_span_mut(std::uint64_t addr, std::uint64_t len) -> std::span<T> {
+    static_assert(std::is_trivially_copyable_v<T>, "span 元素必须可平凡复制");
+    if (abi::tls_host_ctx == nullptr || !abi::tls_host_ctx->memory) return {};
+    auto mem = abi::tls_host_ctx->memory();
+    const auto elem_bytes = static_cast<std::uint64_t>(sizeof(T));
+    if (len != 0 && len > std::numeric_limits<std::uint64_t>::max() / elem_bytes) return {};
+    const auto bytes = len * elem_bytes;
+    if (addr > mem.size() || bytes > mem.size() - addr) return {};
+    if (alignof(T) > 1 && (addr % alignof(T)) != 0) return {};
+    return std::span<T>{reinterpret_cast<T*>(mem.data() + addr), static_cast<std::size_t>(len)};
+}
+
+/// 宿主函数形参里的 `std::span<T>` / `std::span<const T>` → 元素类型与可写性。
+template <class>
+struct span_arg {
+    static constexpr bool supported = false;
+    static constexpr bool writable = false;
+    using element = std::byte;  // 仅用于让 static_assert 先行失败
+};
+template <class T>
+struct span_arg<std::span<T>> {
+    static constexpr bool supported = true;
+    static constexpr bool writable = !std::is_const_v<T>;
+    using element = std::remove_cv_t<T>;
+};
+
 template <class>
 inline constexpr bool is_std_function_v = false;
 template <class R, class... A>
@@ -190,6 +234,11 @@ template <class Fn>
 }
 
 }  // namespace detail
+
+/// 宿主侧便利入口（§9.5）：从脚本传来的 `(ptr,len)` 重建零拷贝 span。
+/// 用于手写 thunk（`m.function` 收两个 long long）时，不必自己碰线性内存。
+using detail::script_span;
+using detail::script_span_mut;
 
 /// 实参转换：std::string 走 VM 线程局部的字符串上下文，其余走位模式。
 template <class T>
@@ -261,6 +310,62 @@ public:
         impl_.push_back(Impl{desc_.name, std::string{name},
                              [self](std::span<const std::uint64_t> a) -> std::uint64_t {
                                  return self->template call<F, Tr>(a);
+                             }});
+    }
+
+    /// 注册"形参是 std::span<const T> / std::span<T>"的宿主函数（§9.5）。
+    ///
+    /// ABI 上仍然只有标量：脚本调用点必须把视图拆成 `(ptr,len)` 两个 i64 实参
+    /// （`host::f(s.data(), s.len())`）。本方法在宿主侧把这两格重新拼回真正的
+    /// `std::span`（零拷贝、指向脚本线性内存），因此**宿主函数的 C++ 签名可以
+    /// 照常写 `std::span<const T>` / `std::span<T>`**，不需要在业务代码里手写指针算术。
+    /// `std::span<T>` 的 thunk 用可写视图，宿主写入对脚本立即可见（反向验证）。
+    ///
+    /// 目前只支持"唯一形参就是 span、返回标量"的形态；带其它标量形参的版本
+    /// 需要扩展 schema 的按位展开，尚未交付（边界见交付报告）。
+    template <auto F>
+    void span_function(std::string_view name) {
+        using Tr = detail::fn_traits<decltype(F)>;
+        using Ret = typename Tr::ret;
+        using Args = typename Tr::args;
+        static_assert(std::tuple_size_v<Args> == 1,
+                      "span_function 目前只支持单个 std::span<T> / std::span<const T> 形参");
+        using Arg = std::remove_cvref_t<std::tuple_element_t<0, Args>>;
+        using Elem = typename detail::span_arg<Arg>::element;
+        static_assert(detail::span_arg<Arg>::supported,
+                      "span_function 的形参必须是 std::span<const T> 或 std::span<T>");
+        check_one<Ret>();
+
+        abi::HostSymbol sym{};
+        sym.name = std::string{name};
+        sym.has_result = !std::is_void_v<Ret>;
+        if constexpr (!std::is_void_v<Ret>) sym.result = detail::scalar_of<Ret>;
+        // 线上表示是 (ptr,len) 两个 i64；脚本侧据此把 span 拆成两格传出来。
+        sym.params.push_back(abi::Scalar::i64);
+        sym.params.push_back(abi::Scalar::i64);
+        desc_.symbols.push_back(std::move(sym));
+
+        const auto fn = F;
+        impl_.push_back(Impl{desc_.name, std::string{name},
+                             [fn](std::span<const std::uint64_t> a) -> std::uint64_t {
+                                 if (a.size() < 2) return 0;
+                                 if constexpr (detail::span_arg<Arg>::writable) {
+                                     auto s = detail::script_span_mut<Elem>(a[0], a[1]);
+                                     if constexpr (std::is_void_v<Ret>) {
+                                         fn(s);
+                                         return 0;
+                                     } else {
+                                         return to_result(fn(s));
+                                     }
+                                 } else {
+                                     auto s = detail::script_span<Elem>(a[0], a[1]);
+                                     if constexpr (std::is_void_v<Ret>) {
+                                         fn(s);
+                                         return 0;
+                                     } else {
+                                         return to_result(fn(s));
+                                     }
+                                 }
                              }});
     }
 

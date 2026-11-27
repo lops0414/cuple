@@ -267,7 +267,8 @@
 - [x] 宿主对象在脚本作用域出口自动 `__release`（generation++ / 析构调用）
 - [x] `gc::root<script_ref>` + 宿主 root 集：宿主持有的脚本对象按强根扫描（F8 收口）
 - [x] 字符串跨边界（std::string 形参/返回值，§9.5）
-- [ ] span/枚举/重载/多返回值跨边界
+- [x] **span 跨边界**（§9.5，FEAT-SPAN-001/002）：脚本侧 `std::span<T>` 是 12 字节视图头（`v.span()` 不复制元素、`[]`/`at` 越界 trap、可作形参/返回值/结构体字段）；跨边界按初稿映射成 `(ptr,len)` 两个 i64，宿主 `span_function<&f>` 零拷贝重建 `std::span`，可写 span 的回写对脚本立即可见。**边界**：仅标量元素、无 subspan/迭代、调用点未自动展开（需手写 `s.data(), s.len()`）、`const` 只读未强制
+- [ ] 枚举/重载/多返回值跨边界（span 已交付，其余仍缺）
 - [ ] C++ 异常 ↔ `std::expected` 的 thunk 映射
 - [ ] 性能预算（§9.8：inline <10ns / handle <25ns；2026-11-24 实测 inline 241.9ns、handle 307.4ns，见 docs/internals/performance.md，未达标）
 

@@ -181,6 +181,8 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
     if (name == "std::mutex") return Prim::mutex_;
     if (name == "std::unique_lock") return Prim::lock_;
     if (name == "std::vector") return Prim::vector_;
+    // `std::span<T>`（§9.5）：非拥有视图，(ptr,len) 跨边界映射的语言侧类型。
+    if (name == "std::span") return Prim::span_;
     if (name == "std::optional") return Prim::optional_;
     if (name == "std::pair") return Prim::pair_;
     if (name == "std::map") return Prim::map_;
@@ -199,6 +201,7 @@ inline constexpr int kPostfixBp = 130;   // 调用/索引/成员
 [[nodiscard]] constexpr auto generic_arity(Prim p) noexcept -> std::size_t {
     switch (p) {
         case Prim::vector_:
+        case Prim::span_:
         case Prim::optional_:
         case Prim::unique_ptr_:
         case Prim::atomic_:

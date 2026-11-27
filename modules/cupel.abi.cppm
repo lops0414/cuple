@@ -843,6 +843,10 @@ struct HostSchema {
 struct HostContext {
     /// 读取脚本字符串（参数是线性内存里的字符串头偏移）。
     std::function<std::string(std::uint32_t)> read_string{};
+    /// 脚本线性内存的当前视图（§9.5 span 互操作）：宿主 thunk 用 (ptr,len)
+    /// 重新拼 `std::span`，零拷贝读到脚本缓冲。只在本次宿主调用期间有效
+    ///（宿主返回后 VM 可能 memory.grow，视图随之失效）。
+    std::function<std::span<std::uint8_t>()> memory{};
     /// 在脚本线性内存里构造字符串，返回头偏移（宿主返回值/回调实参用）。
     std::function<std::uint32_t(std::string_view)> alloc_string{};
     /// 宿主 → 脚本回调：把 (函数索引, 位模式实参) 投递到 VM 的回调队列，

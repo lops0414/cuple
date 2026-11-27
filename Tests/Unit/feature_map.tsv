@@ -555,4 +555,6 @@ FEAT-F4-OBS-002	§6.3	多 fiber + 有缓冲通道（收发遇到满/空）不阻
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-NS-002	§2.4	`n: namespace = { ... }`：成员名加 `n::` 前缀（不做作用域嵌套）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-F9-REPL-001	§24.3	REPL 持久会话（回放式）：顶层绑定跨行存活、`:list`/`:save`/`:help`、失败不终止会话、表达式自动回显	done	Tests/Unit/lang/driver_diff_test.cpp	3
+FEAT-SPAN-001	§9.5	`std::span<T>` 脚本类型：12 字节头（ptr/len/cap=0）、`v.span()` 取视图不复制、`[]`/`at` 越界 trap、形参拷贝与 sret 返回	done	Tests/Unit/lang/container_test.cpp	6
+FEAT-SPAN-002	§9.5	span 跨边界映射成 `(ptr,len)`：宿主 `span_function` 重建零拷贝 `std::span`，可写 span 回写对脚本立即可见	done	Tests/Unit/lang/interop_test.cpp	4
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

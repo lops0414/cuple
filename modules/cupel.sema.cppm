@@ -231,6 +231,14 @@ enum class Builtin : std::uint8_t {
     vector_swap,
     vector_assign,
     vector_fill,
+    // —— std::span<T>（§9.5 跨边界参数映射）——
+    /// `v.span()`：从 std::vector<T> 取一个非拥有视图（不复制元素、不接管所有权）。
+    vector_span,
+    /// `s.at(i)`：带边界检查的元素读取（越界即陷阱，与 `s[i]` 同码）。
+    span_at,
+    /// `s.data()` / `s.ptr()`：视图底层缓冲的线性内存地址（i64）。
+    /// 与 `s.len()` 一起构成宿主互操作所需的 `(ptr,len)` 双值。
+    span_data,
 };
 
 /// 一个被编译函数的元信息（lowering 据此建帧）。
@@ -633,6 +641,11 @@ private:
                 if (args.size() != 1) return "std::vector<?>";
                 return std::format("std::vector<{}>", tname(args[0]));
             }
+            case Prim::span_: {
+                const auto args = ast_.type_args_at(t.args);
+                if (args.size() != 1) return "std::span<?>";
+                return std::format("std::span<{}>", tname(args[0]));
+            }
             case Prim::unique_ptr_: {
                 const auto args = ast_.type_args_at(t.args);
                 if (args.size() != 1) return "std::unique_ptr<?>";
@@ -902,6 +915,7 @@ private:
         }
         if (r.prim == Prim::atomic_) return {8, 8};  // v0.3 只支持 atomic<i64>
         if (r.prim == Prim::vector_) return {12, 4};  // {ptr,len,cap} 三格
+        if (r.prim == Prim::span_) return {12, 4};    // {ptr,len,cap=0}，cap 不用
         if (r.prim == Prim::map_) return {4, 4};     // 宿主侧有序表的句柄
         if (r.prim == Prim::set_) return {4, 4};     // 宿主侧有序集合的句柄
         if (r.prim == Prim::host_object_) return {4, 4};  // 宿主对象句柄
@@ -1312,8 +1326,8 @@ private:
             if (r.pointee != kInvalidType) check_declared_type(r.pointee, at);
             return;
         }
-        if (r.prim == Prim::vector_ || r.prim == Prim::unique_ptr_ || r.prim == Prim::expected_ ||
-            r.prim == Prim::atomic_) {
+        if (r.prim == Prim::vector_ || r.prim == Prim::span_ || r.prim == Prim::unique_ptr_ ||
+            r.prim == Prim::expected_ || r.prim == Prim::atomic_) {
             for (auto a : ast_.type_args_at(r.args)) check_declared_type(a, at);
             return;
         }
@@ -1353,6 +1367,31 @@ private:
         r.prim = Prim::vector_;
         r.args = ast_.add_type_args(std::vector<TypeId>{elem});
         return ast_.add_type(r);
+    }
+
+    [[nodiscard]] auto t_span_of(TypeId elem) -> TypeId {
+        TypeRef r{};
+        r.prim = Prim::span_;
+        r.args = ast_.add_type_args(std::vector<TypeId>{elem});
+        return ast_.add_type(r);
+    }
+
+    /// `std::span<T>` 的 T（非 span 返回 kInvalidTypeId）。
+    [[nodiscard]] auto span_elem_of(TypeId id) -> TypeId {
+        if (id == kInvalidTypeId) return kInvalidTypeId;
+        const auto r = ast_.type(id);
+        if (r.prim != Prim::span_) return kInvalidTypeId;
+        const auto args = ast_.type_args_at(r.args);
+        return args.size() == 1 ? args[0] : kInvalidTypeId;
+    }
+
+    /// span 的元素限制：必须是标量（§9.5 的最小可行面：i64/f64/i32/byte）。
+    /// 用户类型 / 嵌套容器没有 "(ptr,len)" 之外的尺寸信息，暂不支持。
+    [[nodiscard]] auto is_span_elem(TypeId elem) -> bool {
+        if (elem == kInvalidTypeId) return false;
+        const auto r = ast_.type(elem);
+        if (is_numeric(r)) return true;
+        return r.prim == Prim::bool_ || r.prim == Prim::char8 || r.prim == Prim::char16;
     }
 
     [[nodiscard]] auto t_unique_ptr(TypeId elem) -> TypeId {
@@ -1733,9 +1772,12 @@ private:
         // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
         // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
         // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
+        // std::span<T> 同样是 12 字节头（ptr,len,cap=0），但视图不拥有缓冲：
+        // 返回它只复制头，底层数据仍归原 vector（调用方要保证原 vector 还活着）。
         if ((ast_.type(current_return_).prim == Prim::user &&
              !is_managed_type(current_return_)) ||
-            ast_.type(current_return_).prim == Prim::vector_) {
+            ast_.type(current_return_).prim == Prim::vector_ ||
+            ast_.type(current_return_).prim == Prim::span_) {
             cur_func().has_sret = true;
             cur_func().sret_type = current_return_;
             cur_func().sret_slot = cur_func().param_count;
@@ -3793,9 +3835,10 @@ private:
                              std::format("类型 '{}' 没有可用的 operator[]", tname(lt)));
                     return kInvalidTypeId;
                 }
-                if (r.prim != Prim::vector_) {
+                if (r.prim != Prim::vector_ && r.prim != Prim::span_) {
                     error_at(ErrCode::sema_type_mismatch, cs[0],
-                             std::format("下标访问的目标必须是 std::vector，实际 {}", tname(lt)));
+                             std::format("下标访问的目标必须是 std::vector 或 std::span，实际 {}",
+                                         tname(lt)));
                     return kInvalidTypeId;
                 }
                 const auto args = ast_.type_args_at(r.args);
@@ -4093,6 +4136,14 @@ private:
                 if (name == "swap") return Builtin::vector_swap;
                 if (name == "assign") return Builtin::vector_assign;
                 if (name == "fill") return Builtin::vector_fill;
+                // `v.span()`：取非拥有视图（§9.5）；元素本体仍在 v 的缓冲里。
+                if (name == "span" || name == "view") return Builtin::vector_span;
+                return std::nullopt;
+            case Prim::span_:
+                if (name == "size" || name == "length" || name == "len") return Builtin::vector_size;
+                if (name == "empty") return Builtin::vector_empty;
+                if (name == "at") return Builtin::span_at;
+                if (name == "data" || name == "ptr") return Builtin::span_data;
                 return std::nullopt;
             case Prim::map_:
                 if (name == "size" || name == "length") return Builtin::map_size;
@@ -4289,6 +4340,9 @@ private:
             case Builtin::vector_swap: return {1, 1};
             case Builtin::vector_assign: return {2, 2};
             case Builtin::vector_fill: return {1, 1};
+            case Builtin::span_at: return {1, 1};
+            case Builtin::vector_span:
+            case Builtin::span_data: return {0, 0};
             case Builtin::map_contains: return {1, 1};
             case Builtin::map_get_or: return {2, 2};
             case Builtin::map_erase: return {1, 1};
@@ -4367,6 +4421,9 @@ private:
             case Builtin::vector_swap: return t_void();
             case Builtin::vector_assign: return t_void();
             case Builtin::vector_fill: return t_void();
+            case Builtin::span_data: return t_prim(Prim::int64);
+            case Builtin::span_at: return kInvalidTypeId;      // 由 span 的元素类型给出
+            case Builtin::vector_span: return kInvalidTypeId;  // 由 vector 的元素类型给出
             case Builtin::vector_sort: return t_void();
             case Builtin::runtime_debug_gc: return t_void();
             case Builtin::atomic_fetch_add:
@@ -4759,6 +4816,39 @@ private:
             } else if (*bi == Builtin::vector_first || *bi == Builtin::vector_last) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 1) t = args[0];
+            } else if (*bi == Builtin::vector_span) {
+                // `v.span()`：结果类型由 vector 元素给出；元素必须是标量
+                // （用户类型/嵌套容器没有可跨边界的定宽元素表示）。
+                const auto args = ast_.type_args_at(ast_.type(lt).args);
+                if (args.size() != 1) {
+                    error_at(ErrCode::sema_type_mismatch, call,
+                             std::format("'{}' 的泛型实参不完整", tname(lt)));
+                    return kInvalidTypeId;
+                }
+                if (!is_span_elem(args[0])) {
+                    error_at(ErrCode::low_unsupported, call,
+                             std::format("std::span<T> 目前只支持标量元素"
+                                         "（i64/f64/i32/byte 等），实际 {}",
+                                         tname(args[0])));
+                    return kInvalidTypeId;
+                }
+                t = t_span_of(args[0]);
+            } else if (*bi == Builtin::span_at) {
+                // `s.at(i)`：返回元素类型；下标必须是整数（与 `s[i]` 同一规则）。
+                const auto elem = span_elem_of(lt);
+                if (elem == kInvalidTypeId) {
+                    error_at(ErrCode::sema_type_mismatch, call,
+                             std::format("'{}' 的泛型实参不完整", tname(lt)));
+                    return kInvalidTypeId;
+                }
+                if (cs.size() > 1) {
+                    const auto it = ast_.node(cs[1]).type;
+                    if (it != kInvalidTypeId && !is_integer_type(it)) {
+                        error_at(ErrCode::sema_type_mismatch, cs[1],
+                                 std::format("下标必须是整数，实际 {}", tname(it)));
+                    }
+                }
+                t = elem;
             } else if (*bi == Builtin::map_get_or) {
                 const auto args = ast_.type_args_at(ast_.type(lt).args);
                 if (args.size() == 2) t = args[1];

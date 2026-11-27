@@ -785,8 +785,10 @@ private:
     /// 整棵子树里是否出现过 `std::vector<...>`（见 prescan_imports 的用处）。
     [[nodiscard]] auto uses_vector(NodeId id) const -> bool {
         const auto& n = ast_.node(id);
-        if ((n.type != kInvalidType && ast_.type(n.type).prim == Prim::vector_) ||
-            (n.b != kInvalidType && ast_.type(n.b).prim == Prim::vector_)) {
+        if ((n.type != kInvalidType && (ast_.type(n.type).prim == Prim::vector_ ||
+                                        ast_.type(n.type).prim == Prim::span_)) ||
+            (n.b != kInvalidType && (ast_.type(n.b).prim == Prim::vector_ ||
+                                     ast_.type(n.b).prim == Prim::span_))) {
             return true;
         }
         for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
@@ -1182,7 +1184,7 @@ private:
             bool agg = false;
             for (const auto& m : ti.members) {
                 const auto p = ast_.type(m.type).prim;
-                if (p == Prim::vector_ || p == Prim::pair_ ||
+                if (p == Prim::vector_ || p == Prim::span_ || p == Prim::pair_ ||
                     (p == Prim::user && !is_managed(m.type))) {
                     agg = true;
                     break;
@@ -1861,6 +1863,13 @@ private:
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
                     }
+                    if (cb2 == sema::Builtin::vector_span) {
+                        out.push_back(ValType::i32);  // 源 vector 头地址
+                    }
+                    if (cb2 == sema::Builtin::span_at) {
+                        out.push_back(ValType::i32);  // span 头地址
+                        out.push_back(ValType::i32);  // 下标
+                    }
                     if (cb2 == sema::Builtin::str_split_ws ||
                         cb2 == sema::Builtin::string_split) {
                         // 12 字节 vector 头在函数头预留：这里只是声明，不实际分配
@@ -1890,7 +1899,7 @@ private:
                     const auto mt = ast_.node(lhs).type;
                     const auto mp = ast_.type(mt).prim;
                     const auto* mti = type_info(mt);
-                    if (mp == Prim::pair_ ||
+                    if (mp == Prim::pair_ || mp == Prim::span_ ||
                         (mp == Prim::user && (mti == nullptr || !mti->is_managed))) {
                         out.push_back(ValType::i32);
                         out.push_back(ValType::i32);
@@ -2182,6 +2191,7 @@ private:
             return (off1 + type_size(args[1]) + al - 1) / al * al;
         }
         if (p == Prim::vector_) return kVectorBytes;
+        if (p == Prim::span_) return kVectorBytes;
         if (const auto* ti = type_info(t); ti != nullptr) return ti->is_managed ? 4u : ti->size;
         switch (p) {
             case Prim::int64: case Prim::uint64: case Prim::float64: case Prim::atomic_:
@@ -2197,6 +2207,7 @@ private:
             return std::max(type_align(args[0]), type_align(args[1]));
         }
         if (p == Prim::vector_) return 4;
+        if (p == Prim::span_) return 4;
         if (const auto* ti = type_info(t); ti != nullptr) return ti->is_managed ? 4u : ti->align;
         switch (p) {
             case Prim::int64: case Prim::uint64: case Prim::float64: case Prim::atomic_:
@@ -2415,6 +2426,14 @@ private:
                   "含 unique_ptr / 锁守卫的值类型不可拷贝（move-only，§22.2）");
             return false;
         }
+        // 非拥有视图：整块复制 12 字节头即可（不复制元素、不接管所有权）。
+        if (p == Prim::span_) {
+            dst();
+            src();
+            cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
+            cb_->call(rt_index(abi::Rt::mem_copy));
+            return true;
+        }
         if (p == Prim::pair_) {
             const auto args = ast_.type_args_at(ast_.type(t).args);
             if (args.size() != 2) return false;
@@ -2440,7 +2459,8 @@ private:
                 const auto mp = ast_.type(m.type).prim;
                 const bool aggregate =
                     mp == Prim::vector_ || mp == Prim::map_ || mp == Prim::set_ ||
-                    mp == Prim::pair_ || mp == Prim::unique_ptr_ || mp == Prim::lock_ ||
+                    mp == Prim::pair_ || mp == Prim::span_ ||
+                    mp == Prim::unique_ptr_ || mp == Prim::lock_ ||
                     (mp == Prim::user && !is_managed(m.type));
                 if (aggregate) {
                     if (!emit_copy_value(push_addr_off(dst, m.offset),
@@ -3113,8 +3133,8 @@ private:
             const auto* ti = type_info(t);
             return ti == nullptr || !ti->is_managed;
         }
-        return p == Prim::vector_ || p == Prim::unique_ptr_ || p == Prim::lock_ ||
-               p == Prim::pair_;
+        return p == Prim::vector_ || p == Prim::span_ || p == Prim::unique_ptr_ ||
+               p == Prim::lock_ || p == Prim::pair_;
     }
 
     /// copy 参数需要"帧内存储 + 深拷贝 + 出口析构"的类型：
@@ -3122,7 +3142,7 @@ private:
     [[nodiscard]] auto copy_param_needs_frame(TypeId t) const -> bool {
         const auto p = ast_.type(t).prim;
         if (p == Prim::user) return !is_managed(t);
-        return p == Prim::vector_ || p == Prim::pair_;
+        return p == Prim::vector_ || p == Prim::span_ || p == Prim::pair_;
     }
 
     void collect_frame_slots(NodeId id) {
@@ -3178,8 +3198,10 @@ private:
                                 static_cast<sema::Builtin>(sym.index) ==
                                     sema::Builtin::net_resolve ||
                                 static_cast<sema::Builtin>(sym.index) ==
-                                    sema::Builtin::net_poll)) {
-                        add_temp_slot(c, n.type);  // 12 字节 vector 头
+                                    sema::Builtin::net_poll ||
+                                static_cast<sema::Builtin>(sym.index) ==
+                                    sema::Builtin::vector_span)) {
+                        add_temp_slot(c, n.type);  // 12 字节 vector/span 头
                     }
                 }
             } else if (n.kind == NodeKind::binary || n.kind == NodeKind::index) {
@@ -3229,12 +3251,16 @@ private:
         if (is_managed(type)) note_handle_local(ptr_slot);
         o.is_ptr_object = prim == Prim::unique_ptr_;
         o.is_managed = prim == Prim::user && is_managed(type);
-        o.is_host = prim != Prim::user && prim != Prim::pair_ && !o.is_vector &&
-                    !o.is_ptr_object;
+        // span 是聚合头（12 字节，{ptr,len,cap=0}），既不是宿主句柄也不是 vector：
+        // 出口**不**走 vector 的逐元素析构/释放。
+        o.is_host = prim != Prim::user && prim != Prim::pair_ && prim != Prim::span_ &&
+                    !o.is_vector && !o.is_ptr_object;
         std::uint32_t size = 4;
         std::uint32_t align = 4;
         if (o.is_vector) {
             size = kVectorBytes;  // {ptr:i32, len:i32, cap:i32}
+        } else if (prim == Prim::span_) {
+            size = kVectorBytes;  // {ptr:i32, len:i32, cap:i32=0}
         } else if (prim == Prim::pair_) {
             size = type_size(type);
             align = type_align(type);
@@ -3625,7 +3651,10 @@ private:
         o.live_local = next_local(base);
         const auto* ti = type_info(type);
         const auto prim = ast_.type(type).prim;
-        const auto size = ti ? ti->size : (prim == Prim::vector_ ? kVectorBytes : 4u);
+        const auto size = ti ? ti->size
+                             : ((prim == Prim::vector_ || prim == Prim::span_)
+                                    ? kVectorBytes
+                                    : 4u);
         const auto align = ti ? ti->align : 4u;
         frame_size_ = (frame_size_ + align - 1) / align * align;
         o.offset = frame_size_;
@@ -3684,19 +3713,23 @@ private:
     /// 越界按 §4.4.8 走 unreachable 陷阱。返回元素类型。
     /// addr_out != kNoSlot 时改为把元素地址存进该槽（栈上不留东西）——
     /// 赋值场景要复用同一个地址，又不想把 emit_index_addr 调用三次浪费 scratch。
-    TypeId emit_index_addr(NodeId index_node, std::uint32_t addr_out = kNoSlot) {
-        auto cs = ast_.children(index_node);
+    ///
+    /// `recv`/`idx` 分开传：`s[i]` 与 `s.at(i)` 走同一条边界检查（span 与 vector
+    /// 头布局一致：ptr@0 / len@4 / cap@8），只是诊断消息里的类型名不同。
+    TypeId emit_index_addr_of(NodeId recv, NodeId idx, NodeId at,
+                              std::uint32_t addr_out = kNoSlot) {
         const auto hd = scratch_local(ValType::i32);
         const auto ix = scratch_local(ValType::i32);
         if (hd == kNoSlot || ix == kNoSlot) {
-            error(ErrCode::low_unsupported, index_node,
+            error(ErrCode::low_unsupported, at,
                   "内部错误：下标访问需要 2 个临时局部，预扫描没算够");
             return kInvalidType;
         }
-        const auto got0 = lower_expr(cs[0], ValType::i32);
+        const bool is_span = ast_.type(ast_.node(recv).type).prim == Prim::span_;
+        const auto got0 = lower_expr(recv, ValType::i32);
         coerce(*cb_, got0, ValType::i32);
         cb_->local_set(hd);
-        const auto got1 = lower_expr(cs[1], ValType::i32);
+        const auto got1 = lower_expr(idx, ValType::i32);
         coerce(*cb_, got1, ValType::i32);
         cb_->local_set(ix);
         // if (ix >= len) —— 越界是陷阱，不是异常（§4.4.8）。
@@ -3711,17 +3744,19 @@ private:
         if (opt_.checked_bounds) {
             // §23.5：插桩模式显式抛 std::error（message），脚本可 catch。
             const auto msg = intern_string(
-                "vector 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）");
+                is_span ? "span 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）"
+                        : "vector 下标越界（--checked-bounds 插桩，可被 catch(e: std::error) 捕获）");
             cb_->i32_const(static_cast<std::int32_t>(msg));
             cb_->throw_(tag_for(string_type_id()));
         } else {
-            emit_print_str("vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
+            emit_print_str(is_span ? "span 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n"
+                                   : "vector 下标越界：越界即陷阱（§4.4.8），请先判断 size()\n");
             cb_->unreachable();
         }
         cb_->end();
         pop_ctrl();
         // 元素地址 = ptr + ix * esize
-        const auto elem = vector_elem(ast_.node(cs[0]).type);
+        const auto elem = vector_elem(ast_.node(recv).type);
         const auto esize = vector_elem_size(elem);
         cb_->local_get(hd);
         cb_->load(WOp::i32_load, 2, kVecPtrOff);
@@ -3733,6 +3768,15 @@ private:
             cb_->local_set(addr_out);
         }
         return elem;
+    }
+
+    TypeId emit_index_addr(NodeId index_node, std::uint32_t addr_out = kNoSlot) {
+        auto cs = ast_.children(index_node);
+        if (cs.size() < 2) {
+            error(ErrCode::low_unsupported, index_node, "下标访问缺少操作数");
+            return kInvalidType;
+        }
+        return emit_index_addr_of(cs[0], cs[1], index_node, addr_out);
     }
 
     void emit_receiver_addr(NodeId member_node) {
@@ -3823,6 +3867,20 @@ private:
             if (m == nullptr) continue;  // sema 已报错
             const auto prim = ast_.type(m->type).prim;
             const auto want = sema::to_valtype(ast_.type(m->type));
+            // span 成员是 12 字节聚合头：按 store 只会写掉 ptr 一格（len 恒 0）。
+            // 用 mem_copy 整块复制头，且不复制元素/不接管所有权。
+            if (prim == Prim::span_) {
+                cb_->local_get(o.ptr_slot);
+                if (m->offset != 0) {
+                    cb_->i32_const(static_cast<std::int32_t>(m->offset));
+                    cb_->op(WOp::i32_add);
+                }
+                const auto got = lower_expr(cs[i + 1], ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
+                cb_->call(rt_index(abi::Rt::mem_copy));
+                continue;
+            }
             cb_->local_get(o.ptr_slot);
             const auto got = lower_expr(cs[i + 1], want);
             coerce(*cb_, got, want);
@@ -3892,7 +3950,9 @@ private:
         }
 
         const auto* ti = type_info(o.type);
-        const auto size = o.is_vector ? kVectorBytes : (ti ? ti->size : 4u);
+        const auto size = (o.is_vector || ast_.type(o.type).prim == Prim::span_)
+                              ? kVectorBytes
+                              : (ti ? ti->size : 4u);
 
         emit_zero_init(o, size);
         emit_set_vptr(o.type, o.ptr_slot);
@@ -3911,6 +3971,15 @@ private:
                     break;
                 }
             }
+        } else if (init != kNoNode && ast_.type(o.type).prim == Prim::span_ &&
+                   ast_.type(ast_.node(init).type).prim == Prim::span_) {
+            // span 的初始化只是复制 12 字节头（ptr,len,cap=0）：不复制元素、
+            // 不接管所有权，所以源 vector 必须比视图活得久（由脚本负责）。
+            cb_->local_get(o.ptr_slot);
+            const auto got = lower_expr(init, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
+            cb_->call(rt_index(abi::Rt::mem_copy));
         } else if (init != kNoNode && ast_.node(init).kind == NodeKind::call) {
             auto cs = ast_.children(init);
             const auto sym = sema_.symbols[cs[0]];
@@ -4233,7 +4302,10 @@ private:
     void emit_sret_store(NodeId e) {
         const auto* ti = type_info(current_return_);
         const auto prim = ast_.type(current_return_).prim;
-        const auto size = ti ? ti->size : (prim == Prim::vector_ ? kVectorBytes : 4u);
+        const auto size = ti ? ti->size
+                             : ((prim == Prim::vector_ || prim == Prim::span_)
+                                    ? kVectorBytes
+                                    : 4u);
         cb_->local_get(sret_slot_);
         const auto got = lower_expr(e, ValType::i32);
         coerce(*cb_, got, ValType::i32);
@@ -5685,9 +5757,10 @@ private:
                     const auto& mem = sema_.types[owner].members[sym.index];
                     const auto prim = ast_.type(mem.type).prim;
                     cb_->local_get(cur_this_slot_);
-                    // 聚合成员（vector / pair / 非托管用户类型）在表达式里是**地址**：
+                    // 聚合成员（vector / span / pair / 非托管用户类型）在表达式里是**地址**：
                     // 读出成员块的首 4 字节会把容器的 ptr 当成头地址（两个实例互相踩）。
-                    if (prim == Prim::vector_ || prim == Prim::pair_ ||
+                    if (prim == Prim::vector_ || prim == Prim::span_ ||
+                        prim == Prim::pair_ ||
                         (prim == Prim::user && !is_managed(mem.type))) {
                         cb_->i32_const(static_cast<std::int32_t>(mem.offset));
                         cb_->op(WOp::i32_add);
@@ -5829,8 +5902,9 @@ private:
                 const auto& mem = ti->members[sema_.symbols[e].index];
                 const auto mprim = ast_.type(mem.type).prim;
                 emit_receiver_addr(e);  // 对象地址
-                // 聚合成员表达式就是它的地址（vector 头 / pair / 非托管对象本体）
-                if (mprim == Prim::vector_ || mprim == Prim::pair_ ||
+                // 聚合成员表达式就是它的地址（vector/span 头 / pair / 非托管对象本体）
+                if (mprim == Prim::vector_ || mprim == Prim::span_ ||
+                    mprim == Prim::pair_ ||
                     (mprim == Prim::user && !is_managed(mem.type))) {
                     cb_->i32_const(static_cast<std::int32_t>(mem.offset));
                     cb_->op(WOp::i32_add);
@@ -6487,6 +6561,19 @@ private:
                 return ValType::empty;
             }
         }
+        if (n.op == Op::assign && ast_.type(ast_.node(lhs).type).prim == Prim::span_) {
+            // `s = w`：视图按值复制 12 字节头（不复制元素、不释放旧缓冲）。
+            cb_->local_get(sym.index);
+            const auto got = lower_expr(rhs, ValType::i32);
+            coerce(*cb_, got, ValType::i32);
+            cb_->i32_const(static_cast<std::int32_t>(kVectorBytes));
+            cb_->call(rt_index(abi::Rt::mem_copy));
+            if (want != ValType::empty) {
+                cb_->local_get(sym.index);
+                return ValType::i32;
+            }
+            return ValType::empty;
+        }
         if (n.op == Op::assign && ast_.type(ast_.node(lhs).type).prim == Prim::vector_) {
             // `v = w`：深拷贝到 v 自己的缓冲（§22.11），不共享 ptr。
             cb_->local_get(sym.index);
@@ -6578,7 +6665,8 @@ private:
             }
         };
         const auto t = sema::to_valtype(ast_.type(ln.type));
-        const bool agg_member = prim == Prim::vector_ || prim == Prim::pair_ ||
+        const bool agg_member = prim == Prim::vector_ || prim == Prim::span_ ||
+                                prim == Prim::pair_ ||
                                 (prim == Prim::user && !is_managed(ln.type));
 
         if (n.op == Op::assign && prim == Prim::vector_) {
@@ -9391,6 +9479,77 @@ private:
                 }
                 cb_->load(WOp::i32_load, 2, kVecLenOff);
                 return ValType::i32;
+            }
+            case sema::Builtin::vector_span: {
+                // `v.span()`：在帧内临时槽里搭 12 字节头 {ptr,len,cap=0}。
+                // 不复制元素、不接管所有权；返回值是头地址（与 vector 表达式同形）。
+                const auto& cal = ast_.node(cs[0]);
+                NodeId recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
+                if (recv == kNoNode) {
+                    error(ErrCode::low_unsupported, e, "vector.span() 缺少接收者");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto vs = scratch_local(ValType::i32);
+                if (vs == kNoSlot) {
+                    error(ErrCode::low_unsupported, e,
+                          "内部错误：vector.span() 需要 1 个临时局部，预扫描没算够");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto got = lower_expr(recv, ValType::i32);
+                coerce(*cb_, got, ValType::i32);
+                cb_->local_set(vs);
+                const auto oi = add_temp_slot(e, ast_.node(e).type);
+                const ObjSlot o = obj_slots_[oi];
+                emit_temp_address(o);
+                // ptr
+                cb_->local_get(o.ptr_slot);
+                cb_->local_get(vs);
+                cb_->load(WOp::i32_load, 2, kVecPtrOff);
+                cb_->load(WOp::i32_store, 2, kVecPtrOff);
+                // len
+                cb_->local_get(o.ptr_slot);
+                cb_->local_get(vs);
+                cb_->load(WOp::i32_load, 2, kVecLenOff);
+                cb_->load(WOp::i32_store, 2, kVecLenOff);
+                // cap：视图不拥有缓冲，恒 0（保留格位只为复用 12 字节头布局）
+                cb_->local_get(o.ptr_slot);
+                cb_->i32_const(0);
+                cb_->load(WOp::i32_store, 2, kVecCapOff);
+                cb_->local_get(o.ptr_slot);
+                return ValType::i32;
+            }
+            case sema::Builtin::span_data: {
+                // `s.data()` / `s.ptr()`：线性内存地址，zero-extend 到 i64。
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->load(WOp::i32_load, 2, kVecPtrOff);
+                } else {
+                    cb_->i32_const(0);
+                }
+                cb_->op(WOp::i64_extend_i32_u);
+                return ValType::i64;
+            }
+            case sema::Builtin::span_at: {
+                // `s.at(i)`：与 `s[i]` 共用边界检查（越界 trap）。
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind != NodeKind::member || cs.size() < 2) {
+                    error(ErrCode::low_unsupported, e, "span.at() 需要接收者与下标");
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                const auto elem = emit_index_addr_of(cal.first_child, cs[1], e);
+                if (elem == kInvalidType) {
+                    emit_default(ValType::i32);
+                    return ValType::i32;
+                }
+                if (is_addr_elem(elem)) return ValType::i32;
+                const auto esize = vector_elem_size(elem);
+                cb_->load(load_op(esize, ast_.type(elem).prim), log2_align(esize), 0);
+                return sema::to_valtype(ast_.type(elem));
             }
             case sema::Builtin::vector_resize: {
                 // 截断或零填充放大。

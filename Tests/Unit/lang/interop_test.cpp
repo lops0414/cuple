@@ -31,6 +31,29 @@ long long host_answer() { return 42; }
 // i32 车道：验证窄整数不被符号扩展污染
 int host_negate(int v) { return -v; }
 
+// —— std::span<const T> 跨边界（§9.5）——
+// 宿主函数的 C++ 签名就是 std::span<const T>；线上表示由 span_function 拆成
+// (ptr,len) 两个 i64，thunk 再零拷贝地拼回视图。
+long long host_span_sum(std::span<const long long> xs) {
+    long long sum = 0;
+    for (const auto v : xs) sum += v;
+    return sum;
+}
+long long host_span_sum_i32(std::span<const int> xs) {
+    long long sum = 0;
+    for (const auto v : xs) sum += v;
+    return sum;
+}
+double host_span_sum_f64(std::span<const double> xs) {
+    double sum = 0.0;
+    for (const auto v : xs) sum += v;
+    return sum;
+}
+// 可写视图：宿主写回的就是脚本 vector 的缓冲（反向零拷贝验证）。
+void host_span_double(std::span<long long> xs) {
+    for (auto& v : xs) v *= 2;
+}
+
 // 宿主类型（§9.3 handle 路径）：构造 / 字段 / 方法
 struct Point {
     double x = 0.0;
@@ -79,6 +102,11 @@ struct test_host {
         m.function<&host_is_even>("is_even");
         m.function<&host_answer>("answer");
         m.function<&host_negate>("negate");
+        // §9.5：宿主形参写成 std::span<const T>，脚本侧传 (ptr,len)。
+        m.span_function<&host_span_sum>("span_sum");
+        m.span_function<&host_span_sum_i32>("span_sum_i32");
+        m.span_function<&host_span_sum_f64>("span_sum_f64");
+        m.span_function<&host_span_double>("span_double");
         m.class_<Point>("Point")
             .field<&Point::x>("x")
             .field<&Point::y>("y")
@@ -553,4 +581,103 @@ main: () -> int = {
     CUPEL_CHECK(r.compiled);
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"pinned=true\nreleased=false\n"});
+}
+
+// ---------------------------------------------------------------------------
+// FEAT-INT-013（§9.5）：std::span<const T> 跨边界 —— 脚本把视图拆成 (ptr,len)
+// 两个 i64 传给导入，宿主 thunk 重建成真正的 std::span（零拷贝）。
+// ---------------------------------------------------------------------------
+CUPEL_TEST(interop, span_marshals_as_ptr_len) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3, 4 };
+    s := v.span();
+    std::println("len=(s.len())$ first=(s[0])$ at2=(s.at(2))$");
+    check(s.len() == 4, "span 长度错误");
+
+    // 最小可行映射：脚本把视图拆成 (ptr,len) 两个整数交给导入。
+    total := host_demo::span_sum(s.data(), s.len());
+    std::println("sum=(total)$");
+    check(total == 10, "span 跨边界求和错误");
+
+    // 零拷贝：通过 span 写回的就是 v 自己的缓冲，宿主下一次读到新值。
+    s[1] = 20;
+    check(v[1] == 20, "span 不是 v 的视图");
+    total2 := host_demo::span_sum(s.data(), s.len());
+    std::println("sum2=(total2)$");
+    check(total2 == 28, "宿主没读到视图上的修改");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"len=4 first=1 at2=3\nsum=10\nsum2=28\n"});
+}
+
+// §9.5：不同元素宽度的 span 都按 (ptr,len) 传；宿主侧按 T 重新解释内存。
+CUPEL_TEST(interop, span_element_widths) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    vi := std::vector<i32>{ 1, 2, 3 };
+    si := vi.span();
+    ni := host_demo::span_sum_i32(si.data(), si.len());
+
+    vf := std::vector<f64>{ 1.5, 2.5 };
+    sf := vf.span();
+    nf := host_demo::span_sum_f64(sf.data(), sf.len());
+
+    std::println("i32=(ni)$ f64=(nf:.1f)$");
+    check(ni == 6, "i32 span 跨边界求和错误");
+    check(nf == 4.0, "f64 span 跨边界求和错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"i32=6 f64=4.0\n"});
+}
+
+// §9.5 反向：宿主通过可写 std::span<T> 写回脚本缓冲，脚本立刻看到新值。
+CUPEL_TEST(interop, span_host_writeback_visible_to_script) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2, 3 };
+    s := v.span();
+    host_demo::span_double(s.data(), s.len());
+    std::println("v0=(v[0])$ v2=(v[2])$");
+    check(v[0] == 2 && v[2] == 6, "宿主写回没有落到脚本缓冲");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"v0=2 v2=6\n"});
+}
+
+// 视图落空/越界时宿主拿到的是空 span，而不是野指针：脚本侧仍然先 trap。
+CUPEL_TEST(interop, span_out_of_bounds_traps_before_host) {
+    auto r = run_source(R"(
+import std;
+import cpp.host_demo;
+
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    s := v.span();
+    host_demo::span_sum(s.data(), s.len());
+    std::println("(s.at(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.output.find("span 下标越界") != std::string::npos);
 }

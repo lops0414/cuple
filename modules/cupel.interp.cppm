@@ -531,6 +531,9 @@ public:
             return std::string{v};
         };
         host_ctx_.alloc_string = [this](std::string_view s) { return alloc_string(s); };
+        // §9.5：宿主 thunk 通过 (ptr,len) 重建 std::span 时需要的线性内存视图。
+        // 只在宿主调用期间有效；视图内不 grow（宿主应在本次调用内完成读写）。
+        host_ctx_.memory = [this]() { return shared_->memory.bytes(); };
         host_ctx_.post_callback = [this](std::uint32_t func,
                                           std::span<const std::uint64_t> a) {
             PendingCallback cb{};

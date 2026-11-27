@@ -76,6 +76,132 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"n=5 first=6 last=2\n"});
 }
 
+// §9.5 / FEAT-STD-014：std::span<T> —— 从 vector 取非拥有视图；len/[]/at 可用，
+// 通过视图写回的就是 vector 的缓冲；视图离开作用域不释放缓冲（不拥有存储）。
+CUPEL_TEST(container, span_view_roundtrip) {
+    auto r = run_source(R"(
+main: () -> int = {
+    v := std::vector<i64>{ 10, 20, 30, 40 };
+    {
+        s := v.span();
+        std::println("len=(s.len())$ size=(s.size())$ empty=(s.empty())$");
+        std::println("s0=(s[0])$ at2=(s.at(2))$ last=(s[3])$");
+        check(s.len() == 4, "span 长度错误");
+        check(s[1] == 20 && s.at(2) == 30, "span 读取错误");
+        s[1] = 21;                       // 视图可写：改的是 v 的缓冲
+        check(v[1] == 21, "span 不是 v 的视图");
+        check(s.data() != 0, "span.data() 为空");
+    }                                    // 视图在这里销毁：不许释放 v 的缓冲
+    std::println("after n=(v.size())$ v1=(v[1])$ v3=(v[3])$");
+    check(v.size() == 4 && v[1] == 21 && v[3] == 40, "视图析构破坏了底层缓冲");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output,
+                   std::string{"len=4 size=4 empty=false\ns0=10 at2=30 last=40\n"
+                               "after n=4 v1=21 v3=40\n"});
+}
+
+// §9.5：span 越界与 vector 同一条通路（§4.4.8：进程停，不是静默读脏数据）。
+CUPEL_TEST(container, span_index_out_of_bounds_traps) {
+    auto r = run_source(R"(
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    s := v.span();
+    std::println("(s[5])$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.output.find("span 下标越界") != std::string::npos);
+}
+
+CUPEL_TEST(container, span_at_out_of_bounds_traps) {
+    auto r = run_source(R"(
+main: () -> int = {
+    v := std::vector<i64>{ 1, 2 };
+    s := v.span();
+    std::println("(s.at(5))$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(!r.ran);
+    CUPEL_CHECK(r.output.find("span 下标越界") != std::string::npos);
+}
+
+// §9.5：f64 / i32 元素同样支持（元素宽度由 T 决定，读出来不是位型）。
+CUPEL_TEST(container, span_float_and_i32_views) {
+    auto r = run_source(R"(
+main: () -> int = {
+    vf := std::vector<f64>{ 1.5, 2.5, 3.75 };
+    sf := vf.span();
+    vi := std::vector<i32>{ 7, 8, 9 };
+    si := vi.span();
+    std::println("f=(sf.at(2):.2f)$ i=(si[1])$");
+    check(sf[0] == 1.5 && sf.len() == 3, "f64 span 错误");
+    check(si.len() == 3 && si.at(2) == 9, "i32 span 错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"f=3.75 i=8\n"});
+}
+
+// §9.5：span 作形参（copy 参数：复制 12 字节头，不复制元素）与返回值（sret）。
+CUPEL_TEST(container, span_param_and_return) {
+    auto r = run_source(R"(
+sum_span: (s: std::span<i64>) -> i64 = {
+    total: i64 = 0;
+    for 0 ..< s.len() do (i) { total += s.at(i); }
+    return total;
+}
+
+identity: (s: std::span<i64>) -> std::span<i64> = {
+    return s;
+}
+
+main: () -> int = {
+    v := std::vector<i64>{ 5, 6, 7 };
+    n := sum_span(v.span());
+    s := identity(v.span());
+    std::println("n=(n)$ len=(s.len())$ s2=(s[2])$");
+    check(n == 18 && s.len() == 3 && s[2] == 7, "span 形参/返回值错误");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"n=18 len=3 s2=7\n"});
+}
+
+// §9.5：span 作为用户类型字段（12 字节内联头），同样不拥有底层缓冲。
+CUPEL_TEST(container, span_as_field) {
+    auto r = run_source(R"(
+Holder: type = {
+    tag: i64 = 0;
+    s: std::span<i64> = ();
+}
+
+main: () -> int = {
+    v := std::vector<i64>{ 9, 8 };
+    h := Holder{ .tag = 1, .s = v.span() };
+    std::println("len=(h.s.len())$ s0=(h.s[0])$ tag=(h.tag)$");
+    check(h.s.len() == 2 && h.s.at(1) == 8 && h.tag == 1, "span 字段错误");
+    h.s[0] = 90;
+    check(v[0] == 90, "span 字段不是视图");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"len=2 s0=9 tag=1\n"});
+}
+
 // FEAT-STD-002：容器 for（值拷贝语义）+ 整数范围 for（终点只求值一次）。
 CUPEL_TEST(container, for_forms) {
     auto r = run_source(R"(

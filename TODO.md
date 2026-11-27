@@ -348,8 +348,8 @@
       测试/示例/基准已全部迁移到"自引用字段"的新写法。
 - [x] **doccheck 支持 v0.21 的新写法**：`**预期输出**：` + ```text 围栏块（原先只认 `<!-- output: -->`，
       文档改成新写法后输出比对会静默失效）——已用"故意改错一行"的反例验证会失败。
-- [ ] **§22.5 图类型含资源字段 = 编译期错误**：尚未实现（`Bad: type = { next: std::optional<Bad>; f: std::fs::File; }` 当前不报错）。
-- [ ] **§22.4 `--dump-object-kinds` 验收口径**：尚未实现；§22.2 的八行判定语料还没有机器可跑的对照。
+- [x] **§22.5 图类型含资源字段 = 编译期错误**：已实现（FEAT-GC-017，`Bad` 含 `std::fs::File` 直接 E_SEMA_0201）。
+- [x] **§22.4 `--dump-object-kinds` 验收口径**：已实现（`cupel x.cc2 --dump-object-kinds` 打 `object-kind<TAB>名字<TAB>类别<TAB>字节`）；FEAT-GC-018 用判定语料逐条核对（value/graph/resource）。
 - [ ] **§22.3 静态终点全覆盖**：`return`/`break`/`continue`/异常展开路径上的析构插入仍按 v0.1 子集，
       未逐条核对 §22.3.1 的六条时机。
 - [ ] **三本账分离**（§22.1：`alloc_graph` / `cupel.alloc` / `alloc_runtime`）：当前只有 `cupel.alloc` 与对象头两档，

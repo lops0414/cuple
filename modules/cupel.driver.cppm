@@ -37,6 +37,13 @@ struct CompileOptions {
 };
 
 /// 编译结果。诊断非空即失败；wasm 为空。
+/// §22.4 `--dump-object-kinds` 的一行：类型名 + 类别 + 载荷字节数。
+struct ObjectKindRow {
+    std::string name{};
+    std::string kind{};   ///< value / resource / graph
+    std::uint32_t size{};
+};
+
 struct CompileResult {
     std::shared_ptr<cupel::SourceFile> source{};
     std::shared_ptr<syntax::Ast> ast{};
@@ -44,6 +51,8 @@ struct CompileResult {
     std::vector<std::byte> wasm{};
     bool has_main{false};
     std::size_t opt_folds{0};
+    /// §22.4：每个用户类型的分类结果（`--dump-object-kinds` 的验收语料）。
+    std::vector<ObjectKindRow> object_kinds{};
 
     [[nodiscard]] auto ok() const noexcept -> bool { return diagnostics.empty(); }
 };
@@ -123,6 +132,12 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
     // 宿主导入要在降级期发 import，同样得让 lower 看见注册表
     opt.lower.host = opt.host;
     r.has_main = sema.has_main;
+    for (const auto& t : sema.types) {
+        r.object_kinds.push_back(ObjectKindRow{
+            std::string{r.ast->name_text(t.name)},
+            t.is_graph ? "graph" : (t.is_resource ? "resource" : "value"),
+            t.size});
+    }
     for (const auto& d : sema.diagnostics) r.diagnostics.push_back(d);
     if (!r.diagnostics.empty()) return r;
 

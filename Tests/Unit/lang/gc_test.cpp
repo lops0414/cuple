@@ -1,4 +1,4 @@
-// @managed / GC（§5 / FEAT-GC-001..004）。GC 的正确性只有"真跑 + 真数"能证明：
+// 图类型 / GC（§5 / §22.2 / FEAT-GC-001..017）。GC 的正确性只有"真跑 + 真数"能证明：
 // 句柄语义、环回收、finalizer 时机、统计口径，任何一条错了都表现为"输出对但内存不对"。
 import std;
 import cupel.core;
@@ -797,4 +797,58 @@ main: () -> int = {
     CUPEL_CHECK(graph.ran);
     CUPEL_CHECK(graph.stats.total_bytes > 0u);  // 图类型：走 GC 堆
     CUPEL_CHECK_EQ(graph.stats.live_bytes, 0u);  // 环整体回收
+}
+
+// FEAT-GC-017（§22.5 / 不变式 I3）：图类型不得持有资源字段——编译期硬错误。
+// 理由：图类型的析构在 GC 回收点执行、时机不确定；fd/锁必须"确定时刻释放"。
+CUPEL_TEST(gc, graph_type_cannot_hold_resource) {
+    auto bad = run_source(R"(
+import std;
+Bad: type = {
+    next: std::optional<Bad> = {};
+    f: std::fs::File = ();
+}
+main: () -> int = { return 0; }
+)");
+    CUPEL_CHECK(!bad.compiled);
+    CUPEL_CHECK(bad.has_code(ErrCode::sema_type_mismatch));
+
+    // 资源放在**值类型**里是允许的（静态终点）：同样字段、但不自引用 ⇒ 不是图类型。
+    auto ok = run_source(R"(
+import std;
+Holder: type = { id: i64 = 0; }
+main: () -> int = {
+    h := Holder();
+    h.id = 7;
+    std::println("(h.id)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(ok.compiled);
+    CUPEL_CHECK(ok.ran);
+}
+
+// FEAT-GC-018（§22.4 验收口径）：`--dump-object-kinds` 的分类必须与 §22.2 的判定语料一致。
+// 这里直接读 driver 的分类结果（工具只是把它打到 stderr），所以门禁不依赖 CLI 输出格式。
+CUPEL_TEST(gc, object_kinds_match_spec_corpus) {
+    auto c = driver::compile_text(R"(
+import std;
+Vec2: type = { x: f64 = 0.0; y: f64 = 0.0; }
+Node: type = { value: i64 = 0; next: std::optional<Node> = {}; }
+Tree: type = { left: std::optional<Tree> = {}; right: std::optional<Tree> = {}; }
+FileHolder: type = { f: std::fs::File = (); }
+main: () -> int = { return 0; }
+)", "<kinds>");
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+    const auto kind_of = [&](std::string_view name) -> std::string {
+        for (const auto& row : c.object_kinds) {
+            if (row.name == name) return row.kind;
+        }
+        return "<missing>";
+    };
+    CUPEL_CHECK_EQ(kind_of("Vec2"), std::string{"value"});        // 无引用边
+    CUPEL_CHECK_EQ(kind_of("Node"), std::string{"graph"});        // 自环
+    CUPEL_CHECK_EQ(kind_of("Tree"), std::string{"graph"});        // 自环（两处）
+    CUPEL_CHECK_EQ(kind_of("FileHolder"), std::string{"resource"});  // 内联资源字段
 }

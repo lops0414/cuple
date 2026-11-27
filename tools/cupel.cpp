@@ -17,6 +17,7 @@ struct Options {
     std::string input{};
     bool stats{false};
     bool dump_wasm{false};
+    bool dump_object_kinds{false};
     bool check_only{false};
     bool opt{false};
     bool opt_stats{false};
@@ -40,6 +41,7 @@ void usage(std::ostream& os) {
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
+    std::println(os, "  --dump-object-kinds 打印每个用户类型的分类（value/resource/graph，§22.4）");
     std::println(os, "  --repl            从 stdin 逐行执行（基础 REPL，无跨行状态）");
     std::println(os, "  -h, --help        显示本帮助");
     std::println(os, "  -V, --version     打印版本号");
@@ -69,6 +71,10 @@ int main(int argc, char** argv) {
         }
         if (a == "--dump-wasm") {
             opt.dump_wasm = true;
+            continue;
+        }
+        if (a == "--dump-object-kinds") {
+            opt.dump_object_kinds = true;
             continue;
         }
         if (a == "--repl") {
@@ -185,6 +191,17 @@ int main(int argc, char** argv) {
         std::println(std::cerr, "[cupel] opt folds = {}", compiled.opt_folds);
     }
 
+    if (opt.dump_object_kinds) {
+        // §22.4：分类结果就是验收语料——`--dump-object-kinds` 与 §22.2 的八行表格逐条比对。
+        // 同样落 stderr，stdout 只留脚本输出。
+        std::vector<cupel::driver::ObjectKindRow> rows{compiled.object_kinds};
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return a.name < b.name;
+        });
+        for (const auto& row : rows) {
+            std::println(std::cerr, "object-kind	{}	{}	{}", row.name, row.kind, row.size);
+        }
+    }
     if (opt.dump_wasm) {
         // 落 stderr：stdout 留给脚本自己的输出，这样
         // `cupel x.cc2 --dump-wasm > out.txt` 拿到的仍然只有程序输出。

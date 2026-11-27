@@ -266,6 +266,8 @@ struct TypeInfo {
     /// §22.2 图类型：引用图含自环/SCC>1，由编译器自动判定（v0.21 起用户不标注）。
     /// 与 `is_managed` 同时为真——后者继续驱动"4 字节句柄"的既有布局/降级通路。
     bool is_graph{false};
+    /// §22.2 资源类型：字段图含资源（fd/锁/不可拷贝句柄），仅可移动、必须静态终点。
+    bool is_resource{false};
     bool laid_out{false};
     bool laying_out{false};
     std::vector<MemberLayout> members{};
@@ -994,8 +996,71 @@ private:
             auto& ti = result_.types[i];
             if (ti.is_interface) continue;
             ti.is_graph = true;
-            ti.is_managed = true;  // 布局/降级沿用 @managed 的既有通路（4 字节句柄）
+            ti.is_managed = true;  // 布局/降级沿用图类型的既有通路（4 字节句柄）
         }
+
+        // 资源类型：不是图类型、但字段图（递归）里含 fd/锁 ⇒ 仅可移动、必须静态终点。
+        for (std::uint32_t i = 0; i < n; ++i) {
+            auto& ti = result_.types[i];
+            if (ti.is_graph || ti.is_interface) continue;
+            ti.is_resource = graph_holds_resource(i, {});
+        }
+
+        // §22.5（I3）：图类型不得持有资源字段（fd / socket / 锁 / 不可拷贝句柄）——
+        // 图类型的析构在 GC 回收点执行、时机不确定，"确定时刻释放"的资源必须走静态终点。
+        // 这是编译期硬约束：不是警告，也不是运行期检查。
+        for (std::uint32_t i = 0; i < n; ++i) {
+            auto& ti = result_.types[i];
+            if (!ti.is_graph) continue;
+            if (graph_holds_resource(i, {})) {
+                error_at(ErrCode::sema_type_mismatch, ti.decl,
+                         std::format("图类型 '{}' 不能持有资源字段：fd/锁/不可拷贝句柄的释放"
+                                     "时刻必须确定，而图类型的析构在 GC 回收点执行（§22.5）",
+                                     ast_.name_text(ti.name)));
+            }
+        }
+    }
+
+    /// 类型 `idx` 的内联字段图里是否含资源类型（§22.1 的资源类型：fd/锁/不可拷贝句柄）。
+    /// 只走**内联**边（字段本体），指针/optional 指向的对象不算"持有资源"。
+    auto graph_holds_resource(std::uint32_t idx, std::vector<bool> seen) -> bool {
+        if (idx >= result_.types.size()) return false;
+        if (seen.size() <= idx) seen.resize(result_.types.size(), false);
+        if (seen[idx]) return false;
+        seen[idx] = true;
+        const auto& ti = result_.types[idx];
+        for (auto m : ast_.children(ti.decl)) {
+            const auto& mn = ast_.node(m);
+            if (mn.kind != NodeKind::decl || mn.b == kInvalidType) continue;
+            const auto r = ast_.type(mn.b);
+            if (r.prim == Prim::file_ || r.prim == Prim::mutex_ || r.prim == Prim::lock_) {
+                return true;
+            }
+            // 内联的容器/optional/pair：元素也按内联看待（vector<T> 的元素在 GC 堆上，
+            // 但这里只关心"资源本体的释放时刻"——资源不放容器里，保守起见仍然递归）
+            if (r.prim == Prim::user) {
+                if (const auto fi = type_index_of(mn.b); fi != kNoType &&
+                                                       graph_holds_resource(fi, seen)) {
+                    return true;
+                }
+            } else if (r.prim == Prim::pair_ || r.prim == Prim::vector_ ||
+                       r.prim == Prim::optional_) {
+                for (const auto a : ast_.type_args_at(r.args)) {
+                    const auto ar = ast_.type(a);
+                    if (ar.prim == Prim::file_ || ar.prim == Prim::mutex_ ||
+                        ar.prim == Prim::lock_) {
+                        return true;
+                    }
+                    if (ar.prim == Prim::user) {
+                        if (const auto fi = type_index_of(a); fi != kNoType &&
+                                                             graph_holds_resource(fi, seen)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     void layout_type(std::uint32_t idx) {

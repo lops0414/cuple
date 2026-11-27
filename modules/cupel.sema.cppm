@@ -120,6 +120,8 @@ enum class Builtin : std::uint8_t {
     cv_notify_one,     // cv.notify_one() -> void
     thread_spawn,      // thread::spawn(f, args...) -> thread
     thread_join,       // t.join() -> void
+    thread_detach,     // t.detach() -> void（§6.1/§6.3：线程结束自动回收）
+    thread_joinable,   // t.joinable() -> bool
     check_assert,
     panic_fatal,      // check(cond, msg)：断言（失败打印 msg 并陷阱 → 退出码 1）
     // —— 通道（§6.3）——
@@ -4139,6 +4141,8 @@ private:
                 return std::nullopt;
             case Prim::thread_:
                 if (name == "join") return Builtin::thread_join;
+                if (name == "detach") return Builtin::thread_detach;
+                if (name == "joinable") return Builtin::thread_joinable;
                 return std::nullopt;
             case Prim::chan_:
                 if (name == "close") return Builtin::chan_close;
@@ -4443,6 +4447,7 @@ private:
             case Builtin::cv_wait:
             case Builtin::cv_notify_one:
             case Builtin::thread_join:
+            case Builtin::thread_detach:
             case Builtin::atomic_store:
             case Builtin::atomic_wait:
             case Builtin::atomic_notify_one:

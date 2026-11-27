@@ -1584,6 +1584,12 @@ private:
                         case sema::Builtin::thread_join:
                             needed_[static_cast<std::size_t>(abi::Rt::fiber_join)] = true;
                             break;
+                        case sema::Builtin::thread_detach:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_detach)] = true;
+                            break;
+                        case sema::Builtin::thread_joinable:
+                            needed_[static_cast<std::size_t>(abi::Rt::thread_joinable)] = true;
+                            break;
                         case sema::Builtin::atomic_fetch_add:
                             needed_[static_cast<std::size_t>(abi::Rt::atomic_rmw)] = true;
                             break;
@@ -7119,6 +7125,26 @@ private:
                 cb_->i32_const(static_cast<std::int32_t>(nargs));
                 cb_->i32_const(1);  // thread：独立全局视图
                 cb_->call(rt_index(abi::Rt::fiber_new));
+                return ValType::i32;
+            }
+            case sema::Builtin::thread_detach: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::thread_detach));
+                }
+                return ValType::empty;
+            }
+            case sema::Builtin::thread_joinable: {
+                const auto& cal = ast_.node(cs[0]);
+                if (cal.kind == NodeKind::member) {
+                    const auto got = lower_expr(cal.first_child, ValType::i32);
+                    coerce(*cb_, got, ValType::i32);
+                    cb_->call(rt_index(abi::Rt::thread_joinable));
+                    return ValType::i32;
+                }
+                cb_->i32_const(0);
                 return ValType::i32;
             }
             case sema::Builtin::thread_join: {

@@ -628,3 +628,26 @@ main: () -> int = {
     CUPEL_CHECK(!r.ran);  // 第 3 个 spawn 撞上限 → 运行期错误
     CUPEL_CHECK(!r.diagnostics.empty());
 }
+
+// FEAT-THR-020（§6.1/§6.3）：`detach()` 后线程自行回收；`joinable()` 由真变假；
+// 进程/运行退出前必须等 detach 的线程跑完（否则 SharedState 先销毁、线程还在用）。
+CUPEL_TEST(thread, detach_and_joinable) {
+    auto r = run_source(R"(
+import std;
+work: (n: i64) = { std::println("worker (n)$"); }
+main: () -> int = {
+    t := thread::spawn(work, 7);
+    std::println("joinable_before=(t.joinable())$");
+    t.detach();
+    std::println("joinable_after=(t.joinable())$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // detach 之前 true、之后 false；且 detach 出去的线程在 run 结束前跑完（输出必须在）。
+    CUPEL_CHECK(r.output.find("joinable_before=1") != std::string::npos);
+    CUPEL_CHECK(r.output.find("joinable_after=0") != std::string::npos);
+    CUPEL_CHECK(r.output.find("worker 7") != std::string::npos);
+}

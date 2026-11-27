@@ -793,6 +793,9 @@ struct SharedState {
         std::atomic<std::uint64_t> distinct_threads{0};
         std::atomic_flag thread_ids_lock{};
         std::vector<std::size_t> thread_ids{};
+        /// §6.3：已 detach、可能还在跑的线程数。进程/运行退出前要等它们结束
+        /// （否则 SharedState 先销毁、线程还在用）。
+        std::atomic<std::int64_t> detached_running{0};
         /// §6.1：当前存活线程数（默认上限 256，`CUPEL_MAX_THREADS` 可覆盖）。
         std::atomic<std::int64_t> live_threads{0};
         std::int64_t max_threads{256};
@@ -1466,6 +1469,10 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
     }
     shared_->output.clear();
     auto raw = invoke(e->index, {}, options);
+    // §6.3：等待 detach 的线程结束（进程退出前必须等，否则 SharedState 先没了）。
+    while (shared_->detached_running.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
     // §14：一次运行结束、所有 join 都已完成——把退役的 worker Vm 真正销毁。
     // 放在这里而不是只靠安全点：安全点由 GC 纪元驱动，短脚本可能一次都不触发。
     (void)release_vm_pool();
@@ -1704,6 +1711,10 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
                 shared->gc_epoch.fetch_add(1, std::memory_order_release);
             }
             shared->threads_pending.fetch_sub(1, std::memory_order_acq_rel);
+            // 被 detach 的线程在这里把计数还回去（join 路径由 join 方减）。
+            if (task->joined.load(std::memory_order_acquire)) {
+                shared->detached_running.fetch_sub(1, std::memory_order_acq_rel);
+            }
             t_on_worker = prev;
             // 延迟销毁：VmScope 已在 `invoke` 返回时注销过它，这里只是**推迟**，
             // 避免"快照/偷取正在用它、对象已被 free"（见 `vm_graveyard` 说明）。
@@ -3016,7 +3027,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
     }
     for (const auto rt : {abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
-                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier,
+                          abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable,
                           abi::Rt::trap, abi::Rt::file_open, abi::Rt::file_write,
                           abi::Rt::file_close, abi::Rt::file_is_open, abi::Rt::str_size,
                           abi::Rt::mutex_new, abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
@@ -3531,6 +3542,34 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 const auto func = as_u32(pop());
                 const auto buf = as_u32(pop());
                 push(fiber_create(buf, func, nargs, is_thread != 0));
+                return std::nullopt;
+            }
+            case abi::Rt::thread_detach: {
+                const auto token = as_u32(pop());
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        auto& tt = *shared_->thread_tasks[idx];
+                        if (tt.th.joinable() && !tt.joined.exchange(true)) {
+                            tt.th.detach();
+                            shared_->detached_running.fetch_add(1, std::memory_order_acq_rel);
+                        }
+                        shared_->live_threads.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                }
+                return std::nullopt;
+            }
+            case abi::Rt::thread_joinable: {
+                const auto token = as_u32(pop());
+                bool ok = false;
+                if ((token & kThreadTokenBit) != 0) {
+                    const auto idx = (token & ~kThreadTokenBit) - 1u;
+                    if (idx < shared_->thread_tasks.size()) {
+                        const auto& tt = *shared_->thread_tasks[idx];
+                        ok = tt.th.joinable() && !tt.joined.load(std::memory_order_acquire);
+                    }
+                }
+                push(ok ? 1 : 0);
                 return std::nullopt;
             }
             case abi::Rt::fiber_join: {

@@ -254,6 +254,8 @@
 - [x] 宿主类型 handle 路径：构造 / 字段 get-set / 方法，4 字节句柄
 - [x] 编译期 schema 校验、运行期未绑定 `E_LINK_0500`
 - [x] **F6** v0.19 Facade：`host_module<"name", lambda>` + `cupel::Module` + `VM::register_module<T>()`（初稿已废弃宏）
+
+- [x] `thread::spawn` 的完整线程 API（§6.1/§6.3）：`join` / `detach` / `joinable`；`detach` 后线程结束自动回收，运行退出前等待所有 detach 线程（2026-11-27，FEAT-THR-020）
 - [x] 宿主 → 脚本回调（无捕获 lambda/函数名；`std::function<void(std::string)>` + 字符串编组）
 - [ ] 带捕获闭包作为一等函数值（回调目前只支持无捕获 lambda/函数名）
 - [x] 宿主对象 handle generation + `__release` thunk（release 后旧句柄失效）

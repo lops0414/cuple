@@ -444,6 +444,11 @@ private:
                       bool is_thread) -> std::uint32_t;
     /// §13：执行体交接是否可用（需要 worker 池 > 1 且没被 `CUPEL_FIBER_HANDOFF=0` 关掉）。
     [[nodiscard]] auto handoff_ok_() const -> bool;
+    /// §13：接手一个**外部**执行体并跑完。
+    /// `src_funcs` 是产出方模块的 `funcs` 首地址：执行体帧里存的是"指向产出方模块副本"
+    /// 的 `Code*`，而本 Vm 用的是自己那份副本（`fork_for_thread` 按值复制模块），
+    /// 所以必须按"下标"重定位，否则帧指针悬垂。
+    void run_handed_fiber(std::shared_ptr<FiberState> f, const wasm::Func* src_funcs);
     /// 句柄 → 互斥量：低位段是局部表（1 起），高位标记段是全局下标。
     [[nodiscard]] auto mutex_for(std::uint32_t handle) -> std::mutex*;
     [[nodiscard]] static constexpr auto is_global_handle(std::uint32_t h) noexcept -> bool {
@@ -1662,14 +1667,44 @@ auto Vm::fiber_create(std::uint32_t args, std::uint32_t func, std::uint32_t narg
         outbound_[idx] = f.finished;
         shared_->fiber_handoffs.fetch_add(1, std::memory_order_relaxed);
         shared_->handoff_pending.fetch_add(1, std::memory_order_acq_rel);
+        // 直接包装成**池任务**：worker 取到任务就会新建自己的 Vm 跑它，
+        // 空闲 worker 天然会来取（`steal_pool` 那条路只有"刚跑完 thread 任务"的
+        // worker 才会碰，空闲 worker 阻塞在 wake_ 上永远不取）。
         {
-            auto owned = std::make_unique<FiberState>(std::move(f));
-            steal_push(owned.release());  // 所有权转给待取池
+            auto owned = std::make_shared<FiberState>(std::move(f));
+            auto worker = std::make_shared<Vm>(fork_for_thread());
+            const auto* src_funcs = module_.funcs.data();
+            auto shared = shared_;
+            default_worker_pool().submit(
+                [worker = std::move(worker), owned = std::move(owned), src_funcs,
+                 shared]() mutable {
+                    const bool prev = t_on_worker;
+                    t_on_worker = true;
+                    shared->workers_active.fetch_add(1, std::memory_order_acq_rel);
+                    worker->run_handed_fiber(std::move(owned), src_funcs);
+                    shared->handoff_pending.fetch_sub(1, std::memory_order_acq_rel);
+                    if (shared->workers_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        shared->gc_epoch.fetch_add(1, std::memory_order_release);
+                    }
+                    t_on_worker = prev;
+                });
         }
         return idx + 1u;
     }
     fibers_.push_back(std::make_unique<FiberState>(std::move(f)));
     return static_cast<std::uint32_t>(fibers_.size());
+}
+
+void Vm::run_handed_fiber(std::shared_ptr<FiberState> f,
+                          const wasm::Func* src_funcs) {
+    if (!f) return;
+    const auto rebase = [&](Frame& fr) {
+        if (fr.fn == nullptr || src_funcs == nullptr) return;
+        const auto idx = static_cast<std::size_t>(fr.fn - src_funcs);
+        if (idx < module_.funcs.size()) fr.fn = &module_.funcs[idx];
+    };
+    for (auto& fr : f->ctx.frames) rebase(fr);
+    (void)resume_fiber(*f, RunOptions{});
 }
 
 /// 执行体交接是否可用：至少要有一个 worker，且用户没关掉（`CUPEL_FIBER_HANDOFF=0`）。

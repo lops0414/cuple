@@ -4,6 +4,7 @@
 // 输出流约定（§24.2）：stdout 只放**脚本自己的输出**；工具的一切输出
 // （诊断、反汇编、统计、错误提示）走 stderr。这样 `cupel x.cc2 > out.txt`
 // 拿到的永远是干净的程序输出，管道用法不需要任何过滤。
+// REPL 的例外：提示符与 `:list` 是给用户看的交互界面，走 stdout；诊断仍走 stderr。
 import std;
 import cupel.core;
 import cupel.core.fatal;
@@ -42,12 +43,203 @@ void usage(std::ostream& os) {
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
     std::println(os, "  --dump-object-kinds 打印每个用户类型的分类（value/resource/graph，§22.4）");
-    std::println(os, "  --repl            从 stdin 逐行执行（基础 REPL，无跨行状态）");
+    std::println(os, "  --repl            从 stdin 逐行执行（会话式 REPL：顶层绑定跨行存活）");
     std::println(os, "  -h, --help        显示本帮助");
     std::println(os, "  -V, --version     打印版本号");
     std::println(os, "");
     std::println(os, "输出流：stdout 只有脚本输出；诊断/反汇编/统计/提示全走 stderr。");
     std::println(os, "退出码：0 成功 / 1 运行时错误 / 2 用法错误 / 65 编译期诊断");
+}
+
+// ——— §24.3 REPL：持久会话的最小实现 ———
+//
+// 交互式的矛盾：wasm 实例化后不可变，而用户想不断追加定义。初稿 §24.3 的完整形态是
+// 「会话模块 + 保留线性内存 + REPL frame」（要求 lowering 把顶层绑定落到内存槽）；这里先
+// 交付回放式最小版：
+//   * transcript 记住已提交语句，每次输入都把它和新语句一起重新编译成一个 main 跑一遍，
+//     于是 `x := 3` 与下一行 `x + 1` 落在同一个块作用域里——"上次定义的变量这次还在"；
+//   * 变量值不必从 VM 读出来（那需要 REPL frame），回放会重新算出来；
+//   * 只打印相对上次成功回放**新增**的那段 stdout（做前缀截断），同一行不会被重复打印。
+// 代价：每行重跑一遍历史。v0.1 的会话规模下这是廉价且正确的取舍（§24.3 第 3 条坑）。
+
+/// 一次回放的完整结果：编译 / 装载 / 运行的失败形态分开记，调用方据此决定是否提交。
+struct ReplRun {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::vector<cupel::Diagnostic> diagnostics{};
+    std::string runtime_error{};
+};
+
+[[nodiscard]] auto repl_run_program(const std::string& program,
+                                    const cupel::interp::RunOptions& run) -> ReplRun {
+    ReplRun r{};
+    auto c = cupel::driver::compile_text(program, "<repl>");
+    const bool compiled = c.ok();
+    r.diagnostics = std::move(c.diagnostics);
+    if (!compiled) return r;
+    r.compiled = true;
+    auto vm = cupel::interp::Vm::load(std::move(c.wasm));
+    if (!vm) {
+        r.runtime_error = vm.error().message;
+        return r;
+    }
+    auto rc = vm->run("_start", run);
+    r.output = std::string{vm->output()};
+    if (!rc) {
+        r.runtime_error = rc.error().message;
+        return r;
+    }
+    r.ran = true;
+    return r;
+}
+
+/// 只打印相对上次成功回放新增的输出（回放会重复产生历史输出）。
+void repl_emit_delta(const std::string& previous, const std::string& current) {
+    const std::string_view cur{current};
+    if (cur.size() >= previous.size() && cur.starts_with(previous)) {
+        std::cout << cur.substr(previous.size());
+    } else {
+        // 输出不再是旧输出的前缀（脚本里有非确定性内容时才会发生）：整段打印，宁可多不丢。
+        std::cout << cur;
+    }
+    std::cout.flush();
+}
+
+/// 诊断的行列是"回放后整段程序"的；把落在新语句里的位置折回用户刚敲的那一行（§24.8）。
+void repl_print_compile_errors(const std::vector<cupel::Diagnostic>& diags, std::string_view input,
+                               std::uint32_t stmt_line) {
+    std::vector<cupel::Diagnostic> shown = diags;
+    for (auto& d : shown) {
+        if (d.pos.line != stmt_line) continue;
+        d.pos.line = 1;
+        d.pos.col = d.pos.col > cupel::driver::kReplIndent ? d.pos.col - cupel::driver::kReplIndent : 1;
+    }
+    const cupel::SourceFile src{std::string{input} + "\n", "<repl>"};
+    cupel::driver::print_diagnostics(shown, src);
+}
+
+/// 求值一行并（成功时）把它提交进会话。失败只报诊断，绝不终止会话。
+void repl_eval_line(std::vector<std::string>& transcript, std::string& last_output,
+                    const std::string& line, const cupel::interp::RunOptions& run) {
+    const auto header = cupel::driver::repl_source_header(transcript);
+    const auto stmt_line = static_cast<std::uint32_t>(
+        1 + std::count(header.begin(), header.end(), '\n'));  // 新语句在生成程序里的行号
+    const auto program_of = [&header](const std::string& stmt) {
+        return header + "    " + stmt + "\n    return 0;\n}\n";
+    };
+
+    // 1) 先按"表达式回显"试：`x + 1` 在 REPL 里应当打印 4。
+    //    把它写成跨行调用，行尾的 `// 注释` 才不会把 `)` 一起吃掉。
+    if (!cupel::driver::repl_looks_like_binding(line)) {
+        const auto expr = cupel::driver::repl_strip_statement_end(line);
+        if (!expr.empty()) {
+            const std::string echo = "std::println(\"{}\", " + std::string{expr} + "\n);";
+            auto a = repl_run_program(program_of(echo), run);
+            if (a.compiled) {
+                if (a.ran) {
+                    repl_emit_delta(last_output, a.output);
+                    transcript.push_back(echo);
+                    last_output = a.output;
+                } else {
+                    repl_emit_delta(last_output, a.output);
+                    std::println(std::cerr, "cupel: REPL 运行失败：{}", a.runtime_error);
+                }
+                return;
+            }
+            // 编译失败：这不是一个有值的表达式（或根本不是表达式），落到下面的语句路径。
+        }
+    }
+
+    // 2) 按语句执行：声明、赋值、控制流、打印调用等（交互输入可省略结尾的 `;`）。
+    const std::string stmt = cupel::driver::repl_terminate_statement(line);
+    auto a = repl_run_program(program_of(stmt), run);
+    if (!a.compiled) {
+        repl_print_compile_errors(a.diagnostics, line, stmt_line);
+        return;
+    }
+    if (!a.ran) {
+        repl_emit_delta(last_output, a.output);
+        std::println(std::cerr, "cupel: REPL 运行失败：{}", a.runtime_error);
+        return;
+    }
+    repl_emit_delta(last_output, a.output);
+    transcript.push_back(stmt);
+    last_output = a.output;
+}
+
+void repl_print_help() {
+    std::println(":quit, :q     退出会话（同 Ctrl-D）");
+    std::println(":list         打印当前会话源码（可直接当 .cc2 保存）");
+    std::println(":save <path>  把会话源码写成可运行的 .cc2 文件");
+    std::println(":help         打印本帮助");
+    std::cout.flush();
+}
+
+/// 是否打印交互提示符。仓库的 include 门禁禁止直接 include 系统头（`<io.h>`/`<unistd.h>`），
+/// 所以这里不做 `isatty` 探测：**默认不打印**（管道与脚本化用法输出保持干净），
+/// 交互使用时用 `CUPEL_REPL_PROMPT=1` 显式打开。
+[[nodiscard]] auto repl_wants_prompt() -> bool {
+    const char* env = std::getenv("CUPEL_REPL_PROMPT");
+    return env != nullptr && env[0] != '0';
+}
+
+auto run_repl(const cupel::interp::RunOptions& run) -> int {
+    std::vector<std::string> transcript{};
+    std::string last_output{};
+    const bool interactive = repl_wants_prompt();
+    std::string line{};
+    while (true) {
+        if (interactive) {
+            std::print("cupel> ");
+            std::cout.flush();
+        }
+        if (!std::getline(std::cin, line)) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();  // 防御 CRLF 输入
+
+        const std::string_view whole{line};
+        const auto first = whole.find_first_not_of(" \t");
+        if (first == std::string_view::npos) continue;  // 空行/纯空白
+        const auto body = whole.substr(first);
+
+        if (body.front() == ':') {  // REPL 命令不占用语言语法（§24.6）
+            if (body == ":quit" || body == ":q") break;
+            if (body == ":list") {
+                std::print("{}", cupel::driver::repl_source(transcript));
+                std::cout.flush();
+                continue;
+            }
+            if (body == ":help") {
+                repl_print_help();
+                continue;
+            }
+            if (body.starts_with(":save") &&
+                (body.size() == 5 || body[5] == ' ' || body[5] == '\t')) {
+                const auto arg = body.substr(5);
+                const auto b = arg.find_first_not_of(" \t");
+                if (b == std::string_view::npos) {
+                    std::println(std::cerr, "cupel: 用法：:save <path>");
+                    continue;
+                }
+                const auto e = arg.find_last_not_of(" \t");
+                const std::string path{arg.substr(b, e - b + 1)};
+                std::ofstream out{path, std::ios::binary};
+                out << cupel::driver::repl_source(transcript);
+                out.close();
+                if (!out) {
+                    std::println(std::cerr, "cupel: 无法写入 '{}'", path);
+                    continue;
+                }
+                std::println(std::cerr, "cupel: 会话源码已写入 {}（{} 条语句）", path,
+                             transcript.size());
+                continue;
+            }
+            std::println(std::cerr, "cupel: 未知 REPL 命令 '{}'（:help 查看命令）", body);
+            continue;
+        }
+        repl_eval_line(transcript, last_output, std::string{body}, run);
+    }
+    return 0;
 }
 
 }  // namespace
@@ -125,31 +317,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.repl) {
-        std::string line{};
-        while (std::getline(std::cin, line)) {
-            if (line == ":quit" || line == ":q") break;
-            if (line.empty()) continue;
-            const auto src =
-                "import std;\nmain: () -> int = {\n" + line + "\nreturn 0;\n}\n";
-            auto c = cupel::driver::compile_text(src, "<repl>");
-            if (!c.ok()) {
-                cupel::driver::print_diagnostics(c.diagnostics, *c.source);
-                continue;
-            }
-            auto vm = cupel::interp::Vm::load(std::move(c.wasm));
-            if (!vm) {
-                std::println(std::cerr, "cupel: REPL 装载失败：{}", vm.error().message);
-                continue;
-            }
-            auto rc = vm->run("_start");
-            if (!rc) {
-                std::println(std::cerr, "cupel: REPL 运行失败：{}", rc.error().message);
-                continue;
-            }
-            std::cout << vm->output();
-            std::cout.flush();
-        }
-        return 0;
+        // §24.3 会话式 REPL：顶层绑定跨行存活；失败只报诊断，会话继续。
+        return run_repl(opt.run);
     }
     if (opt.input.empty()) {
         // §24.1 的 REPL 形态在 v0.2 交付（§24.3 需要会话模块 + 保留线性内存）；

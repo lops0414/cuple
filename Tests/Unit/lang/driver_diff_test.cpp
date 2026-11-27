@@ -171,3 +171,29 @@ CUPEL_TEST(lang, fast_full_diff_same_output) {
     CUPEL_CHECK(r_full.wasm == r_fast.wasm);
     CUPEL_CHECK_EQ(r_full.opt_folds, r_fast.opt_folds);
 }
+
+// FEAT-F9-REPL-001（§24.3）：REPL 会话源码合成的纯逻辑（IO 循环在 tools 里，不进单测）。
+// 这几条覆盖"跨行状态靠回放"的关键前提：语句被原样拼进 main 块、绑定行不被当成表达式回显、
+// 省略分号会被补齐。
+CUPEL_TEST(repl, source_synthesis_keeps_transcript) {
+    const std::vector<std::string> transcript{"x := 3;", "x = x + 1;"};
+    const auto src = driver::repl_source(transcript);
+    CUPEL_CHECK(src.starts_with("import std;"));
+    CUPEL_CHECK(src.find("main: () -> int = {") != std::string::npos);
+    CUPEL_CHECK(src.find("    x := 3;") != std::string::npos);
+    CUPEL_CHECK(src.find("    x = x + 1;") != std::string::npos);
+    CUPEL_CHECK(src.find("    return 0;") != std::string::npos);
+}
+
+CUPEL_TEST(repl, binding_detection) {
+    CUPEL_CHECK(driver::repl_looks_like_binding("x := 3"));
+    CUPEL_CHECK(driver::repl_looks_like_binding("  y: i64 = 3"));
+    CUPEL_CHECK(!driver::repl_looks_like_binding("x + 1"));
+    CUPEL_CHECK(!driver::repl_looks_like_binding("std::println(1)"));  // `::` 不是声明
+}
+
+CUPEL_TEST(repl, statement_termination) {
+    CUPEL_CHECK_EQ(driver::repl_terminate_statement("x := 3"), std::string{"x := 3;"});
+    CUPEL_CHECK_EQ(driver::repl_terminate_statement("x := 3;"), std::string{"x := 3;"});
+    CUPEL_CHECK_EQ(driver::repl_strip_statement_end("x + 1;"), std::string_view{"x + 1"});
+}

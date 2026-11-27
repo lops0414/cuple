@@ -64,6 +64,28 @@ struct CompileResult {
 [[nodiscard]] auto compile_text(std::string text, std::string name, CompileOptions opt = {})
     -> CompileResult;
 
+// —— REPL 会话源码合成（§24.3）——
+// 这些是**纯文本**逻辑：给定"已提交的语句列表"，拼出可直接编译/运行的会话源码。
+// 放在 driver 而不是 tools 里，是为了让它们能被单元测试覆盖（IO 循环留在 tools）。
+
+/// 语句在 main 块里的缩进（诊断列号要按它折回）。
+inline constexpr std::uint32_t kReplIndent = 4;
+
+/// 会话源码前缀：imports + main 开头 + 已提交语句（不含收尾的 return/}）。
+[[nodiscard]] auto repl_source_header(const std::vector<std::string>& transcript) -> std::string;
+
+/// 完整会话源码：`:list` 打印它、`:save` 写入它、回放也用它；可直接 `cupel <file.cc2>` 跑。
+[[nodiscard]] auto repl_source(const std::vector<std::string>& transcript) -> std::string;
+
+/// 粗判 `name := ...` / `name: T = ...`（这类行按语句执行，不做表达式回显）。
+[[nodiscard]] auto repl_looks_like_binding(std::string_view line) -> bool;
+
+/// 去掉行尾空白与一个 `;`（回显要把表达式塞进 `std::println("{}", <expr>)`）。
+[[nodiscard]] auto repl_strip_statement_end(std::string_view s) -> std::string_view;
+
+/// 交互输入允许省略 `;`：补上再进回放（块语句以 `}` 结尾则不补）。
+[[nodiscard]] auto repl_terminate_statement(std::string_view s) -> std::string;
+
 /// 从文件走完整流水线（读失败时在 diagnostics 里给出一条 rt 级诊断）。
 [[nodiscard]] auto compile_file(const std::string& path, CompileOptions opt = {})
     -> CompileResult;
@@ -94,6 +116,57 @@ auto read_file(const std::string& path) -> std::optional<std::string> {
     in.read(text.data(), static_cast<std::streamsize>(text.size()));
     if (!in && !in.eof()) return std::nullopt;
     return text;
+}
+
+auto repl_source_header(const std::vector<std::string>& transcript) -> std::string {
+    std::string src{"import std;" + std::string(1, static_cast<char>(10)) +
+                    "main: () -> int = {" + static_cast<char>(10)};
+    for (const auto& stmt : transcript) {
+        src.append(kReplIndent, ' ');
+        for (const char ch : stmt) {
+            src += ch;
+            if (ch == static_cast<char>(10)) src.append(kReplIndent, ' ');  // 多行续行缩进
+        }
+        src += static_cast<char>(10);
+    }
+    return src;
+}
+
+auto repl_source(const std::vector<std::string>& transcript) -> std::string {
+    return repl_source_header(transcript) + "    return 0;" +
+           std::string(1, static_cast<char>(10)) + "}" + static_cast<char>(10);
+}
+
+auto repl_looks_like_binding(std::string_view line) -> bool {
+    const auto is_ident_start = [](char c) {
+        return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    const auto is_ident_char = [&](char c) {
+        return is_ident_start(c) || (c >= '0' && c <= '9');
+    };
+    std::size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '	')) ++i;
+    if (i >= line.size() || !is_ident_start(line[i])) return false;
+    while (i < line.size() && is_ident_char(line[i])) ++i;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '	')) ++i;
+    if (i >= line.size() || line[i] != ':') return false;
+    return !(i + 1 < line.size() && line[i + 1] == ':');
+}
+
+auto repl_strip_statement_end(std::string_view s) -> std::string_view {
+    const auto trim_end = [](std::string_view v) {
+        while (!v.empty() && (v.back() == ' ' || v.back() == '	')) v.remove_suffix(1);
+        return v;
+    };
+    s = trim_end(s);
+    if (!s.empty() && s.back() == ';') s.remove_suffix(1);
+    return trim_end(s);
+}
+
+auto repl_terminate_statement(std::string_view s) -> std::string {
+    while (!s.empty() && (s.back() == ' ' || s.back() == '	')) s.remove_suffix(1);
+    if (s.empty() || s.back() == ';' || s.back() == '}') return std::string{s};
+    return std::string{s} + ';';
 }
 
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {

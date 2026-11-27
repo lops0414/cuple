@@ -43,10 +43,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 port = 80
 error: unknown scheme: gopher
--->
+```
 
 `std::expected` 是**值**：不抛、不跳、不付异常代价，`has_value()` 之后才允许取
 `value()` 或 `error()`。这条通道的存在，让"参数不合法"这类高频、可预期的失败不必用异常表达。
@@ -96,11 +98,13 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 ok = 2
 caught i64: 9
 after catch, program continues
--->
+```
 
 `catch` 按**书写顺序**匹配第一个类型可转换的分支，最后可以用 `catch(_)` 兜底。
 展开经过的每一层作用域都会按 LIFO 跑完析构（见
@@ -132,9 +136,11 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 clip(99, 0, 10) = 10
--->
+```
 
 写成 `clip(1, 10, 0)` 就会打印 `contract pre violated: clip` 并**停止**——
 它不会 `throw`，所以外面套 `try` 也接不住。这是刻意的：**bug 不该被 `catch` 掉继续跑**。

@@ -22,9 +22,11 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 hello, cupel
--->
+```
 
 三行要点：`main` 是入口（按 cpp2 写法，类型在右）；`std::println` 是内建输出原语（第 08 章前只有它
 和 `std::print`、`std::sqrt`）；`return 0` 让进程退出码为 0。

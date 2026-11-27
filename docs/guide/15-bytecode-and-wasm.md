@@ -29,9 +29,11 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 a * b = 42
--->
+```
 
 这段代码编出来就是本章后面要拆的那个模块：两次 `local_set` 存字面量、一次 `i32.mul`、
 一次 `print_i32` 导入调用。**cupel 的字节码不是自创的中间格式**——它是 wasm Core 的二进制，
@@ -112,7 +114,7 @@ cupel-wat hello.wasm --check          # 只解码 + 校验（合法则退出码 
 | 字符串 | `str_size` / `str_concat` / `str_eq` / `str_to_i64` | 拼接与比较都在宿主侧做（§8）|
 | 内存 | `alloc` / `mem_copy` | 8 字节对齐；不足时自动 `memory.grow` |
 | 文件 | `file_open` / `file_write` / `file_close` / `file_is_open` | 句柄是不透明 `i32` |
-| GC | `gc_alloc` / `gc_collect` / `gc_live_bytes` / `gc_total_bytes` / `gc_count` | `@managed` 对象的唯一分配来源（§5）|
+| GC | `gc_alloc` / `gc_collect` / `gc_live_bytes` / `gc_total_bytes` / `gc_count` | 图类型对象的唯一分配来源（§5）|
 | 并发 | `thread_begin` / `thread_end` / `mutex_*` / `cv_*` / `fiber_new` / `select_wait` / `fiber_join` | fiber 协作调度；thread 跑在 `min(hardware,4)` worker（[09](09-concurrency.md)）|
 | 通道 | `chan_new` / `chan_send` / `chan_recv` / `chan_close` / `chan_len` / `chan_cap` / `chan_ready` / `chan_writable` / `chan_done` | 元素槽定宽 8 字节 |
 | 宿主 | `cpp.<mod>::*` | 由 `register_into` 注册（[10](10-host-interop.md)）|
@@ -178,7 +180,7 @@ cupel 的模块里不会出现 `table` / `elem` / `call_indirect`——因为没
 | 内存有上限 | 页数在编译期定死（初始 + 16 页余量）| 大容器用 `push_back` 让堆增长，别写死巨大缓冲 |
 | 栈也在同一块内存 | 帧区、堆、数据段共享线性内存 | 递归深度受 `max_frames`（默认 10 万帧）与内存双重约束 |
 | 无浮点 `f32` 车道 | 脚本的 `float` 在导入边界一律按 `f64` 走 | 精度按 `f64` 预期 |
-| 无 GC 指令 | `@managed` 的回收由**宿主**的对象表做，不是 wasm GC | 别指望别的引擎能替你回收（§5）|
+| 无 GC 指令 | 图类型的回收由**宿主**的对象表做，不是 wasm GC | 别指望别的引擎能替你回收（§5）|
 
 ### 4.8 和其他 wasm 工具链互操作
 

@@ -103,10 +103,10 @@
 
 | 特性 | 状态 | 证据/缺口 |
 |---|---|---|
-| `@` 应用机制 | ✅ | `@value` / `@interface` / `@managed` |
+| `@` 应用机制 | ✅ | `@value` / `@interface`（`@managed` 已删除，图类型由类型形状自动判定） |
 | `@value` 成员生成 | ✅ | FEAT-VAL-001..005 |
 | `@interface` 虚表生成 | ✅ | FEAT-IFACE-001 |
-| `@managed` GC 语义 | ✅ | FEAT-GC-001 |
+| 图类型 GC 语义 | ✅ | FEAT-GC-001（无语法标注，§22.2） |
 | 其余内建元函数全集 | ❌ | TODO「编译期反射/元函数」 |
 
 ## 11. 结论

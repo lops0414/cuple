@@ -43,10 +43,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 caught: boom
 program continues
--->
+```
 
 `try` 块里 `boom()` 之后的代码不会执行；`catch` 拿到的是载荷的**一份拷贝**
 （`e` 是本帧的对象），程序从 `catch` 之后继续。
@@ -107,10 +109,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 ok = 2
 caught i64: 9
--->
+```
 
 如果把 `catch(e: i64)` 写成 `catch(e: i32)`，这个异常就**接不住**，会一路穿出入口函数，
 变成运行时错误 `E_RT_0400 未捕获的异常（tag #N）`。
@@ -148,11 +152,13 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
   dtor inner
   dtor outer
 caught 1 after unwinding
--->
+```
 
 `inner` 先于 `outer` 销毁（LIFO），并且**都在 `catch` 之前完成**——所以 `catch` 里看到的
 世界已经是"资源都放掉了"的状态。这也意味着：**不要在析构函数里 `throw`**，
@@ -184,13 +190,15 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
   dtor in-try-2
   dtor in-try-1
 caught boom
 after handler
   dtor outer-scope
--->
+```
 
 `x`/`y` 在进 `catch` 之前就没了，`keep` 一路活到函数返回。实现上这是 handler 入口的一次
 **补偿销毁**：异常分支是 wasm 的 `br` 直达 handler，中间没有作用域出口可走，所以降级层
@@ -233,10 +241,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 relay logged: boom
 main caught: boom
--->
+```
 
 注意 `relay` 里 `rethrow()` 之后的代码不会执行，且 `relay` 自己没有 `catch` 到——它**转移**了。
 

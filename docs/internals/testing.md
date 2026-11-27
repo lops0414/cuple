@@ -103,7 +103,7 @@ build/tools/cupel-golden.exe --dir=Tests/Golden --update     # 更新（改完�
 ## 4. 文档示例（doccheck）
 
 `docs/**/*.md` 里所有标记 ` ```cpp2 run ` 的代码块会被抽出来编译执行，
-并与紧邻的 `<!-- output: … -->` **逐字节**比对（去尾部空行）。
+输出写在紧随其后的 `**预期输出**：` 代码块里，做 **逐字节**比对（去尾部空行；门禁的格式解析待工具侧跟进）。
 
 ```
 build/tools/cupel-doccheck.exe --dir=docs --filter=13 -v

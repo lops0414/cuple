@@ -160,6 +160,7 @@ select_case = 'case' 'default' ':' case_body
             | 'case' '<-' expression ':' case_body             (* 接收并丢弃 *)
             | 'case' expression '<-' expression ':' case_body ;(* 方向由类型定：收或发 *)
 case_body   = block | { stmt } ;                             (* 花括号可省：到下一个 case / } *)
+```
 
 ## 6. 表达式
 
@@ -284,10 +285,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 total = 2
 item item len=4 sum=9
--->
+```
 
 ## 10. 与 cppfront 的差异（语法层）
 
@@ -295,7 +298,7 @@ item item len=4 sum=9
 |---|---|---|
 | `is` / `as` | 都有 | 只有 `as`（`is` 待交付）|
 | 一等函数 / 闭包 | 有（`:(x) -> …` 形态）| 无；lambda 只能内联传给接受函数的 API |
-| 编译期元函数 | `@value`/`@interface` 之外还能自定义 | 只有三个内置注解（`@value`/`@interface`/`@managed`）|
+| 编译期元函数 | `@value`/`@interface` 之外还能自定义 | 只有两个内置注解（`@value`/`@interface`）；`@managed` 已删除（§2.5，图类型自动判定）|
 | 泛型 | 模板式 | 函数级 `<T: type>` / deduced 参数 / `-> _`，以及泛型类型 `T<...> type`；编译期单态化，无运行期泛型税 |
 | `for` 起点 | 任意表达式 | 字面量或单个标识符（消歧的临时限制）|
 | 模块 | 有 `module;` | `module;` 被接受但无副作用（单文件编译）|

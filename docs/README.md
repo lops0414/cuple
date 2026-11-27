@@ -39,7 +39,7 @@
 | 08 | [08-collections-and-stdlib.md](guide/08-collections-and-stdlib.md) | vector/string 子集、std 模块、字符串插值、未交付清单 | §8 | ✅ 已交付（v0.4；map/set/optional 未交付，见 4.4）|
 | **09** | [09-concurrency.md](guide/09-concurrency.md) | `fiber` 与 `thread`、mutex/condvar/atomic、chan + `select`、`shared`/线程局部、内存序、死锁边界 | **§6** | ✅ 已交付（v0.3）|
 | **10** | [10-host-interop.md](guide/10-host-interop.md) | 宿主注册函数与常量、`register_into`、标量封送、`E_LINK_0500`、v1 边界 | **§9** | ✅ 已交付（v0.4，标量路径）|
-| **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **RAII 是唯一销毁机制**：三类对象、销毁时机与顺序、`@managed`/GC 边界、finalizer 约束、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
+| **11** | [11-ownership-and-raii.md](guide/11-ownership-and-raii.md) | **一条析构函数、两个终点**：值/资源/图类型（编译器自动判定）、销毁时机与顺序、资源边界、反例集 | **§22** §5 | ✅ 已交付（v0.2）|
 | **12** | [12-exceptions.md](guide/12-exceptions.md) | **cppfront 原生异常**：`throw(x)`/`catch`/`rethrow()`、异常安全、展开与析构、零成本和它的代价 | **§23** | ✅ 已交付（v0.2）|
 | **13** | [13-repl-and-cli.md](guide/13-repl-and-cli.md) | CLI 五个选项、`stdout`/`stderr` 分工、四条退出码、`--stats` 口径、REPL 未交付的现状 | **§24** | ✅ 已交付（v0.1 CLI；REPL 待 v0.2，见 4.7）|
 | 14 | [14-embedding.md](guide/14-embedding.md) | `cupel::VM` 门面四步、三种调用、诊断与错误码归属、每 VM 一份注册表、每次执行全新内存 | §9.5 §6.6 | ✅ 已交付（v0.4，标量路径）|
@@ -64,8 +64,8 @@
 1. **一章一文件**，文件名 `NN-kebab-case.md`，编号连续；新增章须同步更新本目录表格。
 2. 每章严格采用 [`guide/_template.md`](guide/_template.md) 的七段结构
    （目标 / 前置 / 可运行示例 / 要点讲解 / 常见错误 / 与 C++ 的差异 / 延伸阅读）。
-3. **示例必须可执行**：标注 ` ```cpp2 run ` 的代码块会被 `tools/docexec` 抽取编译运行，
-   并与紧邻的 `<!-- output: ... -->` 期望输出比对；写伪代码一律不合格。
+3. **示例必须可执行**：标注 ` ```cpp2 run ` 的代码块必须能编译运行，预期输出写在紧随其后的
+   `**预期输出**：` 代码块里，由文档门禁逐字节比对（门禁的格式解析待工具侧跟进）；写伪代码一律不合格。
 4. **不得描述未实现特性**：章节引用的 `feature_id` 必须在 `feature_map.tsv` 中为 `done`。
 5. 中文正文 + 英文术语首现对照（如"写屏障（write barrier）"）；每章顶部标注"适用版本"。
 6. **初稿只由用户修订**：`draft/Cupel设计初稿.md` 不接受 agent 直接编辑；施工偏差一律写

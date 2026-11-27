@@ -28,9 +28,11 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 被宿主调起的脚本
--->
+```
 
 宿主调 `run_source` 之后拿到的是 `RunResult{ code = 7, output = "被宿主调起的脚本\n" }`——
 `code` 是 `_start` 的返回值原样（`i64`，不截断成 0/1），`output` 是脚本写到 stdout 的全部内容。

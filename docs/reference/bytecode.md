@@ -245,7 +245,7 @@ end
 | SIMD（`v128`） | 脚本层没有向量类型；加了也没有可达路径 |
 | threads 指令 / 原子内存 | **wait/notify 已支持**（`memory.atomic.wait32/wait64/notify`，`0xFE` 前缀）；原子 load/store/RMW 与其它并发原语仍由宿主导入实现（`thread_begin` / `mutex_*` / `chan_*`）|
 | `memory64` | 指针就是 `i32`，保持 wasm32 |
-| wasm GC | `@managed` 的回收在宿主对象表里做，不依赖引擎的 GC 提案 |
+| wasm GC | 图类型的回收在宿主对象表里做，不依赖引擎的 GC 提案 |
 | 多内存 / 多表 | 单内存模型足够；数据/帧区/堆用偏移区分 |
 
 ## 10. 指令覆盖表

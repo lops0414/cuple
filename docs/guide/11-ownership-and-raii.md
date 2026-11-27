@@ -36,11 +36,13 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 body
 close 2
 close 1
--->
+```
 
 两个 `Guard` 都在 `main` 的块结束时销毁，顺序与声明**相反**（后构造先销毁）。
 `return 0` 不是"跳过清理"：返回路径同样要先跑完作用域里的析构。
@@ -87,10 +89,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 inner scope begins
 inner scope ended (cleanup already ran)
--->
+```
 
 ### 4.4 图类型：GC 的唯一边界（编译器自动判定）
 
@@ -124,12 +128,14 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 cycle up
 handles gone: cycle is unreachable
 finalize 1
 finalize 2
--->
+```
 
 三个可验证的事实：
 

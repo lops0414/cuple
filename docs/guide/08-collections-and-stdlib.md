@@ -40,12 +40,14 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 初始 size = 5
 push_back 后 size = 6
 升序:[1][2][3][5][7][9]
 nums[0] = 1 nums[5] = 9
--->
+```
 
 `for nums do (v)` 的 `v` 是元素的**值拷贝**（标量元素），改它不影响容器；
 要下标就写 `for 0 ..< nums.size() do (i)`。
@@ -77,10 +79,12 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 size = 3
 size = 6 sum = 180
--->
+```
 
 三个直接后果：
 
@@ -88,7 +92,7 @@ size = 6 sum = 180
 2. **`push_back` 可能触发扩容搬移**，所以**不要**在循环里持有"元素地址"——
    指针会在扩容后失效。
 3. **容器整体拷贝与元素插入都是深拷贝**（§22.11）。`w := v` / `w = v` 会新分配一份
-   元素缓冲并逐层复制（嵌套容器递归克隆）；`w` 与 `v` 之后互不影响。元素是 `@managed`
+   元素缓冲并逐层复制（嵌套容器递归克隆）；`w` 与 `v` 之后互不影响。元素是图类型
    句柄时复制句柄（对象仍由 GC 管），不是复制对象。
    `push_back(x)` 同样按元素自身拷贝语义复制：元素是 `vector` / `pair` / 含容器成员的
    值类型时，新元素与 `x` 完全独立（源对象保持完整，不会"被搬空"）。资源类型元素
@@ -144,12 +148,14 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 size = 5
 t = hello, cupel
 拼完 s 还是 cupel  size = 5
 == 比内容，不比地址
--->
+```
 
 已经交付的 `string` 表面：
 
@@ -172,14 +178,14 @@ t = hello, cupel
 | 数组 | `std::vector<T>`：`{...}` 初始化、`push_back`、`size`/`length`、`v[i]`、`sort(cmp)`、`resize(n)`（只截断）| `pop_back` / `insert` / `erase` / 迭代器 |
 | 字符串 | `std::string`：`size`、`+`、`==`/`!=`/`< <= > >=`、`as i64`、`split_whitespace()` | 下标、子串、`find` |
 | 键值 | `std::map<K, 标量>`：键支持 `std::string` / 各整数 / `f64` / `bool`（f64 按格式化文本、bool 按 0/1 文本作键，2026-11-26 起不再静默塌键，FEAT-STD-145/146）；`m[k] += v`、`size`、`for m do (kv)`；`std::pair<A, B>`（first/second）| `std::map` 用户类型键、`std::set` |
-| 可选值 | `std::optional<T>`（**T 限 `@managed`**：4 字节句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
+| 可选值 | `std::optional<T>`（**T 限图类型**：4 字节 GC 句柄，0 = 空，可与 T 互赋）| `optional<i64>` 等值类型（需要 flag+载荷布局）|
 | 文件 | `std::fs::File`：`open` / `write` / `close` / `is_open` / `read_all` | 逐行读、seek |
 | 同步/线程 | `std::mutex` / `scoped_lock` / `unique_lock` / `condition_variable` / `std::atomic<T>` / `thread::spawn` | 见 [09 章](09-concurrency.md) |
 | 网络 | `std::net_hostname()`、`std::net_resolve(host)`（DNS）、`std::net_tcp_listen` / `connect` / `accept` / `send` / `recv` / `port` / `close`、`std::net_poll(fds, timeout_ms)` | UDP、TLS、`select` 语法糖 |
 | 数值 | `std::sqrt` | 其余数学函数 |
 
 写没交付的名字会得到 `E_SEMA_0200 未声明的标识符`；`std::optional<i64>` 能过泛型解析，
-但会在 sema 报"只支持 @managed"。**都不是"忘了 import"**。
+但会在 sema 报"只支持图类型"。**都不是"忘了 import"**。
 
 ### 4.5 网络：TCP + DNS（v0.5 新增）
 
@@ -233,11 +239,13 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 size=2 the=2
 fox=1
 the=2
--->
+```
 
 ### 4.7 `std::format`、`println` 与插值的格式控制
 
@@ -263,12 +271,14 @@ main: () -> int = {
 }
 ```
 
-<!-- output:
+**预期输出**：
+
+```text
 hex=ff bin=11111111 oct=377
 fixed=2.50 plain=7
 pad=[   42]
 interp=2.50
--->
+```
 
 `{{` / `}}` 仍按字面量花括号输出；不支持的说明符按普通值打印（不会丢实参）。
 
@@ -278,10 +288,10 @@ interp=2.50
 
 | 报错 / 现象 | 原因 | 修法 |
 |---|---|---|
-| `E_SEMA_0201`：optional 只支持 @managed | 写了 `std::optional<i64>` | 值类型 optional 需要 flag+载荷布局，等 §8 |
+| `E_SEMA_0201`：optional 只支持图类型 | 写了 `std::optional<i64>` | 值类型 optional 需要 flag+载荷布局，等 §8 |
 | 越界后进程直接停 | `v[i]` 越界 = trap（§4.4.8） | 先 `if i < v.size()`；或改用 `for xs do (v)` |
 | `push_back` 之后原来的元素值"变了" | 扩容把元素搬到新位置，旧地址失效 | 不要在扩容前后持有元素地址；先 `reserve` 不提供，就避免"边遍历边 push" |
-| 容器深拷贝暂不支持的元素类型 | 元素是"内含 vector 的值类型"（按位拷贝会共享内层缓冲）| 用 `@managed` 元素，或先拆成标量/嵌套容器 |
+| 容器深拷贝暂不支持的元素类型 | 元素是"内含 vector 的值类型"（按位拷贝会共享内层缓冲）| 用图类型元素，或先拆成标量/嵌套容器 |
 | `s.size()` 与"字数"不等 | 它是 UTF-8 **字节**长度 | 中文/emoji 按字节算；要字数得自己按码位统计 |
 | `s[0]` 编译不过 | `string` 下标未交付 | 见 §4.4 表 |
 

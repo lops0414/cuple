@@ -10294,7 +10294,47 @@ private:
     std::vector<std::uint32_t> host_func_of_ref_{};
     static constexpr std::uint32_t kNoImport = 0xFFFF'FFFFu;
 
-    std::unordered_map<NodeId, std::uint32_t> func_index_{};
+    /// 按 NodeId 直接下标的表（只用于 `func_index_`：值只有 4 字节，稠密下标才划算）。
+    /// `func_types_` 保持 unordered_map —— FuncType 有 56 字节，按 NodeId 稠密存放
+    /// 会把 ~176k 个槽撑到 10MB 级（实测反而更慢）。
+    class IndexTable {
+    public:
+        struct Iter {
+            const IndexTable* table{};
+            NodeId key{};
+            bool found{false};
+            mutable std::pair<NodeId, std::uint32_t> proxy_{};
+            [[nodiscard]] auto operator!=(const Iter& o) const noexcept -> bool {
+                return found != o.found;
+            }
+            [[nodiscard]] auto operator==(const Iter& o) const noexcept -> bool {
+                return found == o.found;
+            }
+            [[nodiscard]] auto operator->() const -> const std::pair<NodeId, std::uint32_t>* {
+                proxy_ = std::pair<NodeId, std::uint32_t>{key, table->values_[key]};
+                return &proxy_;
+            }
+        };
+        void reserve(std::size_t) {}
+        auto operator[](NodeId k) -> std::uint32_t& {
+            if (k >= values_.size()) {
+                values_.resize(static_cast<std::size_t>(k) + 1, kNoSlot);
+                present_.resize(static_cast<std::size_t>(k) + 1, false);
+            }
+            present_[k] = true;
+            return values_[k];
+        }
+        [[nodiscard]] auto find(NodeId k) const -> Iter {
+            return Iter{this, k, k < values_.size() && present_[k]};
+        }
+        [[nodiscard]] auto end() const -> Iter { return Iter{this, 0, false}; }
+
+    private:
+        std::vector<std::uint32_t> values_{};
+        std::vector<bool> present_{};
+    };
+
+    IndexTable func_index_{};
     /// 函数声明 → funcref table 槽号（函数值 `(T) -> R` 的值表示）
     std::unordered_map<NodeId, std::uint32_t> func_slot_{};
     /// 函数值用的 table 下标（vtable 用 0，这里是 1）

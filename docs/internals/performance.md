@@ -655,3 +655,14 @@ A/B（同机、`--fast`、各 11 次）：
 
 阶段占比：lower 42%、parse 21%、sema 17%、check 17%、lex 5%。后续若还要提速，
 大头仍是 lower 的每函数固定开销（1.6 万个函数 × ~2.9µs）与 parse。
+
+### 2026-11-27：线性内存上限从 `min+16` 改成规范上限
+
+内存段旧实现是 `mb_.set_memory(pages, pages + 16)`——**上限 ≈1.06 MiB**（17 页）。
+超过约 3 万个 GC 对象的程序在运行期直接 `E_RT_0402 堆耗尽`（实测 4 万节点必挂）。
+现在上限是 wasm 规范上限 65536 页（4 GiB），运行期按需 grow；`LinearMemory::reserve`
+是 realloc 语义，不会一次把 4 GiB 占满。
+
+副作用：`.wasm` 的 memory 段 LEB 编码从 1 字节变 3 字节（+2 字节），
+`Tests/Golden/*.wat.txt` 与 `container.opt_golden_snapshot` 的体积断言随之更新
+（381 → 383）。回归用例 FEAT-GC-027：20 万节点的链（≈6.4 MiB）可建可走。

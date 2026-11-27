@@ -271,7 +271,11 @@ public:
                 (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, frame_base_});
             }
         }
-        mb_.set_memory(pages, pages + 16);
+        // §3.4/§6：线性内存上限是 wasm 规范上限（65536 页 = 4 GiB），**不是** min+16。
+        // 旧实现硬编码 `pages + 16`（≈1.06 MiB），任何超过约 3 万个 GC 对象的程序都会在
+        // 运行时直接 `E_RT_0402 堆耗尽`。真实上限由运行期按需 grow（`LinearMemory::reserve`
+        // 是 realloc 语义，不会一上来就占满 4 GiB）。
+        mb_.set_memory(pages, 65536);  // 65536 页 = 4 GiB（wasm 规范上限）
 
         // 4) 导出 main。`_start` 包装器负责两件事：
         //    ① main(args) 时把 argv_vector 的 12 字节头作为实参；

@@ -1059,7 +1059,7 @@ work: (n: i64) -> i64 = {
 main: () -> int = {
     head := Node(0);
     cur := head;
-    for 0 ..< 5000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
+    for 0 ..< 50000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
     t1 := thread::spawn(work, 300000);
     t2 := thread::spawn(work, 300000);
     t3 := thread::spawn(work, 300000);
@@ -1167,4 +1167,34 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"2 2"} + nl);
     // 成员写 + 元素写都要过屏障（两次调用）。
     CUPEL_CHECK(r.stats.barrier_calls >= 2u);
+}
+
+// FEAT-GC-027：线性内存上限是 wasm 规范上限（65536 页 = 4 GiB），不是 `min+16`。
+// 旧实现把内存段写成 `(memory 1 17)`（≈1.06 MiB），任何稍大的图都会在运行期直接
+// `E_RT_0402 堆耗尽`——实测 3 万个节点就撞墙。这里建 20 万节点的链，确认能跑完。
+CUPEL_TEST(gc, heap_grows_past_one_mib) {
+    auto r = run_source(R"(
+import std;
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 0 ..< 200000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
+    n: i64 = 0;
+    p := head;
+    while n < 200000 { p = p.next.value(); n += 1; }
+    std::println("walked=(n)$");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"walked=200000"} + char(10));
+    // 图 > 1 MiB：确认真的长过了旧上限（20 万 × 32B ≈ 6.4 MiB）。
+    CUPEL_CHECK(r.stats.graph_bytes > 3u * 1024 * 1024);
 }

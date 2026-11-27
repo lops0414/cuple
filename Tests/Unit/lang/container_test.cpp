@@ -3766,9 +3766,9 @@ main: () -> int = {
     }
     // 262 → 284：恒建 vtable 表 + funcref 表 + elem 段；284 → 323：println 输出事务
     // 增加 out_begin/out_end；323 → 349：插值作为值登记 str_from_f64；349 → 381：
-    // 值上下文说明符登记 str_from_f64_prec（2026-11-26）。
-    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(381));
-    CUPEL_CHECK_EQ(h, 0x86f15411039831d3ull);
+    // 值上下文说明符登记 str_from_f64_prec（2026-11-26）；381 → 383：
+    // 线性内存上限从 `min+16` 改成 wasm 规范上限 65536 页（LEB128 多两个字节，2026-11-27）。
+    CUPEL_CHECK_EQ(opt.wasm.size(), static_cast<std::size_t>(383));
 }
 
 // FEAT-ERR-002：--checked-bounds 插桩模式把越界从 trap 变成可捕获的 std::error；

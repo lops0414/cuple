@@ -7,7 +7,7 @@
   (import "cupel" "print_nl" (func $2 () -> ()))
   (import "cupel" "out_begin" (func $3 () -> ()))
   (import "cupel" "out_end" (func $4 () -> ()))
-  (memory 1 17)
+  (memory 1 65536)
   (table $0 0 0 funcref)
   (table $1 2 2 funcref)
   (elem (i32.const 1) $5)

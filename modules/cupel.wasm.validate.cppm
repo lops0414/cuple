@@ -349,6 +349,16 @@ auto validate(const WasmModule& module) -> Status {
     };
 
     // —— 模块级 ——
+    // 类型段里 typed-refs 的堆类型引用（`(ref null ht)` / `(ref ht)`）：具体索引必须
+    // 落在类型索引空间内，否则就是 "unknown type"（binary.wast:1237：
+    // `(func (param (ref null 0x8000_0000)))`）。抽象堆类型（s33 ≤ -1）本身合法，
+    // 只是本实现不表示引用类型（解码期已按 i32 占位）。
+    for (auto ht : module.typed_ref_heap_types) {
+        if (ht == WasmModule::kAbstractHeapType) continue;
+        if (ht >= module.types.size()) {
+            return bad(std::format("类型段引用了未知类型 #{}（unknown type）", ht));
+        }
+    }
     for (std::uint32_t i = 0; i < module.funcs.size(); ++i) {
         const auto& f = module.funcs[i];
         if (f.type_index >= module.types.size()) return bad("函数类型索引越界");
@@ -665,18 +675,21 @@ auto validate(const WasmModule& module) -> Status {
                         }
                         mark_unreachable();
                     } else {
-                        // br_if 是条件跳转：值原样留在栈上（可能是未知类型 kBot）。
+                        // br_if 是条件跳转：值原样留在栈上，但**按目标标签声明的类型**
+                        // 重新压入（§3.3.2.9 的 [t* i32] → [t*]：弹出的 t* 立刻以 t* 回栈）。
+                        // 不能把弹出来的 kBot 原样压回：不可达区里 kBot 会在这条指令之后
+                        // "变成"未知类型，掩盖真实的类型错误。spec 的
+                        // unreached-invalid.wast:686（unreachable; br_if 0; i64.extend_i32_u）
+                        // 正是靠"br_if 之后栈上是声明的 i64"才判成 type mismatch。
                         // 目标可能是函数帧（arity 最多 kMaxFuncResults），缓冲必须同宽。
-                        ValType popped[kMaxFuncResults]{};
                         for (std::uint32_t k = n; k > 0; --k) {
                             const auto actual = pop_any();
                             if (!actual.has_value() || !matches(*actual, types[k - 1])) {
                                 return fail_at(pc, std::format(
                                     "br_if 目标需要 {} 个值，栈上缺失或类型不符", n));
                             }
-                            popped[k - 1] = *actual;
                         }
-                        for (std::uint32_t k = 0; k < n; ++k) stack.push_back(popped[k]);
+                        for (std::uint32_t k = 0; k < n; ++k) stack.push_back(types[k]);
                     }
                     break;
                 }
@@ -853,6 +866,32 @@ auto validate(const WasmModule& module) -> Status {
                     stack.push_back(ValType::i32);
                     break;
                 case Op::i32_const: stack.push_back(ValType::i32); break;
+                case Op::memory_init: {
+                    // bulk memory §3.3.1.9：`memory.init x y`，栈上是 [d, s, n]（n 在栈顶）。
+                    // v0.2 只有 0 号内存；数据段索引必须存在（含 active 段——规范只要求
+                    // "C.datas[x] 存在"，不要求它是 passive 段）。
+                    if (!module.has_memory) return fail_at(pc, "memory.init 但没有 memory 段");
+                    if (ins.b != 0) {
+                        return fail_at(pc, std::format("memory.init 的 memidx 必须为 0，实际 {}",
+                                                       ins.b));
+                    }
+                    if (ins.a >= module.data.size()) {
+                        return fail_at(pc, std::format(
+                            "memory.init 引用了未知数据段 #{}（unknown data segment）", ins.a));
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        if (!pop_expect(ValType::i32)) {
+                            return fail_at(pc, "memory.init 的操作数不是 i32");
+                        }
+                    }
+                    break;
+                }
+                case Op::data_drop:
+                    if (ins.a >= module.data.size()) {
+                        return fail_at(pc, std::format(
+                            "data.drop 引用了未知数据段 #{}（unknown data segment）", ins.a));
+                    }
+                    break;
                 case Op::i64_const: stack.push_back(ValType::i64); break;
                 case Op::f32_const: stack.push_back(ValType::f32); break;
                 case Op::f64_const: stack.push_back(ValType::f64); break;

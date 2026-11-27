@@ -149,6 +149,14 @@ public:
         data_.push_back(DataSegment{offset, std::move(bytes)});
     }
 
+    /// 声明一个**被动**数据段（flags=1）：实例化时不写内存，字节只供 `memory.init` 取源。
+    void add_passive_data(std::vector<std::uint8_t> bytes) {
+        DataSegment d{};
+        d.bytes = std::move(bytes);
+        d.passive = true;
+        data_.push_back(std::move(d));
+    }
+
     /// 自定义节：cupel.gcmap（§5.4-3），合法 custom section，不破坏 wasm 兼容性。
     void add_custom_section(std::string name, std::vector<std::uint8_t> payload) {
         custom_.emplace_back(std::move(name), std::move(payload));
@@ -349,6 +357,18 @@ public:
     void memory_grow() {
         op(Op::memory_grow);
         raw_.push_back(std::byte{0x00});
+    }
+    /// `memory.init dataidx memidx`（bulk memory，0xFC 0x08）：把被动数据段的一段
+    /// 拷进线性内存。栈上是 [d, s, n]（§3.3.1.9）。
+    void memory_init(std::uint32_t data_index, std::uint32_t memory_index = 0) {
+        op(Op::memory_init);
+        u32(data_index);
+        u32(memory_index);
+    }
+    /// `data.drop dataidx`（bulk memory，0xFC 0x09）：之后的 memory.init 视该段为空。
+    void data_drop(std::uint32_t data_index) {
+        op(Op::data_drop);
+        u32(data_index);
     }
     void br(std::uint32_t depth) {
         op(Op::br);
@@ -803,6 +823,32 @@ struct Reader {
         return static_cast<std::int64_t>(result);
     }
 
+    /// 有符号 LEB128，最多 5 字节（33 位有效位）：typed-refs 的堆类型（heap type）在
+    /// 二进制里是 s33（binary/types.rst）。返回值若超出 [-2^32, 2^32) 视为非法编码。
+    auto s33() -> std::int64_t {
+        std::uint64_t result = 0;
+        std::uint32_t shift = 0;
+        std::uint8_t b = 0;
+        for (int i = 0; i < 5; ++i) {
+            b = u8();
+            if (!ok()) return 0;
+            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            shift += 7;
+            if ((b & 0x80) == 0) break;
+            if (i == 4) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
+            }
+        }
+        if (shift < 64 && (b & 0x40) != 0) result |= (~0ull) << shift;
+        const auto v = static_cast<std::int64_t>(result);
+        if (v < -0x1'0000'0000ll || v > 0xFFFF'FFFFll) {
+            fail(ErrCode::wasm_bad_section);
+            return 0;
+        }
+        return v;
+    }
+
     /// 4/8 字节小端原样读入（浮点常量**必须**走这里）。
     /// 经 `float`/`double` 中转会把 signaling NaN quiet 掉（`0x7f80f1e2` → `0x7fc0f1e2`），
     /// 而 wasm 的 `f32.const`/`f64.const` 语义是按位搬运（spec binary/values.rst：F32/F64 = 4/8 字节）。
@@ -863,6 +909,8 @@ enum class Imm : std::uint8_t {
     const_f64,
     br_table,
     tagidx,  // throw 的 tag 索引
+    dataidx,          // data.drop 的数据段索引
+    dataidx_memidx,   // memory.init 的（数据段索引, 内存索引）
 };
 
 [[nodiscard]] constexpr auto imm_of(Op op) noexcept -> Imm {
@@ -920,6 +968,8 @@ enum class Imm : std::uint8_t {
         case Op::i64_atomic_rmw_cmpxchg: return Imm::memarg;
         case Op::memory_size:
         case Op::memory_grow: return Imm::memidx;
+        case Op::memory_init: return Imm::dataidx_memidx;
+        case Op::data_drop: return Imm::dataidx;
         case Op::i32_const: return Imm::const_i32;
         case Op::i64_const: return Imm::const_i64;
         case Op::f32_const: return Imm::const_f32;
@@ -1065,6 +1115,8 @@ struct OpenStruct {
                 case 0x05: op = Op::i64_trunc_sat_f32_u; break;
                 case 0x06: op = Op::i64_trunc_sat_f64_s; break;
                 case 0x07: op = Op::i64_trunc_sat_f64_u; break;
+                case 0x08: op = Op::memory_init; break;
+                case 0x09: op = Op::data_drop; break;
                 default:
                     why = std::format("未知的 0xFC 子操作码 0x{:02X}（位于 pc {}）", sub,
                                       f.code.size());
@@ -1129,6 +1181,11 @@ struct OpenStruct {
                 }
                 break;
             case Imm::memidx: raw.u1 = r.u32(); break;
+            case Imm::dataidx: raw.u1 = r.u32(); break;
+            case Imm::dataidx_memidx:
+                raw.u1 = r.u32();  // dataidx
+                raw.u2 = r.u32();  // memidx
+                break;
             case Imm::tagidx: raw.u1 = r.u32(); break;
             case Imm::const_i32: raw.imm = r.s64(); break;
             case Imm::const_i64: raw.imm = r.s64(); break;
@@ -1391,6 +1448,22 @@ struct OpenStruct {
                 }
                 Instr ins{};
                 ins.op = op;
+                emit(ins);
+                break;
+            }
+            case Op::memory_init: {
+                // dataidx = 数据段索引，memidx = 目标内存（v0.2 只有 0 号，非 0 由 validate 拒）。
+                Instr ins{};
+                ins.op = Op::memory_init;
+                ins.a = raw.u1;
+                ins.b = raw.u2;
+                emit(ins);
+                break;
+            }
+            case Op::data_drop: {
+                Instr ins{};
+                ins.op = Op::data_drop;
+                ins.a = raw.u1;
                 emit(ins);
                 break;
             }
@@ -1677,6 +1750,26 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             }
             case kSectionType: {
                 const auto n = sub.u32();
+                // 一个 valtype。typed-refs（GC 提案）的 `(ref null ht)` / `(ref ht)` 是
+                // 0x63/0x64 + s33 堆类型；本实现的类型系统只表示 i32/i64/f32/f64/exnref，
+                // 无法如实表示引用类型，因此先按 i32 占位，并把堆类型索引记到模块上，
+                // 由 validator 按"类型索引必须存在"判（binary.wast:1237 的 "unknown type"）。
+                // 这里必须**消耗掉 s33**，否则后续 `结果个数` 会从堆类型的 LEB 中间读起，
+                // 把 2^31 当成结果个数（旧实现因此在 typ 段里空转到 2GB）。
+                const auto read_valtype = [&sub, &mod](ValType& out) -> bool {
+                    const auto b = sub.u8();
+                    if (!sub.ok()) return false;
+                    if (b == 0x63 || b == 0x64) {  // (ref null ht) / (ref ht)
+                        const auto ht = sub.s33();
+                        if (!sub.ok()) return false;
+                        mod.typed_ref_heap_types.push_back(
+                            ht >= 0 ? static_cast<std::uint32_t>(ht) : WasmModule::kAbstractHeapType);
+                        out = ValType::i32;
+                        return true;
+                    }
+                    out = static_cast<ValType>(b);
+                    return true;
+                };
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
                     const auto prefix = sub.u8();
                     if (prefix != kFuncTypePrefix) {
@@ -1685,13 +1778,24 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     }
                     FuncType ft{};
                     const auto pc = sub.u32();
-                    for (std::uint32_t k = 0; k < pc; ++k) {
-                        ft.params.push_back(static_cast<ValType>(sub.u8()));
+                    for (std::uint32_t k = 0; k < pc && sub.ok(); ++k) {
+                        ValType v{};
+                        if (!read_valtype(v)) {
+                            return fail<WasmModule>(ErrCode::wasm_truncated, SourcePos{},
+                                                    "type 段的参数类型读取失败");
+                        }
+                        ft.params.push_back(v);
                     }
                     const auto rc = sub.u32();
-                    for (std::uint32_t k = 0; k < rc; ++k) {
-                        ft.results.push_back(static_cast<ValType>(sub.u8()));
+                    for (std::uint32_t k = 0; k < rc && sub.ok(); ++k) {
+                        ValType v{};
+                        if (!read_valtype(v)) {
+                            return fail<WasmModule>(ErrCode::wasm_truncated, SourcePos{},
+                                                    "type 段的结果类型读取失败");
+                        }
+                        ft.results.push_back(v);
                     }
+                    if (!sub.ok()) break;
                     mod.types.push_back(std::move(ft));
                 }
                 break;
@@ -1889,11 +1993,11 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     sub.pos += body_size;
                     Func f{};
                     f.type_index = pending_func_types[i];
-                    if (f.type_index >= mod.types.size()) {
-                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                                "函数类型索引越界");
-                    }
-                    f.type = mod.types[f.type_index];
+                    // type 索引越界是**校验期**约束（§3.3.2 "unknown type"），不是格式错误：
+                    // 与 memarg offset、data 段 memory 下标同口径——解码器只保留原始索引，
+                    // 由 validate 拒绝（func_ptrs.wast:48/49 的 assert_invalid 依赖这一点）。
+                    // 这里用空签名继续解函数体：越界模块进不了解释器，body 内容无关紧要。
+                    if (f.type_index < mod.types.size()) f.type = mod.types[f.type_index];
                     std::string why{};
                     if (!decode_body(body, f, why)) {
                         return fail<WasmModule>(ErrCode::wasm_bad_opcode, SourcePos{},

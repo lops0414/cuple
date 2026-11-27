@@ -1188,3 +1188,119 @@ CUPEL_TEST(wasm_segments, overlapping_data_segments_last_wins) {
     CUPEL_CHECK_EQ(mem[1], std::uint8_t{0x43});  // 后声明的段覆盖前一段
     CUPEL_CHECK_EQ(mem[2], std::uint8_t{0x44});
 }
+// ————————————————————————————————————————————————————————————————
+// 校验与解码的分工：**索引范围**归 validate，字节形状归 decode。
+// 这组用例钉住 spec 的"decode 成功、validate 拒绝"口径（§3.3.2），
+// 也正是 func_ptrs.wast:48/49、binary.wast:1237 依赖的行为。
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+auto append_bytes(std::vector<std::byte>& out, std::initializer_list<int> bytes) -> void {
+    for (int b : bytes) out.push_back(static_cast<std::byte>(b));
+}
+
+/// 断言"decode 成功、validate 失败"，并且**失败原因**含 `want`。
+/// 只断言"失败了"不够：指令整体不被支持时也会失败，那会把回归伪装成通过。
+void check_invalid_with(const std::vector<std::byte>& bytes, std::string_view want) {
+    auto m = decode(bytes);
+    if (!m) {
+        ::cupel::test::check(false, "decode 本应成功", __FILE__, __LINE__);
+        return;
+    }
+    auto st = validate(*m);
+    ::cupel::test::check(st.has_value(), "validate 本应失败", __FILE__, __LINE__);
+    if (!st) return;
+    ::cupel::test::check(st->code == ErrCode::wasm_validate_failed,
+                         "错误码本应为 E_WASM_0304", __FILE__, __LINE__);
+    ::cupel::test::check(st->message.contains(want),
+                         std::string{"诊断里应含 '"} + std::string{want} + "'，实际：" + st->message,
+                         __FILE__, __LINE__);
+}
+
+}  // namespace
+
+CUPEL_TEST(validate_stack, func_type_index_out_of_range_is_validation_error) {
+    // 函数段引用不存在的 type #5：解码只认字节形状，索引越界必须由 validate 拒绝。
+    // 旧实现让 decode 直接失败，驱动只能把这种用例记成 decode-rejected-invalid，
+    // 而规范要求的是 assert_invalid（well-formed but invalid）。
+    auto bytes = cupel_test::wasm_header();
+    append_bytes(bytes, {0x01, 0x04, 0x01, 0x60, 0x00, 0x00});  // type 段：1 个 ()->()
+    append_bytes(bytes, {0x03, 0x02, 0x01, 0x05});              // function 段：type #5
+    append_bytes(bytes, {0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B});  // code 段：空函数体
+    // 先断言 decode 成功，再断言 validate 以"类型索引越界"拒绝。
+    check_invalid_with(bytes, "类型索引越界");
+}
+
+CUPEL_TEST(validate_stack, type_section_ref_null_huge_heap_type_rejected) {
+    // binary.wast:1237：`(func (param (ref null 0x8000_0000)))`。堆类型是 s33，
+    // 解码必须**吃掉整条 s33**（旧实现把后面的 LEB 当成"结果个数"，读出 2^31 个结果、
+    // 空转到 2GB），然后把"索引是否存在"留给 validate 判 unknown type。
+    auto bytes = cupel_test::wasm_header();
+    append_bytes(bytes, {0x01, 0x0A, 0x01, 0x60, 0x01, 0x63, 0x80, 0x80, 0x80, 0x80, 0x08, 0x00});
+    auto decoded = decode(bytes);
+    CUPEL_CHECK(decoded.has_value());
+    if (!decoded) return;
+    // 解码结果本身也要对：恰好 1 个类型、1 个参数、0 个结果。
+    CUPEL_CHECK_EQ(decoded->types.size(), std::size_t{1});
+    if (decoded->types.size() == 1) {
+        CUPEL_CHECK_EQ(decoded->types[0].params.size(), std::size_t{1});
+        CUPEL_CHECK_EQ(decoded->types[0].results.size(), std::size_t{0});
+    }
+    // 越界的堆类型索引 → validate 必须拒绝。
+    auto st = validate(*decoded);
+    CUPEL_CHECK(st.has_value());
+    if (st) CUPEL_CHECK(st->message.contains("unknown type"));
+}
+
+CUPEL_TEST(validate_stack, br_if_after_unreachable_pushes_declared_label_type) {
+    // unreached-invalid.wast:686：
+    //   func (result i64) { unreachable; br_if 0; i64.extend_i32_u }
+    // `br_if 0` 的目标是函数标签（i64）。规范 §3.3.2.9 的 br_if 是 [t* i32] → [t*]：
+    // 弹出的值要按**目标标签声明的类型**重新压栈，而不是保留不可达区的"未知类型"。
+    // 因此 br_if 之后栈上是 i64，紧接着的 i64.extend_i32_u 需要 i32 → type mismatch。
+    // 旧实现把 kBot 原样压回，于是整条被误判为合法。
+    check_invalid(cupel_test::single_func_module({}, {ValType::i64}, {}, [](CodeBuilder& cb) {
+        cb.op(Op::unreachable);
+        cb.br_if(0);
+        cb.op(Op::i64_extend_i32_u);
+    }));
+}
+
+// ————————————————————————————————————————————————————————————————
+// bulk memory：被动数据段 + memory.init / data.drop（§3.3.1.9）
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+/// (memory 1) + 一个被动数据段 + `_start`：memory.init 把段里 1 字节拷到 16 号地址，
+/// 再 i32.load8_u(16) 读回来（data.wast:532-543 的最小形态）。
+auto memory_init_module(std::uint32_t data_index) -> std::vector<std::byte> {
+    ModuleBuilder mb{};
+    mb.set_memory(1, 1);
+    mb.add_passive_data({0xAB, 0xCD});
+    const auto f = mb.declare_func(FuncType{{}, {ValType::i32}});
+    CodeBuilder cb{};
+    cb.i32_const(16);   // dst
+    cb.i32_const(1);    // src
+    cb.i32_const(1);    // n
+    cb.memory_init(data_index);
+    cb.i32_const(16);
+    cb.load(Op::i32_load8_u, 0, 0);
+    cb.end();
+    mb.define_func(f, {}, std::move(cb).take());
+    mb.add_export("_start", ExternKind::func, f);
+    return mb.finish();
+}
+
+}  // namespace
+
+CUPEL_TEST(validate_stack, memory_init_with_valid_data_index_passes) {
+    check_valid(memory_init_module(0));
+}
+
+CUPEL_TEST(validate_stack, memory_init_with_unknown_data_index_rejected) {
+    // 只有 1 个数据段（#0），引用 #1 必须被拒——且拒绝理由必须是"未知数据段"，
+    // 不能是"指令整体不支持"。
+    check_invalid_with(memory_init_module(1), "未知数据段");
+}

@@ -228,6 +228,14 @@ enum class Op : std::uint16_t {
     i64_trunc_sat_f64_s = 0xFC06,
     i64_trunc_sat_f64_u = 0xFC07,
 
+    // —— bulk memory（§3.3.1.9，encoding 0xFC 0x08..0x0B）——
+    // v0.2 只落地 memory.init / data.drop（被动数据段是它们的存在理由）：
+    //   memory.init dataidx memidx : [i32 i32 i32] -> []
+    //   data.drop   dataidx        : [] -> []
+    // table.init / elem.drop / table.copy 仍未实现（元素段被动形态只解码、不执行）。
+    memory_init = 0xFC08,
+    data_drop = 0xFC09,
+
     // —— threads 提案：0xFE 前缀的线性内存原子/等待指令（§6.4）——
     memory_atomic_notify = 0xFE00,
     memory_atomic_wait32 = 0xFE01,
@@ -545,6 +553,13 @@ struct WasmModule {
     std::vector<Table> tables{};   // 函数表（table section，id 4）
     std::vector<ElemSegment> elems{};  // 元素段（elem section，id 9）
     std::vector<DataSegment> data{};
+    /// 类型段的参数/结果里出现的 typed-refs 堆类型（GC 提案的 `(ref null ht)` / `(ref ht)`）。
+    /// 非负 = 具体类型索引（校验期要求 < types.size()，否则 "unknown type"）；
+    /// `kAbstractHeapType` = 抽象堆类型（func/extern/any…，二进制里编码为负的 s33），本身合法。
+    /// 本实现的类型系统不表示引用类型：解码期把这些位置按 i32 占位，只为让 decode 成功、
+    /// 把"索引是否存在"这项判断留给 validate（binary.wast:1237 依赖这个分工）。
+    static constexpr std::uint32_t kAbstractHeapType = 0xFFFF'FFFFu;
+    std::vector<std::uint32_t> typed_ref_heap_types{};
     std::uint32_t memory_min_pages{0};
     std::uint32_t memory_max_pages{0};
     /// 内存是否**声明了**上限（flags 的 bit0）。不能拿 `memory_max_pages != 0` 代替：
@@ -797,6 +812,8 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::i64_trunc_sat_f32_u: return "i64.trunc_sat_f32_u";
         case Op::i64_trunc_sat_f64_s: return "i64.trunc_sat_f64_s";
         case Op::i64_trunc_sat_f64_u: return "i64.trunc_sat_f64_u";
+        case Op::memory_init: return "memory.init";
+        case Op::data_drop: return "data.drop";
         case Op::memory_atomic_notify: return "memory.atomic.notify";
         case Op::memory_atomic_wait32: return "memory.atomic.wait32";
         case Op::memory_atomic_wait64: return "memory.atomic.wait64";

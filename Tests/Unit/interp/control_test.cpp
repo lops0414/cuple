@@ -278,3 +278,89 @@ CUPEL_TEST(interp_control, br_table_decodes_and_branches) {
         if (rc) CUPEL_CHECK_EQ(*rc, std::uint64_t{20});
     }
 }
+
+CUPEL_TEST(interp_control, br_to_loop_header_takes_no_operand) {
+    // labels.wast:292（loop1）的最小形态：loop 的块类型是 (result i32)，但 **loop 标签**
+    // 的类型是参数（本实现不接受块参数 ⇒ 0 个），所以 `br 0` 跳回循环头时一个值都不带，
+    // 只把操作数栈截回 loop 的高度。旧实现按 loop 的**结果**元数（1）取操作数，
+    // 于是这里误报 E_RT_0400「br 目标缺少结果值」。
+    auto bytes = cupel_test::single_func_module({}, {ValType::i32}, {ValType::i32},
+                                                [](CodeBuilder& cb) {
+                                                    cb.i32_const(0);
+                                                    cb.local_set(0);  // i = 0
+                                                    cb.block(ValType::i32);
+                                                    cb.loop(ValType::i32);
+                                                    cb.local_get(0);
+                                                    cb.i32_const(1);
+                                                    cb.op(Op::i32_add);
+                                                    cb.local_set(0);  // i += 1（推到 i==3）
+                                                    cb.local_get(0);
+                                                    cb.i32_const(3);
+                                                    cb.op(Op::i32_eq);
+                                                    cb.if_(ValType::empty);
+                                                    cb.local_get(0);
+                                                    cb.br(2);  // 带值跳出 block（result i32）：深度 2 = if→loop→block
+                                                    cb.end();  // if
+                                                    cb.br(0);  // 不带值跳回 loop 头
+                                                    cb.end();  // loop
+                                                    cb.end();  // block
+                                                });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{3});
+}
+
+// bulk memory：data.wast:532-543 —— 被动段 + memory.init 真把字节写进线性内存。
+CUPEL_TEST(interp_control, memory_init_copies_passive_segment) {
+    ModuleBuilder mb{};
+    mb.set_memory(1, 1);
+    mb.add_passive_data({0xAB, 0xCD});
+    const auto f = mb.declare_func(FuncType{{}, {}});
+    CodeBuilder cb{};
+    cb.i32_const(16);  // dst
+    cb.i32_const(1);   // src（段里的 0xCD）
+    cb.i32_const(1);   // n
+    cb.memory_init(0);
+    cb.end();
+    mb.define_func(f, {}, std::move(cb).take());
+    mb.add_export("_start", ExternKind::func, f);
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    // 实例化不写被动段：dst 仍是 0。
+    const auto before = vm->memory();
+    CUPEL_CHECK(before.size() > 16);
+    if (before.size() > 16) CUPEL_CHECK_EQ(before[16], std::uint8_t{0});
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    const auto after = vm->memory();
+    if (after.size() > 16) CUPEL_CHECK_EQ(after[16], std::uint8_t{0xCD});
+}
+
+// data.drop 之后的 memory.init 视该段长度为 0：取任何非零字节数都是越界 trap。
+CUPEL_TEST(interp_control, memory_init_after_data_drop_traps) {
+    ModuleBuilder mb{};
+    mb.set_memory(1, 1);
+    mb.add_passive_data({0xAB});
+    const auto f = mb.declare_func(FuncType{{}, {}});
+    CodeBuilder cb{};
+    cb.data_drop(0);
+    cb.i32_const(0);  // dst
+    cb.i32_const(0);  // src
+    cb.i32_const(1);  // n
+    cb.memory_init(0);
+    cb.end();
+    mb.define_func(f, {}, std::move(cb).take());
+    mb.add_export("_start", ExternKind::func, f);
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(!r.has_value());
+    if (!r) CUPEL_CHECK_EQ(r.error().code, ErrCode::rt_oob);
+}

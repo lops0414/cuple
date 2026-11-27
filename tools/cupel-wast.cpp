@@ -1,4 +1,4 @@
-// cupel-wast —— wasm 规范测试（.wast）最小驱动。
+﻿// cupel-wast —— wasm 规范测试（.wast）最小驱动。
 //
 // 设计边界（**诚实优先**，与 TODO 里"全量一致性"区分开）：
 //   · 本工具把 .wast 文本里的 `(module ...)` 子集重新编码成标准 wasm 二进制，
@@ -149,6 +149,9 @@ auto wat_ops() -> const std::unordered_map<std::string, wasm::Op>& {
         m.emplace("i64.trunc_sat_f32_u", wasm::Op::i64_trunc_sat_f32_u);
         m.emplace("i64.trunc_sat_f64_s", wasm::Op::i64_trunc_sat_f64_s);
         m.emplace("i64.trunc_sat_f64_u", wasm::Op::i64_trunc_sat_f64_u);
+        // bulk memory（0xFC 0x08/0x09）：被动数据段的唯一消费者。
+        m.emplace("memory.init", wasm::Op::memory_init);
+        m.emplace("data.drop", wasm::Op::data_drop);
         return m;
     }();
     return map;
@@ -350,6 +353,17 @@ auto is_const_op(wasm::Op op) -> bool {
 
 class BodyCompiler;
 
+/// 函数导入上的 `(type N)` 处理结果。
+///   none       —— 没有 type use，签名取内联 param/result；
+///   resolved   —— type use 指向本模块已声明的类型，签名取该类型；
+///   unresolved —— strict 模式（assert_invalid）下数值索引越界：**保留原始索引**编进
+///                 二进制，让 decode/validate 按规范把它判成 "unknown type"。
+/// 语义说明：规范文本格式里 `(func (type N) (param ...) (result ...))` 的 (type N)
+/// 与内联签名必须一致；本驱动以 (type N) 为准（内联部分只做 param 名绑定）。
+/// 之前驱动完全忽略 (type N)，把 `(func $print (import ...) (type 6))` 编成 `(func)`，
+/// 于是 func_ptrs.wast 里 `call $print` 的实参不被弹出（栈高 1），整个模块校验失败。
+enum class ImportTypeUse : std::uint8_t { none, resolved, unresolved };
+
 class ModuleCompiler {
 public:
     ModuleCompiler(const Node& mod, std::string file, bool strict)
@@ -397,12 +411,18 @@ private:
     auto add_explicit_type(wasm::FuncType t, bool unsupported) -> std::uint32_t;
     auto add_implicit_type(wasm::FuncType t, bool unsupported) -> std::uint32_t;
     auto resolve_type(const Node& n, std::uint32_t& index) -> bool;
+    /// 函数导入的 `(type N)`：解析成功就把被引用类型的签名写进 `out`。
+    /// 返回 nullopt = 驱动无法如实编码该模块（已调用 fail()，调用方按 skip 处理）。
+    auto apply_import_type_use(const Node& desc, SignatureDecl& out, std::uint32_t& type_index)
+        -> std::optional<ImportTypeUse>;
     auto parse_signature(const Node& desc, SignatureDecl& out) -> void;
     auto parse_params(const Node& list, SignatureDecl& out) -> void;
     auto parse_results(const Node& list, SignatureDecl& out) -> void;
     auto parse_locals(const Node& list, SignatureDecl& out) -> void;
     auto normalize_signature(SignatureDecl& sig) -> void;
     auto resolve_func(const Node& n, std::uint32_t& index) -> bool;
+    /// 数据段索引（`memory.init $d` / `data.drop 1`）。
+    auto resolve_data(const Node& n, std::uint32_t& index) -> bool;
     auto resolve_global(const Node& n, std::uint32_t& index) -> bool;
     auto parse_global_type(const Node& n, wasm::ValType& t, bool& mut) -> bool;
     auto eval_init(const Node& n, const std::vector<std::uint64_t>& values,
@@ -432,6 +452,7 @@ private:
     std::vector<TableDef> tables_{};
     std::vector<ElemDef> elems_{};
     std::vector<DataDef> data_{};
+    std::unordered_map<std::string, std::uint32_t> data_names_{};
     std::vector<ExportDef> exports_{};
     std::unordered_map<std::string, std::uint32_t> export_funcs_{};
     bool has_memory_{false};
@@ -562,6 +583,39 @@ auto ModuleCompiler::resolve_type(const Node& n, std::uint32_t& index) -> bool {
     }
     index = idx;
     return idx < types_.size();
+}
+
+auto ModuleCompiler::apply_import_type_use(const Node& desc, SignatureDecl& out,
+                                           std::uint32_t& type_index)
+    -> std::optional<ImportTypeUse> {
+    for (std::size_t i = 1; i < desc.items.size(); ++i) {
+        const auto& it = desc.items[i];
+        if (!it.is_list("type")) continue;
+        if (it.items.size() < 2 || it.items[1].kind != Node::Kind::atom) {
+            fail("import 的 type use 形态不支持");
+            return std::nullopt;
+        }
+        const bool named = it.items[1].text.starts_with("$");
+        std::uint32_t idx = 0;
+        if (resolve_type(it.items[1], idx)) {
+            type_index = idx;
+            out.type = types_[idx].type;
+            if (types_[idx].rewritten) {
+                fail("import 的 type 含驱动不支持的 valtype");
+                return std::nullopt;
+            }
+            return ImportTypeUse::resolved;
+        }
+        // 名字解析不到时无法编码出"忠实"的模块（名字本身不是索引），只能 skip；
+        // 数值越界是**校验期**错误，strict 模式保留原始索引让 validator 拒绝。
+        if (named || !strict_) {
+            fail("import 的 type 索引无法解析");
+            return std::nullopt;
+        }
+        type_index = idx;
+        return ImportTypeUse::unresolved;
+    }
+    return ImportTypeUse::none;
 }
 
 auto ModuleCompiler::parse_params(const Node& list, SignatureDecl& out) -> void {
@@ -697,6 +751,20 @@ auto ModuleCompiler::resolve_func(const Node& n, std::uint32_t& index) -> bool {
     return idx < funcs_.size();
 }
 
+auto ModuleCompiler::resolve_data(const Node& n, std::uint32_t& index) -> bool {
+    std::string name;
+    std::uint32_t idx = 0;
+    const bool named = parse_ref(n, name, idx);
+    if (named) {
+        const auto it = data_names_.find(name);
+        if (it == data_names_.end()) return false;
+        index = it->second;
+        return true;
+    }
+    index = idx;
+    return idx < data_.size();
+}
+
 auto ModuleCompiler::resolve_global(const Node& n, std::uint32_t& index) -> bool {
     std::string name;
     std::uint32_t idx = 0;
@@ -774,6 +842,19 @@ auto ModuleCompiler::scan_linking_deps() -> void {
 
 auto ModuleCompiler::parse_types() -> void {
     for (const Node* f : fields()) {
+        if (f->is_list("rec")) {
+            // GC 提案的递归类型组（wasm 3.0 typed-rec，二进制 0x4E 前缀 + 组内类型）。
+            // 本实现的 type 段只认 0x60 functype，驱动无法如实编码。
+            // strict 模式（assert_invalid）**必须**显式判为不支持：以前这里静默丢掉
+            // `rec` 字段，type-rec.wast:28 的空模块就被 validator 接受，误报
+            // accepted-invalid。run 模式保持旧行为（忽略字段），避免把原本能编译的
+            // 模块整块降级成 skip——3.0 的 rec/typed-refs 属于 v0.2 范围外，
+            // 这一处只在"判非法"的路径上必须诚实，不能拿错模块当证据。
+            if (strict_) {
+                fail("rec 组不支持（GC/typed-refs）");
+            }
+            continue;
+        }
         if (f->is_list("tag")) {
             // 异常 tag：解码器/校验器支持 tag 段，但本仓库的 ExternKind 没有 tag 导出种类，
             // 导出 tag 无从表达；统一按"驱动不支持"skip（exports.wast:70 的重复 tag 导出名）。
@@ -838,6 +919,9 @@ auto ModuleCompiler::parse_imports() -> void {
                 ++func_imports_;
                 SignatureDecl sig{};
                 parse_signature(desc, sig);
+                std::uint32_t tindex = 0;
+                const auto use = apply_import_type_use(desc, sig, tindex);
+                if (!use) continue;
                 std::string fname;
                 if (desc.items.size() >= 2 && desc.items[1].kind == Node::Kind::atom &&
                     !desc.items[1].text.empty() && desc.items[1].text.front() == '$') {
@@ -849,8 +933,20 @@ auto ModuleCompiler::parse_imports() -> void {
                     continue;
                 }
                 FuncDef fn{};
-                fn.type_index = add_implicit_type(sig.type, false);
-                fn.type = sig.type;
+                switch (*use) {
+                    case ImportTypeUse::none:
+                        fn.type_index = add_implicit_type(sig.type, false);
+                        fn.type = sig.type;
+                        break;
+                    case ImportTypeUse::resolved:
+                        fn.type_index = tindex;
+                        fn.type = types_[tindex].type;
+                        break;
+                    case ImportTypeUse::unresolved:
+                        // 签名未知：按空签名编码、`end` 收尾；校验器先按 type 索引拒绝。
+                        fn.type_index = tindex;
+                        break;
+                }
                 fn.name = fname;
                 fn.is_import = true;
                 fn.supported = true;
@@ -946,6 +1042,9 @@ auto ModuleCompiler::parse_imports() -> void {
                 ++func_imports_;
                 SignatureDecl sig{};
                 parse_signature(*f, sig);
+                std::uint32_t tindex = 0;
+                const auto use = apply_import_type_use(*f, sig, tindex);
+                if (!use) continue;
                 std::string fname;
                 if (f->items.size() >= 2 && f->items[1].kind == Node::Kind::atom &&
                     f->items[1].text.starts_with("$")) {
@@ -957,8 +1056,19 @@ auto ModuleCompiler::parse_imports() -> void {
                     continue;
                 }
                 FuncDef fn{};
-                fn.type_index = add_implicit_type(sig.type, false);
-                fn.type = sig.type;
+                switch (*use) {
+                    case ImportTypeUse::none:
+                        fn.type_index = add_implicit_type(sig.type, false);
+                        fn.type = sig.type;
+                        break;
+                    case ImportTypeUse::resolved:
+                        fn.type_index = tindex;
+                        fn.type = types_[tindex].type;
+                        break;
+                    case ImportTypeUse::unresolved:
+                        fn.type_index = tindex;
+                        break;
+                }
                 fn.name = fname;
                 fn.is_import = true;
                 fn.body = {std::byte{0x0B}};
@@ -1106,7 +1216,12 @@ auto ModuleCompiler::parse_func_headers() -> void {
                 fn.type = h.sig.type;
                 // strict 模式（assert_invalid）保留原始 type 索引，让校验器/解码器去拒绝；
                 // run 模式下这是无效模块，标记不支持，避免逐条断言误报。
-                fn.supported = !strict_;
+                // strict 模式（assert_invalid）必须**判**这个模块：保留原始 type 索引，让
+                // validate 按 §3.3.2 拒绝（它现在只在解码期放宽索引范围检查）。run 模式下
+                // 这是无效模块，标记不支持，避免逐条断言误报。
+                // 注意这里是 `strict_` 而不是 `!strict_`：旧表达式把两个模式写反了，
+                // 导致 assert_invalid 的 `(func (type 42))` 永远走 skip，从未真正判过。
+                fn.supported = strict_;
                 fn.why = "type 索引越界";
             }
         } else {
@@ -1801,9 +1916,11 @@ auto ModuleCompiler::parse_elems_data() -> void {
         } else if (f->is_list("data")) {
             DataDef d{};
             std::size_t i = 1;
+            std::string seg_name;
             if (i < f->items.size() && f->items[i].kind == Node::Kind::atom &&
                 f->items[i].text.starts_with("$")) {
-                ++i;  // 段名（`(data $d ...)`）
+                seg_name = f->items[i].text.substr(1);  // 段名（`(data $d ...)`）
+                ++i;
             }
             if (i < f->items.size() && f->items[i].is_list("memory")) {
                 const auto& mn = f->items[i];
@@ -1842,6 +1959,9 @@ auto ModuleCompiler::parse_elems_data() -> void {
                 }
             }
             data_.push_back(std::move(d));
+            if (!seg_name.empty()) {
+                data_names_[seg_name] = static_cast<std::uint32_t>(data_.size() - 1);
+            }
         }
     }
 }
@@ -2317,6 +2437,38 @@ private:
                 }
                 break;
             }
+            case wasm::Op::memory_init: {
+                // `memory.init dataidx [memidx]`：WAT 里 memidx 通常省略（默认 0）。
+                if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
+                    why_ = "memory.init 缺数据段索引";
+                    return false;
+                }
+                if (!mc_.resolve_data(parent.items[idx], imm1)) {
+                    why_ = "memory.init 的数据段索引不支持";
+                    return false;
+                }
+                ++idx;
+                if (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::atom) {
+                    std::uint64_t v = 0;
+                    if (wast::detail::parse_u64(parent.items[idx].text, v)) {
+                        imm2 = static_cast<std::uint32_t>(v);
+                        ++idx;
+                    }
+                }
+                break;
+            }
+            case wasm::Op::data_drop: {
+                if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
+                    why_ = "data.drop 缺数据段索引";
+                    return false;
+                }
+                if (!mc_.resolve_data(parent.items[idx], imm1)) {
+                    why_ = "data.drop 的数据段索引不支持";
+                    return false;
+                }
+                ++idx;
+                break;
+            }
             default: {
                 if (is_memarg_op(op)) {
                     while (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::atom &&
@@ -2392,6 +2544,13 @@ private:
             case wasm::Op::memory_size:
             case wasm::Op::memory_grow:
                 put_u32(out_, imm1);
+                break;
+            case wasm::Op::memory_init:
+                put_u32(out_, imm1);  // dataidx
+                put_u32(out_, imm2);  // memidx
+                break;
+            case wasm::Op::data_drop:
+                put_u32(out_, imm1);  // dataidx
                 break;
             default:
                 if (is_memarg_op(op)) {
@@ -2653,6 +2812,37 @@ private:
             case wasm::Op::memory_size:
             case wasm::Op::memory_grow:
                 break;
+            case wasm::Op::memory_init: {
+                if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
+                    why_ = "memory.init 缺数据段索引";
+                    return false;
+                }
+                if (!mc_.resolve_data(n.items[i], imm1)) {
+                    why_ = "memory.init 的数据段索引不支持";
+                    return false;
+                }
+                ++i;
+                if (i < n.items.size() && n.items[i].kind == Node::Kind::atom) {
+                    std::uint64_t v = 0;
+                    if (wast::detail::parse_u64(n.items[i].text, v)) {
+                        imm2 = static_cast<std::uint32_t>(v);
+                        ++i;
+                    }
+                }
+                break;
+            }
+            case wasm::Op::data_drop: {
+                if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
+                    why_ = "data.drop 缺数据段索引";
+                    return false;
+                }
+                if (!mc_.resolve_data(n.items[i], imm1)) {
+                    why_ = "data.drop 的数据段索引不支持";
+                    return false;
+                }
+                ++i;
+                break;
+            }
             default:
                 if (is_memarg_op(op)) {
                     while (i < n.items.size() && n.items[i].kind == Node::Kind::atom &&
@@ -2741,6 +2931,13 @@ private:
             case wasm::Op::memory_size:
             case wasm::Op::memory_grow:
                 put_u32(out_, imm1);
+                break;
+            case wasm::Op::memory_init:
+                put_u32(out_, imm1);  // dataidx
+                put_u32(out_, imm2);  // memidx
+                break;
+            case wasm::Op::data_drop:
+                put_u32(out_, imm1);  // dataidx
                 break;
             default:
                 if (is_memarg_op(op)) {

@@ -1340,6 +1340,9 @@ struct SharedState {
     std::vector<std::uint32_t> table_funcs_{};  // 表 0：vtable（虚派发的 call_indirect 目标）
     /// 表 1：funcref（函数值 `(T) -> R` 的槽）。槽 0 是「空函数值」。
     std::vector<std::uint32_t> funcref_funcs_{};
+    /// bulk memory：被动数据段是否已被 `data.drop` 丢弃（下标与 `module_->data` 对齐）。
+    /// 丢弃后该段长度视为 0：`memory.init` 从它取任何非零字节数都会 OOB trap（§3.3.1.9）。
+    std::vector<bool> data_dropped_{};
     /// mutator 进度的本地刻度：每 64 条指令才发布一次 steps（跨核 RMW 太贵）。
     std::uint32_t gc_tick_{0};
     std::uint32_t reap_tick_{0};  ///< §14：墓地清理的节流计数
@@ -2280,6 +2283,7 @@ auto Vm::instantiate() -> Status {
 
     // 2) 数据段（越界即实例化失败，规范要求 trap）。passive 段只供 memory.init，
     //    实例化时不写内存（§3.4.10 / bulk-memory）。
+    data_dropped_.assign(module_->data.size(), false);
     for (const auto& seg : module_->data) {
         if (seg.passive) continue;
         const auto begin = static_cast<std::uint64_t>(seg.offset);
@@ -7966,8 +7970,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 return;
             }
             const auto height = ctx_.ctrls[idx].height;
-            const auto arity = ctx_.ctrls[idx].info->arity;
             const auto is_loop = ctx_.ctrls[idx].info->kind == wasm::CtrlInfo::Kind::loop;
+            // 标签类型：loop 的标签是**参数**（跳到循环头会重新开始下一轮迭代），
+            // 其余结构（block/if/else/函数体）的标签是**结果**。
+            // 本实现不接受块参数（blocktype 只能编码 0/1 个结果），所以 loop 标签的
+            // 元数恒为 0——`(loop (result i32) ... (br 0))` 里的 `br 0` 不携带任何值，
+            // 校验器（label_types：loop ⇒ {nullptr, 0}）已经这么判，解释器必须一致，
+            // 否则 labels.wast 的 loop1/loop2/loop4 会误报"br 目标缺少结果值"。
+            // 注意：这不影响 loop 自身 `end` 处的栈高校验（那里仍按 info->arity 收结果）。
+            const auto arity = is_loop ? std::uint32_t{0} : ctx_.ctrls[idx].info->arity;
             const auto size = ctx_.stack.size();
             if (size < static_cast<std::size_t>(height) + arity) {
                 const auto have = size > height ? size - height : std::size_t{0};
@@ -8516,6 +8527,42 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 const auto old = shared_->memory.grow(delta);  // 上限由 memory 段决定（§3.4）
                 push(old < 0 ? static_cast<std::uint64_t>(0xFFFF'FFFFu)
                              : zero_extend(static_cast<std::uint32_t>(old)));
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::memory_init: {
+                // bulk memory §3.3.1.9：`memory.init x y`，栈 [d, s, n]（n 在栈顶）。
+                // 段已被 data.drop 时长度按 0 计。越界是实例化/执行期 trap（不是非法模块），
+                // 且必须按 64 位比 `s+n`/`d+n`——32 位相加会回绕成"看似合法"的区间。
+                const auto n = pop_u32();
+                const auto src = pop_u32();
+                const auto dst = pop_u32();
+                const auto dropped =
+                    ins.a < data_dropped_.size() && data_dropped_[ins.a];
+                const std::vector<std::uint8_t>* seg =
+                    (ins.a < module_->data.size() && !dropped) ? &module_->data[ins.a].bytes
+                                                               : nullptr;
+                const auto seg_size =
+                    seg != nullptr ? static_cast<std::uint64_t>(seg->size()) : std::uint64_t{0};
+                if (static_cast<std::uint64_t>(src) + n > seg_size ||
+                    static_cast<std::uint64_t>(dst) + n > shared_->memory.size_bytes()) {
+                    trap_now(ErrCode::rt_oob,
+                             std::format("memory.init 越界（数据段 {}，源 {}+{}，段长 {}，"
+                                         "目标 {}+{}，内存 {} 字节；out of bounds memory access）",
+                                         ins.a, src, n, seg_size, dst, n,
+                                         shared_->memory.size_bytes()));
+                    ++fr.pc;
+                    break;
+                }
+                if (n != 0) {
+                    const std::span<const std::uint8_t> whole{seg->data(), seg->size()};
+                    shared_->memory.write_bytes(dst, whole.subspan(src, n));
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::data_drop: {
+                if (ins.a < data_dropped_.size()) data_dropped_[ins.a] = true;
                 ++fr.pc;
                 break;
             }

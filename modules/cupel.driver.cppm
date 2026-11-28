@@ -1050,6 +1050,24 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
     return out;
 }
 
+/// §12.1 直发器的宿主打印通道：名字/签名只有 `cupel.abi` 一份事实来源，
+/// 而 direct 的依赖白名单是 {core, syntax, wasm}（不许 import abi）——所以由 driver
+/// 按 `HostFn` 的固定顺序把三元组搬进 `direct::Options::host`。两边靠这个数组的顺序对齐。
+[[nodiscard]] auto direct_host_table()
+    -> std::array<direct::HostImport, static_cast<std::size_t>(direct::HostFn::count)> {
+    constexpr std::array<abi::Rt, static_cast<std::size_t>(direct::HostFn::count)> kRt{
+        abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64, abi::Rt::print_f64,
+        abi::Rt::print_bool, abi::Rt::print_nl,  abi::Rt::out_begin, abi::Rt::out_end,
+    };
+    std::array<direct::HostImport, kRt.size()> table{};
+    for (std::size_t i = 0; i < kRt.size(); ++i) {
+        table[i].module = std::string{abi::kRuntimeModule};
+        table[i].name = std::string{abi::rt_name(kRt[i])};
+        table[i].type = abi::rt_type(kRt[i]);
+    }
+    return table;
+}
+
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {
     // `fast` 只跳过产物自校验（decode + validate），不改变产物字节；§12.1 的"默认直发"
     // 由 `Pipeline` 决定（与 `fast` 正交：`fast` 管自校验，`pipeline` 管前端形态）。
@@ -1116,6 +1134,8 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             const auto t_direct = clock();
             direct::Options dopt{};
             dopt.max_depth = opt.max_depth;
+            // 打印通道的导入表：direct 不能 import abi，这里按枚举顺序搬运。
+            dopt.host = direct_host_table();
             auto d = direct::compile(r.source, dopt);
             if (opt.stages != nullptr) opt.stages->direct = elapsed_ns(t_direct, clock());
             switch (d.outcome) {

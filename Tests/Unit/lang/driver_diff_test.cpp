@@ -289,15 +289,14 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
 
 // ② 子集外语法必须**整体回退**（不是半截产物），且回退后的行为与强制 AST 一致。
 // 逆向验证：`force_direct` 下这些脚本必须编译失败（说明回退不是"直发其实也能编"）。
+// 注意：字符串字面量 / `std::println` 的**基础形态**自 F5-STR 起进子集了（见下面的
+// direct_string_* 用例），所以这里只留"字符串/打印的子集外形态"。
 CUPEL_TEST(lang, direct_falls_back_outside_subset) {
     struct Case {
         std::string_view name;
         std::string_view source;
     };
     const Case cases[] = {
-        {"string-literal", "main: () -> int = { s := \"hi\"; return 0; }"},
-        {"println",
-         "import std;\nmain: () -> int = { std::println(\"ok\"); return 3; }"},
         {"if-expression",
          "main: () -> int = { x := if 1 < 2 { 10; } else { 20; }; return x; }"},
         {"compound-assign", "main: () -> int = { s := 0; s += 2; return s; }"},
@@ -315,6 +314,145 @@ CUPEL_TEST(lang, direct_falls_back_outside_subset) {
         CUPEL_CHECK(via_direct.has_ast);
         check_same_behavior(c.name, c.source);
         // 强制直发：子集外不给回退后路，必须报诊断。
+        const auto forced = run_via(driver::Pipeline::force_direct, c.source);
+        CUPEL_CHECK(!forced.compiled);
+        CUPEL_CHECK(!forced.diagnostics.empty());
+    }
+}
+
+// ————————————————————————————————————————————————————————————————
+// FEAT-F5-STR-001：字符串 / 插值 / `std::println` 进直发子集（v0.24）
+//
+// 三条要一起成立才叫"对真实脚本生效"：
+//   ① 字面量进**常量池**（数据段，`[u32 len][bytes][0]`，与 AST 路径同一基址）；
+//   ② 插值 `"前(expr)$后"` 按源序发"字面块 print_str / 表达式 print_*"；
+//   ③ `std::println`/`std::print` 是 out_begin → 片段 → print_nl? → out_end 的原子事务。
+// 每条用例都断言 `used_direct`：一旦这些语法退回子集外，断言立刻变红（逆向验证）。
+// ————————————————————————————————————————————————————————————————
+
+// ① 字符串字面量：直发、输出与 AST 逐字节一致（常量池 + print_str）。
+CUPEL_TEST(lang, direct_string_literal_matches_ast) {
+    constexpr std::string_view src =
+        "import std;\n"
+        "main: () -> int = {\n"
+        "    s := \"hello, cupel\";\n"
+        "    std::println(\"plain literal\");\n"
+        "    std::println(\"\");\n"
+        "    std::println(\"via variable: (s)$\");\n"
+        "    return 0;\n"
+        "}\n";
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+    CUPEL_CHECK(via_direct.used_direct);
+    CUPEL_CHECK(!via_direct.has_ast);   // 直发路径仍然不建树
+    CUPEL_CHECK(via_direct.fallback.empty());
+    CUPEL_CHECK(via_direct.ok());
+    if (via_direct.ok()) {
+        CUPEL_CHECK_EQ(via_direct.output, std::string{"plain literal\n\nvia variable: hello, cupel\n"});
+        CUPEL_CHECK_EQ(via_direct.rc, 0);
+    }
+    const auto via_ast = run_via(driver::Pipeline::force_ast, src);
+    CUPEL_CHECK(via_ast.ok());
+    if (via_ast.ok()) CUPEL_CHECK_EQ(via_ast.output, via_direct.output);
+    check_same_behavior("string-literal", src);
+}
+
+// ② 插值：`"hello, (name)$"` / `"sum = (a + b)$"`（01_hello 的实际形态）。
+CUPEL_TEST(lang, direct_interp_matches_ast) {
+    constexpr std::string_view src =
+        "import std;\n"
+        "main: () -> int = {\n"
+        "    name := \"world\";\n"
+        "    a: int = 3;\n"
+        "    b := 4;\n"
+        "    std::println(\"hello, (name)$\");\n"
+        "    std::println(\"sum = (a + b)$\");\n"
+        "    std::print(\"no newline (a)$\");\n"
+        "    std::println(\"\");\n"
+        "    return 0;\n"
+        "}\n";
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+    CUPEL_CHECK(via_direct.used_direct);
+    CUPEL_CHECK(!via_direct.has_ast);
+    CUPEL_CHECK(via_direct.fallback.empty());
+    CUPEL_CHECK(via_direct.ok());
+    if (via_direct.ok()) {
+        CUPEL_CHECK_EQ(via_direct.output,
+                       std::string{"hello, world\nsum = 7\nno newline 3\n"});
+    }
+    check_same_behavior("interp", src);
+}
+
+// ③ 多片段 + 转义：`\n` `\"` `$`、只有括号没有 `$`（保持字面量）、`{{}}` 与 `{}` 占位。
+CUPEL_TEST(lang, direct_interp_escapes_match_ast) {
+    constexpr std::string_view src = R"(import std;
+main: () -> int = {
+    x := 7;
+    std::println("a=(x)$ b=(x * 2)$ c=(x - 1)$");
+    std::println("tab\there");
+    std::println("quote\"q backslash\\ done");
+    std::println("dollar $5 and (x)$$");
+    std::println("paren (no dollar) stays");
+    std::println("brace {{}} in fmt");
+    std::println("{}.{}", 1, 2);
+    std::println("extra {}", 9, "tail");
+    return 0;
+}
+)";
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+    CUPEL_CHECK(via_direct.used_direct);
+    CUPEL_CHECK(!via_direct.has_ast);
+    CUPEL_CHECK(via_direct.fallback.empty());
+    CUPEL_CHECK(via_direct.ok());
+    if (via_direct.ok()) {
+        const std::string expect =
+            "a=7 b=14 c=6\n"
+            "tab\there\n"
+            "quote\"q backslash\\ done\n"
+            "dollar $5 and 7$\n"
+            "paren (no dollar) stays\n"
+            "brace {} in fmt\n"
+            "1.2\n"
+            "extra 9tail\n";
+        CUPEL_CHECK_EQ(via_direct.output, expect);
+        const auto via_ast = run_via(driver::Pipeline::force_ast, src);
+        CUPEL_CHECK(via_ast.ok());
+        if (via_ast.ok()) CUPEL_CHECK_EQ(via_ast.output, expect);
+    }
+    check_same_behavior("interp-escapes", src);
+}
+
+// ④ 子集外仍正确回退：字符串/打印里**没进子集**的形态必须整体回退，
+//    `force_direct` 下必须报诊断（而不是发出一个"半截"打印序列）。
+CUPEL_TEST(lang, direct_string_subset_boundary_falls_back) {
+    struct Case {
+        std::string_view name;
+        std::string_view source;
+    };
+    const Case cases[] = {
+        // 插值当**值**用：要 str_from_* + str_concat 序列。
+        {"interp-as-value",
+         "import std;\nmain: () -> int = { x := 1; s := \"v=(x)$\"; std::println(\"(s)$\"); return 0; }"},
+        // 打印格式说明符：要 str_from_i64_hex / str_pad 等。
+        {"format-spec", "import std;\nmain: () -> int = { std::println(\"n={:x}\", 255); return 0; }"},
+        // 字符串参数/返回值：wasm 签名里 i32 与 string 无法区分，子集不猜。
+        {"string-param",
+         "import std;\ngreet: (s: std::string) -> i32 = { return 0; }\n"
+         "main: () -> int = { return greet(\"hi\"); }"},
+        // 字符串比较：要 str_eq。
+        {"string-compare",
+         "import std;\nmain: () -> int = { s := \"a\"; if s == \"a\" { return 1; } return 0; }"},
+        // 格式串不是字面量：AST 路径会给 E_SEMA_*，直发不抢答。
+        {"non-literal-format",
+         "import std;\nmain: () -> int = { s := \"hi\"; std::println(s); return 0; }"},
+        // 插值片段里调用宿主（限定名）不在子集内。
+        {"interp-host-call",
+         "import std;\nmain: () -> int = { std::println(\"(std::min(1, 2))$\"); return 0; }"},
+    };
+    for (const auto& c : cases) {
+        const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
+        CUPEL_CHECK(!via_direct.used_direct);
+        CUPEL_CHECK(!via_direct.fallback.empty());
+        CUPEL_CHECK(via_direct.has_ast);
         const auto forced = run_via(driver::Pipeline::force_direct, c.source);
         CUPEL_CHECK(!forced.compiled);
         CUPEL_CHECK(!forced.diagnostics.empty());

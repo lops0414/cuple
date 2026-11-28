@@ -185,14 +185,19 @@ auto run_plain_vs_inline(std::string_view source, std::uint32_t max_instrs = 12)
     InlinePair r{};
     // 不内联一侧**显式**关掉：不依赖 CompileOptions 的默认值（默认值将来若改，
     // 这组对照仍然表达"有/无内联"的差分，而不是悄悄变成两边都一样）。
+    // 两侧都**显式固定到 AST 路径**：本组断言量的是"内联 pass 让 call/字节怎么变"，
+    // 不是"直发 vs AST 的产物差"；不固定的话 plain 侧会被 §12.1 快速路径接手
+    // （v0.24 起字符串/println 进子集），字节对照立刻失去意义。
     cupel::driver::CompileOptions plain_opt{};
     plain_opt.inline_calls = false;
+    plain_opt.pipeline = cupel::driver::Pipeline::force_ast;
     auto plain =
         cupel::driver::compile_text(std::string{source}, "<inline-plain>", plain_opt);
     if (!plain.ok()) return r;
     cupel::driver::CompileOptions opt{};
     opt.inline_calls = true;
     opt.inline_max_instrs = max_instrs;
+    opt.pipeline = cupel::driver::Pipeline::force_ast;
     auto inlined = cupel::driver::compile_text(std::string{source}, "<inline-opt>", opt);
     if (!inlined.ok()) return r;
     auto a = cupel::interp::Vm::load(plain.wasm);
@@ -244,6 +249,7 @@ main: () -> int = {
     // 逆向验证 2：同一份源码显式关掉内联，统计必须全零且字节与 plain 一致。
     cupel::driver::CompileOptions off{};
     off.inline_calls = false;
+    off.pipeline = cupel::driver::Pipeline::force_ast;  // 与上面两侧同一条前端路径
     auto plain_again = cupel::driver::compile_text(std::string{src}, "<inline-off>", off);
     CUPEL_CHECK(plain_again.ok());
     if (!plain_again.ok()) return;

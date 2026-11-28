@@ -156,7 +156,14 @@ int main(int argc, char** argv) {
         }
 
         // 3) wasm/wat 快照（走完整流水线）
-        auto compiled = cupel::driver::compile_file(src_path.string());
+        //
+        // **显式固定到 AST 参考路径**：快照是"参考降级"的字节级基线，而 §12.1 明确允许
+        // 单遍直发的产物与它不同（直发不做折叠/DCE，也不发 vtable），只要求行为等价。
+        // 不固定的后果：一旦某条语料进了直发子集（v0.24：字符串/插值/println），快照就会
+        // 从"参考降级"悄悄变成"快速路径字节锁"——直发器任何字节调整都会误报成 golden 差异。
+        cupel::driver::CompileOptions gopt{};
+        gopt.pipeline = cupel::driver::Pipeline::force_ast;
+        auto compiled = cupel::driver::compile_file(src_path.string(), gopt);
         if (!compiled.ok()) {
             std::println("  ✗ 编译诊断 {} 条", compiled.diagnostics.size());
             cupel::driver::print_diagnostics(compiled.diagnostics, *compiled.source);

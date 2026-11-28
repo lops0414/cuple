@@ -31,6 +31,22 @@
 //     报 `E_SEM_0008: deduced-return function must be defined before use`
 //     （同样映射到 `sema_unknown_identifier`，消息里保留初稿码号）。
 //
+// 字符串与宿主打印通道（v0.24 扩展，见 docs/deviations.md）：
+//   ① 字符串字面量发射到**线性内存的常量池**（数据段主动段，起始地址与 AST 路径的
+//      `kDataBase = 1024` 相同；直发子集没有对象全局槽 ⇒ obj_area_ = 0），布局逐字节
+//      对齐 abi 的约定：`[u32 长度（小端）][UTF-8 字节][0]`，脚本侧拿到的就是这段的
+//      **头偏移**（i32）。因此 print_str 的实参与 AST 路径完全同构，宿主侧不需要区分来源。
+//   ② 字符串插值 `"前(expr)$后"`：切分规则与 `parser::make_string_node` 同构
+//      （`(` 配平到 `)` 且紧跟 `$` 才算插值；解转义之后的文本上扫描）。每个字面块发
+//      `print_str`，每个表达式按静态类型分派 `print_i32/i64/f64/bool/str`——与 lower 的
+//      `emit_print_value` 一一对应，**不做 str_concat**（那条路只在"插值当值用"时需要）。
+//   ③ `std::println` / `std::print`：`out_begin` → 片段序列 → （println 的）`print_nl`
+//      → `out_end`，一次调用 = 一次原子输出事务，与 AST 路径相同的包裹顺序。
+//      这些宿主导入的**名字/签名来自 abi 的单一事实来源**，但本模块不允许 import abi
+//      （依赖白名单：core/syntax/wasm）——表由 driver 从 `abi::rt_name`/`rt_type` 填好，
+//      经 `Options::host` 传进来。导入必须在任何本地函数声明**之前**登记（wasm 的 funcidx
+//      空间导入在前），所以顶层先做一次 token 级预扫描决定"要不要打印通道"，一次登记齐。
+//
 // 子集边界：见 `Outcome::out_of_subset`。**子集外一律整体回退**——本模块绝不返回
 // "半截产物"：字节只在成功时交给调用方，回退时全部丢弃。
 export module cupel.direct;
@@ -49,12 +65,36 @@ enum class Outcome : std::uint8_t {
     error,          ///< 子集内确实有错（前向引用未定义 / `-> _` 前向引用）：诊断即最终结果
 };
 
+/// 直发器用到的宿主导入。顺序固定：driver 按同一顺序从 abi 表填 `Options::host`。
+enum class HostFn : std::uint8_t {
+    print_str = 0,
+    print_i32,
+    print_i64,
+    print_f64,
+    print_bool,
+    print_nl,
+    out_begin,
+    out_end,
+    count,
+};
+
+/// 一格宿主导入（`abi` 的 `{kRuntimeModule, rt_name, rt_type}` 三元组）。
+/// 直发器需要这些名字与签名，但不能 import abi——由 driver 填好送进来。
+struct HostImport {
+    std::string module{};
+    std::string name{};
+    wasm::FuncType type{};
+};
+
 /// 直发选项。
 struct Options {
     /// 递归深度上限。超限按"子集外"回退（AST 路径会给出规范的 E_SYN_0102）。
     std::uint32_t max_depth{4096};
     /// 是否把 `int` 当作 `i32` 的别名（语言本体如此，默认开）。
     bool allow_type_alias{true};
+    /// 宿主打印通道（`std::println`/`std::print` 的导入）。下标 = `HostFn` 的枚举值。
+    /// 空表 ⇒ `std::print*` 不在子集内（整文件回退到 AST 路径，而不是发一个坏模块）。
+    std::array<HostImport, static_cast<std::size_t>(HostFn::count)> host{};
 };
 
 /// 直发结果。
@@ -93,15 +133,27 @@ using syntax::Token;
 
 constexpr std::uint32_t kNoSlot = 0xFFFF'FFFFu;
 
+/// 字符串常量池的起始地址：与 `lower` 的 `kDataBase` 相同。直发子集没有对象全局槽，
+/// 所以 `obj_area_ = 0` ⇒ 两边字符串池的绝对地址一致，"同布局"由此成立。
+inline constexpr std::uint32_t kDataBase = 1024;
+
 /// 表达式/初值的静态类型。`empty` = void（没有值）。
 struct ValueTy {
     wasm::ValType type{wasm::ValType::empty};
+    /// 字符串视图：`type == i32`，值 = 线性内存里 `[u32 len][bytes][0]` 的**头偏移**。
+    /// 单独记一个标志的原因：wasm 里字符串和 i32 是同一格，但打印通道（print_str vs
+    /// print_i32）与"能不能参与算术"完全不同，必须在编译期区分。
+    bool is_str{false};
+    /// bool（wasm 表示同为 i32，但打印走 print_bool，与 AST 路径的 bool_ 一致）。
+    bool is_bool{false};
 };
 
 /// 一个名字绑定：局部变量 = (local 索引, 类型)。
 struct Binding {
     std::uint32_t index{};
     wasm::ValType type{wasm::ValType::empty};
+    bool is_str{false};
+    bool is_bool{false};
 };
 
 /// 词法作用域：名字 → 绑定。局部槽**不复用**（单遍直发下复用需要活跃性分析）。
@@ -113,8 +165,13 @@ struct Scope {
 struct FnSlot {
     std::string_view name{};
     wasm::FuncType type{};
+    /// 本函数在 **funcidx 空间**里的索引。注意它 ≠ `slots_` 的下标：宿主导入排在
+    /// 本地函数之前（v0.24 起本子集会发 print_str 等导入），所以槽下标要单独记。
+    std::uint32_t funcidx{};
     bool defined{false};  ///< 函数体已发射
     bool deduced{false};  ///< 签名收集看到 `-> _`（返回类型未知）
+    /// 返回类型是 `bool`：wasm 签名里同样是 i32，但打印要走 print_bool。
+    bool bool_result{false};
     SourcePos pos{};
 };
 
@@ -156,7 +213,9 @@ struct LoopCtx {
 class Emitter {
 public:
     Emitter(std::shared_ptr<const SourceFile> src, Options opt)
-        : src_(std::move(src)), ts_(syntax::tokenize(src_)), opt_(opt) {}
+        : src_(std::move(src)), ts_(syntax::tokenize(src_)), opt_(opt) {
+        host_idx_.fill(kNoSlot);
+    }
 
     auto run() -> Result;
 
@@ -188,12 +247,13 @@ private:
     // ———— 中止 ——
     [[nodiscard]] auto failed() const noexcept -> bool { return outcome_ != Outcome::compiled; }
     /// 子集外：整体回退（第一个原因胜出）。原因带上"卡在哪个记号"，便于 `--dump-pipeline` 定位。
-    auto bail(std::string reason) -> bool {
+    auto bail(std::string reason) -> bool { return bail_at(pos_of(at()), text(), std::move(reason)); }
+    /// 同上，但把回退位置/记号显式给定（插值片段等"子流"里失败时用：位置必须指回外层源码）。
+    auto bail_at(SourcePos pos, std::string_view tok, std::string reason) -> bool {
         if (!failed()) {
             outcome_ = Outcome::out_of_subset;
-            fallback_pos_ = pos_of(at());
-            const auto here = fallback_pos_;
-            reason_ = std::format("{}:{} @ '{}': {}", here.line, here.col, text(), reason);
+            fallback_pos_ = pos;
+            reason_ = std::format("{}:{} @ '{}': {}", pos.line, pos.col, tok, reason);
         }
         return false;
     }
@@ -238,6 +298,37 @@ private:
     [[nodiscard]] auto lookup_local(std::string_view name) const -> const Binding*;
     [[nodiscard]] auto paren_has_top_level_comma() const -> bool;
     auto enter_expr() -> bool;
+    /// `std::string` 作为**局部声明类型**（`s: std::string = "..."`）：消费三个记号。
+    auto match_std_string_type() -> bool;
+
+    // ———— 字符串常量池 / 宿主打印通道 ————
+    /// 字符串进常量池，返回头偏移（与 AST 路径的 `intern_string` 同一布局）。
+    auto intern_string(std::string_view s) -> std::uint32_t;
+    /// 发"打印一个常量串"：`i32.const 头偏移; call print_str`。
+    void emit_print_str(std::string_view s);
+    /// 宿主导入的 funcidx；`kNoSlot` = 本次编译没有登记该导入（子集外）。
+    [[nodiscard]] auto host_index(HostFn fn) const noexcept -> std::uint32_t;
+    /// 顶层预扫描：出现 `std::println(` / `std::print(` 就立刻登记打印通道的全部导入。
+    /// **必须在任何 declare_func 之前**（wasm 的 funcidx 空间导入在前，晚加会整体错位）。
+    auto prescan_host() -> bool;
+    /// 字符串 token → 反转义后的内容（与 parser 的 `string_value` 同规则）。
+    auto decode_string_token(const Token& t, std::string& out) -> bool;
+    /// 文本里是否含 `(expr)$` 插值（与 parser 的判定同构）。
+    [[nodiscard]] static auto contains_interp(std::string_view text) -> bool;
+    /// 插值片段里的格式说明符 `(x:.2f)$`：本子集不发 str_from_*_prec/str_pad，直接回退。
+    [[nodiscard]] static auto top_level_format_spec(std::string_view text) -> std::string_view;
+    /// 在**子 token 流**上发射一个插值片段表达式（表达式必须恰好一个）。
+    auto emit_interp_expr(std::string_view text, const Token& at_tok, ValueTy& out) -> bool;
+    /// 插值串：按源序发"字面块 print_str / 表达式 print_*"。
+    auto emit_interp_segments(std::string_view text, const Token& tok) -> bool;
+    /// 普通格式串：`{}` 占位 + `{{`/`}}` 转义（与 lower 的扫描算法逐条一致）。
+    auto emit_fmt_segments(std::string_view fmt) -> bool;
+    /// 解析一个打印实参并按静态类型分派 print_*。
+    auto emit_next_arg() -> bool;
+    /// 把一个已在栈顶的值交给对应的 print_* 导入。
+    auto emit_print_value(const ValueTy& value) -> bool;
+    /// `std::println(...)` / `std::print(...)`（`(` 已消费）。
+    auto emit_print_call(std::string_view callee, ValueTy& out) -> bool;
 
     // ———— 表达式（发射即求值顺序）————
     auto emit_expr(ValueTy& out, wasm::ValType expected) -> bool;
@@ -268,7 +359,8 @@ private:
         -> std::uint32_t;
     auto collect_signatures() -> bool;
     auto scan_one_signature(std::size_t i, std::string_view& name, wasm::FuncType& type,
-                            bool& deduced, SourcePos& pos, std::size_t& next) const -> bool;
+                            bool& deduced, bool& bool_result, SourcePos& pos, std::size_t& next)
+        const -> bool;
     auto skip_balanced(std::size_t& i, Tok open, Tok close) const -> bool;
 
     std::shared_ptr<const SourceFile> src_{};
@@ -295,6 +387,15 @@ private:
     std::uint32_t local_slots_total_{0};
     bool scan_done_{false};
     wasm::ValType fn_result_{wasm::ValType::empty};
+
+    /// 字符串常量池（数据段）：与 AST 路径同布局，去重同 AST 的 `intern_string`。
+    std::string string_blob_{};
+    std::unordered_map<std::string, std::uint32_t> string_offsets_{};
+    /// 宿主导入的 funcidx（`kNoSlot` = 未登记）。只在顶层预扫描里一次填满。
+    std::array<std::uint32_t, static_cast<std::size_t>(HostFn::count)> host_idx_{};
+    /// 是否已经声明过本地函数槽（= funcidx 空间里导入之后的部分已经开张）。
+    /// 之后任何新导入都会让已发出的 `call` 立即数错位，必须当场报内部错误。
+    bool funcs_declared_{false};
 };
 
 // ————————————————————————————————————————————————————————————————
@@ -392,6 +493,319 @@ auto Emitter::paren_has_top_level_comma() const -> bool {
 }
 
 // ————————————————————————————————————————————————————————————————
+// 字符串常量池 / 宿主打印通道
+// ————————————————————————————————————————————————————————————————
+
+auto Emitter::intern_string(std::string_view s) -> std::uint32_t {
+    if (const auto it = string_offsets_.find(std::string{s}); it != string_offsets_.end()) {
+        return it->second;
+    }
+    const auto offset = static_cast<std::uint32_t>(kDataBase + string_blob_.size());
+    const auto len = static_cast<std::uint32_t>(s.size());
+    // abi 的字符串约定：`[u32 长度（小端）][UTF-8 字节][0]`，导入只收头偏移。
+    string_blob_.push_back(static_cast<char>(len & 0xFFu));
+    string_blob_.push_back(static_cast<char>((len >> 8) & 0xFFu));
+    string_blob_.push_back(static_cast<char>((len >> 16) & 0xFFu));
+    string_blob_.push_back(static_cast<char>((len >> 24) & 0xFFu));
+    string_blob_.append(s);
+    string_blob_.push_back('\0');
+    string_offsets_.emplace(std::string{s}, offset);
+    return offset;
+}
+
+void Emitter::emit_print_str(std::string_view s) {
+    const auto index = host_index(HostFn::print_str);
+    if (index == kNoSlot) {
+        (void)bail("宿主导入 print_str 未登记（driver 未传 abi 表）");
+        return;
+    }
+    cb_.i32_const(static_cast<std::int32_t>(intern_string(s)));
+    cb_.call(index);
+}
+
+auto Emitter::host_index(HostFn fn) const noexcept -> std::uint32_t {
+    const auto i = static_cast<std::size_t>(fn);
+    return i < host_idx_.size() ? host_idx_[i] : kNoSlot;
+}
+
+auto Emitter::prescan_host() -> bool {
+    // 只认 `std :: println|print (` 这一种形态：本子集的宿主通道就这两个。
+    const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
+    bool need_print = false;
+    for (std::size_t i = 0; i + 3 <= last; ++i) {
+        if (toks()[i].kind != Tok::identifier || ts_.text_of(toks()[i]) != "std") continue;
+        if (toks()[i + 1].kind != Tok::colon_colon) continue;
+        if (toks()[i + 2].kind != Tok::identifier) continue;
+        const auto name = ts_.text_of(toks()[i + 2]);
+        if (name != "println" && name != "print") continue;
+        if (toks()[i + 3].kind != Tok::l_paren) continue;
+        need_print = true;
+        break;
+    }
+    if (!need_print) return true;
+    // 表必须由 driver 填满：直发器不 import abi（依赖白名单），名字/签名只有一份来源。
+    for (std::size_t k = 0; k < host_idx_.size(); ++k) {
+        if (opt_.host[k].name.empty()) {
+            return bail("宿主导入表缺项（driver 未传 abi 表，std::println/print 无法发射）");
+        }
+    }
+    if (funcs_declared_) {
+        // 预扫描在函数声明之前跑；走到这里说明内部顺序错了——宁可回退也不能发出错位的 funcidx。
+        return bail("内部错误：宿主导入在本地函数声明之后才登记（funcidx 会错位）");
+    }
+    for (std::size_t k = 0; k < host_idx_.size(); ++k) {
+        host_idx_[k] = builder_.import_func(opt_.host[k].module, opt_.host[k].name,
+                                            opt_.host[k].type);
+    }
+    return true;
+}
+
+auto Emitter::decode_string_token(const Token& t, std::string& out) -> bool {
+    auto text = ts_.text_of(t);
+    if ((t.flags & syntax::kTokIsRawCpp) != 0) {
+        return bail("C++ 原始字符串 R\"delim(...)\" 不在子集内");
+    }
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+        text = text.substr(1, text.size() - 2);
+    }
+    const bool raw = (t.flags & syntax::kTokIsRawString) != 0;
+    if (syntax::unescape_string(text, out, raw) != ErrCode::none) {
+        return bail("字符串转义非法（AST 路径会给 E_LEX_*，这里整体回退）");
+    }
+    return true;
+}
+
+auto Emitter::contains_interp(std::string_view text) -> bool {
+    // 与 `parser::make_string_node` 同构：`(` 配平到 `)` 且紧跟 `$` 才算插值；
+    // 只有普通括号（`(a)`）按字面量处理。
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '(') continue;
+        int depth = 0;
+        std::size_t j = i;
+        for (; j < text.size(); ++j) {
+            if (text[j] == '(') {
+                ++depth;
+            } else if (text[j] == ')') {
+                --depth;
+                if (depth == 0) break;
+            }
+        }
+        if (j >= text.size() || j + 1 >= text.size() || text[j + 1] != '$') continue;
+        return true;
+    }
+    return false;
+}
+
+auto Emitter::top_level_format_spec(std::string_view text) -> std::string_view {
+    // 与 `parser::split_format_spec` 同构：顶层（不在括号/方括号/尖括号里、不是 `::`）
+    // 的第一个 `:` 之后就是说明符。`->` 的 `>` 不参与配平。
+    int depth = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '-' && i + 1 < text.size() && text[i + 1] == '>') {
+            ++i;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '<') {
+            ++depth;
+        } else if (c == ')' || c == ']' || c == '>') {
+            --depth;
+        } else if (c == ':' && depth == 0) {
+            const bool prev_colon = i > 0 && text[i - 1] == ':';
+            const bool next_colon = i + 1 < text.size() && text[i + 1] == ':';
+            if (!prev_colon && !next_colon) return text.substr(i);
+        }
+    }
+    return {};
+}
+
+auto Emitter::emit_interp_expr(std::string_view text, const Token& at_tok, ValueTy& out) -> bool {
+    if (const auto spec = top_level_format_spec(text); !spec.empty()) {
+        return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
+                       std::format("插值格式说明符 '{}' 不在子集内（要 str_from_*_prec/str_pad "
+                                   "序列，交给 AST 路径）",
+                                   spec));
+    }
+    // 片段在**独立子 token 流**上解析：这就是"单遍"的边界——不建 AST，只换游标。
+    auto sub_src = std::make_shared<SourceFile>(std::string{text}, "<interp>");
+    auto sub = syntax::tokenize(sub_src);
+    if (!sub.diagnostics.empty()) {
+        return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
+                       std::format("插值片段 '{}' 有词法错误（AST 路径会报同样的 E_LEX_*）",
+                                   text));
+    }
+    auto saved_stream = std::move(ts_);
+    const auto saved_cur = cur_;
+    ts_ = std::move(sub);
+    cur_ = 0;
+    ValueTy value{};
+    bool ok = emit_expr(value, wasm::ValType::empty);
+    if (ok && !at_end()) {
+        ok = bail("插值片段必须是单个表达式（还有多余记号）");
+    }
+    ts_ = std::move(saved_stream);
+    cur_ = saved_cur;
+    if (!ok) {
+        // 失败原因来自子流（位置是 `<interp>` 的偏移）：改回外层字符串记号，
+        // 否则 `--dump-pipeline` / 强制直发诊断会指向一个不存在的文件。
+        if (outcome_ == Outcome::out_of_subset) {
+            const auto pos = pos_of(at_tok);
+            reason_ = std::format("{}:{} @ 插值片段 '{}': {}", pos.line, pos.col, text, reason_);
+            fallback_pos_ = pos;
+        }
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+auto Emitter::emit_interp_segments(std::string_view text, const Token& tok) -> bool {
+    std::size_t chunk_start = 0;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] != '(') {
+            ++i;
+            continue;
+        }
+        int depth = 0;
+        std::size_t j = i;
+        for (; j < text.size(); ++j) {
+            if (text[j] == '(') {
+                ++depth;
+            } else if (text[j] == ')') {
+                --depth;
+                if (depth == 0) break;
+            }
+        }
+        if (j >= text.size() || j + 1 >= text.size() || text[j + 1] != '$') {
+            ++i;
+            continue;
+        }
+        if (i > chunk_start) emit_print_str(text.substr(chunk_start, i - chunk_start));
+        ValueTy value{};
+        if (!emit_interp_expr(text.substr(i + 1, j - i - 1), tok, value)) return false;
+        if (value.type == wasm::ValType::empty) {
+            return bail("插值表达式没有值（void 不能插值）");
+        }
+        if (!emit_print_value(value)) return false;
+        i = j + 2;
+        chunk_start = i;
+    }
+    if (chunk_start < text.size()) emit_print_str(text.substr(chunk_start));
+    return true;
+}
+
+auto Emitter::emit_fmt_segments(std::string_view fmt) -> bool {
+    // 与 `lower` 的 println 分支逐条一致：`{}` 占位、`{{`/`}}` 转义、多余的实参照常输出。
+    // 实参与字面块**按源序**交错求值（流式：每遇到占位符才去读下一个实参）。
+    bool have_arg = (kind() == Tok::comma);
+    std::size_t chunk_start = 0;
+    for (std::size_t i = 0; i + 1 < fmt.size();) {
+        if (fmt[i] == '{' && fmt[i + 1] == ':') {
+            return bail("println 的格式说明符 `{:...}` 不在子集内（交给 AST 路径）");
+        }
+        const bool placeholder = fmt[i] == '{' && fmt[i + 1] == '}';
+        const bool escape_open = fmt[i] == '{' && fmt[i + 1] == '{';
+        const bool escape_close = fmt[i] == '}' && fmt[i + 1] == '}';
+        if (!placeholder && !escape_open && !escape_close) {
+            ++i;
+            continue;
+        }
+        if (i > chunk_start) emit_print_str(fmt.substr(chunk_start, i - chunk_start));
+        if (placeholder) {
+            // 实参不足：AST 路径对缺参的占位符**什么也不打印**，这里照抄。
+            if (have_arg) {
+                (void)take();  // ','
+                if (!emit_next_arg()) return false;
+                have_arg = (kind() == Tok::comma);
+            }
+        } else {
+            emit_print_str(escape_open ? "{" : "}");
+        }
+        i += 2;
+        chunk_start = i;
+    }
+    if (chunk_start < fmt.size()) emit_print_str(fmt.substr(chunk_start));
+    // 多余的实参：lower 在格式串扫描完之后照常逐个输出。
+    while (have_arg) {
+        (void)take();  // ','
+        if (!emit_next_arg()) return false;
+        have_arg = (kind() == Tok::comma);
+    }
+    return !failed();
+}
+
+auto Emitter::emit_next_arg() -> bool {
+    ValueTy value{};
+    if (!emit_expr(value, wasm::ValType::empty)) return false;
+    if (value.type == wasm::ValType::empty) return bail("打印实参是 void 表达式");
+    return emit_print_value(value);
+}
+
+auto Emitter::emit_print_value(const ValueTy& value) -> bool {
+    HostFn fn = HostFn::print_i32;
+    if (value.is_str) {
+        fn = HostFn::print_str;
+    } else if (value.type == wasm::ValType::f64) {
+        fn = HostFn::print_f64;
+    } else if (value.type == wasm::ValType::i64) {
+        fn = HostFn::print_i64;
+    } else if (value.type == wasm::ValType::i32 && value.is_bool) {
+        fn = HostFn::print_bool;
+    } else if (value.type == wasm::ValType::i32) {
+        fn = HostFn::print_i32;
+    } else {
+        return bail("打印实参的类型不在子集内（只支持字符串/整数/浮点/布尔）");
+    }
+    const auto index = host_index(fn);
+    if (index == kNoSlot) return bail("宿主导入未登记（driver 未传 abi 表）");
+    cb_.call(index);
+    return true;
+}
+
+auto Emitter::emit_print_call(std::string_view callee, ValueTy& out) -> bool {
+    const bool newline = callee == "println";
+    if (host_index(HostFn::out_begin) == kNoSlot) {
+        return bail("宿主导入表未提供（driver 未传 abi 表）");
+    }
+    if (kind() == Tok::r_paren) {
+        return bail("println/print 至少需要一个字符串格式串（交给 AST 路径报 E_SEMA_*）");
+    }
+    if (kind() != Tok::string_lit) {
+        return bail("println/print 的格式串必须是字符串字面量（v0.1 语义）");
+    }
+    const Token fmt_tok = take();
+    std::string fmt;
+    if (!decode_string_token(fmt_tok, fmt)) return false;
+
+    cb_.call(host_index(HostFn::out_begin));
+    if (contains_interp(fmt)) {
+        if (!emit_interp_segments(fmt, fmt_tok)) return false;
+        // 插值串自带实参；AST 路径对多余的实参**不降级**（静默丢弃），这里不猜，整体回退。
+        if (kind() == Tok::comma) return bail("插值串形式后面不接受额外实参（交给 AST 路径）");
+    } else if (!emit_fmt_segments(fmt)) {
+        return false;
+    }
+    if (newline) cb_.call(host_index(HostFn::print_nl));
+    cb_.call(host_index(HostFn::out_end));
+    if (!match(Tok::r_paren)) return bail("println/print 调用缺少 ')'");
+    out = ValueTy{};  // void
+    return true;
+}
+
+auto Emitter::match_std_string_type() -> bool {
+    // `string` 是关键字（Tok::kw_string），不是标识符——这里两种都收。
+    if (kind() != Tok::identifier || ts_.text_of(at()) != "std") return false;
+    if (kind(1) != Tok::colon_colon) return false;
+    const bool string_tok = (kind(2) == Tok::identifier || kind(2) == Tok::kw_string);
+    if (!string_tok || ts_.text_of(at(2)) != "string") return false;
+    (void)take();
+    (void)take();
+    (void)take();
+    return true;
+}
+
+// ————————————————————————————————————————————————————————————————
 // 表达式
 // ————————————————————————————————————————————————————————————————
 
@@ -405,6 +819,12 @@ auto Emitter::emit_expr(ValueTy& out, wasm::ValType expected) -> bool {
 
 auto Emitter::coerce(ValueTy& value, wasm::ValType want) -> bool {
     if (value.type == wasm::ValType::empty || want == wasm::ValType::empty) return true;
+    if (value.is_str) {
+        // 字符串句柄在 wasm 里是 i32：只接受"不要求具体数值类型"的位置。
+        // 任何数值转换（i64/f64）都不成立——子集没有 `as`，也没有字符串拼接。
+        if (want == wasm::ValType::i32) return true;
+        return bail("字符串不能隐式转成数值（子集不含 `as` 与字符串拼接）");
+    }
     if (value.type == want) return true;
     // 只做隐式加宽：cpp2 的隐式转换方向是 i32 → i64 → f64；收窄必须写 `as`（子集外）。
     if (value.type == wasm::ValType::i32 && want == wasm::ValType::i64) {
@@ -428,22 +848,23 @@ auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> b
         const Token op = take();
         if (op.kind == Tok::amp_amp || op.kind == Tok::pipe_pipe) {
             // 短路求值：`&&` = if(lhs) rhs else 0；`||` = if(lhs) 1 else rhs。
-            if (!is_bool_like(out.type)) return bail("逻辑运算只支持 bool/i32 操作数");
+            if (out.is_str || !is_bool_like(out.type)) return bail("逻辑运算只支持 bool/i32 操作数");
             open_if(wasm::ValType::i32);
             ValueTy rhs{};
             if (op.kind == Tok::amp_amp) {
                 if (!emit_binary(bp + 1, rhs, wasm::ValType::i32)) return false;
-                if (!is_bool_like(rhs.type)) return bail("`&&` 右侧必须是 bool/i32");
+                if (rhs.is_str || !is_bool_like(rhs.type)) return bail("`&&` 右侧必须是 bool/i32");
                 cb_.else_();
                 cb_.i32_const(0);
             } else {
                 cb_.i32_const(1);
                 cb_.else_();
                 if (!emit_binary(bp + 1, rhs, wasm::ValType::i32)) return false;
-                if (!is_bool_like(rhs.type)) return bail("`||` 右侧必须是 bool/i32");
+                if (rhs.is_str || !is_bool_like(rhs.type)) return bail("`||` 右侧必须是 bool/i32");
             }
             close_block();
-            out.type = wasm::ValType::i32;
+            out = ValueTy{wasm::ValType::i32};
+            out.is_bool = true;
             continue;
         }
         ValueTy rhs{};
@@ -457,6 +878,9 @@ auto Emitter::emit_binop(Tok op, ValueTy& out, const ValueTy& rhs) -> bool {
     if (out.type == wasm::ValType::empty || rhs.type == wasm::ValType::empty) {
         return bail("void 表达式参与运算");
     }
+    if (out.is_str || rhs.is_str) {
+        return bail("字符串运算（拼接与比较）不在子集内");
+    }
     // 右侧已压在栈顶：类型不同就把它就地加宽到左侧类型（左侧在栈里，无法事后改）。
     if (rhs.type != out.type) {
         ValueTy adjusted = rhs;
@@ -465,6 +889,7 @@ auto Emitter::emit_binop(Tok op, ValueTy& out, const ValueTy& rhs) -> bool {
     const auto t = out.type;
     const bool i32 = t == wasm::ValType::i32;
     const bool i64 = t == wasm::ValType::i64;
+    bool comparison = false;
     switch (op) {
         case Tok::plus:
             cb_.op(i32 ? wasm::Op::i32_add : i64 ? wasm::Op::i64_add : wasm::Op::f64_add);
@@ -485,29 +910,37 @@ auto Emitter::emit_binop(Tok op, ValueTy& out, const ValueTy& rhs) -> bool {
         case Tok::eq_eq:
             cb_.op(i32 ? wasm::Op::i32_eq : i64 ? wasm::Op::i64_eq : wasm::Op::f64_eq);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         case Tok::bang_eq:
             cb_.op(i32 ? wasm::Op::i32_ne : i64 ? wasm::Op::i64_ne : wasm::Op::f64_ne);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         case Tok::lt:
             cb_.op(i32 ? wasm::Op::i32_lt_s : i64 ? wasm::Op::i64_lt_s : wasm::Op::f64_lt);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         case Tok::lt_eq:
             cb_.op(i32 ? wasm::Op::i32_le_s : i64 ? wasm::Op::i64_le_s : wasm::Op::f64_le);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         case Tok::gt:
             cb_.op(i32 ? wasm::Op::i32_gt_s : i64 ? wasm::Op::i64_gt_s : wasm::Op::f64_gt);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         case Tok::gt_eq:
             cb_.op(i32 ? wasm::Op::i32_ge_s : i64 ? wasm::Op::i64_ge_s : wasm::Op::f64_ge);
             out.type = wasm::ValType::i32;
+            comparison = true;
             break;
         default: return bail("运算符不在子集内");
     }
+    // 比较结果是 bool：打印走 print_bool（与 AST 路径的 Prim::bool_ 一致）。
+    if (comparison) out.is_bool = true;
     return true;
 }
 
@@ -531,9 +964,10 @@ auto Emitter::emit_unary(ValueTy& out, wasm::ValType expected) -> bool {
     if (kind() == Tok::bang) {
         (void)take();
         if (!emit_unary(out, wasm::ValType::i32)) return false;
-        if (!is_bool_like(out.type)) return bail("一元 `!` 只支持 bool/i32");
+        if (out.is_str || !is_bool_like(out.type)) return bail("一元 `!` 只支持 bool/i32");
         cb_.op(wasm::Op::i32_eqz);
-        out.type = wasm::ValType::i32;
+        out = ValueTy{wasm::ValType::i32};
+        out.is_bool = true;
         return true;
     }
     return emit_primary(out, expected);
@@ -585,20 +1019,51 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                 return bail("bool 字面量赋给数值类型需要显式转换（子集外）");
             }
             cb_.i32_const(tok.kind == Tok::kw_true ? 1 : 0);
-            out.type = wasm::ValType::i32;
+            out = ValueTy{wasm::ValType::i32};
+            out.is_bool = true;
+            return true;
+        }
+        case Tok::string_lit: {
+            std::string text;
+            if (!decode_string_token(tok, text)) return false;
+            (void)take();
+            if (contains_interp(text)) {
+                // 插值当**值**用要 str_from_* + str_concat 序列（AST 路径的 interp_string 降级），
+                // 本子集只把插值发到 print 通道，所以这里整体回退。
+                return bail("插值字符串只在 `std::println`/`std::print` 的实参位置进子集");
+            }
+            const auto offset = intern_string(text);
+            cb_.i32_const(static_cast<std::int32_t>(offset));
+            out = ValueTy{wasm::ValType::i32};
+            out.is_str = true;
             return true;
         }
         case Tok::identifier: {
             const auto name = ts_.text_of(tok);
+            if (kind(1) == Tok::colon_colon) {
+                // 限定名：本子集只认 `std::print` / `std::println`（宿主导入通道）。
+                if (kind(2) == Tok::identifier && kind(3) == Tok::l_paren) {
+                    const auto callee = ts_.text_of(at(2));
+                    if (name == "std" && (callee == "println" || callee == "print")) {
+                        (void)take();  // std
+                        (void)take();  // ::
+                        (void)take();  // println/print
+                        if (!match(Tok::l_paren)) return bail("调用缺少 '('");
+                        return emit_print_call(callee, out);
+                    }
+                }
+                return bail("限定名（`a::b`）不在子集内");
+            }
             if (kind(1) != Tok::l_paren) {
-                if (kind(1) == Tok::colon_colon) return bail("限定名（`a::b`）不在子集内");
                 const Binding* binding = lookup_local(name);
                 if (binding == nullptr) {
                     return bail("未知名字（子集只支持已声明的局部变量与顶层函数）");
                 }
                 (void)take();
                 cb_.local_get(binding->index);
-                out.type = binding->type;
+                out = ValueTy{binding->type};
+                out.is_str = binding->is_str;
+                out.is_bool = binding->is_bool;
                 return true;
             }
             (void)take();  // 名字
@@ -643,6 +1108,10 @@ auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& o
     // 拷贝签名：发射实参期间 `slots_` 可能再次增长（签名收集占用新槽），
     // 持有引用会悬垂。
     const wasm::FuncType fn_type = slot.type;
+    // 返回类型是 bool 时打印要走 print_bool（wasm 签名里同样是 i32）。
+    const bool bool_result = slot.bool_result;
+    // `call` 的立即数是 funcidx（导入在前，与槽下标不同）。
+    const auto funcidx = slot.funcidx;
     // 实参：按形参类型逐个发射（字面量据此适配）。
     for (std::size_t i = 0; i < fn_type.params.size(); ++i) {
         if (i > 0 && !match(Tok::comma)) {
@@ -654,8 +1123,9 @@ auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& o
     }
     if (match(Tok::comma)) return bail(std::format("调用 '{}' 的实参多于形参", name));
     if (!match(Tok::r_paren)) return bail("调用缺少 ')'");
-    cb_.call(index);
-    out.type = fn_type.results.empty() ? wasm::ValType::empty : fn_type.results[0];
+    cb_.call(funcidx);
+    out = ValueTy{fn_type.results.empty() ? wasm::ValType::empty : fn_type.results[0]};
+    out.is_bool = bool_result;
     return true;
 }
 
@@ -713,7 +1183,7 @@ auto Emitter::emit_if(bool& terminates) -> bool {
     (void)take();  // if
     ValueTy cond{};
     if (!emit_expr(cond, wasm::ValType::i32)) return false;
-    if (!is_bool_like(cond.type)) return bail("if 条件必须是 bool/i32");
+    if (cond.is_str || !is_bool_like(cond.type)) return bail("if 条件必须是 bool/i32");
     open_if(wasm::ValType::empty);
     bool then_terminates = false;
     if (!emit_block(then_terminates)) return false;
@@ -742,7 +1212,7 @@ auto Emitter::emit_while() -> bool {
     loops_.push_back(LoopCtx{exit_label, loop_label});
     ValueTy cond{};
     if (!emit_expr(cond, wasm::ValType::i32)) return false;
-    if (!is_bool_like(cond.type)) return bail("while 条件必须是 bool/i32");
+    if (cond.is_str || !is_bool_like(cond.type)) return bail("while 条件必须是 bool/i32");
     cb_.op(wasm::Op::i32_eqz);
     cb_.br_if(1);  // 条件为假 → 跳出退出块（深度 1 = 退出块）
     bool body_terminates = false;
@@ -886,21 +1356,42 @@ auto Emitter::emit_binding() -> bool {
         if (value.type == wasm::ValType::empty) return bail("绑定到 void 表达式");
         const auto index = alloc_local(value.type);
         cb_.local_set(index);
-        declare_name(name, Binding{index, value.type});
+        Binding binding{index, value.type};
+        binding.is_str = value.is_str;
+        binding.is_bool = value.is_bool;
+        declare_name(name, binding);
         return expect_semicolon();
     }
     if (match(Tok::colon)) {
+        // `s: std::string = "..."`：字符串的表示与 AST 路径一致（i32 头偏移），
+        // 只是签名层无法区分 i32/string，所以字符串**参数/返回值**仍不在子集内。
+        if (match_std_string_type()) {
+            if (!match(Tok::eq)) return bail("局部声明必须是 `x: std::string = expr;`");
+            ValueTy value{};
+            if (!emit_expr(value, wasm::ValType::i32)) return false;
+            if (!value.is_str) return bail("std::string 局部的初始值必须是字符串");
+            const auto index = alloc_local(wasm::ValType::i32);
+            cb_.local_set(index);
+            Binding binding{index, wasm::ValType::i32};
+            binding.is_str = true;
+            declare_name(name, binding);
+            return expect_semicolon();
+        }
+        const bool is_bool = (kind() == Tok::kw_bool);
         wasm::ValType type = wasm::ValType::empty;
         if (!parse_type(type)) return false;
         if (!match(Tok::eq)) return bail("局部声明必须是 `x: T = expr;`");
         ValueTy value{};
         if (!emit_expr(value, type)) return false;
         if (value.type == wasm::ValType::empty) return bail("绑定到 void 表达式");
+        if (value.is_str) return bail("字符串不能绑到数值类型（子集外）");
         if (!coerce(value, type)) return false;
         if (value.type != type) return bail("初始值类型与声明的局部类型不一致");
         const auto index = alloc_local(type);
         cb_.local_set(index);
-        declare_name(name, Binding{index, type});
+        Binding binding{index, type};
+        binding.is_bool = is_bool;
+        declare_name(name, binding);
         return expect_semicolon();
     }
     if (!match(Tok::eq)) return bail("该声明/赋值形态不在子集内");
@@ -910,6 +1401,7 @@ auto Emitter::emit_binding() -> bool {
     ValueTy value{};
     if (!emit_expr(value, target.type)) return false;
     if (value.type == wasm::ValType::empty) return bail("赋值右侧是 void 表达式");
+    if (value.is_str != target.is_str) return bail("字符串与非字符串之间的赋值不在子集内");
     if (!coerce(value, target.type)) return false;
     if (value.type != target.type) return bail("赋值右侧类型与局部变量不一致");
     cb_.local_set(target.index);
@@ -935,6 +1427,8 @@ auto Emitter::slot_of(std::string_view name) const -> std::uint32_t {
     return it == by_name_.end() ? kNoSlot : it->second;
 }
 
+/// 预留一格函数槽，返回的是 **`slots_` 的下标**；funcidx 记在 `FnSlot::funcidx` 里
+/// （两者只有在"没有任何宿主导入"时才相等，不能混用）。
 auto Emitter::reserve_slot(std::string_view name, wasm::FuncType type, SourcePos pos, bool deduced)
     -> std::uint32_t {
     FnSlot slot{};
@@ -942,10 +1436,15 @@ auto Emitter::reserve_slot(std::string_view name, wasm::FuncType type, SourcePos
     slot.type = std::move(type);
     slot.pos = pos;
     slot.deduced = deduced;
-    // 占位：立刻在函数索引空间里占一格（declare_func 追加 ⇒ 返回的索引就是槽下标）。
-    const auto index = builder_.declare_func(slot.type);
+    // 占位：立刻在函数索引空间里占一格。wasm 导入永远排在本地函数之前，所以这里拿到的
+    // funcidx 与槽下标必须分开记（宿主导入会让两者相差一个固定偏移）。
+    slot.funcidx = builder_.declare_func(slot.type);
     slots_.push_back(std::move(slot));
+    const auto index = static_cast<std::uint32_t>(slots_.size() - 1);
     by_name_.emplace(name, index);
+    // 从这一刻起 funcidx 空间里"导入之后的部分"开张：再登记导入就会让已发出的
+    // `call` 立即数整体错位（wasm 的导入永远排在本地函数之前），所以宿主导入必须提前。
+    funcs_declared_ = true;
     return index;
 }
 
@@ -972,7 +1471,8 @@ auto Emitter::skip_balanced(std::size_t& i, Tok open, Tok close) const -> bool {
 }
 
 auto Emitter::scan_one_signature(std::size_t i, std::string_view& name, wasm::FuncType& type,
-                                 bool& deduced, SourcePos& pos, std::size_t& next) const -> bool {
+                                 bool& deduced, bool& bool_result, SourcePos& pos,
+                                 std::size_t& next) const -> bool {
     const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
     if (i > last || toks()[i].kind != Tok::identifier) return false;
     name = ts_.text_of(toks()[i]);
@@ -1009,8 +1509,10 @@ auto Emitter::scan_one_signature(std::size_t i, std::string_view& name, wasm::Fu
             ++i;
         } else {
             wasm::ValType result = wasm::ValType::empty;
+            const bool result_is_bool = (toks()[i].kind == Tok::kw_bool);
             if (!scan_type_at(i, result)) return false;
             type.results.push_back(result);
+            bool_result = result_is_bool;
         }
     }
     // 跳过函数体/原型尾部：`= { ... }` / `= expr ;` / `;`
@@ -1063,12 +1565,16 @@ auto Emitter::collect_signatures() -> bool {
             std::string_view name{};
             wasm::FuncType type{};
             bool deduced = false;
+            bool bool_result = false;
             SourcePos pos{};
             std::size_t next = i;
-            if (!scan_one_signature(i, name, type, deduced, pos, next)) {
+            if (!scan_one_signature(i, name, type, deduced, bool_result, pos, next)) {
                 return bail("顶层签名收集失败（该文件不在直发子集内）");
             }
-            if (slot_of(name) == kNoSlot) (void)reserve_slot(name, std::move(type), pos, deduced);
+            if (slot_of(name) == kNoSlot) {
+                const auto index = reserve_slot(name, std::move(type), pos, deduced);
+                slots_[index].bool_result = bool_result;
+            }
             i = next;
             continue;
         }
@@ -1093,6 +1599,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     // 形参表：`(a: i32, b: i32)`
     wasm::FuncType type{};
     std::vector<std::string_view> param_names{};
+    std::vector<bool> param_is_bool{};
     (void)take();  // '('
     if (kind() != Tok::r_paren) {
         for (;;) {
@@ -1102,9 +1609,11 @@ auto Emitter::emit_toplevel_function() -> bool {
             if (!match(Tok::colon)) {
                 return bail("形参必须写成 `名字: 类型`（修饰符 in/out/inout 不在子集内）");
             }
+            const bool param_bool = (kind() == Tok::kw_bool);
             wasm::ValType param_type = wasm::ValType::empty;
             if (!parse_type(param_type)) return false;
             param_names.push_back(param_name);
+            param_is_bool.push_back(param_bool);
             type.params.push_back(param_type);
             if (match(Tok::comma)) continue;
             break;
@@ -1112,10 +1621,12 @@ auto Emitter::emit_toplevel_function() -> bool {
     }
     if (!match(Tok::r_paren)) return bail("形参表缺少 ')'");
 
+    bool result_is_bool = false;
     if (match(Tok::arrow)) {
         if (kind() == Tok::identifier && text() == "_") {
             return bail("返回类型推导 `-> _` 不在本子集内（只有被前向引用时才有 E_SEM_0008）");
         }
+        result_is_bool = (kind() == Tok::kw_bool);
         wasm::ValType result = wasm::ValType::empty;
         if (!parse_type(result)) return false;
         type.results.push_back(result);
@@ -1129,6 +1640,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     } else if (!(slots_[index].type == type)) {
         return bail("函数签名与前向签名收集不一致");
     }
+    slots_[index].bool_result = result_is_bool;
     FnSlot& slot = slots_[index];
 
     // 原型（`f: (a: i32) -> i32;`）：
@@ -1151,7 +1663,9 @@ auto Emitter::emit_toplevel_function() -> bool {
     expr_depth_ = 0;
     fn_result_ = type.results.empty() ? wasm::ValType::empty : type.results[0];
     for (std::size_t p = 0; p < param_names.size(); ++p) {
-        declare_name(param_names[p], Binding{static_cast<std::uint32_t>(p), type.params[p]});
+        Binding param_binding{static_cast<std::uint32_t>(p), type.params[p]};
+        param_binding.is_bool = param_is_bool[p];
+        declare_name(param_names[p], param_binding);
     }
 
     bool terminates = false;
@@ -1181,7 +1695,8 @@ auto Emitter::emit_toplevel_function() -> bool {
     // 而不是把栈上的垃圾当返回值。
     if (fn_result_ != wasm::ValType::empty && terminates) cb_.unreachable();
     cb_.end();  // 函数体结束
-    builder_.define_func(index, locals_, std::move(cb_).take());
+    // 填函数体要用 **funcidx**（导入排在本地函数之前，与槽下标不同）。
+    builder_.define_func(slots_[index].funcidx, locals_, std::move(cb_).take());
     // 注意：不能用一个跨函数体存活的 `FnSlot&`——函数体里的前向引用会让 `slots_` 增长
     // （vector 重新分配），引用会悬垂。这里按索引重新取。
     slots_[index].defined = true;
@@ -1217,10 +1732,25 @@ auto Emitter::finish_module() -> Result {
         result.diagnostics.push_back(std::move(diag));
         return result;
     }
+    // 字符串常量池 → 主动数据段（与 AST 路径同一个起始地址与同一种条目布局）。
+    if (!string_blob_.empty()) {
+        std::vector<std::uint8_t> bytes{};
+        bytes.reserve(string_blob_.size());
+        for (char c : string_blob_) bytes.push_back(static_cast<std::uint8_t>(c));
+        (void)builder_.add_data(kDataBase, std::move(bytes));
+    }
+    // 页数按"数据段装得下"向上取整（AST 路径同一条算式），至少 1 页。
+    {
+        const std::uint64_t need = static_cast<std::uint64_t>(kDataBase) + string_blob_.size();
+        auto pages = static_cast<std::uint32_t>((need + 0xFFFFull) / 0x10000ull);
+        if (pages == 0) pages = 1;
+        builder_.set_memory(pages, 65536);
+    }
     const auto main_slot = slot_of("main");
     if (main_slot != kNoSlot) {
-        builder_.add_export("_start", wasm::ExternKind::func, main_slot);
-        builder_.add_export("main", wasm::ExternKind::func, main_slot);
+        const auto main_func = slots_[main_slot].funcidx;
+        builder_.add_export("_start", wasm::ExternKind::func, main_func);
+        builder_.add_export("main", wasm::ExternKind::func, main_func);
         result.has_main = true;
     }
     result.outcome = Outcome::compiled;
@@ -1245,6 +1775,8 @@ auto Emitter::run() -> Result {
     }
     // 本模块的线性内存：与 AST 路径一致给 1 页起（宿主 set_argv 会写 argv 头）。
     builder_.set_memory(1, 65536);
+    // 宿主导入必须在任何本地函数声明之前登记（funcidx 空间：导入在前）。
+    if (!prescan_host()) return finish_module();
     while (!failed() && !at_end()) {
         if (kind() == Tok::kw_import) {
             // `import std;` 等导入声明：直发子集不解析任何宿主符号，直接跳过。

@@ -103,6 +103,19 @@ struct HostFixture {
     return out;
 }
 
+/// "折叠/内联让产物更小"这类对照的**基线**：固定走 AST 慢速路径。
+///
+/// 为什么必须固定：`--opt` 档按 §12.1 的推论直接走 AST（直发器不做优化），而默认路径
+/// 自 v0.24 起会接手子集内的脚本（字符串 / 插值 / `std::println`）。若基线不固定，
+/// 比的就不是"折叠 pass 让字节变少"，而是"直发产物 vs AST 产物"——两个不同的问题，
+/// 且方向可能反过来（直发本来就更小）。固定在同一条前端路径上，断言才在量它该量的东西。
+[[nodiscard]] auto compile_ast_baseline(std::string_view src, std::string_view name)
+    -> driver::CompileResult {
+    driver::CompileOptions po{};
+    po.pipeline = driver::Pipeline::force_ast;
+    return driver::compile_text(std::string{src}, std::string{name}, po);
+}
+
 }  // namespace
 
 // FEAT-STD-001：标量元素的 vector —— 初始化列表一次定容、push_back 扩容、
@@ -1815,7 +1828,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt-plain>");
+    auto plain = compile_ast_baseline(src, "<opt-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -1841,7 +1854,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt2-plain>");
+    auto plain = compile_ast_baseline(src, "<opt2-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -1866,7 +1879,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt3-plain>");
+    auto plain = compile_ast_baseline(src, "<opt3-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -2116,7 +2129,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt4-plain>");
+    auto plain = compile_ast_baseline(src, "<opt4-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -2371,7 +2384,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt5-plain>");
+    auto plain = compile_ast_baseline(src, "<opt5-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -2739,7 +2752,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt6-plain>");
+    auto plain = compile_ast_baseline(src, "<opt6-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;
@@ -2765,7 +2778,7 @@ main: () -> int = {
     return 0;
 }
 )";
-    auto plain = driver::compile_text(src, "<opt7-plain>");
+    auto plain = compile_ast_baseline(src, "<opt7-plain>");
     CUPEL_CHECK(plain.ok());
     cupel::driver::CompileOptions co{};
     co.lower.fold_constants = true;

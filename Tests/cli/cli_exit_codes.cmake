@@ -103,12 +103,17 @@ cli_expect("未知选项" 2 STDERR_HAS "--nope" CMD ok.cc2 --nope)
 cli_expect("main(args)" 0 STDOUT "argc=2\n[one]\n[two]\n" CMD argv.cc2 one two)
 
 # ⑩ cupelc -O1：优化档位必须可观察（产物更小）
+# 两侧都钉在 `--pipeline=ast` 上：本条量的是"折叠/内联让产物变小"，不是"直发 vs AST"
+# （§12.1 明确允许两条前端的产物不同；v0.24 起这段脚本已能被单遍直发接手，不钉住的话
+# O0 是直发产物、O1 是 AST 产物，尺寸对比就变成两条前端比大小了）。
 if(DEFINED CUPELC AND DEFINED OUT)
     file(WRITE "${OUT}/_cupelc_opt.cc2"
          "import std;\nmain: () -> int = {\n    x := 7;\n    a := x + 0;\n    std::println(\"(a)$\");\n    return 0;\n}\n")
-    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" -o "${OUT}/_cupelc_o0.wasm"
+    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" --pipeline=ast
+                            -o "${OUT}/_cupelc_o0.wasm"
                     RESULT_VARIABLE rc0 OUTPUT_QUIET ERROR_QUIET)
-    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" -O1 -o "${OUT}/_cupelc_o1.wasm"
+    execute_process(COMMAND "${CUPELC}" "${OUT}/_cupelc_opt.cc2" -O1 --pipeline=ast
+                            -o "${OUT}/_cupelc_o1.wasm"
                     RESULT_VARIABLE rc1 OUTPUT_QUIET ERROR_QUIET)
     math(EXPR n "${checks} + 1")
     set(checks ${n})

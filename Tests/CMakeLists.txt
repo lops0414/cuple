@@ -119,6 +119,30 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/build/perfrun/indep_8.cc2)
     set_tests_properties(cupel_thread_scaling PROPERTIES LABELS "ci" TIMEOUT 1800)
 endif()
 
+# §12.1 双路一致性门禁（FEAT-F5-STR-001）：遍历 examples/*.cc2，凡是走 direct 的示例，
+# direct 与 force_ast 的 stdout + 退出码必须逐字节一致。脚本顺手把 direct 覆盖率打进日志，
+# 覆盖率的来源只有这里一处（不是手工数）。
+add_test(NAME cupel_pipeline_diff
+         COMMAND ${CMAKE_COMMAND}
+                 -DCUPEL=$<TARGET_FILE:cupel>
+                 -DEXAMPLES=${PROJECT_SOURCE_DIR}/examples
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/pipeline_diff.cmake
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cupel_pipeline_diff PROPERTIES LABELS "ci" TIMEOUT 300)
+
+# §12.1 **全量**门禁（用户 2026-11-28 明确要求：不是"至少一半"，是"必须全量都一致"）：
+# 所有 examples/*.cc2 必须走 `pipeline=direct`，且与 AST 路径 stdout/退出码逐字节一致。
+# 在清零之前这条是**红的**——它把用户的要求钉成机器判据，`EXPECTED_FALLBACK` 只许变小。
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME cupel_direct_coverage
+             COMMAND ${Python3_EXECUTABLE}
+                     ${PROJECT_SOURCE_DIR}/tools/ci/check_direct_coverage.py
+                     --cupel $<TARGET_FILE:cupel>
+                     --examples ${PROJECT_SOURCE_DIR}/examples)
+    set_tests_properties(cupel_direct_coverage PROPERTIES LABELS "ci" TIMEOUT 600)
+endif()
+
 # §16.3 wasm 规范一致性：20 个核心 .wast 必须 0 失败。
 # 语料 ref/wasm-spec 是 gitignored 的施工参照 → 只在存在时注册（CI 上没有语料，不能因此判红）。
 if(EXISTS ${PROJECT_SOURCE_DIR}/ref/wasm-spec/test/core)

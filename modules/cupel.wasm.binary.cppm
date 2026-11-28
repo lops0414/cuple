@@ -714,6 +714,13 @@ auto ModuleBuilder::finish() const -> std::vector<std::byte> {
         push_section(out, kSectionStart, body);
     }
     if (!elems_.empty()) push_section(out, kSectionElem, encode_elems());
+    // data count 段：有数据段时补上（规范允许；`memory.init`/`data.drop` 时**必需**）。
+    // 以前编码器从不发这一段，凡是用 bulk memory 的模块都会被自己的解码器判畸形。
+    if (!data_.empty()) {
+        std::vector<std::byte> body;
+        push_u32(body, static_cast<std::uint32_t>(data_.size()));
+        push_section(out, 12, body);
+    }
     if (!funcs_.empty()) push_section(out, kSectionCode, encode_code());
     if (!data_.empty()) push_section(out, kSectionData, encode_data());
     for (const auto& [name, payload] : custom_) {
@@ -734,6 +741,68 @@ auto ModuleBuilder::finish() const -> std::vector<std::byte> {
 namespace cupel::wasm {
 
 namespace {
+
+/// 规范 §5.2.4：`name` 是 UTF-8 编码的字节序列，**必须**是合法 UTF-8。
+/// 拒绝：截断的多字节序列、非续字节、overlong 编码、UTF-16 代理区 (U+D800..U+DFFF)、
+/// 以及超出 U+10FFFF 的码点。这些属于"畸形模块"（malformed），必须解码期失败；
+/// 以前 `name()` 只做长度拷贝，utf8-*.wast 的 708 条畸形字节串全被当成合法名字。
+[[nodiscard]] auto utf8_well_formed(std::span<const std::byte> s) noexcept -> bool {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto b = static_cast<std::uint8_t>(s[i]);
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        std::size_t cont = 0;
+        std::uint32_t cp = 0;
+        std::uint32_t min = 0;
+        if ((b & 0xE0) == 0xC0) {
+            cont = 1;
+            cp = b & 0x1Fu;
+            min = 0x80;
+        } else if ((b & 0xF0) == 0xE0) {
+            cont = 2;
+            cp = b & 0x0Fu;
+            min = 0x800;
+        } else if ((b & 0xF8) == 0xF0) {
+            cont = 3;
+            cp = b & 0x07u;
+            min = 0x10000;
+        } else {
+            return false;  // 0x80..0xBF 起头，或 0xF8..0xFF
+        }
+        if (i + cont >= s.size()) return false;
+        for (std::size_t k = 1; k <= cont; ++k) {
+            const auto c = static_cast<std::uint8_t>(s[i + k]);
+            if ((c & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (c & 0x3Fu);
+        }
+        if (cp < min) return false;                        // overlong
+        if (cp >= 0xD800u && cp <= 0xDFFFu) return false;  // 代理区
+        if (cp > 0x10FFFFu) return false;
+        i += cont + 1;
+    }
+    return true;
+}
+
+/// 有符号 LEB128（`bits` = 目标有效位宽 32/33/64）。
+///
+/// 规范（binary/values.rst）要求：编码**不得超过**最大字节数，且最后一个字节里
+/// 超出位宽的"未使用位"必须全是符号位的延伸。以前只检查了"字节数上限 + 提前结束"，
+/// 于是 `\80\80\80\80\10`（i32 值 2^32，第 5 字节未使用位非零）这类畸形编码被当成 0
+/// 收下——binary-leb128.wast 的 "integer representation too long" / "unused bits"
+/// 整组用例都靠这条判定。
+[[nodiscard]] auto sleb_ok(std::uint8_t byte, int bits, int index) noexcept -> bool {
+    const int used = bits - 7 * index;  // 本字节的有效位数（1..7）
+    if (used < 1 || used > 7) return false;
+    const auto value_mask = static_cast<std::uint8_t>((1u << used) - 1);
+    const auto sign_bit = static_cast<std::uint8_t>(1u << (used - 1));
+    const auto unused = static_cast<std::uint8_t>(byte & 0x7F & ~value_mask);
+    const auto want = (byte & sign_bit) != 0 ? static_cast<std::uint8_t>(0x7F & ~value_mask)
+                                             : std::uint8_t{0};
+    return (byte & 0x80) == 0 && unused == want;
+}
 
 struct Reader {
     std::span<const std::byte> in;
@@ -762,6 +831,11 @@ struct Reader {
         for (int i = 0; i < 5; ++i) {
             const auto b = u8();
             if (!ok()) return 0;
+            // 第 5 个字节只有低 4 位有效（28+4=32），高位（含续位）非零即畸形。
+            if (i == 4 && (b & 0xF0) != 0) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
+            }
             result |= static_cast<std::uint32_t>(b & 0x7F) << shift;
             if ((b & 0x80) == 0) return result;
             shift += 7;
@@ -781,15 +855,13 @@ struct Reader {
         for (int i = 0; i < 10; ++i) {
             const auto b = u8();
             if (!ok()) return 0;
-            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
-            if ((b & 0x80) == 0) {
-                // 第 10 字节只允许低 1 位（64 位），高位非零是非法编码。
-                if (i == 9 && (b & 0x7E) != 0) {
-                    fail(ErrCode::wasm_bad_section);
-                    return 0;
-                }
-                return result;
+            // 第 10 个字节只有低 1 位有效（63+1=64）。
+            if (i == 9 && (b & 0xFE) != 0) {
+                fail(ErrCode::wasm_bad_section);
+                return 0;
             }
+            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return result;
             shift += 7;
             if (i == 9) {
                 fail(ErrCode::wasm_bad_section);
@@ -799,50 +871,34 @@ struct Reader {
         return result;
     }
 
-    auto s64() -> std::int64_t {
+    /// 有符号 LEB128，按位宽校验未使用位（见 sleb_ok）。
+    auto sleb(int bits) -> std::int64_t {
+        const int max_bytes = (bits + 6) / 7;
         std::uint64_t result = 0;
         std::uint32_t shift = 0;
         std::uint8_t b = 0;
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < max_bytes; ++i) {
             b = u8();
             if (!ok()) return 0;
-            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
-            shift += 7;
-            if ((b & 0x80) == 0) break;
-            if (i == 9) {
+            if (i == max_bytes - 1 && !sleb_ok(b, bits, i)) {
                 fail(ErrCode::wasm_bad_section);
                 return 0;
             }
+            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
+            shift += 7;
+            if ((b & 0x80) == 0) break;
         }
         if (shift < 64 && (b & 0x40) != 0) result |= (~0ull) << shift;
         return static_cast<std::int64_t>(result);
     }
 
+    auto s32() -> std::int32_t { return static_cast<std::int32_t>(sleb(32)); }
+
+    auto s64() -> std::int64_t { return sleb(64); }
+
     /// 有符号 LEB128，最多 5 字节（33 位有效位）：typed-refs 的堆类型（heap type）在
-    /// 二进制里是 s33（binary/types.rst）。返回值若超出 [-2^32, 2^32) 视为非法编码。
-    auto s33() -> std::int64_t {
-        std::uint64_t result = 0;
-        std::uint32_t shift = 0;
-        std::uint8_t b = 0;
-        for (int i = 0; i < 5; ++i) {
-            b = u8();
-            if (!ok()) return 0;
-            result |= static_cast<std::uint64_t>(b & 0x7F) << shift;
-            shift += 7;
-            if ((b & 0x80) == 0) break;
-            if (i == 4) {
-                fail(ErrCode::wasm_bad_section);
-                return 0;
-            }
-        }
-        if (shift < 64 && (b & 0x40) != 0) result |= (~0ull) << shift;
-        const auto v = static_cast<std::int64_t>(result);
-        if (v < -0x1'0000'0000ll || v > 0xFFFF'FFFFll) {
-            fail(ErrCode::wasm_bad_section);
-            return 0;
-        }
-        return v;
-    }
+    /// 二进制里是 s33（binary/types.rst）。
+    auto s33() -> std::int64_t { return sleb(33); }
 
     /// 4/8 字节小端原样读入（浮点常量**必须**走这里）。
     /// 经 `float`/`double` 中转会把 signaling NaN quiet 掉（`0x7f80f1e2` → `0x7fc0f1e2`），
@@ -865,11 +921,16 @@ struct Reader {
             fail(ErrCode::wasm_truncated);
             return {};
         }
+        const auto bytes = in.subspan(pos, len);
+        pos += len;
+        // 畸形 UTF-8 是**解码期**失败（规范 §5.2.4），不能拖到 validator。
+        if (!utf8_well_formed(bytes)) {
+            fail(ErrCode::wasm_bad_section);
+            return {};
+        }
         std::string s;
         s.reserve(len);
-        for (std::uint32_t i = 0; i < len; ++i) {
-            s.push_back(static_cast<char>(static_cast<std::uint8_t>(in[pos++])));
-        }
+        for (std::byte b : bytes) s.push_back(static_cast<char>(static_cast<std::uint8_t>(b)));
         return s;
     }
 
@@ -1039,11 +1100,35 @@ struct OpenStruct {
     if (with_locals) {
         const auto local_run_count = r.u32();
         if (!r.ok()) return false;
+        // 先读后物化：规范要求"局部变量总数 ≤ 2^32-1"（§5.5.6），超出即畸形；
+        // 而旧实现一边读一边 push_back，`\ff\ff\ff\ff\0f` 这种声明会直接把进程撑爆。
+        struct LocalRun {
+            std::uint32_t count;
+            ValType type;
+        };
+        std::vector<LocalRun> runs;
+        runs.reserve(local_run_count < 1024 ? local_run_count : 1024);
+        std::uint64_t total = 0;
         for (std::uint32_t i = 0; i < local_run_count; ++i) {
             const auto count = r.u32();
             const auto t = static_cast<ValType>(r.u8());
             if (!r.ok()) return false;
-            for (std::uint32_t k = 0; k < count; ++k) f.locals.push_back(t);
+            total += count;
+            if (total > 0xFFFF'FFFFull) {
+                why = "too many locals";
+                return false;
+            }
+            runs.push_back({count, t});
+        }
+        // 资源上限（不是规范约束）：本实现不物化超大局部变量表。合法但过大的模块
+        // 由调用方按"驱动资源上限"处理，不在这里假装畸形。
+        constexpr std::uint64_t kMaxDecodedLocals = 1ull << 20;
+        if (total > kMaxDecodedLocals) {
+            why = std::format("局部变量数量 {} 超出本实现资源上限", total);
+            return false;
+        }
+        for (const auto& run : runs) {
+            for (std::uint32_t k = 0; k < run.count; ++k) f.locals.push_back(run.type);
         }
     }
 
@@ -1156,8 +1241,26 @@ struct OpenStruct {
                 break;
             case Imm::localidx: raw.u1 = r.u32(); break;
             case Imm::globalidx: raw.u1 = r.u32(); break;
-            case Imm::memarg:
-                raw.u1 = r.u32();  // align（2 的幂的指数）
+            case Imm::memarg: {
+                const auto flags = r.u32();
+                // wasm 3.0 的 memarg：低 6 位是对齐指数，第 6 位（0x40）表示后面跟 memidx，
+                // 更高的位未使用 ⇒ `align=128`（`\80\01`）这类编码是畸形（align.wast:967）。
+                if (flags >= 0x80) {
+                    r.fail(ErrCode::wasm_bad_section);
+                    break;
+                }
+                raw.u1 = flags & 0x3F;  // align（2 的幂的指数）
+                if ((flags & 0x40) != 0) {
+                    // 多内存形态：flags 第 6 位置位后跟一个 memidx（binary/instructions.rst）。
+                    // 本实现只支持 0 号内存：memidx=0 时等价于单内存形态直接收下；
+                    // 非 0 说明这个模块依赖多内存，解码失败退回（不假装支持）。
+                    const auto memidx = r.u32();
+                    if (!r.ok()) break;
+                    if (memidx != 0) {
+                        r.fail(ErrCode::wasm_bad_section);
+                        break;
+                    }
+                }
                 {
                     // offset 在 wasm 3.0 是 u64；32 位内存要求 < 2^32（校验期判）。
                     const auto off = r.u64();
@@ -1165,6 +1268,7 @@ struct OpenStruct {
                     raw.offset_overflow = off > 0xFFFF'FFFFull;
                 }
                 break;
+            }
             case Imm::memidx: raw.u1 = r.u32(); break;
             case Imm::dataidx: raw.u1 = r.u32(); break;
             case Imm::dataidx_memidx:
@@ -1172,7 +1276,7 @@ struct OpenStruct {
                 raw.u2 = r.u32();  // memidx
                 break;
             case Imm::tagidx: raw.u1 = r.u32(); break;
-            case Imm::const_i32: raw.imm = r.s64(); break;
+            case Imm::const_i32: raw.imm = r.s32(); break;
             case Imm::const_i64: raw.imm = r.s64(); break;
             case Imm::const_f32: raw.fbits = r.f32_bits(); break;
             case Imm::const_f64: raw.fbits = r.f64_bits(); break;
@@ -1656,6 +1760,9 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
     std::vector<std::uint32_t> pending_func_types;
     std::uint8_t last_section = 0;
     int last_rank = 0;
+    bool saw_code = false;
+    bool has_data_count = false;
+    std::uint32_t data_count = 0;
 
     while (!r.at_end()) {
         const auto id = r.u8();
@@ -1664,14 +1771,17 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
         if (id != kSectionCustom) {
             // 顺序按规范秩判定，而不是 id 数值：tag section（13）排在 global（6）之前。
             const auto rank = section_rank(id);
-            if (rank != 0) {
-                if (rank <= last_rank) {
-                    return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
-                                            std::format("section 顺序非法（id={}）", id));
-                }
-                last_rank = rank;
-                last_section = id;
+            // 未知 section id 是畸形（binary.wast 的 "malformed section id"）。
+            if (rank == 0) {
+                return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                        std::format("malformed section id {}", id));
             }
+            if (rank <= last_rank) {
+                return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                        std::format("section 顺序非法（id={}）", id));
+            }
+            last_rank = rank;
+            last_section = id;
         }
         if (r.pos + size > r.in.size()) {
             return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
@@ -1682,8 +1792,30 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
 
         switch (id) {
             case kSectionCustom: {
-                // 只认 cupel 自己的节；其余（name/producers…）按规范跳过。
+                // 名字本身必须合法（规范 §5.2.4：name 是 UTF-8）。名字畸形 → 模块畸形。
                 const auto cname = sub.name();
+                if (!sub.ok()) {
+                    return fail<WasmModule>(sub.err, SourcePos{},
+                                            "自定义段的名字不是合法 UTF-8");
+                }
+                // 载荷是**自定义数据**：规范要求解码器忽略它。我们只顺带读自己约定的
+                // `cupel.*` 段；读不懂就整段丢掉，绝不能因此把模块判成畸形
+                //（否则 `(custom "cupel.gcmap" <任意字节>)` 这种合法模块会被拒）。
+                const auto mark_layouts = mod.gc_layouts.size();
+                const auto mark_handles = mod.gc_global_handles.size();
+                const auto mark_locals = mod.gc_func_locals.size();
+                const auto mark_shared = mod.shared_globals.size();
+                const auto mark_err_tag = mod.error_tag;
+                const auto mark_gc_map = mod.gc_global_map;
+                const auto rollback = [&]() {
+                    mod.gc_layouts.resize(mark_layouts);
+                    mod.gc_global_handles.resize(mark_handles);
+                    mod.gc_func_locals.resize(mark_locals);
+                    mod.shared_globals.resize(mark_shared);
+                    mod.error_tag = mark_err_tag;
+                    mod.gc_global_map = mark_gc_map;
+                    sub.err = ErrCode::none;
+                };
                 if (cname == "cupel.threads" && sub.ok()) {
                     const auto n = sub.u32();
                     for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
@@ -1731,6 +1863,7 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                         mod.func_names[idx] = std::string{nm};
                     }
                 }
+                if (!sub.ok()) rollback();
                 break;
             }
             case kSectionType: {
@@ -1745,8 +1878,17 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                     const auto b = sub.u8();
                     if (!sub.ok()) return false;
                     if (b == 0x63 || b == 0x64) {  // (ref null ht) / (ref ht)
+                        // 堆类型要么是单字节的抽象类型（负值），要么是"正整数"形式的类型
+                        // 索引（binary/types.rst）。多字节编码出来的负值两者都不是 → 畸形
+                        //（binary.wast:1246 的 "integer representation"）。
+                        const bool multi_byte = sub.pos < sub.in.size() &&
+                                                (static_cast<std::uint8_t>(sub.in[sub.pos]) & 0x80) != 0;
                         const auto ht = sub.s33();
                         if (!sub.ok()) return false;
+                        if (multi_byte && ht < 0) {
+                            sub.fail(ErrCode::wasm_bad_section);
+                            return false;
+                        }
                         mod.typed_ref_heap_types.push_back(
                             ht >= 0 ? static_cast<std::uint32_t>(ht) : WasmModule::kAbstractHeapType);
                         out = ValType::i32;
@@ -1821,6 +1963,11 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                                                 "v0.1 的表只支持 funcref");
                     }
                     const auto flags = sub.u8();
+                    // 表 limits 的 flag 只有 0x00/0x01 两种（单字节，不是 LEB128）。
+                    if (flags > 0x01) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "malformed limits flags（table）");
+                    }
                     t.min = sub.u32();
                     t.max = (flags == 0x01) ? sub.u32() : t.min;
                     mod.tables.push_back(t);
@@ -1877,6 +2024,12 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                 }
                 if (n == 1) {
                     const auto flags = sub.u8();
+                    // memory limits 的单字节 flag 只有 0x00/0x01（有/无上限）与 0x03
+                    // （shared + 上限）；0x02（shared 无上限）与其余值是畸形。
+                    if (flags != 0x00 && flags != 0x01 && flags != 0x03) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "malformed limits flags（memory）");
+                    }
                     mod.memory_min_pages = sub.u32();
                     // bit0 = 声明了上限。必须单独记：`(memory 1 0)` 是"上限为 0"的
                     // 非法内存，与"没有上限"（memory_max_pages 保持 0）不是一回事。
@@ -1916,7 +2069,13 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                 for (std::uint32_t i = 0; i < n && sub.ok(); ++i) {
                     Global g{};
                     g.type = static_cast<ValType>(sub.u8());
-                    g.mut = sub.u8() != 0;
+                    // 可变性是单字节 0x00/0x01，别的值都是畸形（global.wast:414/426）。
+                    const auto mut_byte = sub.u8();
+                    if (mut_byte != 0x00 && mut_byte != 0x01) {
+                        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                                "malformed mutability");
+                    }
+                    g.mut = mut_byte != 0;
                     if (!sub.ok()) return fail<WasmModule>(ErrCode::wasm_truncated, SourcePos{},
                                                            "global 段被截断");
                     // —— 初值表达式（`instr* end`，spec §3.3.7 常量表达式）——
@@ -1962,7 +2121,13 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
                 break;
             }
             case kSectionStart: (void)sub.u32(); break;
+            case 12: {  // data count 段
+                data_count = sub.u32();
+                has_data_count = true;
+                break;
+            }
             case kSectionCode: {
+                saw_code = true;
                 const auto n = sub.u32();
                 if (n != pending_func_types.size()) {
                     return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
@@ -2023,7 +2188,43 @@ auto decode(std::span<const std::byte> bytes) -> Result<WasmModule> {
             }
             default: break;  // 自定义节等
         }
-        if (!sub.ok()) break;
+        // 段内解析出错必须让整个 decode 失败：以前这里只 `break` 出循环，
+        // 段里的截断/非法编码被静默丢掉，畸形模块照样"解码成功"（binary.wast 的
+        // truncated/invalid 用例、utf8-custom-section-id 的非法自定义段名全靠这条）。
+        if (!sub.ok()) {
+            return fail<WasmModule>(sub.err, SourcePos{}, "段内字节流解析失败");
+        }
+        // 非自定义段的载荷必须被完整消费：这样"条数与内容不一致"的畸形段（type/global/
+        // data 段声明 N 条却塞了 N+1 条）才会在解码期被拒。
+        if (id != kSectionCustom && sub.remaining() != 0) {
+            return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                    std::format("section {} 的载荷没有被完整消费（剩余 {} 字节）",
+                                                id, sub.remaining()));
+        }
+    }
+
+    // 函数段声明了函数却没有 code 段（或者 code 段条数不符）都是畸形。
+    if (!pending_func_types.empty() && !saw_code) {
+        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                "function 段声明了函数但缺少 code 段");
+    }
+    // data count 段必须与 data 段的实际条数一致（含"有 count 段但没有 data 段"）。
+    if (has_data_count && data_count != mod.data.size()) {
+        return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                std::format("data count 段声明 {} 条，data 段实际 {} 条",
+                                            data_count, mod.data.size()));
+    }
+    // `memory.init` / `data.drop` 一旦出现就必须有 data count 段（binary.wast:302/325
+    // 的 "data count section required"）。
+    if (!has_data_count) {
+        for (const auto& f : mod.funcs) {
+            for (const auto& ins : f.code) {
+                if (ins.op == Op::memory_init || ins.op == Op::data_drop) {
+                    return fail<WasmModule>(ErrCode::wasm_bad_section, SourcePos{},
+                                            "data count section required");
+                }
+            }
+        }
     }
 
     if (!r.ok()) {

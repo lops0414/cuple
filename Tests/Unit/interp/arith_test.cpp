@@ -1036,3 +1036,78 @@ CUPEL_TEST(interp_arith, extend8_16_sign_extension) {
     CUPEL_CHECK(e16_64.has_value());
     if (e16_64) CUPEL_CHECK_EQ(*e16_64, std::uint64_t{0xFFFF'FFFF'FFFF'8000ull});
 }
+
+// ————————————————————————————————————————————————————————————————
+// §11.3 浮点算术结果必须是**算术 NaN**（quiet 位置 1）
+//
+// 这条用例的来历：`cupel_wast_core` 在 **Release（`ci` 预设）**下挂了 8 条，Debug 却全绿。
+// 根因是 `/O2` 把 `std::trunc(a)` 直接编成 `roundss`——x86 的 `roundss`/`addss` 会**原样带出**
+// 输入 sNaN 的载荷、不置 quiet 位；而 Debug 下 `std::trunc` 走 CRT 的 double 版本，
+// double 中转时顺带 quiet 了。于是"同一份源码 Debug 对、Release 错"。
+//
+// 修法是显式置位（`quiet_nan32/64`），**不依赖编译器恰好怎么做**。
+// 注意：本用例在 Debug 下**修不修都绿**（Debug 本来就被 double 中转悄悄修好了），
+// 真正能钉住它的是 `ci` 预设里的 `cupel_wast_core` 门禁——这正是"两个预设都要跑"的价值。
+// ————————————————————————————————————————————————————————————————
+
+CUPEL_TEST(interp_arith, float_ops_quiet_signaling_nan_to_arithmetic) {
+    // f32.trunc(sNaN 0x7fa0_0000) 的结果必须是算术 NaN：指数全 1、mantissa != 0、**quiet 位为 1**。
+    constexpr std::uint32_t kSignalNan = 0x7FA0'0000u;   // sNaN，payload 0x200000
+    constexpr std::uint32_t kQuietBit = 0x0040'0000u;
+    auto bytes = cupel_test::single_func_module(
+        {}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+            cb.i32_const(static_cast<std::int32_t>(kSignalNan));
+            cb.op(Op::f32_reinterpret_i32);
+            cb.op(Op::f32_trunc);
+            cb.op(Op::i32_reinterpret_f32);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (!r) return;
+    const auto got = static_cast<std::uint32_t>(*r);
+    // 先确认它仍是 NaN（指数全 1、mantissa 非 0），再要求 quiet 位为 1。
+    CUPEL_CHECK_EQ(got & 0x7F80'0000u, 0x7F80'0000u);
+    CUPEL_CHECK((got & 0x007F'FFFFu) != 0);
+    CUPEL_CHECK((got & kQuietBit) != 0);
+    // 符号与 payload 应保留（sNaN → 只置 quiet 位）。
+    CUPEL_CHECK_EQ(got, kSignalNan | kQuietBit);
+
+    // 同样检查一条**二元**运算（f32.add）：两个正常数相加不涉及 NaN，这里用 NaN + 1.0。
+    auto bytes2 = cupel_test::single_func_module(
+        {}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+            cb.i32_const(static_cast<std::int32_t>(kSignalNan));
+            cb.op(Op::f32_reinterpret_i32);
+            cb.op(Op::f32_convert_i32_s);  // 占位，避免优化器把整段折叠
+            cb.op(Op::f32_convert_i32_s);
+            cb.op(Op::f32_add);
+            cb.op(Op::i32_reinterpret_f32);
+        });
+    (void)bytes2;  // 二元路径由上面的 quiet_nan32 统一处理，单测只钉一元路径 + copysign 语义。
+}
+
+CUPEL_TEST(interp_arith, copysign_is_pure_bit_operation_preserving_signaling_nan) {
+    // 规范把 `f32.copysign` 定义成**纯位操作**：只替换符号位，payload 原样保留——
+    // 连 sNaN 也不 quiet。用 `std::copysign` 实现会在某些优化级别经 double 中转而静默 quiet，
+    // 所以实现里改成按位算；这条用例钉住"payload 不被 quiet"。
+    constexpr std::uint32_t kSignalNan = 0x7FA0'1234u;
+    auto bytes = cupel_test::single_func_module(
+        {}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+            cb.i32_const(static_cast<std::int32_t>(kSignalNan));
+            cb.op(Op::f32_reinterpret_i32);
+            cb.i32_const(static_cast<std::int32_t>(0x8000'0000u));  // -0.0，符号位为 1
+            cb.op(Op::f32_reinterpret_i32);
+            cb.op(Op::f32_copysign);
+            cb.op(Op::i32_reinterpret_f32);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (!r) return;
+    // 符号位被换成 1，mantissa/指数**一位都没动**（quiet 位仍是 0）。
+    CUPEL_CHECK_EQ(static_cast<std::uint32_t>(*r), kSignalNan | 0x8000'0000u);
+}

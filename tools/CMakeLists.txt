@@ -15,7 +15,8 @@ target_link_libraries(cupel-wat PRIVATE cupel_driver cupel_flags)
 # wasm 规范测试（.wast）最小驱动：文本子集 → wasm 字节 → decode/validate/Vm。
 # 只报告 pass/fail/skip，不改解释器；驱动不支持的语法一律计 skip。
 add_executable(cupel-wast cupel-wast.cpp)
-target_link_libraries(cupel-wast PRIVATE cupel_driver cupel_wast_driver cupel_flags)
+target_link_libraries(cupel-wast PRIVATE cupel_driver cupel_wast_driver cupel_wast_malformed
+                                       cupel_flags)
 
 # 快照工具：Tests/Golden 的 token/AST/wat 文本比对
 add_executable(cupel-golden cupel-golden.cpp)

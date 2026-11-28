@@ -1,4 +1,4 @@
-﻿// cupel-wast —— wasm 规范测试（.wast）最小驱动。
+// cupel-wast —— wasm 规范测试（.wast）最小驱动。
 //
 // 设计边界（**诚实优先**，与 TODO 里"全量一致性"区分开）：
 //   · 本工具把 .wast 文本里的 `(module ...)` 子集重新编码成标准 wasm 二进制，
@@ -17,6 +17,7 @@ import cupel.wasm;
 import cupel.interp;
 
 import cupel.wast.driver;
+import cupel.wast.malformed;
 
 namespace {
 
@@ -164,6 +165,40 @@ auto wat_op(std::string_view name) -> std::optional<wasm::Op> {
     return it->second;
 }
 
+/// 驱动**没有实现**的提案里的指令名。
+///
+/// 为什么需要它：`assert_malformed` 里绝大多数 "unknown operator" 是**废弃/拼错**的
+/// 指令名（`get_local`、`i32.wrap/i64`、`i32.load32`），规范判它们畸形；但同一个
+/// "我不认识这个名字"也发生在**真指令但本驱动没实现**的提案上（SIMD/GC/EH/tail-call/
+/// threads/引用类型的表操作）。后者是能力缺口，**绝不能**算成"畸形"。
+/// `wat_ops()` 的键就是本仓库解码器认识的全部 opcode，所以"不在表里 + 不在这个
+/// denylist 里"可以安全地判成畸形。含 `/` 或 `:` 的名字是历史写法（现行提案都用
+/// `.`/`_`），一律按废弃名判畸形。
+auto is_unimplemented_instruction(std::string_view name) -> bool {
+    if (name.contains('/') || name.contains(':')) return false;
+    static constexpr std::string_view kPrefixes[] = {
+        "v128.",   "i8x16.",   "i16x8.",     "i32x4.",  "i64x2.",  "f32x4.",
+        "f64x2.",  "atomic.",  "memory.atomic", "i32.atomic", "i64.atomic",
+        // GC / typed refs
+        "struct.", "array.",   "ref.",       "i31.",    "any.",    "extern.",
+        // 引用类型的表操作（reference-types 提案）
+        "table.get", "table.set", "table.grow", "table.size", "table.fill",
+    };
+    static constexpr std::string_view kExact[] = {
+        "try",          "try_table", "catch",     "catch_all",   "delegate",
+        "throw",        "throw_ref", "rethrow",   "return_call", "return_call_indirect",
+        "return_call_ref", "call_ref", "br_on_null", "br_on_non_null", "br_on_cast",
+        "br_on_cast_fail", "atomic.fence",
+    };
+    for (const auto p : kPrefixes) {
+        if (name.starts_with(p)) return true;
+    }
+    for (const auto e : kExact) {
+        if (name == e) return true;
+    }
+    return false;
+}
+
 auto is_numeric_op(wasm::Op op) -> bool {
     const auto v = static_cast<std::uint16_t>(op);
     return v >= 0x45 && v <= 0xC4;
@@ -186,6 +221,8 @@ struct FuncDef {
     std::unordered_map<std::string, std::uint32_t> local_names{};
     Bytes body{};
     bool supported{true};
+    /// 失败原因是"按实现的规则判定畸形"而不是"驱动不支持"（malformed 模式用）。
+    bool why_malformed{false};
     std::string why{};
     std::string name{};
     std::vector<std::string> exports{};
@@ -229,7 +266,7 @@ struct ElemDef {
     std::uint32_t table{0};
     std::uint32_t offset{0};
     std::vector<std::uint32_t> funcs{};
-    bool passive{false};      ///< 没有偏移表达式 ⇒ 被动段，只供 table.init
+    bool passive{false};      ///< 没有偏移表达式 ? 被动段，只供 table.init
     bool declarative{false};  ///< `(elem declare ...)`
     /// strict 模式（assert_invalid）：按**原表达式字节**编码偏移，不做常量折叠。
     /// 这样"空表达式 / 两条 i32.const / nop"这类非法偏移才能到达 validator
@@ -242,7 +279,7 @@ struct DataDef {
     std::uint32_t offset{0};
     Bytes bytes{};
     std::uint32_t memory{0};  ///< active 段的目标内存下标（`(data (memory 1) ...)`）
-    bool passive{false};      ///< 没有偏移表达式 ⇒ 被动段，只供 memory.init
+    bool passive{false};      ///< 没有偏移表达式 ? 被动段，只供 memory.init
     Bytes raw_offset{};       ///< 语义同 ElemDef::raw_offset
     bool has_raw_offset{false};
 };
@@ -277,6 +314,8 @@ struct FuncHeader {
     bool type_resolved{false};
     std::uint32_t type_index{0};
     bool type_unsupported{false};
+    bool inline_params{false};   ///< 头部出现过显式 (param ...)
+    bool inline_results{false};  ///< 头部出现过显式 (result ...)
     SignatureDecl sig{};
     const Node* parent{nullptr};
     std::size_t body_start{0};
@@ -293,6 +332,21 @@ auto parse_valtype(std::string_view s) -> std::optional<wasm::ValType> {
 auto valtype_supported(wasm::ValType t) -> bool {
     return t == wasm::ValType::i32 || t == wasm::ValType::i64 ||
            t == wasm::ValType::f32 || t == wasm::ValType::f64;
+}
+
+/// 规范里**合法**但我们只做了 i32 占位的值类型（v128 / 各种引用类型）。
+/// `parse_valtype` 对它返回 nullopt，判"未知类型 = 畸形"时必须先排除它们，
+/// 否则会把"本驱动没实现 v128"算成"文本畸形"。
+auto is_unsupported_valtype(std::string_view s) -> bool {
+    static constexpr std::string_view kNames[] = {
+        "v128",       "funcref",   "externref",  "anyref",    "eqref",
+        "i31ref",     "structref", "arrayref",   "nullref",   "nullfuncref",
+        "nullexternref", "exnref", "exnref",     "contref",   "ref",
+    };
+    for (const auto n : kNames) {
+        if (s == n) return true;
+    }
+    return false;
 }
 
 /// 解析 `$name` 或十进制/十六进制索引；返回是否是名字。
@@ -366,8 +420,14 @@ enum class ImportTypeUse : std::uint8_t { none, resolved, unresolved };
 
 class ModuleCompiler {
 public:
-    ModuleCompiler(const Node& mod, std::string file, bool strict)
-        : mod_(mod), file_(std::move(file)), strict_(strict) {}
+    /// `strict`：assert_invalid 用（保留原始索引，交给 validator 拒绝，不改写）。
+    /// `malformed_mode`：`assert_malformed` 的 quote 载体用。只在这个模式下启用
+    ///   文本格式的额外语法检查（字面量词法、typeuse 顺序/一致性、重复名、import 顺序、
+    ///   标签匹配…），并且把"编译失败"分成两类：
+    ///     · fail()    —— 驱动没实现这种语法（skip，绝不冒充"畸形"）
+    ///     · reject()  —— 我们实现的规则判定它畸形（pass）
+    ModuleCompiler(const Node& mod, std::string file, bool strict, bool malformed_mode = false)
+        : mod_(mod), file_(std::move(file)), strict_(strict), malformed_(malformed_mode) {}
 
     [[nodiscard]] auto compile() -> bool;
     /// binary 形态（`(module binary "...")`）：字节直接给定，跳过文本编译。
@@ -378,6 +438,9 @@ public:
     [[nodiscard]] auto bytes() const -> const Bytes& { return out_; }
     [[nodiscard]] auto error() const -> const std::string& { return err_; }
     [[nodiscard]] auto unsupported() const noexcept -> bool { return unsupported_; }
+    /// 本次失败里至少有一步是"按实现的规则判定畸形"（而非能力缺口）。
+    [[nodiscard]] auto rejected() const noexcept -> bool { return rejected_; }
+    [[nodiscard]] auto malformed_mode() const noexcept -> bool { return malformed_; }
     [[nodiscard]] auto funcs() const -> const std::vector<FuncDef>& { return funcs_; }
     [[nodiscard]] auto export_funcs() const
         -> const std::unordered_map<std::string, std::uint32_t>& {
@@ -406,7 +469,19 @@ private:
     auto compile_bodies() -> void;
     auto propagate() -> void;
     auto encode() -> void;
+    /// 驱动尚未实现的语法：**不是**畸形，调用方必须计 skip。
     auto fail(std::string why) -> void;
+    /// 按已实现的文本格式规则判定畸形（命名、字面量、顺序、重复…）：计 pass。
+    auto reject(std::string why) -> void;
+    /// 任一阶段的"已经失败"（驱动不支持 或 判定畸形）。
+    [[nodiscard]] auto failed() const noexcept -> bool { return unsupported_ || rejected_; }
+
+    /// malformed 模式下的文本格式检查（非 malformed 模式全部返回 true，行为不变）。
+    auto check_decl_order(const Node& desc, bool allow_local) -> bool;
+    /// 纯文本预检：空标识符、import 顺序、各索引空间的重复标识符（含 param/local）。
+    /// 与"我们能不能把模块编码出来"解耦——重复名是畸形，不是能力缺口。
+    auto precheck_module() -> bool;
+    auto check_literal(const Node& lit, wasm::Op op) -> bool;
 
     auto add_explicit_type(wasm::FuncType t, bool unsupported) -> std::uint32_t;
     auto add_implicit_type(wasm::FuncType t, bool unsupported) -> std::uint32_t;
@@ -440,7 +515,9 @@ private:
     const Node& mod_;
     std::string file_{};
     bool strict_{false};
+    bool malformed_{false};
     bool unsupported_{false};
+    bool rejected_{false};
     std::string err_{};
 
     std::vector<TypeEntry> types_{};
@@ -453,6 +530,10 @@ private:
     std::vector<ElemDef> elems_{};
     std::vector<DataDef> data_{};
     std::unordered_map<std::string, std::uint32_t> data_names_{};
+    std::vector<std::string> elem_names_{};
+    /// 表/内存的标识符（只为 malformed 模式的重复名检查保留；不参与编码）。
+    std::vector<std::string> table_names_{};
+    std::vector<std::string> memory_names_{};
     std::vector<ExportDef> exports_{};
     std::unordered_map<std::string, std::uint32_t> export_funcs_{};
     bool has_memory_{false};
@@ -463,6 +544,8 @@ private:
     std::uint32_t global_imports_{0};
     std::size_t module_name_pos_{0};
     bool has_start_{false};
+    /// 函数体里用过 `memory.init` / `data.drop`：编码时要补一个 data count 段。
+    bool uses_data_indices_{false};
     bool has_prebuilt_{false};
     Bytes prebuilt_{};
     std::vector<std::string> mutating_deps_{};
@@ -544,8 +627,216 @@ auto ModuleCompiler::fields() -> std::vector<const Node*> {
 }
 
 auto ModuleCompiler::fail(std::string why) -> void {
+    // 第一次失败定性：已经按规则判定畸形时，后面遇到的能力缺口不再改判
+    // （宁可少判 pass，也不让"能力缺口"覆盖"真畸形"）。
+    if (rejected_) {
+        if (err_.empty()) err_ = std::move(why);
+        return;
+    }
     unsupported_ = true;
     if (err_.empty()) err_ = std::move(why);
+}
+
+auto ModuleCompiler::reject(std::string why) -> void {
+    if (unsupported_) {
+        if (err_.empty()) err_ = std::move(why);
+        return;
+    }
+    rejected_ = true;
+    if (err_.empty()) err_ = std::move(why);
+}
+
+/// malformed 模式：typeuse 的**顺序**规则（规范 §6.4.4）。
+///   `(type x)? (param ...)* (result ...)*`（func 还允许 `(local ...)*` 收尾）
+/// 顺序颠倒（`(result i32) (param i32)`、`(param i32) (type $t)`）属畸形文本；
+/// `(result $x i32)` 这种给结果起名的写法也不合法。扫描到第一个非声明项（函数体）为止。
+auto ModuleCompiler::check_decl_order(const Node& desc, bool allow_local) -> bool {
+    if (!malformed_) return true;
+    int last = 0;  // 0=起始 1=type 2=param 3=result 4=local
+    for (std::size_t i = 1; i < desc.items.size(); ++i) {
+        const auto& it = desc.items[i];
+        int rank = 0;
+        if (it.is_list("type")) rank = 1;
+        else if (it.is_list("param")) rank = 2;
+        else if (it.is_list("result")) rank = 3;
+        else if (it.is_list("local") && allow_local) rank = 4;
+        else break;  // 声明部分结束（后面是函数体/其他字段）
+        if (rank < last) {
+            reject(std::format("typeuse 顺序非法：{} 不能出现在更靠后的声明之后",
+                               it.head()));
+            return false;
+        }
+        last = rank;
+        if (it.is_list("result")) {
+            for (std::size_t k = 1; k < it.items.size(); ++k) {
+                const auto& r = it.items[k];
+                if (r.kind == Node::Kind::atom && r.text.starts_with("$")) {
+                    reject("(result ...) 里不能给结果起名字");
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// malformed 模式：`$` 单独出现 = 空标识符（规范 §6.3.3），出现即畸形。
+/// 注意 `$"a"` 在词法上是 `$` + 字符串，也归到这里。
+namespace {
+auto has_empty_id(const Node& n) -> bool {
+    if (n.kind == Node::Kind::atom && n.text == "$") return true;
+    for (const auto& it : n.items) {
+        if (has_empty_id(it)) return true;
+    }
+    return false;
+}
+
+/// `(func $x ...)` / `(import "m" "n" (func $x ...))` 的标识符（不含 '$'）。
+auto field_id(const Node& field, std::size_t i) -> std::string {
+    if (i >= field.items.size()) return {};
+    const auto& it = field.items[i];
+    if (it.kind != Node::Kind::atom || it.text.size() < 2 || it.text.front() != '$') return {};
+    return it.text.substr(1);
+}
+}  // namespace
+
+/// malformed 模式：纯文本层面的检查（与能否编码无关）。
+///   · `$` 空标识符；
+///   · `import` 必须出现在所有函数/表/内存/全局定义之前（§6.6.1）；
+///   · 同一索引空间内标识符不得重复（func/global/table/memory/type/elem/data，
+///     以及函数内 param/local 名）。
+/// 这些规则规范里都属"畸形文本"，和驱动器能否编码模块无关，所以放在最前面单独判。
+auto ModuleCompiler::precheck_module() -> bool {
+    if (!malformed_) return true;
+    if (has_empty_id(mod_)) {
+        reject("空标识符 '$'");
+        return false;
+    }
+    std::unordered_set<std::string> funcs, globals, tables, mems, types, elems, datas;
+    const auto claim = [&](std::unordered_set<std::string>& set, const std::string& name,
+                           std::string_view what) -> bool {
+        if (name.empty()) return true;
+        if (!set.insert(name).second) {
+            reject(std::format("重复的 {} 标识符 ${}", what, name));
+            return false;
+        }
+        return true;
+    };
+    // 函数内的 param/local 名：同一个函数里重名即畸形。
+    const auto claim_locals = [&](const Node& field) -> bool {
+        std::unordered_set<std::string> locals;
+        for (const auto& it : field.items) {
+            if (!(it.is_list("param") || it.is_list("local"))) continue;
+            const auto& list = it;
+            for (std::size_t k = 1; k + 1 < list.items.size(); ++k) {
+                const auto& nm = list.items[k];
+                if (nm.kind != Node::Kind::atom || !nm.text.starts_with("$")) continue;
+                if (list.items[k + 1].kind != Node::Kind::atom) continue;
+                if (!claim(locals, nm.text.substr(1), "local")) return false;
+                ++k;
+            }
+        }
+        return true;
+    };
+    bool seen_definition = false;
+    for (std::size_t i = 1; i < mod_.items.size(); ++i) {
+        const auto& f = mod_.items[i];
+        if (f.kind != Node::Kind::list || f.items.empty()) continue;
+        const auto head = f.head();
+        bool inline_import = false;
+        for (const auto& it : f.items) {
+            if (it.is_list("import")) inline_import = true;
+        }
+        if (head == "import") {
+            if (seen_definition) {
+                reject("import 出现在函数/表/内存/全局定义之后");
+                return false;
+            }
+            if (f.items.size() < 4 || f.items[3].kind != Node::Kind::list) continue;
+            const auto& desc = f.items[3];
+            const auto nm = field_id(desc, 1);
+            const auto kind = desc.head();
+            if (kind == "func") {
+                if (!claim(funcs, nm, "func")) return false;
+            } else if (kind == "global") {
+                if (!claim(globals, nm, "global")) return false;
+            } else if (kind == "table") {
+                if (!claim(tables, nm, "table")) return false;
+            } else if (kind == "memory") {
+                if (!claim(mems, nm, "memory")) return false;
+            }
+            continue;
+        }
+        if (head == "func" || head == "table" || head == "memory" || head == "global") {
+            if (!inline_import) seen_definition = true;
+            const auto nm = field_id(f, 1);
+            if (head == "func") {
+                if (!claim(funcs, nm, "func")) return false;
+                if (!claim_locals(f)) return false;
+            } else if (head == "global") {
+                if (!claim(globals, nm, "global")) return false;
+            } else if (head == "table") {
+                if (!claim(tables, nm, "table")) return false;
+            } else {
+                if (!claim(mems, nm, "memory")) return false;
+            }
+        } else if (head == "type") {
+            if (!claim(types, field_id(f, 1), "type")) return false;
+        } else if (head == "elem") {
+            if (!claim(elems, field_id(f, 1), "elem")) return false;
+        } else if (head == "data") {
+            if (!claim(datas, field_id(f, 1), "data")) return false;
+        }
+    }
+    return true;
+}
+
+/// malformed 模式：`t.const` 的字面量必须符合文本格式（词法 + 范围）。
+/// 宽松解析器（删掉下划线再 strtod）会把 `_100` / `0x` / `1e39` 都"救活"，
+/// 那是畸形判定不能接受的。
+auto ModuleCompiler::check_literal(const Node& lit, wasm::Op op) -> bool {
+    if (!malformed_) return true;
+    if (lit.kind != Node::Kind::atom) {
+        reject("常量字面量不是 token");
+        return false;
+    }
+    const bool is32 = op == wasm::Op::i32_const || op == wasm::Op::f32_const;
+    const bool is_int = op == wasm::Op::i32_const || op == wasm::Op::i64_const;
+    if (is_int) {
+        if (!wast::detail::int_literal_ok(lit.text)) {
+            reject(std::format("整数字面量词法非法: {}", lit.text));
+            return false;
+        }
+        std::uint64_t bits = 0;
+        const bool ok = is32 ? wast::detail::parse_i32_bits(lit.text, bits)
+                             : wast::detail::parse_i64_bits(lit.text, bits);
+        if (!ok) {
+            reject(std::format("整数字面量超出范围: {}", lit.text));
+            return false;
+        }
+        return true;
+    }
+    // 浮点：先词法，再范围（溢出到 ±inf 是 malformed，下溢允许）。
+    if (lit.text == "inf" || lit.text == "-inf" || lit.text == "+inf") return true;
+    if (lit.text.starts_with("nan")) {
+        const auto v = wast::detail::parse_float_value(lit.text,
+                                                       is32 ? ValueKind::f32 : ValueKind::f64,
+                                                       false);
+        if (!v.valid) {
+            reject(std::format("NaN 字面量非法: {}", lit.text));
+            return false;
+        }
+        return true;
+    }
+    if (!wast::detail::float_literal_ok(lit.text)) {
+        reject(std::format("浮点字面量词法非法: {}", lit.text));
+        return false;
+    }
+    if (!wast::detail::float_literal_in_range(lit.text, is32)) {
+        reject(std::format("浮点字面量超出范围: {}", lit.text));
+        return false;
+    }
+    return true;
 }
 
 auto ModuleCompiler::add_explicit_type(wasm::FuncType t, bool unsupported) -> std::uint32_t {
@@ -631,6 +922,9 @@ auto ModuleCompiler::parse_params(const Node& list, SignatureDecl& out) -> void 
             }
             const auto vt = parse_valtype(list.items[i].text);
             if (!vt) {
+                if (malformed_ && !is_unsupported_valtype(list.items[i].text)) {
+                    reject(std::format("未知值类型 {}", list.items[i].text));
+                }
                 out.type.params.push_back(wasm::ValType::i32);
                 out.param_names.emplace_back();
                 out.unsupported = true;
@@ -642,6 +936,9 @@ auto ModuleCompiler::parse_params(const Node& list, SignatureDecl& out) -> void 
         } else if (it.kind == Node::Kind::atom) {
             const auto vt = parse_valtype(it.text);
             if (!vt) {
+                if (malformed_ && !is_unsupported_valtype(it.text)) {
+                    reject(std::format("未知值类型 {}", it.text));
+                }
                 out.type.params.push_back(wasm::ValType::i32);
                 out.unsupported = true;
             } else {
@@ -660,11 +957,15 @@ auto ModuleCompiler::parse_results(const Node& list, SignatureDecl& out) -> void
     for (std::size_t i = 1; i < list.items.size(); ++i) {
         const auto& it = list.items[i];
         if (it.kind != Node::Kind::atom) {
+            if (malformed_) reject("(result ...) 里出现非类型 token");
             out.unsupported = true;
             continue;
         }
         const auto vt = parse_valtype(it.text);
         if (!vt) {
+            if (malformed_ && !is_unsupported_valtype(it.text)) {
+                reject(std::format("未知值类型 {}", it.text));
+            }
             out.type.results.push_back(wasm::ValType::i32);
             out.unsupported = true;
         } else {
@@ -780,16 +1081,23 @@ auto ModuleCompiler::resolve_global(const Node& n, std::uint32_t& index) -> bool
 }
 
 auto ModuleCompiler::parse_global_type(const Node& n, wasm::ValType& t, bool& mut) -> bool {
+    const auto check = [&](std::string_view text) -> bool {
+        // malformed 模式：既不认识也不是"合法但未实现"的类型名（如 anyfunc）→ 畸形。
+        if (malformed_ && !is_unsupported_valtype(text)) {
+            reject(std::format("未知值类型 {}", text));
+        }
+        return false;
+    };
     if (n.kind == Node::Kind::atom) {
         const auto vt = parse_valtype(n.text);
-        if (!vt) return false;
+        if (!vt) return check(n.text);
         t = *vt;
         mut = false;
         return true;
     }
     if (n.is_list("mut") && n.items.size() >= 2 && n.items[1].kind == Node::Kind::atom) {
         const auto vt = parse_valtype(n.items[1].text);
-        if (!vt) return false;
+        if (!vt) return check(n.items[1].text);
         t = *vt;
         mut = true;
         return true;
@@ -873,6 +1181,8 @@ auto ModuleCompiler::parse_types() -> void {
             fail("type 字段不是 (func ...)");
             continue;
         }
+        // malformed 模式：`(type (func ...))` 里的 param/result 顺序同样受约束。
+        if (!check_decl_order(f->items[i], /*allow_local=*/false)) return;
         SignatureDecl sig{};
         parse_signature(f->items[i], sig);
         // 显式 type 不允许 local。
@@ -1162,6 +1472,8 @@ auto ModuleCompiler::parse_func_headers() -> void {
     for (const Node* f : fields()) {
         if (!f->is_list("func")) continue;
         if (is_inline_import(*f)) continue;
+        // malformed 模式：typeuse 顺序（`(type)? (param)* (result)* (local)*`）。
+        if (!check_decl_order(*f, /*allow_local=*/true)) return;
         FuncHeader h{};
         h.parent = f;
         std::size_t i = 1;
@@ -1185,8 +1497,8 @@ auto ModuleCompiler::parse_func_headers() -> void {
                 }
                 continue;
             }
-            if (it.is_list("param")) { parse_params(it, h.sig); continue; }
-            if (it.is_list("result")) { parse_results(it, h.sig); continue; }
+            if (it.is_list("param")) { h.inline_params = true; parse_params(it, h.sig); continue; }
+            if (it.is_list("result")) { h.inline_results = true; parse_results(it, h.sig); continue; }
             if (it.is_list("local")) { parse_locals(it, h.sig); continue; }
             break;
         }
@@ -1194,6 +1506,21 @@ auto ModuleCompiler::parse_func_headers() -> void {
         if (h.sig.unsupported) {
             if (strict_) {
                 fail(std::format("函数 {} 的签名含不支持的 valtype", h.name));
+                return;
+            }
+        }
+        // malformed 模式：`(type N)` / `(type $t)` 指向不存在的类型也是畸形文本
+        // （规范 §6.4.4：typeuse 的索引必须能解析到已声明的类型）。
+        if (malformed_ && h.has_type_use && !h.type_resolved) {
+            reject("typeuse 引用了不存在的类型");
+            return;
+        }
+        // malformed 模式：同时给了 `(type $t)` 与内联 param/result 时，两者必须一致
+        // （规范 §6.4.4 的 typeuse 展开规则）；不一致是"inline function type"畸形。
+        if (malformed_ && h.has_type_use && h.type_resolved &&
+            (h.inline_params || h.inline_results)) {
+            if (!(h.sig.type == types_[h.type_index].type)) {
+                reject("inline function type：内联签名与 (type) 指向的类型不一致");
                 return;
             }
         }
@@ -1264,6 +1591,10 @@ auto ModuleCompiler::eval_init(const Node& n, const std::vector<std::uint64_t>& 
     if (n.kind != Node::Kind::list || n.items.empty()) return false;
     const auto head = n.items[0].text;
     std::uint64_t bits = 0;
+    if (const auto hop = wat_op(head); hop && is_const_op(*hop) && n.items.size() >= 2) {
+        // malformed 模式：初值里的字面量同样按文本格式判（宽松解析器会救活 `_100`）。
+        if (!check_literal(n.items[1], *hop)) return false;
+    }
     if (head == "i32.const" && n.items.size() >= 2) {
         if (!wast::detail::parse_i32_bits(n.items[1].text, bits)) return false;
         out = bits;
@@ -1448,6 +1779,8 @@ auto ModuleCompiler::emit_init(const Node& n, Bytes& out) -> bool {
     const auto head_op = wat_op(head);
     if (head_op && is_const_op(*head_op) && n.items.size() >= 2) {
         const auto op = *head_op;
+        // malformed 模式：初值里的字面量同样按文本格式判（宽松解析器会救活 `_100`）。
+        if (!check_literal(n.items[1], op)) return false;
         put_op(out, op);
         if (op == wasm::Op::i32_const) {
             std::uint64_t bits = 0;
@@ -1882,7 +2215,7 @@ auto ModuleCompiler::parse_elems_data() -> void {
                     e.has_raw_offset = true;
                     ++i;
                 } else {
-                    // 没有偏移表达式 ⇒ 文本格式里的被动段（`(elem func $f)`）。
+                    // 没有偏移表达式 ? 文本格式里的被动段（`(elem func $f)`）。
                     e.passive = true;
                 }
             }
@@ -1945,7 +2278,7 @@ auto ModuleCompiler::parse_elems_data() -> void {
                     d.has_raw_offset = true;
                     ++i;
                 } else {
-                    // 没有偏移表达式 ⇒ 被动段（`(data "abc")` 是 memory.init 的数据源）。
+                    // 没有偏移表达式 ? 被动段（`(data "abc")` 是 memory.init 的数据源）。
                     d.passive = true;
                 }
             }
@@ -2051,8 +2384,22 @@ public:
     }
 
     [[nodiscard]] auto why() const -> const std::string& { return why_; }
+    /// 失败原因是"按实现的文本规则判定畸形"（malformed 模式），而不是能力缺口。
+    [[nodiscard]] auto why_malformed() const noexcept -> bool { return why_malformed_; }
 
 private:
+    /// 驱动不支持这种语法：调用方必须计 skip。
+    auto bad(std::string why) -> bool {
+        why_ = std::move(why);
+        return false;
+    }
+    /// 按实现的规则判定畸形：调用方计 pass。
+    auto reject(std::string why) -> bool {
+        why_ = std::move(why);
+        why_malformed_ = true;
+        return false;
+    }
+    bool why_malformed_{false};
     auto parse_seq(const Node& parent, std::size_t& idx, std::string_view stop) -> bool {
         while (idx < parent.items.size()) {
             const auto& ch = parent.items[idx];
@@ -2088,8 +2435,12 @@ private:
             return false;
         }
         if (n.is_list("param")) {
-            why_ = "带参数的 block（多值，驱动不支持）";
-            return false;
+            // malformed 模式：blocktype 的 param 不能起名字（规范 §6.4.4）。
+            if (mc_.malformed_mode() && n.items.size() >= 2 &&
+                n.items[1].kind == Node::Kind::atom && n.items[1].text.starts_with("$")) {
+                return reject("blocktype 的 param 不能起名字");
+            }
+            return bad("带参数的 block（多值，驱动不支持）");
         }
         if (n.is_list("type")) {
             std::uint32_t idx = 0;
@@ -2114,6 +2465,13 @@ private:
         std::uint32_t idx = 0;
         const bool named = parse_ref(n, name, idx);
         if (!named) {
+            // malformed 模式：既不是 `$name` 也不是索引（`0drop`、`0$l`）→ 畸形。
+            if (mc_.malformed_mode()) {
+                std::uint64_t v = 0;
+                if (n.kind != Node::Kind::atom || !wast::detail::parse_u64(n.text, v)) {
+                    return reject(std::format("标签不是索引: {}", n.text));
+                }
+            }
             depth = idx;
             return true;
         }
@@ -2123,8 +2481,9 @@ private:
                 return true;
             }
         }
-        why_ = std::format("标签 ${} 不存在", name);
-        return false;
+        // malformed 模式：引用了不存在的标签，规范判"unknown label"畸形。
+        if (mc_.malformed_mode()) return reject(std::format("标签 ${} 不存在", name));
+        return bad(std::format("标签 ${} 不存在", name));
     }
 
     auto resolve_local(const Node& n, std::uint32_t& idx) -> bool {
@@ -2212,6 +2571,11 @@ private:
             ++idx;
             if (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::atom &&
                 parent.items[idx].text.starts_with("$")) {
+                // malformed 模式：`end $l` 的标签必须与 `block/loop $l` 一致。
+                const std::string end_label = parent.items[idx].text.substr(1);
+                if (mc_.malformed_mode() && end_label != label) {
+                    return reject(std::format("end 的标签 ${} 与 block 的标签不匹配", end_label));
+                }
                 ++idx;
             }
             labels_.pop_back();
@@ -2250,6 +2614,11 @@ private:
             ++idx;
             if (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::atom &&
                 parent.items[idx].text.starts_with("$")) {
+                // malformed 模式：`end $l` 的标签必须与 `if $l` 一致。
+                const std::string end_label = parent.items[idx].text.substr(1);
+                if (mc_.malformed_mode() && end_label != label) {
+                    return reject(std::format("end 的标签 ${} 与 if 的标签不匹配", end_label));
+                }
                 ++idx;
             }
             labels_.pop_back();
@@ -2260,8 +2629,12 @@ private:
         const auto opv = wat_op(opname);
         if (!opv || *opv == wasm::Op::block || *opv == wasm::Op::loop || *opv == wasm::Op::if_ ||
             *opv == wasm::Op::else_ || *opv == wasm::Op::end) {
-            why_ = std::format("未知/不支持的指令 {}", opname);
-            return false;
+            // malformed 模式：不认识的指令名分两种——真提案但本驱动没实现（skip），
+            // 或者废弃/拼错的指令名（规范判畸形 → pass）。见 is_unimplemented_instruction。
+            if (mc_.malformed_mode() && !is_unimplemented_instruction(opname)) {
+                return reject(std::format("未知指令 {}", opname));
+            }
+            return bad(std::format("未知/不支持的指令 {}", opname));
         }
         const auto op = *opv;
 
@@ -2306,8 +2679,8 @@ private:
                     }
                 }
                 if (labels.empty()) {
-                    why_ = "br_table 缺少标签";
-                    return false;
+                    if (mc_.malformed_mode()) return reject("br_table 缺少标签");
+                    return bad("br_table 缺少标签");
                 }
                 break;
             }
@@ -2337,6 +2710,13 @@ private:
                             return false;
                         }
                     } else {
+                        // malformed 模式：typeuse 缩写里的 param 不能带标识符
+                        //（规范：缩写形式只允许 `(param valtype)*`，带名字即畸形）。
+                        if (mc_.malformed_mode() && tu.is_list("param") && tu.items.size() >= 2 &&
+                            tu.items[1].kind == Node::Kind::atom &&
+                            tu.items[1].text.starts_with("$")) {
+                            return reject("call_indirect 的 typeuse 缩写里不能给参数起名字");
+                        }
                         SignatureDecl sig{};
                         if (tu.is_list("param")) mc_.parse_params(tu, sig);
                         if (tu.is_list("result")) mc_.parse_results(tu, sig);
@@ -2385,16 +2765,23 @@ private:
             case wasm::Op::i32_const:
             case wasm::Op::i64_const: {
                 if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
-                    why_ = std::format("{} 缺常量", opname);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 缺常量", opname));
+                    }
+                    return bad(std::format("{} 缺常量", opname));
                 }
+                if (!mc_.check_literal(parent.items[idx], op)) return false;
                 std::uint64_t bits = 0;
                 const bool ok = op == wasm::Op::i32_const
                                     ? wast::detail::parse_i32_bits(parent.items[idx].text, bits)
                                     : wast::detail::parse_i64_bits(parent.items[idx].text, bits);
                 if (!ok) {
-                    why_ = std::format("{} 常量非法: {}", opname, parent.items[idx].text);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 常量非法: {}", opname,
+                                                  parent.items[idx].text));
+                    }
+                    return bad(std::format("{} 常量非法: {}", opname,
+                                           parent.items[idx].text));
                 }
                 imm1 = static_cast<std::uint32_t>(bits);
                 imm2 = static_cast<std::uint32_t>(bits >> 32);
@@ -2404,15 +2791,22 @@ private:
             case wasm::Op::f32_const:
             case wasm::Op::f64_const: {
                 if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
-                    why_ = std::format("{} 缺常量", opname);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 缺常量", opname));
+                    }
+                    return bad(std::format("{} 缺常量", opname));
                 }
+                if (!mc_.check_literal(parent.items[idx], op)) return false;
                 const auto v = wast::detail::parse_float_value(
                     parent.items[idx].text,
                     op == wasm::Op::f32_const ? ValueKind::f32 : ValueKind::f64, false);
                 if (!v.valid) {
-                    why_ = std::format("{} 常量非法: {}", opname, parent.items[idx].text);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 常量非法: {}", opname,
+                                                  parent.items[idx].text));
+                    }
+                    return bad(std::format("{} 常量非法: {}", opname,
+                                           parent.items[idx].text));
                 }
                 imm1 = static_cast<std::uint32_t>(v.bits);
                 imm2 = static_cast<std::uint32_t>(v.bits >> 32);
@@ -2438,6 +2832,7 @@ private:
                 break;
             }
             case wasm::Op::memory_init: {
+                mc_.uses_data_indices_ = true;
                 // `memory.init dataidx [memidx]`：WAT 里 memidx 通常省略（默认 0）。
                 if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
                     why_ = "memory.init 缺数据段索引";
@@ -2458,6 +2853,7 @@ private:
                 break;
             }
             case wasm::Op::data_drop: {
+                mc_.uses_data_indices_ = true;
                 if (idx >= parent.items.size() || parent.items[idx].kind != Node::Kind::atom) {
                     why_ = "data.drop 缺数据段索引";
                     return false;
@@ -2477,26 +2873,31 @@ private:
                         if (a.starts_with("offset=")) {
                             std::uint64_t v = 0;
                             if (!wast::detail::parse_u64(a.substr(7), v)) {
-                                why_ = "memarg offset 非法";
-                                return false;
+                                if (mc_.malformed_mode()) return reject("memarg offset 非法");
+                                return bad("memarg offset 非法");
                             }
                             offset = v;
                             got_offset = true;
                         } else if (a.starts_with("align=")) {
                             std::uint64_t v = 0;
                             if (!wast::detail::parse_u64(a.substr(6), v)) {
-                                why_ = "memarg align 非法";
-                                return false;
+                                if (mc_.malformed_mode()) return reject("memarg align 非法");
+                                return bad("memarg align 非法");
                             }
                             if (v == 0 || (v & (v - 1)) != 0) {
-                                why_ = "memarg align 不是 2 的幂";
-                                return false;
+                                // 规范 §6.5.7：对齐必须是 2 的幂，否则是畸形文本。
+                                if (mc_.malformed_mode()) {
+                                    return reject("memarg align 不是 2 的幂");
+                                }
+                                return bad("memarg align 不是 2 的幂");
                             }
                             while (align < 64 && (1ull << align) < v) ++align;  // ≥2^63 时 align=63..64，校验期必拒
                             got_align = true;
                         } else {
-                            why_ = std::format("未知 memarg {}", a);
-                            return false;
+                            if (mc_.malformed_mode()) {
+                                return reject(std::format("未知 memarg {}", a));
+                            }
+                            return bad(std::format("未知 memarg {}", a));
                         }
                         ++idx;
                     }
@@ -2626,8 +3027,8 @@ private:
                 if (n.items[i].kind == Node::Kind::list) {
                     if (!parse_folded(n.items[i])) return false;
                 } else {
-                    why_ = "if 条件不是折叠表达式";
-                    return false;
+                    if (mc_.malformed_mode()) return reject("if 条件不是折叠表达式");
+                    return bad("if 条件不是折叠表达式");
                 }
                 ++i;
             }
@@ -2656,8 +3057,11 @@ private:
 
         const auto opv = wat_op(opname);
         if (!opv) {
-            why_ = std::format("未知/不支持的指令 {}", opname);
-            return false;
+            // 同 parse_flat：不认识的指令名分"真提案未实现"（skip）与"废弃/拼错"（畸形）。
+            if (mc_.malformed_mode() && !is_unimplemented_instruction(opname)) {
+                return reject(std::format("未知指令 {}", opname));
+            }
+            return bad(std::format("未知/不支持的指令 {}", opname));
         }
         const auto op = *opv;
         if (op == wasm::Op::block || op == wasm::Op::loop || op == wasm::Op::if_ ||
@@ -2727,6 +3131,11 @@ private:
                             return false;
                         }
                     } else {
+                        if (mc_.malformed_mode() && tu.is_list("param") && tu.items.size() >= 2 &&
+                            tu.items[1].kind == Node::Kind::atom &&
+                            tu.items[1].text.starts_with("$")) {
+                            return reject("call_indirect 的 typeuse 缩写里不能给参数起名字");
+                        }
                         SignatureDecl sig{};
                         if (tu.is_list("param")) mc_.parse_params(tu, sig);
                         if (tu.is_list("result")) mc_.parse_results(tu, sig);
@@ -2768,16 +3177,21 @@ private:
             case wasm::Op::i32_const:
             case wasm::Op::i64_const: {
                 if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
-                    why_ = std::format("{} 缺常量", opname);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 缺常量", opname));
+                    }
+                    return bad(std::format("{} 缺常量", opname));
                 }
+                if (!mc_.check_literal(n.items[i], op)) return false;
                 std::uint64_t bits = 0;
                 const bool ok = op == wasm::Op::i32_const
                                     ? wast::detail::parse_i32_bits(n.items[i].text, bits)
                                     : wast::detail::parse_i64_bits(n.items[i].text, bits);
                 if (!ok) {
-                    why_ = std::format("{} 常量非法: {}", opname, n.items[i].text);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 常量非法: {}", opname, n.items[i].text));
+                    }
+                    return bad(std::format("{} 常量非法: {}", opname, n.items[i].text));
                 }
                 imm1 = static_cast<std::uint32_t>(bits);
                 imm2 = static_cast<std::uint32_t>(bits >> 32);
@@ -2787,15 +3201,20 @@ private:
             case wasm::Op::f32_const:
             case wasm::Op::f64_const: {
                 if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
-                    why_ = std::format("{} 缺常量", opname);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 缺常量", opname));
+                    }
+                    return bad(std::format("{} 缺常量", opname));
                 }
+                if (!mc_.check_literal(n.items[i], op)) return false;
                 const auto v = wast::detail::parse_float_value(
                     n.items[i].text,
                     op == wasm::Op::f32_const ? ValueKind::f32 : ValueKind::f64, false);
                 if (!v.valid) {
-                    why_ = std::format("{} 常量非法: {}", opname, n.items[i].text);
-                    return false;
+                    if (mc_.malformed_mode()) {
+                        return reject(std::format("{} 常量非法: {}", opname, n.items[i].text));
+                    }
+                    return bad(std::format("{} 常量非法: {}", opname, n.items[i].text));
                 }
                 imm1 = static_cast<std::uint32_t>(v.bits);
                 imm2 = static_cast<std::uint32_t>(v.bits >> 32);
@@ -2813,6 +3232,7 @@ private:
             case wasm::Op::memory_grow:
                 break;
             case wasm::Op::memory_init: {
+                mc_.uses_data_indices_ = true;
                 if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
                     why_ = "memory.init 缺数据段索引";
                     return false;
@@ -2832,6 +3252,7 @@ private:
                 break;
             }
             case wasm::Op::data_drop: {
+                mc_.uses_data_indices_ = true;
                 if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
                     why_ = "data.drop 缺数据段索引";
                     return false;
@@ -2851,26 +3272,31 @@ private:
                         if (a.starts_with("offset=")) {
                             std::uint64_t v = 0;
                             if (!wast::detail::parse_u64(a.substr(7), v)) {
-                                why_ = "memarg offset 非法";
-                                return false;
+                                if (mc_.malformed_mode()) return reject("memarg offset 非法");
+                                return bad("memarg offset 非法");
                             }
                             offset = v;
                             got_offset = true;
                         } else if (a.starts_with("align=")) {
                             std::uint64_t v = 0;
                             if (!wast::detail::parse_u64(a.substr(6), v)) {
-                                why_ = "memarg align 非法";
-                                return false;
+                                if (mc_.malformed_mode()) return reject("memarg align 非法");
+                                return bad("memarg align 非法");
                             }
                             if (v == 0 || (v & (v - 1)) != 0) {
-                                why_ = "memarg align 不是 2 的幂";
-                                return false;
+                                // 规范 §6.5.7：对齐必须是 2 的幂，否则是畸形文本。
+                                if (mc_.malformed_mode()) {
+                                    return reject("memarg align 不是 2 的幂");
+                                }
+                                return bad("memarg align 不是 2 的幂");
                             }
                             while (align < 64 && (1ull << align) < v) ++align;  // ≥2^63 时 align=63..64，校验期必拒
                             got_align = true;
                         } else {
-                            why_ = std::format("未知 memarg {}", a);
-                            return false;
+                            if (mc_.malformed_mode()) {
+                                return reject(std::format("未知 memarg {}", a));
+                            }
+                            return bad(std::format("未知 memarg {}", a));
                         }
                         ++i;
                     }
@@ -2975,6 +3401,7 @@ auto ModuleCompiler::compile_bodies() -> void {
         if (!bc.run()) {
             fn.supported = false;
             fn.why = bc.why();
+            fn.why_malformed = bc.why_malformed();
         }
         fn.compiled = true;
     }
@@ -3019,10 +3446,15 @@ auto ModuleCompiler::propagate() -> void {
             }
         }
     }
-    if (strict_) {
+    if (strict_ || malformed_) {
         for (const auto& fn : funcs_) {
             if (!fn.supported) {
-                fail(std::format("函数 {} 使用驱动不支持的语法: {}", fn.name, fn.why));
+                // malformed 模式：函数体的失败原因本身也分"畸形"和"能力缺口"。
+                if (malformed_ && fn.why_malformed) {
+                    reject(std::format("函数 {} 使用畸形语法: {}", fn.name, fn.why));
+                } else {
+                    fail(std::format("函数 {} 使用驱动不支持的语法: {}", fn.name, fn.why));
+                }
                 return;
             }
         }
@@ -3154,6 +3586,14 @@ auto ModuleCompiler::encode() -> void {
     }
     if (!funcs_.empty()) {
         Bytes body;
+        // 规范：只要函数体里出现 `memory.init` / `data.drop`，模块就**必须**有 data count
+        // 段（id 12，插在 code 段之前），否则是畸形模块（binary.wast:302/325）。
+        // 以前驱动从不发这一段，自编码出来的模块会被自己的解码器按"缺少 data count"拒绝。
+        if (uses_data_indices_) {
+            Bytes dc;
+            put_u32(dc, static_cast<std::uint32_t>(data_.size()));
+            put_section(out, 12, dc);
+        }
         put_u32(body, static_cast<std::uint32_t>(funcs_.size()));
         for (const auto& f : funcs_) {
             Bytes fb;
@@ -3194,6 +3634,8 @@ auto ModuleCompiler::compile() -> bool {
         out_ = std::move(prebuilt_);
         return true;
     }
+    // malformed 模式：先做与编码无关的纯文本检查（空标识符/import 顺序/重复名）。
+    if (malformed_ && !precheck_module()) return false;
     scan_linking_deps();
     if (mod_.kind != Node::Kind::list || !mod_.is_list("module")) {
         fail("不是 (module ...)");
@@ -3218,22 +3660,22 @@ auto ModuleCompiler::compile() -> bool {
         return true;
     }
     parse_types();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_imports();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_func_headers();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_globals();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_memories_tables();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_elems_data();
-    if (unsupported_) return false;
+    if (failed()) return false;
     parse_exports();
-    if (unsupported_) return false;
+    if (failed()) return false;
     compile_bodies();
     propagate();
-    if (unsupported_) return false;
+    if (failed()) return false;
     encode();
     return true;
 }
@@ -3246,6 +3688,11 @@ struct Counts {
     std::size_t pass{0};
     std::size_t fail{0};
     std::size_t skip{0};
+    /// `assert_malformed` 的判定分类（通过 / 失败 / 仍跳过），与上面的总账分开记。
+    std::size_t malformed_pass{0};
+    std::size_t malformed_fail{0};
+    std::size_t malformed_skip{0};
+    std::map<std::string, std::size_t> malformed_reasons{};
     std::map<std::string, std::size_t> fail_reasons{};
     std::map<std::string, std::size_t> skip_reasons{};
 
@@ -3327,6 +3774,8 @@ private:
     auto check_trap(ModuleState& st, const wast::Case& c, Counts& counts, bool exhaustion)
         -> void;
     auto check_invalid(const wast::Case& c, Counts& counts) -> void;
+    /// `assert_malformed`：binary 载体送 decode，quote 载体按文本格式子集编译再 decode。
+    auto check_malformed(const wast::Case& c, Counts& counts) -> void;
     auto check_module_trap(const wast::Case& c, Counts& counts) -> void;
     auto consider_import_taint(const std::vector<std::string>& deps) -> void;
     auto run_script_action(const wast::Case& c) -> void;
@@ -3554,7 +4003,7 @@ auto Runner::check_return(ModuleState& st, const wast::Case& c, Counts& counts) 
     }
 }
 
-/// 规范测试的英文 trap 措辞 ↔ 驱动器错误码/中文消息。
+/// 规范测试的英文 trap 措辞 ? 驱动器错误码/中文消息。
 /// 返回 nullopt = 本驱动没建立对应关系，调用方只能计 skip（不能硬判 pass/fail）。
 [[nodiscard]] auto match_trap(std::string_view want, const Diagnostic& d) -> std::optional<bool> {
     const std::string& msg = d.message;
@@ -3660,6 +4109,121 @@ auto Runner::check_invalid(const wast::Case& c, Counts& counts) -> void {
     fail_line(c.path, c, "accepted-invalid: validator 接受了应被拒绝的模块", counts);
 }
 
+/// `(assert_malformed (module binary "...") "msg")` / `(module quote "...")`：
+/// 期望**解析/解码**阶段失败（§4.4.1 的 malformed，区别于 assert_invalid 的校验失败）。
+///
+/// 判定口径（诚实边界）：
+///   · binary：字节串直接送 `wasm::decode`。
+///       解不出来 = pass（我们的解码器确实拒绝了畸形字节）；
+///       解出来   = **fail**——那是解码器缺陷（接受了规范判畸形的字节），不许塞回 skip。
+///   · quote ：文本先过词法/s-expression 外壳 → 用"文本格式子集"编译器重编码 → 再 decode。
+///       任一步拒绝 = pass；用到驱动**没实现**的语法 = skip（能力缺口，不算畸形）；
+///       一路都被接受 = fail（我们的 WAT 解析太宽松，同样要暴露出来）。
+///     区分"没实现"和"真畸形"靠 ModuleCompiler 的 reject()/fail() 两套通道：
+///     reject() 只由**已实现的文本规则**调用（字面量词法/范围、typeuse 顺序与一致性、
+///     重复/空标识符、import 顺序、align、标签匹配、未知指令名…），fail() 表示能力缺口。
+auto Runner::check_malformed(const wast::Case& c, Counts& counts) -> void {
+    using wast::MalformedVerdict;
+    // 判定结论统一在这里落地：既进总账（pass/fail/skip），也进 `assert_malformed`
+    // 的专属分类——报告要能回答"1370 条里判了多少、还剩多少、为什么"。
+    const auto finish = [&](MalformedVerdict v, std::string reason) {
+        switch (v) {
+            case MalformedVerdict::pass:
+                ++counts.malformed_pass;
+                counts.add_pass();
+                break;
+            case MalformedVerdict::fail:
+                ++counts.malformed_fail;
+                ++counts.malformed_reasons["fail: " + reason];
+                fail_line(c.path, c, reason, counts);
+                break;
+            case MalformedVerdict::skip:
+                ++counts.malformed_skip;
+                ++counts.malformed_reasons["skip: " + reason];
+                skip_line(c.path, c, reason, counts);
+                break;
+            case MalformedVerdict::needs_compile:
+                break;  // 只由文本层前置返回，不会作为最终结论
+        }
+    };
+    const auto& mod = c.module;
+    const auto tag = [&](std::string_view s) {
+        return mod.items.size() >= 2 && mod.items[1].kind == Node::Kind::atom &&
+               mod.items[1].text == s;
+    };
+    const bool is_binary = tag("binary");
+    const bool is_quote = tag("quote");
+    if (!is_binary && !is_quote) {
+        finish(MalformedVerdict::skip, "malformed: 载体既不是 binary 也不是 quote");
+        return;
+    }
+    if (is_binary) {
+        Bytes raw;
+        for (std::size_t i = 2; i < mod.items.size(); ++i) {
+            const auto& it = mod.items[i];
+            if (it.kind != Node::Kind::str) {
+                finish(MalformedVerdict::skip, "malformed-binary: 载荷不是字符串");
+                return;
+            }
+            // Lexer::read_string 已经把 `\xx` 解成原始字节，这里只做 char→byte。
+            for (char ch : it.text) {
+                raw.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+            }
+        }
+        // 判定策略在模块 `cupel.wast.malformed`（单测直接吃同一份实现）。
+        const auto j = wast::judge_malformed_binary(raw);
+        finish(j.verdict, j.verdict == MalformedVerdict::fail
+                               ? "accepted-malformed-binary: " + j.reason
+                               : j.reason);
+        return;
+    }
+
+    std::string text;
+    for (std::size_t i = 2; i < mod.items.size(); ++i) {
+        if (mod.items[i].kind != Node::Kind::str) continue;
+        if (!text.empty()) text.push_back('\n');
+        text += mod.items[i].text;
+    }
+    // 1) 文本层前置：词法/s-expression 外壳（pass）与注解提案（skip），见模块注释。
+    auto pre = wast::precheck_malformed_quote(text);
+    if (pre.verdict == MalformedVerdict::pass || pre.verdict == MalformedVerdict::skip) {
+        finish(pre.verdict, pre.reason);
+        return;
+    }
+    auto& forms = pre.forms;
+    // 3) 按文本格式子集编译（malformed 模式：启用额外语法检查 + reject/fail 分流）。
+    //    引号里的文本既可能是"模块字段列表"（`(func ...)`），也可能整段就是
+    //    `(module ...)`（align.wast 的用法）；整段是 module 时直接用它，不能再包一层，
+    //    否则内层 module 被当成未知字段静默丢弃，整条用例会误判成"被接受"。
+    Node storage{};
+    if (forms.size() == 1 && forms[0].is_list("module")) {
+        storage = std::move(forms[0]);
+    } else {
+        storage.kind = Node::Kind::list;
+        Node head{};
+        head.kind = Node::Kind::atom;
+        head.text = "module";
+        storage.items.push_back(std::move(head));
+        for (auto& fm : forms) storage.items.push_back(std::move(fm));
+    }
+    ModuleCompiler mc{storage, c.path, /*strict=*/true, /*malformed_mode=*/true};
+    if (!mc.compile()) {
+        if (mc.rejected()) {
+            finish(MalformedVerdict::pass, "驱动按已实现的文本规则判畸形：" + mc.error());
+        } else {
+            finish(MalformedVerdict::skip, "driver-unsupported: " + mc.error());
+        }
+        return;
+    }
+    // 4) 文本被接受了：还有最后一道关——重编码出来的字节是否仍然畸形（例如名字不是
+    //    合法 UTF-8：`(func (export "\80"))` 就必须在 decode 期被拒）。
+    if (auto decoded = wasm::decode(mc.bytes()); !decoded) {
+        finish(MalformedVerdict::pass, "重编码后的字节被 decode 拒绝");
+        return;
+    }
+    finish(MalformedVerdict::fail, "accepted-malformed-quote: 驱动接受了规范判畸形的文本");
+}
+
 /// `(assert_trap (module ...) "msg")`：模块**实例化**时 trap（elem/data 段越界、
 /// 起始段越界等）。以前这类形态整体计 skip；现在真去 decode+validate+实例化，
 /// 用 match_trap 比对原因，覆盖 data.wast / elem.wast 的 bounds 用例。
@@ -3674,7 +4238,7 @@ auto Runner::check_module_trap(const wast::Case& c, Counts& counts) -> void {
     if (prepared.prebuilt) mc.use_prebuilt(prepared.raw);
     const auto compiled = mc.compile();
     // 这类模块按规范会在"trap 之前"先把自己的 elem/data 段写进导入的表/内存
-    //（linking.wast:592-610 就靠这一点）。我们没有链接，写不进去 ⇒ 导出方状态不可信。
+    //（linking.wast:592-610 就靠这一点）。我们没有链接，写不进去 ? 导出方状态不可信。
     consider_import_taint(mc.mutating_import_deps());
     if (!compiled) {
         skip_line(c.path, c, "driver-unsupported: " + mc.error(), counts);
@@ -3730,7 +4294,7 @@ auto Runner::consider_import_taint(const std::vector<std::string>& deps) -> void
 }
 /// 顶层 `(invoke ...)`（脚本动作，不计入 pass/fail）：它改变模块状态，后续断言依赖它。
 ///   · 目标函数支持的：**真的执行**（和规范脚本一致）；
-///   · 目标函数含未实现指令 / 模块装不进去 / 执行 trap：状态无法复现 ⇒ 把模块标成
+///   · 目标函数含未实现指令 / 模块装不进去 / 执行 trap：状态无法复现 ? 把模块标成
 ///     tainted，后续对该模块的断言计 skip（宁可少判，不能拿错误状态硬判）。
 auto Runner::run_script_action(const wast::Case& c) -> void {
     ModuleState* st = nullptr;
@@ -3855,7 +4419,11 @@ auto Runner::run_file(const std::string& name) -> Counts {
                 check_invalid(c, counts);
                 break;
             case CaseKind::assert_malformed:
-                skip_line(path, c, "malformed-quote/binary", counts);
+                if (!c.well_formed) {
+                    skip_line(path, c, "unsupported-assert", counts);
+                    break;
+                }
+                check_malformed(c, counts);
                 break;
             case CaseKind::assert_unlinkable:
                 skip_line(path, c, "needs-imports-or-multi-module", counts);
@@ -3926,10 +4494,16 @@ auto Runner::print_summary() const -> void {
     std::println("{:<18} {:>6} {:>6} {:>6}", "合计", tp, tf, ts);
     std::map<std::string, std::size_t> fr;
     std::map<std::string, std::size_t> sr;
+    std::size_t mp = 0, mf = 0, ms = 0;
+    std::map<std::string, std::size_t> mr;
     for (const auto& [name, c] : per_file_) {
         (void)name;
         for (const auto& [k, v] : c.fail_reasons) fr[k] += v;
         for (const auto& [k, v] : c.skip_reasons) sr[k] += v;
+        mp += c.malformed_pass;
+        mf += c.malformed_fail;
+        ms += c.malformed_skip;
+        for (const auto& [k, v] : c.malformed_reasons) mr[k] += v;
     }
     std::println("");
     std::println("失败分类：");
@@ -3938,6 +4512,15 @@ auto Runner::print_summary() const -> void {
     std::println("跳过分类：");
     if (sr.empty()) std::println("  （无）");
     for (const auto& [k, v] : sr) std::println("  {:<40} {}", k, v);
+    std::println("");
+    std::println("assert_malformed 判定：通过 {}  失败 {}  仍跳过 {}（共 {}）", mp, mf, ms,
+                 mp + mf + ms);
+    if (mr.empty()) {
+        std::println("  （无失败/跳过）");
+    } else {
+        std::println("  失败/跳过原因：");
+        for (const auto& [k, v] : mr) std::println("  {:<40} {}", k, v);
+    }
 }
 
 void usage() {

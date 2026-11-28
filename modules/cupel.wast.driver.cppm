@@ -281,6 +281,112 @@ namespace detail {
 
 }  // namespace detail
 
+/// 严格数字字面量词法（规范 §6.3.1，`assert_malformed` 判定用）。
+///
+/// 为什么单独写一份：`parse_u64` / `parse_float_value` 是**宽松**解析器（先删掉所有
+/// 下划线再交给 strtoul/strtod），它服务于"能跑起来的模块"；而畸形判定必须按文本
+/// 格式的**词法**判：下划线只能夹在两个数字之间（`1_000` 合法，`_100` / `99_` /
+/// `1__000` / `0x1_.0` 都非法）。
+namespace detail {
+
+[[nodiscard]] inline auto is_digit(std::string_view s, std::size_t i, bool hex) -> bool {
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    if (c >= '0' && c <= '9') return true;
+    return hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+}
+
+/// 读一段 `digit ('_'? digit)*`，返回是否至少有一个 digit 且下划线位置合法。
+/// 成功时 `i` 停在第一个非 digit/下划线处。
+[[nodiscard]] inline auto digit_run(std::string_view s, std::size_t& i, bool hex) -> bool {
+    if (!is_digit(s, i, hex)) return false;
+    ++i;
+    for (;;) {
+        if (i < s.size() && is_digit(s, i, hex)) {
+            ++i;
+            continue;
+        }
+        // 下划线后面必须紧跟 digit（否则是本段末尾的非法下划线）
+        if (i < s.size() && s[i] == '_' && is_digit(s, i + 1, hex)) {
+            i += 2;
+            continue;
+        }
+        return true;
+    }
+}
+
+[[nodiscard]] inline auto int_literal_ok(std::string_view text) -> bool {
+    if (!text.empty() && (text.front() == '+' || text.front() == '-')) text.remove_prefix(1);
+    if (text.empty()) return false;
+    std::size_t i = 0;
+    bool hex = false;
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        hex = true;
+        i = 2;
+    }
+    if (!digit_run(text, i, hex)) return false;
+    return i == text.size();
+}
+
+/// 浮点字面量：`[+-]? (inf | nan | nan:0x hexnum | num)`。
+/// num 的十进制形式 `digit+ ('.' digit*)? ([eE][+-]? digit+)?`，
+/// 十六进制形式 `0x hex+ ('.' hex*)? ([pP][+-]? digit+)?`。
+[[nodiscard]] inline auto float_literal_ok(std::string_view text) -> bool {
+    if (!text.empty() && (text.front() == '+' || text.front() == '-')) text.remove_prefix(1);
+    if (text.empty()) return false;
+    if (text == "inf" || text == "nan") return true;
+    if (text.starts_with("nan:0x") || text.starts_with("nan:0X")) {
+        std::size_t i = 6;
+        return digit_run(text, i, true) && i == text.size();
+    }
+    bool hex = false;
+    std::size_t i = 0;
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        hex = true;
+        i = 2;
+    }
+    if (!digit_run(text, i, hex)) return false;
+    if (i < text.size() && text[i] == '.') {
+        ++i;
+        // '.' 后面允许空（`1.` 合法），但下划线仍不能贴在 '.' 上。
+        if (is_digit(text, i, hex)) {
+            if (!digit_run(text, i, hex)) return false;
+        } else if (i < text.size() && text[i] == '_') {
+            return false;
+        }
+    }
+    if (i < text.size() && (text[i] == 'e' || text[i] == 'E' || text[i] == 'p' || text[i] == 'P')) {
+        const bool is_exp = text[i] == 'e' || text[i] == 'E';
+        // 十进制只能 e/E，十六进制只能 p/P。
+        if (is_exp == hex) return false;
+        ++i;
+        if (i < text.size() && (text[i] == '+' || text[i] == '-')) ++i;
+        std::size_t j = i;
+        if (!digit_run(text, j, false)) return false;
+        i = j;
+    }
+    return i == text.size();
+}
+
+/// 十进制/十六进制浮点数量值的范围检查：字面量必须落在类型能表示的范围内
+/// （溢出到 ±inf 是 malformed）。下溢到 0 不在此列（规范允许舍入）。
+[[nodiscard]] inline auto float_literal_in_range(std::string_view text, bool is32) -> bool {
+    std::string clean{text};
+    clean.erase(std::remove(clean.begin(), clean.end(), '_'), clean.end());
+    const char* begin = clean.c_str();
+    char* endp = nullptr;
+    if (is32) {
+        const float f = std::strtof(begin, &endp);
+        if (endp == begin || *endp != '\0') return false;
+        return !std::isinf(f);
+    }
+    const double d = std::strtod(begin, &endp);
+    if (endp == begin || *endp != '\0') return false;
+    return !std::isinf(d);
+}
+
+}  // namespace detail
+
 /// 解析 `i32.const` / `i64.const` / `f32.const` / `f64.const` 的参数节点。
 [[nodiscard]] inline auto parse_value(const Node& n, bool allow_nan_special) -> Value {
     Value v{};
@@ -326,10 +432,11 @@ struct Token {
 
 class Lexer {
 public:
-    Lexer(std::string_view src, int& line) : src_(src), line_(line) {}
+    Lexer(std::string_view src, int& line, bool strict_tokens = false)
+        : src_(src), line_(line), strict_tokens_(strict_tokens) {}
 
     auto next() -> Token {
-        skip_space_and_comments();
+        const bool skipped = skip_space_and_comments();
         Token t{};
         t.begin = pos_;
         t.line = line_;
@@ -365,26 +472,44 @@ public:
             t.text = std::string{src_.substr(start, pos_ - start)};
         }
         t.end = pos_;
+        // 严格模式：规范要求 token 之间必须有空白/注释分隔（括号自带定界）。
+        // `(data"a")` / `(func "a"x)` / `(data $l"a")` 这类"粘在一起"的写法是
+        // 畸形文本，而不是两个相邻 token。
+        if (strict_tokens_ && !skipped && have_prev_ &&
+            (prev_kind_ == Token::Kind::atom || prev_kind_ == Token::Kind::str ||
+             prev_kind_ == Token::Kind::rparen) &&
+            (t.kind == Token::Kind::atom || t.kind == Token::Kind::str)) {
+            token_error_ = true;
+            error_line_ = t.line;
+        }
+        prev_kind_ = t.kind;
+        have_prev_ = true;
         return t;
     }
 
     [[nodiscard]] auto pos() const noexcept -> std::size_t { return pos_; }
+    [[nodiscard]] auto token_error() const noexcept -> bool { return token_error_; }
+    [[nodiscard]] auto error_line() const noexcept -> int { return error_line_; }
 
 private:
-    void skip_space_and_comments() {
+    auto skip_space_and_comments() -> bool {
+        bool skipped = false;
         for (;;) {
             while (pos_ < src_.size() &&
                    std::isspace(static_cast<unsigned char>(src_[pos_]))) {
                 if (src_[pos_] == '\n') ++line_;
                 ++pos_;
+                skipped = true;
             }
             if (pos_ + 1 < src_.size() && src_[pos_] == ';' && src_[pos_ + 1] == ';') {
                 while (pos_ < src_.size() && src_[pos_] != '\n') ++pos_;
+                skipped = true;
                 continue;
             }
             if (pos_ + 1 < src_.size() && src_[pos_] == '(' && src_[pos_ + 1] == ';') {
                 int depth = 1;
                 pos_ += 2;
+                skipped = true;
                 while (pos_ < src_.size() && depth > 0) {
                     if (pos_ + 1 < src_.size() && src_[pos_] == '(' && src_[pos_ + 1] == ';') {
                         ++depth;
@@ -402,6 +527,7 @@ private:
             }
             break;
         }
+        return skipped;
     }
 
     auto read_string() -> std::string {
@@ -487,6 +613,11 @@ private:
     std::string_view src_;
     std::size_t pos_{0};
     int& line_;
+    bool strict_tokens_{false};
+    Token::Kind prev_kind_{Token::Kind::end};
+    bool have_prev_{false};
+    bool token_error_{false};
+    int error_line_{0};
 };
 
 }  // namespace detail
@@ -495,14 +626,20 @@ private:
 // 顶层：把文本切成 s-expression 列表
 // ————————————————————————————————————————————————————————————————
 
+/// `strict_tokens`：按 WAT 文本格式要求 token 之间必须有分隔（见 Lexer::next）。
+/// 只给畸形判定用；普通 `.wast` 解析保持宽松，避免语料里合法的紧凑写法被误伤。
 [[nodiscard]] inline auto parse_sexprs(std::string_view text, std::vector<Node>& out,
-                                       std::string& err) -> bool {
+                                       std::string& err, bool strict_tokens = false) -> bool {
     // 这里用一个显式栈的非递归 parser，避免上面递归实现在嵌套 list 上丢状态。
     int line = 1;
-    detail::Lexer lex{text, line};
+    detail::Lexer lex{text, line, strict_tokens};
     std::vector<Node> stack{};
     for (;;) {
         auto t = lex.next();
+        if (lex.token_error()) {
+            err = std::format("第 {} 行的 token 之间缺少分隔", lex.error_line());
+            return false;
+        }
         if (t.kind == detail::Token::Kind::end) break;
         if (t.kind == detail::Token::Kind::lparen) {
             Node n{};

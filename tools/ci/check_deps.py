@@ -49,7 +49,9 @@ ALLOWED: dict[str, set[str]] = {
     # driver 不是运行时域：只服务 tools/，因此可以横跨前端与执行器
     "driver": {"core", "syntax", "sema", "wasm", "abi", "lower", "interp"},
     # wast：.wast 解析层（tools/cupel-wast 与它的单测共用）；只服务于工具，不依赖运行时域。
-    "wast": {"core"},
+    # `cupel.wast.malformed` 需要把 binary 载体的字节交给 `wasm::decode` 才能判
+    # `assert_malformed`，所以 wast → wasm 是一条真实依赖（不含 interp）。
+    "wast": {"core", "wasm"},
     "test": set(),
 }
 

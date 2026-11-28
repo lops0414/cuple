@@ -1822,6 +1822,27 @@ template <class F>
 }
 
 /// wasm 的 min/max：NaN 传播，±0 取负零（fmin/fmax 语义不同，不能用 std::min）。
+/// §11.3：wasm 要求浮点**算术**结果里的 NaN 必须是**算术 NaN**（quiet 位置 1）。
+///
+/// 这个助手存在的原因是一次 **Release-only 的假绿**：`std::trunc(a)` / `a + b` 之类在 `/O2` 下
+/// 被 MSVC 直接编译成 `roundss`/`addss`，x86 的这些指令**原样带出输入 sNaN 的载荷**、
+/// 不置 quiet 位；而 Debug 下 `std::trunc` 走 CRT 的 double 版本，double 中转时顺带 quiet 了。
+/// 于是同一份源码 Debug 通过、**Release 失败**（`f32.wast:2496` 的 `nan:0x200000`，8 条）。
+///
+/// 规范只要求"结果是算术 NaN"，所以这里显式置位——**不依赖编译器恰好怎么做**。
+/// 入参出参都用 `uint64_t`，与 `bits_of_f32`/`bits_of_f64`、`push` 的宽度一致
+/// （`bits_of_f32` 返回 u64；先转 u32 再返回会触发 C4244，而 `/WX` 下那是一条编译错误）。
+[[nodiscard]] constexpr auto quiet_nan32(std::uint64_t bits) noexcept -> std::uint64_t {
+    const auto u = static_cast<std::uint32_t>(bits);
+    const bool nan = (u & 0x7F80'0000u) == 0x7F80'0000u && (u & 0x007F'FFFFu) != 0;
+    return nan ? static_cast<std::uint64_t>(u | 0x0040'0000u) : static_cast<std::uint64_t>(u);
+}
+[[nodiscard]] constexpr auto quiet_nan64(std::uint64_t bits) noexcept -> std::uint64_t {
+    const bool nan = (bits & 0x7FF0'0000'0000'0000ull) == 0x7FF0'0000'0000'0000ull &&
+                     (bits & 0x000F'FFFF'FFFF'FFFFull) != 0;
+    return nan ? (bits | 0x0008'0000'0000'0000ull) : bits;
+}
+
 template <class T>
 [[nodiscard]] auto wasm_min(T a, T b) noexcept -> T {
     if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<T>::quiet_NaN();
@@ -9621,7 +9642,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     case wasm::Op::f32_sqrt: r = std::sqrt(a); break;
                     default: break;
                 }
-                push(bits_of_f32(r));
+                push(quiet_nan32(bits_of_f32(r)));
                 ++fr.pc;
                 break;
             }
@@ -9642,10 +9663,17 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     case wasm::Op::f32_div: r = a / b; break;
                     case wasm::Op::f32_min: r = wasm_min(a, b); break;
                     case wasm::Op::f32_max: r = wasm_max(a, b); break;
-                    case wasm::Op::f32_copysign: r = std::copysign(a, b); break;
+                    case wasm::Op::f32_copysign: break;  // 下面按位算，不经 float
                     default: break;
                 }
-                push(bits_of_f32(r));
+                // copysign 是**纯位操作**（规范如此定义）：保留 payload 原样，连 sNaN 也不 quiet；
+                // 且不能走 `std::copysign`——它在某些优化级别会经 double 中转静默 quiet。
+                if (ins.op == wasm::Op::f32_copysign) {
+                    push((bits_of_f32(a) & 0x7FFF'FFFFull) |
+                         (bits_of_f32(b) & 0x8000'0000ull));
+                } else {
+                    push(quiet_nan32(bits_of_f32(r)));
+                }
                 ++fr.pc;
                 break;
             }
@@ -9676,7 +9704,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     case wasm::Op::f64_sqrt: r = std::sqrt(a); break;
                     default: break;
                 }
-                push(bits_of_f64(r));
+                push(quiet_nan64(bits_of_f64(r)));
                 ++fr.pc;
                 break;
             }
@@ -9697,10 +9725,15 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                     case wasm::Op::f64_div: r = a / b; break;
                     case wasm::Op::f64_min: r = wasm_min(a, b); break;
                     case wasm::Op::f64_max: r = wasm_max(a, b); break;
-                    case wasm::Op::f64_copysign: r = std::copysign(a, b); break;
+                    case wasm::Op::f64_copysign: break;  // 下面按位算，不经 double
                     default: break;
                 }
-                push(bits_of_f64(r));
+                if (ins.op == wasm::Op::f64_copysign) {
+                    push((bits_of_f64(a) & 0x7FFF'FFFF'FFFF'FFFFull) |
+                         (bits_of_f64(b) & 0x8000'0000'0000'0000ull));
+                } else {
+                    push(quiet_nan64(bits_of_f64(r)));
+                }
                 ++fr.pc;
                 break;
             }

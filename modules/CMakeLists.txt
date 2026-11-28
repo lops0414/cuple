@@ -98,6 +98,13 @@ target_sources(cupel_wast_driver PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wast.driver.cppm)
 target_link_libraries(cupel_wast_driver PUBLIC cupel_flags)
 
+# `assert_malformed` 的判定策略（binary → decode；quote 文本层前置）。
+# 要让单测能真的调用它，就必须是模块而不是 tools/ 里的静态函数。
+add_library(cupel_wast_malformed ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
+target_sources(cupel_wast_malformed PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wast.malformed.cppm)
+target_link_libraries(cupel_wast_malformed PUBLIC cupel_wast_driver cupel_wasm cupel_flags)
+
 # 宿主门面（§9.2）：cupel::VM = 编译 + 装载 + 绑定注册表 + 执行。
 add_library(cupel_host ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_host PUBLIC FILE_SET CXX_MODULES FILES

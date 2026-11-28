@@ -34,7 +34,8 @@ cupel_add_unit_test(cupel_unit_rt
     rt/wast_test.cpp
 )
 # wast 驱动的解析层是模块 `cupel.wast.driver`（`tools/` 禁止 include，所以共用逻辑只能做成模块）。
-target_link_libraries(cupel_unit_rt PRIVATE cupel_wast_driver)
+# `assert_malformed` 的判定策略在 `cupel.wast.malformed`，单测直接吃它（不是复制一份策略）。
+target_link_libraries(cupel_unit_rt PRIVATE cupel_wast_driver cupel_wast_malformed)
 
 cupel_add_unit_test(cupel_unit_sema
     sema/scope_test.cpp

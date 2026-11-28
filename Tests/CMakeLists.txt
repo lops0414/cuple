@@ -38,7 +38,10 @@ function(cupel_add_unit_test target)
     target_link_libraries(${target} PRIVATE cupel_unit_libs)
     add_test(NAME ${target} COMMAND ${target})
     # 最后一道防线（§18.7.10）：模态框的表现是"挂死"而不是"失败"，容器里挂死比失败难查十倍。
-    set_tests_properties(${target} PROPERTIES TIMEOUT 900)
+    # 1800s 而不是 900s：`cupel_unit_lang` 正常 100–150s，但它含线程/GC 压力用例，
+    # 在**同机并发构建**时会被拖到 700s 以上。900s 曾导致假超时（单跑 688 用例全绿）。
+    # 宽到 1800s 既不会放过真挂起（真挂起是无限等，不是慢），也不会误报。
+    set_tests_properties(${target} PROPERTIES TIMEOUT 1800)
 endfunction()
 
 add_subdirectory(Unit)
@@ -103,6 +106,18 @@ add_test(NAME cupel_cli_exit_codes
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/cli_exit_codes.cmake
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(cupel_cli_exit_codes PROPERTIES LABELS "ci" TIMEOUT 120)
+
+# §6.10 线程扩展性：**只在具备 8 个同构核 + `indep_8.cc2` 时**注册。
+# 开发机（6P(SMT)+8E+2LP-E）不满足条件 → 不注册；CI 的 8 大核机器上自动生效。
+# 判据见 tools/ci/check_thread_scaling.py（机器不具备条件时 SKIP 而非失败）。
+if(EXISTS ${PROJECT_SOURCE_DIR}/build/perfrun/indep_8.cc2)
+    add_test(NAME cupel_thread_scaling
+             COMMAND ${CMAKE_COMMAND}
+                     -DBENCH=$<TARGET_FILE:cupel-bench>
+                     -DSCRIPTS=${PROJECT_SOURCE_DIR}/build/perfrun
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/bench/thread_scaling_gate.cmake)
+    set_tests_properties(cupel_thread_scaling PROPERTIES LABELS "ci" TIMEOUT 1800)
+endif()
 
 # §16.3 wasm 规范一致性：20 个核心 .wast 必须 0 失败。
 # 语料 ref/wasm-spec 是 gitignored 的施工参照 → 只在存在时注册（CI 上没有语料，不能因此判红）。

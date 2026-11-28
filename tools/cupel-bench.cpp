@@ -17,6 +17,13 @@ __declspec(dllimport) int __stdcall SetProcessAffinityMask(void*, unsigned long 
 __declspec(dllimport) int __stdcall GetSystemCpuSetInformation(void*, unsigned long, unsigned long*,
                                                              void*, unsigned long);
 }
+#elif defined(__linux__)
+// Linux：绑核用 sched_setaffinity；拓扑直接读 sysfs（不引 glibc 头以外的东西）。
+extern "C" int sched_setaffinity(int pid, size_t cpusetsize, const void* mask);
+struct cpu_set_t;  // 不透明；下面用字节数组自己填
+namespace {
+constexpr std::size_t kCpuSetBytes = 128;  // CPU_SETSIZE(1024)/8，够任何现役机器
+}
 #endif
 
 namespace {
@@ -81,6 +88,10 @@ struct CoreGroup {
     unsigned cores{0};
     unsigned logicals{0};
     unsigned long long llc{0};
+    /// **大核簇**：Windows 按 `EfficiencyClass` 最高、Linux 按频率最高档判定。
+    /// §6.10 的「N 核 ≥X×」要在**大核**上验收——小核（E 核）单核吞吐低，
+    /// 拿它当分母比出来的数不是调度器的问题。
+    bool big{false};
 };
 
 struct Topology {
@@ -88,9 +99,70 @@ struct Topology {
     std::vector<std::pair<unsigned long long, std::string>> cores{};  // (mask, 簇名)
 };
 
+#if defined(__linux__)
+/// 读一个小文件（sysfs 里的单值），失败返回空串。
+[[nodiscard]] auto read_first_line(const std::string& path) -> std::string {
+    std::ifstream f{path};
+    std::string line;
+    if (!std::getline(f, line)) return {};
+    return line;
+}
+
+/// Linux 拓扑：按 (package, core_id) 归并物理核；`thread_siblings_list` 有多个 CPU 即带 SMT；
+/// **大/小核**按 `cpufreq/cpuinfo_max_freq` 分档（异构 x86 上这是唯一稳定的判据；
+/// ARM big.LITTLE 用 cpuinfo_max_freq 同样有效；读不到频率时退化成"全同一档"）。
+[[nodiscard]] auto topology_linux() -> Topology {
+    Topology out{};
+    std::map<std::pair<std::string, std::string>, std::pair<std::string, unsigned long long>> cores;
+    std::map<unsigned long long, std::string> freq_name{};
+    for (unsigned cpu = 0; cpu < 4096; ++cpu) {
+        const auto base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        const auto core = read_first_line(base + "/topology/core_id");
+        if (core.empty()) continue;  // 该 CPU 不存在
+        const auto pkg = read_first_line(base + "/topology/physical_package_id");
+        const auto sib = read_first_line(base + "/topology/thread_siblings_list");
+        unsigned long long freq = 0;
+        if (auto f = read_first_line(base + "/cpufreq/cpuinfo_max_freq"); !f.empty()) {
+            freq = std::strtoull(f.c_str(), nullptr, 10);
+        }
+        const auto key = std::make_pair(pkg, core);
+        auto it = cores.find(key);
+        if (it == cores.end()) {
+            cores.emplace(key, std::make_pair(sib, freq));
+        } else if (sib.size() > it->second.first.size()) {
+            it->second.first = sib;
+        }
+        freq_name.emplace(freq, std::to_string(cpu));
+    }
+    // 按频率分档（相同频率 = 同类核），每档一个 CoreGroup。
+    std::map<unsigned long long, CoreGroup> by_freq{};
+    for (const auto& [key, v] : cores) {
+        const auto freq = v.second;
+        auto& g = by_freq[freq];
+        const bool smt = v.first.find(',') != std::string::npos;
+        if (g.name.empty()) g.name = smt ? "SMT 核" : "非 SMT 核";
+        ++g.cores;
+        // CPU 列表直接拼进 mask 的字符串表示（Linux 用列表而不是位掩码）。
+        std::string cpus = v.first;
+        g.logicals += static_cast<unsigned>(std::count(cpus.begin(), cpus.end(), ',') + 1);
+        out.cores.emplace_back(0, g.name + " cpu=" + cpus);
+    }
+    unsigned long long max_freq = 0;
+    for (const auto& [freq, g] : by_freq) max_freq = std::max(max_freq, freq);
+    for (auto& [freq, g] : by_freq) {
+        g.llc = freq;              // 复用该字段装频率，便于打印
+        g.big = (freq == max_freq);  // 最高频档 = 大核
+        out.groups.push_back(g);
+    }
+    return out;
+}
+#endif
+
 [[nodiscard]] auto topology() -> Topology {
     Topology out{};
-#if defined(_WIN32)
+#if defined(__linux__)
+    return topology_linux();
+#elif defined(_WIN32)
     struct CpuSet {           // SYSTEM_CPU_SET_INFORMATION::CpuSet 的紧凑镜像
         unsigned int id;                  // @8
         unsigned short group;             // @12
@@ -161,6 +233,7 @@ struct Topology {
     }
     for (int c = 0; c < 3; ++c) {
         if (g[c].logicals == 0) continue;
+        g[c].big = (c == 0);   // 簇 0 = EfficiencyClass 最高 = 大核（P）
         g[c].cores = static_cast<unsigned>(core_seen[c].size());
         g[c].llc = llc_seen[c].empty() ? 0 : *llc_seen[c].begin();
         out.groups.push_back(g[c]);
@@ -183,12 +256,37 @@ struct Topology {
     return out;
 }
 
-[[nodiscard]] auto set_affinity(unsigned long long mask) -> bool {
+/// 绑定亲和性。Windows 用位掩码；Linux 传的是**CPU 列表字符串**（`0-7` / `0,2,4`），
+/// 因为在异构机上"第 N 位"和"第 N 号 CPU"经常不是一回事（见 `--cpus` 的拓扑输出）。
+[[nodiscard]] auto set_affinity(unsigned long long mask, std::string_view linux_cpus = {}) -> bool {
 #if defined(_WIN32)
     if (mask == 0) return true;
     return SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;
+#elif defined(__linux__)
+    if (linux_cpus.empty()) return true;
+    std::array<unsigned char, kCpuSetBytes> set{};
+    std::size_t start = 0;
+    while (start <= linux_cpus.size()) {
+        const auto comma = linux_cpus.find(',', start);
+        const auto end = comma == std::string_view::npos ? linux_cpus.size() : comma;
+        auto tok = linux_cpus.substr(start, end - start);
+        unsigned lo = 0, hi = 0;
+        if (const auto dash = tok.find('-'); dash != std::string_view::npos) {
+            lo = static_cast<unsigned>(std::stoul(std::string{tok.substr(0, dash)}));
+            hi = static_cast<unsigned>(std::stoul(std::string{tok.substr(dash + 1)}));
+        } else {
+            lo = hi = static_cast<unsigned>(std::stoul(std::string{tok}));
+        }
+        for (auto c = lo; c <= hi && c < kCpuSetBytes * 8; ++c) {
+            set[c / 8] = static_cast<unsigned char>(set[c / 8] | (1u << (c % 8)));
+        }
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    return sched_setaffinity(0, sizeof(set), set.data()) == 0;
 #else
     (void)mask;
+    (void)linux_cpus;
     return true;
 #endif
 }
@@ -204,6 +302,7 @@ int main(int argc, char** argv) {
     bool no_inline{false};
     std::uint32_t inline_max{12};
     unsigned long long affinity{0};
+    std::string linux_cpus{};
 
     for (int i = 1; i < argc; ++i) {
         std::string_view a{argv[i]};
@@ -243,14 +342,24 @@ int main(int argc, char** argv) {
                 std::println("  物理核 mask=0x{:x} {}", mask, name);
             }
             for (const auto& g : t.groups) {
-                std::println("{} 组：{} 个物理核 / {} 个逻辑，末级缓存 {}，mask=0x{:x}", g.name,
-                             g.cores, g.logicals, g.llc, g.mask);
+                std::println("{} 组：{} 个物理核 / {} 个逻辑，{}，mask=0x{:x}", g.name,
+                             g.cores, g.logicals, g.big ? "大核" : "小核", g.mask);
             }
             std::println("（§6.10 的「N 核 ≥X×」必须绑到**单一簇**上验收：--affinity=<该簇 mask>）");
             return 0;
         }
         if (a.starts_with("--affinity=")) {
-            affinity = std::stoull(std::string{a.substr(11)}, nullptr, 0);
+            auto v = std::string{a.substr(11)};
+            // Windows 是位掩码（0x..），Linux 是 CPU 列表（0-7 / 0,2,4）。
+            if (!v.empty() && (v[0] == '0' && v.size() > 1 && (v[1] == 'x' || v[1] == 'X'))) {
+                affinity = std::stoull(v, nullptr, 0);
+            } else if (v.find('-') != std::string::npos ||
+                       v.find(',') != std::string::npos ||
+                       (!v.empty() && std::isdigit(static_cast<unsigned char>(v[0])) && v.size() <= 3)) {
+                linux_cpus = v;
+            } else {
+                affinity = std::stoull(v, nullptr, 0);
+            }
             continue;
         }
         if (!a.empty() && a.front() != '-') {
@@ -265,11 +374,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (iterations == 0) iterations = 1;
-    if (!set_affinity(affinity)) {
+    if (!set_affinity(affinity, linux_cpus)) {
         std::println(std::cerr, "cupel-bench: 设置亲和性 0x{:x} 失败", affinity);
         return 2;
     }
     if (affinity != 0) std::println("亲和性         0x{:x}", affinity);
+    else if (!linux_cpus.empty()) std::println("亲和性         CPU {}", linux_cpus);
 
     // 优化开关对编译与执行两条计时路径都生效（否则两边跑的不是同一份产物）。
     cupel::driver::CompileOptions copt{};

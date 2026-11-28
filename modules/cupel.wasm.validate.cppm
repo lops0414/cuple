@@ -60,9 +60,47 @@ struct TypeSig {
     return s;
 }
 
+/// 原子访存（0xFE 0x10..0x4E）的栈签名。threads 提案的类型规则：
+///   load   : [i32] -> [t]
+///   store  : [i32, t] -> []
+///   rmw    : [i32, t] -> [t]      （返回**旧值**，窄形态零扩展到 t）
+///   cmpxchg: [i32, t, t] -> [t]   （地址、期望值、替换值；返回旧值）
+/// 窄形态的操作数/结果仍是 t（i32 或 i64），只在执行期按位宽截断/零扩展。
+/// in0 表示**栈顶**：store 的栈序是 [addr, value]，所以 in0 = value。
+[[nodiscard]] constexpr auto atomic_signature(Op op) noexcept -> std::optional<TypeSig> {
+    if (atomic_mem_width(op) == 0) return std::nullopt;
+    const auto t = atomic_value_type(op);
+    TypeSig s{};
+    if (atomic_is_cmpxchg(op)) {
+        s.in_count = 3;
+        s.in0 = t;           // replacement（栈顶）
+        s.in1 = t;           // expected
+        s.in2 = ValType::i32;  // addr
+        s.out_count = 1;
+        s.out0 = t;
+    } else if (atomic_is_store(op)) {
+        s.in_count = 2;
+        s.in0 = t;             // value（栈顶）
+        s.in1 = ValType::i32;  // addr
+    } else if (atomic_is_load(op)) {
+        s.in_count = 1;
+        s.in0 = ValType::i32;  // addr
+        s.out_count = 1;
+        s.out0 = t;
+    } else {  // rmw.add/sub/and/or/xor/xchg
+        s.in_count = 2;
+        s.in0 = t;             // value（栈顶）
+        s.in1 = ValType::i32;  // addr
+        s.out_count = 1;
+        s.out0 = t;
+    }
+    return s;
+}
+
 /// 指令类型签名。用 opcode 的连续性归类（规范里这些区间本来就是成组的）。
 [[nodiscard]] constexpr auto signature(Op op) noexcept -> TypeSig {
     using V = ValType;
+    if (const auto atomic = atomic_signature(op); atomic.has_value()) return *atomic;
     const auto b = static_cast<std::uint16_t>(op);
     if (op == Op::i32_eqz) return unary(V::i32, V::i32);
     if (b >= 0x46 && b <= 0x4F) return binary(V::i32, V::i32);
@@ -83,54 +121,10 @@ struct TypeSig {
         // 注意 in0/in1/in2 是**按弹出顺序**（栈顶优先）：wait 的栈形是
         // [addr, expected, timeout]，所以先 i64 timeout，再 expected，最后 addr。
         case Op::memory_atomic_notify: return binary(V::i32, V::i32);
-        case Op::i32_atomic_load: return unary(V::i32, V::i32);
         case Op::memory_atomic_fence: {
             TypeSig s{};  // 0 入 0 出
             return s;
         }
-        case Op::i32_atomic_rmw_xchg:
-        case Op::i32_atomic_rmw_add: {
-            TypeSig s{};
-            s.in_count = 2;
-            s.in0 = V::i32;
-            s.in1 = V::i32;
-            s.out_count = 1;
-            s.out0 = V::i32;
-            return s;
-        }
-        case Op::i32_atomic_rmw_cmpxchg: {
-            // 栈序 [addr i32, expected i32, replacement i32]：in0 = 栈顶。
-            TypeSig s{};
-            s.in_count = 3;
-            s.in0 = V::i32;
-            s.in1 = V::i32;
-            s.in2 = V::i32;
-            s.out_count = 1;
-            s.out0 = V::i32;
-            return s;
-        }
-        case Op::i64_atomic_rmw_cmpxchg: {
-            TypeSig s{};
-            s.in_count = 3;
-            s.in0 = V::i64;
-            s.in1 = V::i64;
-            s.in2 = V::i32;
-            s.out_count = 1;
-            s.out0 = V::i64;
-            return s;
-        }
-        case Op::i64_atomic_rmw_xchg:
-        case Op::i64_atomic_rmw_add: {
-            // in0 = 栈顶（值 i64），in1 = 次顶（地址 i32）——与 wait32 的约定一致。
-            TypeSig s{};
-            s.in_count = 2;
-            s.in0 = V::i64;
-            s.in1 = V::i32;
-            s.out_count = 1;
-            s.out0 = V::i64;
-            return s;
-        }
-        case Op::i64_atomic_load: return unary(V::i32, V::i64);
         case Op::memory_atomic_wait32: return ternary(V::i64, V::i32, V::i32, V::i32);
         case Op::memory_atomic_wait64: return ternary(V::i64, V::i64, V::i32, V::i32);
         case Op::i32_wrap_i64: return unary(V::i64, V::i32);
@@ -216,7 +210,8 @@ struct TypeSig {
 /// 访存指令的**自然对齐**指数：`align` 立即数只是个提示，但规范要求
 /// `2^align ≤ 访问宽度`（validation: "alignment must not be larger than natural"）。
 /// 注意这与"地址必须对齐"无关——非对齐地址照样合法执行，只有这里提示的上界要校验。
-/// 原子指令在 threads 提案里另有更严的规则（必须恰好自然对齐），本表暂不覆盖。
+/// 原子访存不走这张表：threads 提案要求 align **恰好**等于自然对齐，
+/// 见 `atomic_natural_align`（types 分区）与 default 分支里的原子校验。
 [[nodiscard]] constexpr auto natural_align(Op op) noexcept -> std::optional<std::uint32_t> {
     switch (op) {
         case Op::i32_load8_s:
@@ -896,7 +891,27 @@ auto validate(const WasmModule& module) -> Status {
                 case Op::f32_const: stack.push_back(ValType::f32); break;
                 case Op::f64_const: stack.push_back(ValType::f64); break;
                 default: {
-                    if (const auto nat = natural_align(op); nat.has_value()) {
+                    // threads 提案 §6.4：原子访存（0xFE 0x10..0x4E）有两条额外规则：
+                    //   ① 内存 C.mems[0] 必须存在（否则 "unknown memory"）；
+                    //   ② align 必须**恰好等于**自然对齐——普通 load/store 的 align 只是
+                    //      上界受约束的提示，原子访问则不允许非对齐提示。
+                    const auto atomic_sig = atomic_signature(op);
+                    if (atomic_sig.has_value()) {
+                        if (!module.has_memory) {
+                            return fail_at(pc,
+                                           std::format("{} 但没有 memory 段（unknown memory）",
+                                                       op_name(op)));
+                        }
+                        const auto want = atomic_natural_align(op);
+                        if (ins.b != want) {
+                            return fail_at(
+                                pc,
+                                std::format("{} 的 align=2^{} 不等于自然对齐 2^{}"
+                                            "（atomic 访问不允许非对齐提示，"
+                                            "alignment must be equal to natural）",
+                                            op_name(op), ins.b, want));
+                        }
+                    } else if (const auto nat = natural_align(op); nat.has_value()) {
                         // align 只是提示，未对齐的**地址**合法；但提示本身不能大于自然对齐。
                         if (ins.b > *nat) {
                             return fail_at(
@@ -917,16 +932,29 @@ auto validate(const WasmModule& module) -> Status {
                         if (!pop_expect(ValType::i32)) return fail_at(pc, "store 地址不是 i32");
                         break;
                     }
-                    if ((op == Op::memory_atomic_notify || op == Op::memory_atomic_wait32 ||
-                         op == Op::memory_atomic_wait64) &&
-                        !module.has_memory) {
-                        return fail_at(pc, "原子内存指令但没有 memory 段");
+                    if (op == Op::memory_atomic_notify || op == Op::memory_atomic_wait32 ||
+                        op == Op::memory_atomic_wait64) {
+                        // 等待/唤醒也是"原子内存指令"：内存必须存在，align 同样必须精确。
+                        // notify / wait32 的自然对齐是 4 字节（align=2），wait64 是 8（align=3）。
+                        if (!module.has_memory) {
+                            return fail_at(pc, std::format("{} 但没有 memory 段（unknown memory）",
+                                                           op_name(op)));
+                        }
+                        const auto want = (op == Op::memory_atomic_wait64) ? 3u : 2u;
+                        if (ins.b != want) {
+                            return fail_at(
+                                pc,
+                                std::format("{} 的 align=2^{} 不等于自然对齐 2^{}"
+                                            "（atomic 访问不允许非对齐提示）",
+                                            op_name(op), ins.b, want));
+                        }
                     }
                     if (op == Op::memory_atomic_fence) {
                         // 0 入 0 出，且不能被"in_count==0 && out_count==0 ⇒ 不支持"误判。
+                        // 规范特别注明：atomic.fence 可以在**没有 memory**的模块里合法出现。
                         break;
                     }
-                    const auto sig = signature(op);
+                    const auto sig = atomic_sig.has_value() ? *atomic_sig : signature(op);
                     if (sig.in_count == 0 && sig.out_count == 0) {
                         return fail_at(pc, "不支持的指令（或缺少签名）");
                     }

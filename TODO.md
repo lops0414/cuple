@@ -74,7 +74,7 @@
 - [x] **wast 根因（已修）**：validator：global 初值表达式未校验……（FEAT-WAST-006；实测 `global` 82/0）
 - [x] **wast 根因（已修）**：validator：memory limits / data 在无 memory 时未校验……（FEAT-WAST-006；实测 `memory` 69/0）
 - [x] **wast 根因（已修）**：decoder：`f32.const` signaling NaN 在 float 往返中被 quiet……（FEAT-WAST-003；实测 `local_tee` 96/0）
-- [ ] threads / atomics / futex 指令落地（§6.4）：futex 的 wait/notify 已落地；原子访存 i32/i64 `atomic.load/store` 已能解码+校验+执行（INT-ATOMIC-001，2026-11-26）；剩余 `atomic.rmw.*` 的其它算子（add/xchg/cmpxchg 已落地，INT-ATOMIC-002/003）、`atomic.fence` 已能解码执行（INT-ATOMIC-003）、8/16/32 位窄访存待补；脚本层原子 API 仍是顺序语义模拟
+- [x] **threads / atomics / futex 指令落地**（§6.4，FEAT-WASM-ATOMIC-001，2026-11-28）：原子族 0xFE 共 67 条指令**全部可用**（本次新增 53 条）：窄 `load8_u/16_u/32_u`、`store8/16/32`（部分写）、`rmw.{add,sub,and,or,xor}` 及窄形态、窄 `xchg`/`cmpxchg`；校验要求原子 `align` **恰好**等于自然对齐且内存必须存在。**边界**：执行是**顺序一致模拟**（普通 load/store，非 `std::atomic_ref`），真并发下跨线程原子性与内存序不保证；`wait` 未检查 shared 标志；`fence` 在顺序模拟下是 no-op——均已登记 deviations
 - [ ] 尾调用、SIMD、多内存等其余提案（按初稿范围核对）
 - [ ] 解释器优化：**超指令融合已交付**（FEAT-PERF-001，2026-11-28）：192 条指令对 / 38 个私有合成 opcode，`fib` **+11.7%**、`method_call` +2.8%、`binary_trees` +3.7%（分配主导）；`CUPEL_NO_SUPER=1` 可关。**仍缺**：TOS 缓存（要同步 60+ 处访问点，含 **GC 根扫描**，漏一处就是漏根，需独立变更）、类型特化快速路径
 - [ ] Baseline JIT（§19.5）

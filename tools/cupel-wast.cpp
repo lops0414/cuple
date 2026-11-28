@@ -3308,6 +3308,16 @@ public:
 
     auto run_file(const std::string& name) -> Counts;
     auto print_summary() const -> void;
+    /// 汇总三元组（与 `print_summary` 同一来源：按文件累加）。
+    [[nodiscard]] auto totals() const -> Counts {
+        Counts t{};
+        for (const auto& [name, c] : per_file_) {
+            t.pass += c.pass;
+            t.fail += c.fail;
+            t.skip += c.skip;
+        }
+        return t;
+    }
 
 private:
     auto load_module_text(const std::string& path, ModuleState& st, const Node& mod,
@@ -4009,5 +4019,12 @@ int main(int argc, char** argv) {
     Runner runner{dir, max_failures};
     for (const auto& n : names) runner.run_file(n);
     runner.print_summary();
+    // 机读汇总：**纯 ASCII**，供 `Tests/wast/wast_gate.cmake` 解析。
+    // 为什么不用中文"合计"行：CMake 捕获子进程输出时会按控制台码页转码（Windows GBK 下会把
+    // UTF-8 的中文打散），门禁于是报"找不到合计行"——那不是失败，是解析不可靠。ASCII 行不受码页影响。
+    {
+        const auto& t = runner.totals();
+        std::println("TOTAL pass={} fail={} skip={}", t.pass, t.fail, t.skip);
+    }
     return 0;
 }

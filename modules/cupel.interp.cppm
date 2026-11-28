@@ -700,6 +700,16 @@ private:
         -> std::uint64_t;
     auto store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, std::uint64_t v)
         -> void;
+    /// 原子访存（§6.4）的有效地址检查：**地址**必须按访问宽度自然对齐，否则 trap。
+    /// 这是运行期规则，与校验期 memarg 的 align 立即数无关；越界仍按普通访存 trap。
+    [[nodiscard]] auto atomic_check(std::uint32_t base, std::uint32_t offset, std::uint32_t width)
+        -> bool;
+    /// 原子读：先做 `atomic_check`，再读 width 字节并零扩展到 64 位（窄形态即 _u 语义）。
+    [[nodiscard]] auto atomic_load_mem(std::uint32_t base, std::uint32_t offset,
+                                       std::uint32_t width) -> std::uint64_t;
+    /// 原子写：先做 `atomic_check`，再只写 width 字节（高位被丢弃，即部分写语义）。
+    auto atomic_store_mem(std::uint32_t base, std::uint32_t offset, std::uint32_t width,
+                          std::uint64_t v) -> void;
 
     auto push(std::uint64_t v, bool handle = false) {
         ctx_.stack.push_back(v);
@@ -2449,6 +2459,40 @@ auto Vm::store_mem(std::uint32_t addr, std::uint32_t offset, std::uint32_t n, st
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
     shared_->memory.write(a, n, v);
     if (marking) gc_barrier_range(static_cast<std::uint32_t>(a), n);
+}
+
+auto Vm::atomic_check(std::uint32_t base, std::uint32_t offset, std::uint32_t width) -> bool {
+    // threads 提案 §6.4：原子访问的有效地址必须按访问宽度自然对齐，否则 trap。
+    // 注意 align 立即数（校验期已要求精确）只是编码提示，运行期仍按真实地址判断。
+    const auto ea = static_cast<std::uint64_t>(base) + offset;
+    if (ea > 0xFFFF'FFFFull) {
+        // 32 位线性内存：有效地址越过 4 GiB 就是越界，与"地址未对齐"分开报。
+        ctx_.trap = Diagnostic{ErrCode::rt_oob, SourcePos{}, Span{0, 0},
+                               std::format("原子访存地址溢出：addr={:#x}+{}", base, offset)};
+        return false;
+    }
+    if ((ea % width) != 0) {
+        ctx_.trap = Diagnostic{ErrCode::rt_trap, SourcePos{}, Span{0, 0},
+                               std::format("原子访存地址 {:#x} 未按 {} 字节对齐"
+                                           "（unaligned atomic memory access）",
+                                           ea, width)};
+        return false;
+    }
+    return check_range(ea, width);
+}
+
+auto Vm::atomic_load_mem(std::uint32_t base, std::uint32_t offset, std::uint32_t width)
+    -> std::uint64_t {
+    if (!atomic_check(base, offset, width)) return 0;
+    // 小端读 width 字节并零扩展：线程提案的窄形态只有 `_u`（没有 atomic.load8_s）。
+    return load_mem(base, offset, width);
+}
+
+auto Vm::atomic_store_mem(std::uint32_t base, std::uint32_t offset, std::uint32_t width,
+                          std::uint64_t v) -> void {
+    if (!atomic_check(base, offset, width)) return;
+    // 只写 width 字节（部分写）：store8 不得碰相邻 3 字节；屏障范围同样只覆盖 width。
+    store_mem(base, offset, width, v);
 }
 
 // ---------------------------------------------------------------------------
@@ -8567,107 +8611,162 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 break;
             }
 
-            // —— threads 提案：线性内存 futex（§6.4）——
-            case wasm::Op::i32_atomic_load: {
-                // threads 提案的原子访存：每个 Vm 有独立线性内存（跨线程共享内存尚未实现），
-                // 因此这里等价于顺序访存；语义留待共享内存落地时改成真正的 atomic_ref。
+            // =================================================================
+            // threads 提案：线性内存原子访存（§6.4）
+            //
+            // **这是顺序一致（seq_cst）模拟**：每条原子指令在一个不可分割的解释步骤里
+            // 完成"读 → 改 → 写"，不模拟弱内存序；因此 C++ 侧不引入互斥锁，也不做
+            // 跨核重排。若将来同一块 shared memory 真的被多个宿主线程并发执行，
+            // 这三个 helper 应改成 std::atomic_ref（TODO，见 docs/deviations.md）。
+            //
+            // 窄形态（load8_u/16_u/32_u、store8/16/32、rmw8/16/32）：
+            //   · load ：读 width 字节并**零扩展**到 i32/i64（提案只有 _u，没有 _s）；
+            //   · store：只写 width 字节（高位于是被丢弃，即"部分写"）；
+            //   · rmw  ：旧值零扩展返回；新值 = op(旧值, 操作数) 截断到 width 位再写回；
+            //   · cmpxchg：expected / replacement 都先按 width 截断，再比较/写入。
+            // 原子访问的**有效地址**必须自然对齐，否则 trap（proposal §Alignment）。
+            // =================================================================
+            case wasm::Op::i32_atomic_load:
+            case wasm::Op::i64_atomic_load:
+            case wasm::Op::i32_atomic_load8_u:
+            case wasm::Op::i32_atomic_load16_u:
+            case wasm::Op::i64_atomic_load8_u:
+            case wasm::Op::i64_atomic_load16_u:
+            case wasm::Op::i64_atomic_load32_u: {
+                const auto width = wasm::atomic_mem_width(ins.op);
                 const auto addr = pop_u32();
-                const auto v = load_mem(addr, ins.a, 4);
-                if (!ctx_.trap) push(zero_extend(static_cast<std::uint32_t>(v)));
+                const auto v = atomic_load_mem(addr, ins.a, width);
+                if (!ctx_.trap) push(v);  // 读出的值已按 width 零扩展
                 ++fr.pc;
                 break;
             }
-            case wasm::Op::i64_atomic_load: {
-                const auto addr = pop_u32();
-                const auto v = load_mem(addr, ins.a, 8);
-                if (!ctx_.trap) push(v);
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i32_atomic_store: {
-                const auto value = pop_u32();
-                const auto addr = pop_u32();
-                store_mem(addr, ins.a, 4, value);
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i64_atomic_store: {
+            case wasm::Op::i32_atomic_store:
+            case wasm::Op::i64_atomic_store:
+            case wasm::Op::i32_atomic_store8:
+            case wasm::Op::i32_atomic_store16:
+            case wasm::Op::i64_atomic_store8:
+            case wasm::Op::i64_atomic_store16:
+            case wasm::Op::i64_atomic_store32: {
+                const auto width = wasm::atomic_mem_width(ins.op);
                 const auto value = pop();
                 const auto addr = pop_u32();
-                store_mem(addr, ins.a, 8, value);
+                atomic_store_mem(addr, ins.a, width, value);  // 只写低 width 字节
                 ++fr.pc;
                 break;
             }
-            case wasm::Op::i32_atomic_rmw_add: {
-                const auto value = pop_u32();
+            // rmw.add / sub / and / or / xor（宽 + 窄共 35 条）：栈 [addr, value]。
+            // 组内 opcode 连号，操作由子操作码区间决定，避免 35 段重复实现。
+            case wasm::Op::i32_atomic_rmw_add:
+            case wasm::Op::i64_atomic_rmw_add:
+            case wasm::Op::i32_atomic_rmw8_add_u:
+            case wasm::Op::i32_atomic_rmw16_add_u:
+            case wasm::Op::i64_atomic_rmw8_add_u:
+            case wasm::Op::i64_atomic_rmw16_add_u:
+            case wasm::Op::i64_atomic_rmw32_add_u:
+            case wasm::Op::i32_atomic_rmw_sub:
+            case wasm::Op::i64_atomic_rmw_sub:
+            case wasm::Op::i32_atomic_rmw8_sub_u:
+            case wasm::Op::i32_atomic_rmw16_sub_u:
+            case wasm::Op::i64_atomic_rmw8_sub_u:
+            case wasm::Op::i64_atomic_rmw16_sub_u:
+            case wasm::Op::i64_atomic_rmw32_sub_u:
+            case wasm::Op::i32_atomic_rmw_and:
+            case wasm::Op::i64_atomic_rmw_and:
+            case wasm::Op::i32_atomic_rmw8_and_u:
+            case wasm::Op::i32_atomic_rmw16_and_u:
+            case wasm::Op::i64_atomic_rmw8_and_u:
+            case wasm::Op::i64_atomic_rmw16_and_u:
+            case wasm::Op::i64_atomic_rmw32_and_u:
+            case wasm::Op::i32_atomic_rmw_or:
+            case wasm::Op::i64_atomic_rmw_or:
+            case wasm::Op::i32_atomic_rmw8_or_u:
+            case wasm::Op::i32_atomic_rmw16_or_u:
+            case wasm::Op::i64_atomic_rmw8_or_u:
+            case wasm::Op::i64_atomic_rmw16_or_u:
+            case wasm::Op::i64_atomic_rmw32_or_u:
+            case wasm::Op::i32_atomic_rmw_xor:
+            case wasm::Op::i64_atomic_rmw_xor:
+            case wasm::Op::i32_atomic_rmw8_xor_u:
+            case wasm::Op::i32_atomic_rmw16_xor_u:
+            case wasm::Op::i64_atomic_rmw8_xor_u:
+            case wasm::Op::i64_atomic_rmw16_xor_u:
+            case wasm::Op::i64_atomic_rmw32_xor_u: {
+                const auto width = wasm::atomic_mem_width(ins.op);
+                const auto sub = static_cast<std::uint16_t>(ins.op) & 0xFFu;
+                const auto mask = width == 8
+                                      ? ~std::uint64_t{0}
+                                      : ((std::uint64_t{1} << (width * 8)) - 1);
+                const auto value = pop();
                 const auto addr = pop_u32();
-                const auto old = static_cast<std::uint32_t>(load_mem(addr, ins.a, 4));
+                const auto old = atomic_load_mem(addr, ins.a, width);
                 if (!ctx_.trap) {
-                    store_mem(addr, ins.a, 4, static_cast<std::uint64_t>(old + value));
-                    push(zero_extend(old));
+                    std::uint64_t next{};
+                    if (sub <= 0x24) {
+                        next = old + value;  // rmw.add（mod 2^width，由 mask 收尾）
+                    } else if (sub <= 0x2B) {
+                        next = old - value;  // rmw.sub
+                    } else if (sub <= 0x32) {
+                        next = old & value;  // rmw.and
+                    } else if (sub <= 0x39) {
+                        next = old | value;  // rmw.or
+                    } else {
+                        next = old ^ value;  // rmw.xor
+                    }
+                    atomic_store_mem(addr, ins.a, width, next & mask);
+                    push(old);  // 返回**读到的旧值**（已零扩展）
                 }
                 ++fr.pc;
                 break;
             }
-            case wasm::Op::i64_atomic_rmw_add: {
+            case wasm::Op::i32_atomic_rmw_xchg:
+            case wasm::Op::i64_atomic_rmw_xchg:
+            case wasm::Op::i32_atomic_rmw8_xchg_u:
+            case wasm::Op::i32_atomic_rmw16_xchg_u:
+            case wasm::Op::i64_atomic_rmw8_xchg_u:
+            case wasm::Op::i64_atomic_rmw16_xchg_u:
+            case wasm::Op::i64_atomic_rmw32_xchg_u: {
+                const auto width = wasm::atomic_mem_width(ins.op);
+                const auto mask = width == 8
+                                      ? ~std::uint64_t{0}
+                                      : ((std::uint64_t{1} << (width * 8)) - 1);
                 const auto value = pop();
                 const auto addr = pop_u32();
-                const auto old = load_mem(addr, ins.a, 8);
+                const auto old = atomic_load_mem(addr, ins.a, width);
                 if (!ctx_.trap) {
-                    store_mem(addr, ins.a, 8, old + value);
+                    atomic_store_mem(addr, ins.a, width, value & mask);
                     push(old);
+                }
+                ++fr.pc;
+                break;
+            }
+            case wasm::Op::i32_atomic_rmw_cmpxchg:
+            case wasm::Op::i64_atomic_rmw_cmpxchg:
+            case wasm::Op::i32_atomic_rmw8_cmpxchg_u:
+            case wasm::Op::i32_atomic_rmw16_cmpxchg_u:
+            case wasm::Op::i64_atomic_rmw8_cmpxchg_u:
+            case wasm::Op::i64_atomic_rmw16_cmpxchg_u:
+            case wasm::Op::i64_atomic_rmw32_cmpxchg_u: {
+                // 栈序 [addr, expected, replacement]：replacement 在栈顶。
+                // 窄形态的 expected / replacement 都要先按 width 截断（proposal 表格：
+                // "expected wrapped from i32 to i8, 8-bit compare equal"）。
+                const auto width = wasm::atomic_mem_width(ins.op);
+                const auto mask = width == 8
+                                      ? ~std::uint64_t{0}
+                                      : ((std::uint64_t{1} << (width * 8)) - 1);
+                const auto replacement = pop() & mask;
+                const auto expected = pop() & mask;
+                const auto addr = pop_u32();
+                const auto old = atomic_load_mem(addr, ins.a, width);
+                if (!ctx_.trap) {
+                    if (old == expected) atomic_store_mem(addr, ins.a, width, replacement);
+                    push(old);  // 无论是否写入，都返回读到的旧值
                 }
                 ++fr.pc;
                 break;
             }
             case wasm::Op::memory_atomic_fence: {
-                // 单 Vm 内存下无可观察的顺序约束；保留指令位形，语义与顺序访存一致。
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i32_atomic_rmw_xchg: {
-                const auto value = pop_u32();
-                const auto addr = pop_u32();
-                const auto old = static_cast<std::uint32_t>(load_mem(addr, ins.a, 4));
-                if (!ctx_.trap) {
-                    store_mem(addr, ins.a, 4, value);
-                    push(zero_extend(old));
-                }
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i64_atomic_rmw_xchg: {
-                const auto value = pop();
-                const auto addr = pop_u32();
-                const auto old = load_mem(addr, ins.a, 8);
-                if (!ctx_.trap) {
-                    store_mem(addr, ins.a, 8, value);
-                    push(old);
-                }
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i32_atomic_rmw_cmpxchg: {
-                const auto replacement = pop_u32();
-                const auto expected = pop_u32();
-                const auto addr = pop_u32();
-                const auto old = static_cast<std::uint32_t>(load_mem(addr, ins.a, 4));
-                if (!ctx_.trap) {
-                    if (old == expected) store_mem(addr, ins.a, 4, replacement);
-                    push(zero_extend(old));
-                }
-                ++fr.pc;
-                break;
-            }
-            case wasm::Op::i64_atomic_rmw_cmpxchg: {
-                const auto replacement = pop();
-                const auto expected = pop();
-                const auto addr = pop_u32();
-                const auto old = load_mem(addr, ins.a, 8);
-                if (!ctx_.trap) {
-                    if (old == expected) store_mem(addr, ins.a, 8, replacement);
-                    push(old);
-                }
+                // 顺序一致模拟下没有可观察的重排，fence 是 no-op；但保留指令位形
+                // （含"没有 memory 也合法"这条规范特例）。
                 ++fr.pc;
                 break;
             }
@@ -8679,6 +8778,13 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                                                  static_cast<std::uint32_t>(addr64), 4)) {
                     trap_now(ErrCode::rt_oob,
                              std::format("memory.atomic.notify 越界：addr={:#x}+{}", base, ins.a));
+                    break;
+                }
+                // proposal §Wait and Notify：notify 要求 32 位对齐，地址错位同样 trap。
+                if ((addr64 % 4) != 0) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("memory.atomic.notify 地址 {:#x} 未按 4 字节对齐",
+                                         addr64));
                     break;
                 }
                 push(futex_notify(static_cast<std::uint32_t>(addr64), count));

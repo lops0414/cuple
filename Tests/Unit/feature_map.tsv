@@ -600,4 +600,5 @@ FEAT-WAST-007	§16.3	导出与段语义：导出名唯一性 + 四类索引上�
 FEAT-WAST-008	§16.3	对齐与数值转换：validator 消费 `memarg` 对齐提示（`align` > 自然对齐 → 拒绝；**运行时非对齐访问仍合法**）；memarg offset 按 u64 解码；`trunc_in_range` 按目标位宽用 `ldexp` 算边界（修掉 `double(INT64_MAX)` 被向上取整导致的漏 trap）；实现 8 条 `trunc_sat`（0xFC 0x00–0x07）	done	Tests/Unit/interp/arith_test.cpp	5
 FEAT-WAST-009	§3.3.7	`extended-const` 全局初值**真的被求值**：`decode` 期常量折叠（`t.const` / 前序不可变 `global.get` / `i32·i64` 的 add·sub·mul，按目标位宽模回绕），`Global::init` 写折叠值、`init_expr` 保留原序列	done	Tests/Unit/wasm/validate_stack_test.cpp	4
 FEAT-WAST-010	§16.3	wasm 语义收尾：`branch_to` 对 loop 目标取**参数**元数；import 的 `(type N)` type-use 生效、函数 type 索引越界归 validate；`memory.init`/`data.drop`（0xFC 0x08/0x09）全链路；type 段 `ref null` 的 **s33 堆类型**解码（修掉读出 2^31 个结果的 71 秒/2GB 病态输入）；`br_if` 按标签声明类型回压	done	Tests/Unit/interp/control_test.cpp	3
+FEAT-WASM-ATOMIC-001	§6.4	wasm 原子指令族补齐：窄形态 `load8_u/16_u/32_u`、`store8/16/32`（部分写）、`rmw.{add,sub,and,or,xor}` 及窄形态、窄 `xchg`/`cmpxchg`（expected 先截断）；校验要求 **align 恰好等于自然对齐** + 内存必须存在；执行按顺序一致模拟	done	Tests/Unit/interp/arith_test.cpp	6
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

@@ -208,6 +208,9 @@ private:
 /// lowering 里有按"逻辑槽尺寸"传提示的地方（8 字节用户值槽上发 i32.store），
 /// 提示会比 opcode 的访问宽度大——语义无害（提示只是提示），但那是非法模块。
 [[nodiscard]] constexpr auto memarg_natural_align(Op o) noexcept -> std::uint32_t {
+    // 原子访存（0xFE 0x10..0x4E）的宽度由 opcode 决定：同一张表同时喂给
+    // 编码器（钳制提示）与校验器（要求精确相等），避免两处各抄一份。
+    if (atomic_mem_width(o) != 0) return atomic_natural_align(o);
     switch (o) {
         case Op::i32_load8_s:
         case Op::i32_load8_u:
@@ -227,23 +230,15 @@ private:
         case Op::f32_store:
         case Op::i64_load32_s:
         case Op::i64_load32_u:
-        case Op::i64_store32:
-        case Op::i32_atomic_load:
-        case Op::i32_atomic_store:
-        case Op::i32_atomic_rmw_add:
-        case Op::i32_atomic_rmw_xchg:
-        case Op::i32_atomic_rmw_cmpxchg:
-        case Op::memory_atomic_notify:
-        case Op::memory_atomic_wait32: return 2;
+        case Op::i64_store32: return 2;
         case Op::i64_load:
         case Op::i64_store:
         case Op::f64_load:
-        case Op::f64_store:
-        case Op::i64_atomic_load:
-        case Op::i64_atomic_store:
-        case Op::i64_atomic_rmw_add:
-        case Op::i64_atomic_rmw_xchg:
-        case Op::i64_atomic_rmw_cmpxchg:
+        case Op::f64_store: return 3;
+        // 等待/唤醒的 memarg 不属于"原子访存宽度表"，单独给：
+        // notify / wait32 是 4 字节（align=2），wait64 是 8 字节（align=3）。
+        case Op::memory_atomic_notify:
+        case Op::memory_atomic_wait32: return 2;
         case Op::memory_atomic_wait64: return 3;
         default: return 2;
     }
@@ -914,6 +909,9 @@ enum class Imm : std::uint8_t {
 };
 
 [[nodiscard]] constexpr auto imm_of(Op op) noexcept -> Imm {
+    // 原子访存段（0xFE 0x10..0x4E）一律带 memarg；用区间判定，避免漏登记某条窄形态
+    // 导致解码器把 align 当成下一条指令吃掉。
+    if (atomic_mem_width(op) != 0) return Imm::memarg;
     switch (op) {
         case Op::block:
         case Op::loop:
@@ -955,17 +953,7 @@ enum class Imm : std::uint8_t {
         case Op::i64_store32:
         case Op::memory_atomic_notify:
         case Op::memory_atomic_wait32:
-        case Op::memory_atomic_wait64:
-        case Op::i32_atomic_load:
-        case Op::i64_atomic_load:
-        case Op::i32_atomic_store:
-        case Op::i64_atomic_store:
-        case Op::i32_atomic_rmw_add:
-        case Op::i64_atomic_rmw_add:
-        case Op::i32_atomic_rmw_xchg:
-        case Op::i64_atomic_rmw_xchg:
-        case Op::i32_atomic_rmw_cmpxchg:
-        case Op::i64_atomic_rmw_cmpxchg: return Imm::memarg;
+        case Op::memory_atomic_wait64: return Imm::memarg;
         case Op::memory_size:
         case Op::memory_grow: return Imm::memidx;
         case Op::memory_init: return Imm::dataidx_memidx;
@@ -1124,33 +1112,30 @@ struct OpenStruct {
                     return false;
             }
         } else if (byte == 0xFE) {
-            // threads 提案的 0xFE 前缀：紧跟一个子操作码（§6.4）。
+            // threads 提案的 0xFE 前缀：紧跟一个 u32 LEB 子操作码（§6.4）。
+            // 0x10..0x4E **全部**是原子访存，且枚举值就是 0xFE00 | 子操作码——按区间
+            // 直接构造，不会出现"加了 opcode 忘记登记解码分支"的漏项（窄形态共 53 条）。
+            // 0x00..0x03 是 notify / wait32 / wait64 / fence，单独处理。
             const auto sub = r.u8();
             if (!r.ok()) return false;
-            switch (sub) {
-                case 0x00: op = Op::memory_atomic_notify; break;
-                case 0x01: op = Op::memory_atomic_wait32; break;
-                case 0x02: op = Op::memory_atomic_wait64; break;
-                case 0x10: op = Op::i32_atomic_load; break;
-                case 0x11: op = Op::i64_atomic_load; break;
-                case 0x17: op = Op::i32_atomic_store; break;
-                case 0x18: op = Op::i64_atomic_store; break;
-                case 0x1E: op = Op::i32_atomic_rmw_add; break;
-                case 0x1F: op = Op::i64_atomic_rmw_add; break;
-                case 0x41: op = Op::i32_atomic_rmw_xchg; break;
-                case 0x42: op = Op::i64_atomic_rmw_xchg; break;
-                case 0x48: op = Op::i32_atomic_rmw_cmpxchg; break;
-                case 0x49: op = Op::i64_atomic_rmw_cmpxchg; break;
-                case 0x03:
-                    // atomic.fence：紧跟一个保留字节（0x00），没有 memarg。
-                    op = Op::memory_atomic_fence;
-                    (void)r.u8();
-                    break;
-                default:
-                    why = std::format("未知的 0xFE 子操作码 0x{:02X}（位于 pc {}）", sub,
-                                      f.code.size());
-                    r.fail(ErrCode::wasm_bad_opcode);
-                    return false;
+            if (sub >= 0x10 && sub <= 0x4E) {
+                op = static_cast<Op>(0xFE00u | sub);
+            } else {
+                switch (sub) {
+                    case 0x00: op = Op::memory_atomic_notify; break;
+                    case 0x01: op = Op::memory_atomic_wait32; break;
+                    case 0x02: op = Op::memory_atomic_wait64; break;
+                    case 0x03:
+                        // atomic.fence：紧跟一个保留字节（0x00），没有 memarg。
+                        op = Op::memory_atomic_fence;
+                        (void)r.u8();
+                        break;
+                    default:
+                        why = std::format("未知的 0xFE 子操作码 0x{:02X}（位于 pc {}）", sub,
+                                          f.code.size());
+                        r.fail(ErrCode::wasm_bad_opcode);
+                        return false;
+                }
             }
         }
         RawInstr raw{};
@@ -2174,7 +2159,12 @@ auto disassemble(const WasmModule& module) -> std::string {
                     }
                     break;
                 }
-                default: break;
+                default:
+                    // 原子访存同样打印静态偏移（调试时与普通 load/store 一致）。
+                    if (atomic_mem_width(ins.op) != 0 && ins.a != 0) {
+                        out += std::format(" offset={}", ins.a);
+                    }
+                    break;
             }
             out += '\n';
             if (ins.op == Op::block || ins.op == Op::loop || ins.op == Op::if_ ||

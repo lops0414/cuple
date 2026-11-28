@@ -30,9 +30,11 @@ namespace w = cupel::wasm;
 }
 
 /// 发射一条 memory.atomic.*（memarg: align, offset=0）。
+/// 原子指令的 align 必须**恰好**是自然对齐：notify / wait32 为 4 字节（align=2），
+/// wait64 为 8 字节（align=3）。
 void emit_futex(w::CodeBuilder& cb, w::Op op) {
     cb.op(op);
-    cb.u32(2);
+    cb.u32(op == w::Op::memory_atomic_wait64 ? 3u : 2u);
     cb.u32(0);
 }
 

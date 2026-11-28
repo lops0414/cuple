@@ -498,6 +498,301 @@ CUPEL_TEST(interp_atomic, atomic_fence_xchg_cmpxchg) {
     if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{123});
 }
 
+// INT-ATOMIC-004：atomic.rmw.sub / and / or / xor 的语义——
+// 返回**旧值**、把运算结果写回同一地址（i32 宽形态 + i64 宽形态各验一遍）。
+CUPEL_TEST(interp_atomic, atomic_rmw_sub_and_or_xor) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            // addr0 = 100
+            cb.i32_const(0);
+            cb.i32_const(100);
+            cb.op(Op::i32_atomic_store);
+            cb.u32(2);
+            cb.u32(0);
+            // sub(0, 30) → 返回 100，内存变 70
+            cb.i32_const(0);
+            cb.i32_const(30);
+            cb.op(Op::i32_atomic_rmw_sub);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            // and(0, 0x6C) → 70 & 0x6C = 68，返回 70
+            cb.i32_const(0);
+            cb.i32_const(0x6C);
+            cb.op(Op::i32_atomic_rmw_and);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);
+            // or(0, 0x13) → 68 | 0x13 = 87，返回 68
+            cb.i32_const(0);
+            cb.i32_const(0x13);
+            cb.op(Op::i32_atomic_rmw_or);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);
+            // xor(0, 0xFF) → 87 ^ 255 = 168，返回 87
+            cb.i32_const(0);
+            cb.i32_const(0xFF);
+            cb.op(Op::i32_atomic_rmw_xor);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);
+            // 最终内存值 168
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);
+            // 100 + 70 + 68 + 87 + 168 = 493
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{493});
+
+    // i64 宽形态（mask = 全 1 的那条路径）：0x8000...0 - 1 回绕成 0x7FFF...F。
+    auto bytes64 = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            cb.i32_const(0);
+            cb.i64_const(std::numeric_limits<std::int64_t>::min());
+            cb.op(Op::i64_atomic_store);
+            cb.u32(3);
+            cb.u32(0);
+            cb.i32_const(0);
+            cb.i64_const(1);
+            cb.op(Op::i64_atomic_rmw_sub);
+            cb.u32(3);
+            cb.u32(0);  // 返回旧值 0x8000'0000'0000'0000
+            cb.i32_const(0);
+            cb.op(Op::i64_atomic_load);
+            cb.u32(3);
+            cb.u32(0);  // 新值 0x7FFF'FFFF'FFFF'FFFF
+            cb.op(Op::i64_add);
+        });
+    auto vm64 = Vm::load(std::move(bytes64));
+    CUPEL_CHECK(vm64.has_value());
+    if (!vm64) return;
+    auto r64 = vm64->invoke(0, {});
+    CUPEL_CHECK(r64.has_value());
+    if (r64) {
+        // 0x8000'0000'0000'0000 + 0x7FFF'FFFF'FFFF'FFFF = 0xFFFF'FFFF'FFFF'FFFF
+        CUPEL_CHECK_EQ(*r64, std::uint64_t{0xFFFF'FFFF'FFFF'FFFFull});
+    }
+}
+
+// INT-ATOMIC-005：窄载入**零扩展**（提案只有 load8_u / load16_u，没有 atomic.load8_s）；
+// 与普通 i32.load8_s 的符号扩展对照，证明两者语义确实是两个方向。
+CUPEL_TEST(interp_atomic, atomic_load8_u_zero_extends_while_load8_s_sign_extends) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            // 内存 [0] = 0xFF
+            cb.i32_const(0);
+            cb.i32_const(0xFF);
+            cb.load(Op::i32_store8, 0, 0);
+            // i32.atomic.load8_u(0) = 255（零扩展）
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load8_u);
+            cb.u32(0);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            // i32.load8_s(0) = -1（符号扩展）
+            cb.i32_const(0);
+            cb.load(Op::i32_load8_s, 0, 0);
+            cb.op(Op::i64_extend_i32_s);
+            // 255 - (-1) = 256：两者扩展方式不同
+            cb.op(Op::i64_sub);
+            // 再加 i64.atomic.load8_u(0) = 255 → 511
+            cb.i32_const(0);
+            cb.op(Op::i64_atomic_load8_u);
+            cb.u32(0);
+            cb.u32(0);
+            cb.op(Op::i64_add);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{511});  // 256 + 255
+}
+
+// INT-ATOMIC-006：atomic.store8 是**部分写**——只覆盖 1 字节，相邻字节不动。
+CUPEL_TEST(interp_atomic, atomic_store8_writes_exactly_one_byte) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            // 内存 [0..4) = 0x11223344（小端：44 33 22 11）
+            cb.i32_const(0);
+            cb.i32_const(0x1122'3344);
+            cb.op(Op::i32_atomic_store);
+            cb.u32(2);
+            cb.u32(0);
+            // 在 addr=1 上写 0xAABBCCDD 的**低字节** 0xDD
+            cb.i32_const(1);
+            cb.i32_const(static_cast<std::int32_t>(0xAABB'CCDDu));
+            cb.op(Op::i32_atomic_store8);
+            cb.u32(0);
+            cb.u32(0);
+            // 完整读回：44 DD 22 11 → 0x1122DD44
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load);
+            cb.u32(2);
+            cb.u32(0);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{0x1122'DD44});
+}
+
+// INT-ATOMIC-007：窄形态 rmw 的"低 N 位写回 + 零扩展返回"，以及窄 cmpxchg 先把
+// expected / replacement 按位宽截断再比较/写入。
+CUPEL_TEST(interp_atomic, atomic_narrow_rmw_truncates_and_returns_old) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {}, {ValType::i64}, {}, 1, [](CodeBuilder& cb) {
+            // addr0 = 0x11223344
+            cb.i32_const(0);
+            cb.i32_const(0x1122'3344);
+            cb.op(Op::i32_atomic_store);
+            cb.u32(2);
+            cb.u32(0);
+            // rmw8.add_u(0, 2)：读 0x44=68 → 写 0x46；返回 68
+            cb.i32_const(0);
+            cb.i32_const(2);
+            cb.op(Op::i32_atomic_rmw8_add_u);
+            cb.u32(0);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            // rmw8.cmpxchg_u(0, expected=0x146, replacement=0xAA)：
+            // expected 截断成 0x46 后与当前字节相等 → 写 0xAA；返回 0x46=70。
+            cb.i32_const(0);
+            cb.i32_const(0x146);
+            cb.i32_const(0xAA);
+            cb.op(Op::i32_atomic_rmw8_cmpxchg_u);
+            cb.u32(0);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);  // 68 + 70 = 138
+            // 完整读回 0x112233AA（只有字节 0 变成 0xAA）
+            cb.i32_const(0);
+            cb.op(Op::i32_atomic_load);
+            cb.u32(2);
+            cb.u32(0);
+            cb.op(Op::i64_extend_i32_u);
+            cb.op(Op::i64_add);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(0, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{0x1122'33AAu} + 138);
+}
+
+// INT-ATOMIC-008：校验规则——原子访存的 align 必须**恰好**等于自然对齐
+// （大于、小于都拒绝；普通 load 的"小于自然对齐"是合法的，这里不能沿用），
+// 且没有 memory 段时原子访存必须被拒（unknown memory）。
+CUPEL_TEST(interp_atomic, validator_rejects_non_natural_atomic_align_and_missing_memory) {
+    const auto validate_of = [](const std::vector<std::byte>& bytes, bool& decoded_ok) {
+        auto decoded = cupel_test::expect_decode(bytes);
+        decoded_ok = decoded.has_value();
+        if (!decoded) return Status{};
+        return wasm::validate(*decoded);
+    };
+
+    // align=2^3 > 自然对齐 2^2：拒绝。
+    bool ok = false;
+    auto over = validate_of(cupel_test::single_func_module_with_memory(
+                                {}, {ValType::i32}, {}, 1,
+                                [](CodeBuilder& cb) {
+                                    cb.i32_const(0);
+                                    cb.load_unchecked(Op::i32_atomic_load, 3, 0);
+                                }),
+                            ok);
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK(over.has_value());  // Status 有值 = 有诊断 = 校验失败
+    if (over) CUPEL_CHECK(over->code == ErrCode::wasm_validate_failed);
+
+    // align=2^1 < 自然对齐 2^2：同样拒绝（原子访问必须精确）。
+    auto under = validate_of(cupel_test::single_func_module_with_memory(
+                                 {}, {ValType::i32}, {}, 1,
+                                 [](CodeBuilder& cb) {
+                                     cb.i32_const(0);
+                                     cb.load_unchecked(Op::i32_atomic_load, 1, 0);
+                                 }),
+                             ok);
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK(under.has_value());
+    if (under) CUPEL_CHECK(under->code == ErrCode::wasm_validate_failed);
+
+    // 窄形态的自然对齐是 2^0：align=1（即 2^1）必须被拒。
+    auto narrow_bad = validate_of(cupel_test::single_func_module_with_memory(
+                                      {}, {ValType::i32}, {}, 1,
+                                      [](CodeBuilder& cb) {
+                                          cb.i32_const(0);
+                                          cb.load_unchecked(Op::i32_atomic_load8_u, 1, 0);
+                                      }),
+                                  ok);
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK(narrow_bad.has_value());
+    if (narrow_bad) CUPEL_CHECK(narrow_bad->code == ErrCode::wasm_validate_failed);
+
+    // align 恰好等于自然对齐：通过。
+    auto exact = validate_of(cupel_test::single_func_module_with_memory(
+                                 {}, {ValType::i32}, {}, 1,
+                                 [](CodeBuilder& cb) {
+                                     cb.i32_const(0);
+                                     cb.load(Op::i32_atomic_load, 2, 0);
+                                 }),
+                             ok);
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK(!exact.has_value());
+
+    // 没有 memory 段：原子访存即使 align 正确也必须被拒（unknown memory）。
+    auto no_mem = validate_of(cupel_test::single_func_module(
+                                  {}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+                                      cb.i32_const(0);
+                                      cb.op(Op::i32_atomic_load);
+                                      cb.u32(2);
+                                      cb.u32(0);
+                                  }),
+                              ok);
+    CUPEL_CHECK(ok);
+    CUPEL_CHECK(no_mem.has_value());
+    if (no_mem) CUPEL_CHECK(no_mem->code == ErrCode::wasm_validate_failed);
+}
+
+// INT-ATOMIC-009：align 立即数合法 ≠ 运行期地址对齐。原子访问的**有效地址**
+// 必须自然对齐，否则 trap（proposal §Alignment）；普通 load 则允许未对齐地址。
+CUPEL_TEST(interp_atomic, atomic_misaligned_address_traps) {
+    auto bytes = cupel_test::single_func_module_with_memory(
+        {ValType::i32}, {ValType::i32}, {}, 1, [](CodeBuilder& cb) {
+            cb.local_get(0);
+            cb.op(Op::i32_atomic_load);  // align 立即数恰好 2^2
+            cb.u32(2);
+            cb.u32(0);
+        });
+    auto vm = Vm::load(std::move(bytes));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+
+    std::array<std::uint64_t, 1> aligned{0};
+    auto ok = vm->invoke(0, aligned);
+    CUPEL_CHECK(ok.has_value());
+
+    std::array<std::uint64_t, 1> misaligned{1};
+    auto bad = vm->invoke(0, misaligned);
+    CUPEL_CHECK(!bad.has_value());
+    if (!bad) CUPEL_CHECK(bad.error().code == ErrCode::rt_trap);
+}
+
 // ————————————————————————————————————————————————————————————————
 // 内存对齐语义（spec test/core/align.wast / float_memory.wast）
 //

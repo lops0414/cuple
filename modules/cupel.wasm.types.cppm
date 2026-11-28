@@ -237,20 +237,88 @@ enum class Op : std::uint16_t {
     data_drop = 0xFC09,
 
     // —— threads 提案：0xFE 前缀的线性内存原子/等待指令（§6.4）——
+    // 编码 = 0xFE00 | 子操作码（子操作码本身按 u32 LEB 编码，取值都 < 0x80）。
+    // 0x10..0x4E 是原子访存段，按 **7 条一组** 重复，组内顺序固定：
+    //   [i32(4B), i64(8B), i32/8_u, i32/16_u, i64/8_u, i64/16_u, i64/32_u]
+    // 组序：load(0x10)、store(0x17)、rmw.add(0x1E)、rmw.sub(0x25)、rmw.and(0x2C)、
+    //       rmw.or(0x33)、rmw.xor(0x3A)、rmw.xchg(0x41)、rmw.cmpxchg(0x48)。
+    // 窄形态只有 `_u`（零扩展）一种：threads 提案没有 atomic.load8_s。
     memory_atomic_notify = 0xFE00,
     memory_atomic_wait32 = 0xFE01,
     memory_atomic_wait64 = 0xFE02,
+    memory_atomic_fence = 0xFE03,
+
     i32_atomic_load = 0xFE10,
     i64_atomic_load = 0xFE11,
+    i32_atomic_load8_u = 0xFE12,
+    i32_atomic_load16_u = 0xFE13,
+    i64_atomic_load8_u = 0xFE14,
+    i64_atomic_load16_u = 0xFE15,
+    i64_atomic_load32_u = 0xFE16,
+
     i32_atomic_store = 0xFE17,
     i64_atomic_store = 0xFE18,
+    i32_atomic_store8 = 0xFE19,
+    i32_atomic_store16 = 0xFE1A,
+    i64_atomic_store8 = 0xFE1B,
+    i64_atomic_store16 = 0xFE1C,
+    i64_atomic_store32 = 0xFE1D,
+
     i32_atomic_rmw_add = 0xFE1E,
     i64_atomic_rmw_add = 0xFE1F,
-    memory_atomic_fence = 0xFE03,
+    i32_atomic_rmw8_add_u = 0xFE20,
+    i32_atomic_rmw16_add_u = 0xFE21,
+    i64_atomic_rmw8_add_u = 0xFE22,
+    i64_atomic_rmw16_add_u = 0xFE23,
+    i64_atomic_rmw32_add_u = 0xFE24,
+
+    i32_atomic_rmw_sub = 0xFE25,
+    i64_atomic_rmw_sub = 0xFE26,
+    i32_atomic_rmw8_sub_u = 0xFE27,
+    i32_atomic_rmw16_sub_u = 0xFE28,
+    i64_atomic_rmw8_sub_u = 0xFE29,
+    i64_atomic_rmw16_sub_u = 0xFE2A,
+    i64_atomic_rmw32_sub_u = 0xFE2B,
+
+    i32_atomic_rmw_and = 0xFE2C,
+    i64_atomic_rmw_and = 0xFE2D,
+    i32_atomic_rmw8_and_u = 0xFE2E,
+    i32_atomic_rmw16_and_u = 0xFE2F,
+    i64_atomic_rmw8_and_u = 0xFE30,
+    i64_atomic_rmw16_and_u = 0xFE31,
+    i64_atomic_rmw32_and_u = 0xFE32,
+
+    i32_atomic_rmw_or = 0xFE33,
+    i64_atomic_rmw_or = 0xFE34,
+    i32_atomic_rmw8_or_u = 0xFE35,
+    i32_atomic_rmw16_or_u = 0xFE36,
+    i64_atomic_rmw8_or_u = 0xFE37,
+    i64_atomic_rmw16_or_u = 0xFE38,
+    i64_atomic_rmw32_or_u = 0xFE39,
+
+    i32_atomic_rmw_xor = 0xFE3A,
+    i64_atomic_rmw_xor = 0xFE3B,
+    i32_atomic_rmw8_xor_u = 0xFE3C,
+    i32_atomic_rmw16_xor_u = 0xFE3D,
+    i64_atomic_rmw8_xor_u = 0xFE3E,
+    i64_atomic_rmw16_xor_u = 0xFE3F,
+    i64_atomic_rmw32_xor_u = 0xFE40,
+
     i32_atomic_rmw_xchg = 0xFE41,
     i64_atomic_rmw_xchg = 0xFE42,
+    i32_atomic_rmw8_xchg_u = 0xFE43,
+    i32_atomic_rmw16_xchg_u = 0xFE44,
+    i64_atomic_rmw8_xchg_u = 0xFE45,
+    i64_atomic_rmw16_xchg_u = 0xFE46,
+    i64_atomic_rmw32_xchg_u = 0xFE47,
+
     i32_atomic_rmw_cmpxchg = 0xFE48,
     i64_atomic_rmw_cmpxchg = 0xFE49,
+    i32_atomic_rmw8_cmpxchg_u = 0xFE4A,
+    i32_atomic_rmw16_cmpxchg_u = 0xFE4B,
+    i64_atomic_rmw8_cmpxchg_u = 0xFE4C,
+    i64_atomic_rmw16_cmpxchg_u = 0xFE4D,
+    i64_atomic_rmw32_cmpxchg_u = 0xFE4E,
 
     // —— 解释器内部"超指令"（§19.5 解释器 peephole 融合）——
     // **只存在于 `interp` 解码后的解释器副本里**：加载期把相邻两条指令合成一条，
@@ -819,15 +887,68 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::memory_atomic_wait64: return "memory.atomic.wait64";
         case Op::i32_atomic_load: return "i32.atomic.load";
         case Op::i64_atomic_load: return "i64.atomic.load";
+        case Op::i32_atomic_load8_u: return "i32.atomic.load8_u";
+        case Op::i32_atomic_load16_u: return "i32.atomic.load16_u";
+        case Op::i64_atomic_load8_u: return "i64.atomic.load8_u";
+        case Op::i64_atomic_load16_u: return "i64.atomic.load16_u";
+        case Op::i64_atomic_load32_u: return "i64.atomic.load32_u";
         case Op::i32_atomic_store: return "i32.atomic.store";
         case Op::i64_atomic_store: return "i64.atomic.store";
+        case Op::i32_atomic_store8: return "i32.atomic.store8";
+        case Op::i32_atomic_store16: return "i32.atomic.store16";
+        case Op::i64_atomic_store8: return "i64.atomic.store8";
+        case Op::i64_atomic_store16: return "i64.atomic.store16";
+        case Op::i64_atomic_store32: return "i64.atomic.store32";
         case Op::i32_atomic_rmw_add: return "i32.atomic.rmw.add";
         case Op::i64_atomic_rmw_add: return "i64.atomic.rmw.add";
+        case Op::i32_atomic_rmw8_add_u: return "i32.atomic.rmw8.add_u";
+        case Op::i32_atomic_rmw16_add_u: return "i32.atomic.rmw16.add_u";
+        case Op::i64_atomic_rmw8_add_u: return "i64.atomic.rmw8.add_u";
+        case Op::i64_atomic_rmw16_add_u: return "i64.atomic.rmw16.add_u";
+        case Op::i64_atomic_rmw32_add_u: return "i64.atomic.rmw32.add_u";
+        case Op::i32_atomic_rmw_sub: return "i32.atomic.rmw.sub";
+        case Op::i64_atomic_rmw_sub: return "i64.atomic.rmw.sub";
+        case Op::i32_atomic_rmw8_sub_u: return "i32.atomic.rmw8.sub_u";
+        case Op::i32_atomic_rmw16_sub_u: return "i32.atomic.rmw16.sub_u";
+        case Op::i64_atomic_rmw8_sub_u: return "i64.atomic.rmw8.sub_u";
+        case Op::i64_atomic_rmw16_sub_u: return "i64.atomic.rmw16.sub_u";
+        case Op::i64_atomic_rmw32_sub_u: return "i64.atomic.rmw32.sub_u";
+        case Op::i32_atomic_rmw_and: return "i32.atomic.rmw.and";
+        case Op::i64_atomic_rmw_and: return "i64.atomic.rmw.and";
+        case Op::i32_atomic_rmw8_and_u: return "i32.atomic.rmw8.and_u";
+        case Op::i32_atomic_rmw16_and_u: return "i32.atomic.rmw16.and_u";
+        case Op::i64_atomic_rmw8_and_u: return "i64.atomic.rmw8.and_u";
+        case Op::i64_atomic_rmw16_and_u: return "i64.atomic.rmw16.and_u";
+        case Op::i64_atomic_rmw32_and_u: return "i64.atomic.rmw32.and_u";
+        case Op::i32_atomic_rmw_or: return "i32.atomic.rmw.or";
+        case Op::i64_atomic_rmw_or: return "i64.atomic.rmw.or";
+        case Op::i32_atomic_rmw8_or_u: return "i32.atomic.rmw8.or_u";
+        case Op::i32_atomic_rmw16_or_u: return "i32.atomic.rmw16.or_u";
+        case Op::i64_atomic_rmw8_or_u: return "i64.atomic.rmw8.or_u";
+        case Op::i64_atomic_rmw16_or_u: return "i64.atomic.rmw16.or_u";
+        case Op::i64_atomic_rmw32_or_u: return "i64.atomic.rmw32.or_u";
+        case Op::i32_atomic_rmw_xor: return "i32.atomic.rmw.xor";
+        case Op::i64_atomic_rmw_xor: return "i64.atomic.rmw.xor";
+        case Op::i32_atomic_rmw8_xor_u: return "i32.atomic.rmw8.xor_u";
+        case Op::i32_atomic_rmw16_xor_u: return "i32.atomic.rmw16.xor_u";
+        case Op::i64_atomic_rmw8_xor_u: return "i64.atomic.rmw8.xor_u";
+        case Op::i64_atomic_rmw16_xor_u: return "i64.atomic.rmw16.xor_u";
+        case Op::i64_atomic_rmw32_xor_u: return "i64.atomic.rmw32.xor_u";
         case Op::memory_atomic_fence: return "atomic.fence";
         case Op::i32_atomic_rmw_xchg: return "i32.atomic.rmw.xchg";
         case Op::i64_atomic_rmw_xchg: return "i64.atomic.rmw.xchg";
+        case Op::i32_atomic_rmw8_xchg_u: return "i32.atomic.rmw8.xchg_u";
+        case Op::i32_atomic_rmw16_xchg_u: return "i32.atomic.rmw16.xchg_u";
+        case Op::i64_atomic_rmw8_xchg_u: return "i64.atomic.rmw8.xchg_u";
+        case Op::i64_atomic_rmw16_xchg_u: return "i64.atomic.rmw16.xchg_u";
+        case Op::i64_atomic_rmw32_xchg_u: return "i64.atomic.rmw32.xchg_u";
         case Op::i32_atomic_rmw_cmpxchg: return "i32.atomic.rmw.cmpxchg";
         case Op::i64_atomic_rmw_cmpxchg: return "i64.atomic.rmw.cmpxchg";
+        case Op::i32_atomic_rmw8_cmpxchg_u: return "i32.atomic.rmw8.cmpxchg_u";
+        case Op::i32_atomic_rmw16_cmpxchg_u: return "i32.atomic.rmw16.cmpxchg_u";
+        case Op::i64_atomic_rmw8_cmpxchg_u: return "i64.atomic.rmw8.cmpxchg_u";
+        case Op::i64_atomic_rmw16_cmpxchg_u: return "i64.atomic.rmw16.cmpxchg_u";
+        case Op::i64_atomic_rmw32_cmpxchg_u: return "i64.atomic.rmw32.cmpxchg_u";
     }
     return "?";
 }
@@ -868,6 +989,65 @@ auto op_is_known(std::uint8_t byte) noexcept -> bool {
     false, false, false, false, true , false, true , false,   // 0xFC：饱和转换前缀；0xFE：原子前缀
 };
     return kKnown[byte];
+}
+
+/// 原子访存指令（0xFE 0x10..0x4E）是否是 load 形态（栈 [i32] -> [t]）。
+[[nodiscard]] constexpr auto atomic_is_load(Op op) noexcept -> bool {
+    const auto sub = static_cast<std::uint16_t>(op) & 0xFFu;
+    return static_cast<std::uint16_t>(op) >= 0xFE10 && sub <= 0x16;
+}
+
+/// 原子访存指令是否是 store 形态（栈 [i32, t] -> []）。
+[[nodiscard]] constexpr auto atomic_is_store(Op op) noexcept -> bool {
+    const auto sub = static_cast<std::uint16_t>(op) & 0xFFu;
+    return static_cast<std::uint16_t>(op) >= 0xFE10 && sub >= 0x17 && sub <= 0x1D;
+}
+
+/// 原子访存指令是否是 cmpxchg 形态（栈 [i32, t, t] -> [t]）。
+[[nodiscard]] constexpr auto atomic_is_cmpxchg(Op op) noexcept -> bool {
+    const auto raw = static_cast<std::uint16_t>(op);
+    return raw >= 0xFE48 && raw <= 0xFE4E;
+}
+
+/// 原子访存的访问宽度（字节，1/2/4/8）；**非** 0xFE10..0x4E 的指令返回 0。
+///
+/// 0x10..0x4E 按 7 条一组重复，组内序号 k 决定"i32 还是 i64"和"访问多宽"。
+/// 宽度表 {4,8,1,2,1,2,4} 与类型表 {i32,i64,i32,i32,i64,i64,i64} 对
+/// load / store / rmw 三组是同一套（见 types 里的编码注释）。
+[[nodiscard]] constexpr auto atomic_kind_index(Op op) noexcept -> std::uint32_t {
+    const auto raw = static_cast<std::uint16_t>(op);
+    if (raw < 0xFE10 || raw > 0xFE4E) return 0xFFFF'FFFFu;  // 非原子访存
+    const auto sub = raw & 0xFFu;
+    if (sub <= 0x16) return sub - 0x10;                    // load 组
+    if (sub <= 0x1D) return sub - 0x17;                    // store 组
+    return (sub - 0x1E) % 7;                               // rmw 组（add/sub/and/or/xor/xchg/cmpxchg）
+}
+
+[[nodiscard]] constexpr auto atomic_mem_width(Op op) noexcept -> std::uint32_t {
+    const auto k = atomic_kind_index(op);
+    if (k == 0xFFFF'FFFFu) return 0;
+    constexpr std::uint32_t kWidth[7] = {4, 8, 1, 2, 1, 2, 4};
+    return kWidth[k];
+}
+
+/// 原子访存的操作数/结果类型：i32 或 i64（与同组序号绑定，不看访问宽度）。
+[[nodiscard]] constexpr auto atomic_value_type(Op op) noexcept -> ValType {
+    const auto k = atomic_kind_index(op);
+    // k ∈ {0,2,3} 是 i32 形态（i32.load / i32.load8 / i32.load16 …），
+    // k ∈ {1,4,5,6} 是 i64 形态（i64.load / i64.load8 / i64.load16 / i64.load32 …）。
+    if (k == 0 || k == 2 || k == 3) return ValType::i32;
+    return ValType::i64;
+}
+
+/// 原子访存的自然对齐指数（log2(宽度)）。校验期要求 align **恰好等于** 它
+/// （threads 提案：原子访问不允许非对齐提示，见 valid/instructions.rst）。
+[[nodiscard]] constexpr auto atomic_natural_align(Op op) noexcept -> std::uint32_t {
+    switch (atomic_mem_width(op)) {
+        case 1: return 0;
+        case 2: return 1;
+        case 8: return 3;
+        default: return 2;  // 4 字节，以及非原子访存（由调用方保证只在原子路径使用）
+    }
 }
 
 auto FuncType::to_string() const -> std::string {

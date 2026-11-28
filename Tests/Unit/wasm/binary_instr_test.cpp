@@ -355,3 +355,50 @@ CUPEL_TEST(wasm_binary, f32_snan_roundtrip_f64_counterpart_also_exact) {
     CUPEL_CHECK_EQ(f->code[0].op, Op::f64_const);
     CUPEL_CHECK_EQ(f->consts.get_f64_bits(f->code[0].a), kSnan64);
 }
+
+// §6.4：0xFE 前缀的原子访存族（0x10..0x4E，9 组 × 7 条）必须**全部**可解码、
+// 可通过校验；名字、宽度表、自然对齐三者一致。这是一条"漏登记"哨兵：将来新增
+// 某条窄形态却忘了接进解码器 / 校验器时，这里会立刻变红。
+CUPEL_TEST(binary_instr, all_atomic_opcodes_decode_and_validate) {
+    for (std::uint16_t sub = 0x10; sub <= 0x4E; ++sub) {
+        const auto op = static_cast<Op>(0xFE00u | sub);
+        CUPEL_CHECK(op_name(op) != std::string_view{"?"});
+        const auto width = atomic_mem_width(op);
+        CUPEL_CHECK(width == 1u || width == 2u || width == 4u || width == 8u);
+        const auto want_align = width == 1u ? 0u : width == 2u ? 1u : width == 4u ? 2u : 3u;
+        CUPEL_CHECK_EQ(atomic_natural_align(op), want_align);
+
+        const auto vt = atomic_value_type(op);
+        auto bytes = cupel_test::single_func_module_with_memory(
+            {}, {}, {}, 1, [&](CodeBuilder& cb) {
+                cb.i32_const(0);  // addr
+                if (atomic_is_cmpxchg(op)) {
+                    // 栈序 [addr, expected, replacement]：两个操作数同类型。
+                    if (vt == ValType::i64) {
+                        cb.i64_const(1);
+                        cb.i64_const(2);
+                    } else {
+                        cb.i32_const(1);
+                        cb.i32_const(2);
+                    }
+                } else if (!atomic_is_load(op)) {
+                    if (vt == ValType::i64) cb.i64_const(1);
+                    else cb.i32_const(1);
+                }
+                cb.op(op);
+                cb.u32(want_align);
+                cb.u32(0);
+                if (!atomic_is_store(op)) cb.op(Op::drop);  // 函数无返回值：丢弃结果
+            });
+        auto m = expect_decode(bytes);
+        CUPEL_CHECK(m.has_value());
+        if (!m) continue;
+        const auto st = validate(*m);
+        CUPEL_CHECK(!st.has_value());
+        if (st) {
+            ::cupel::test::check(false,
+                                 std::format("{} 校验失败：{}", op_name(op), st->message),
+                                 __FILE__, __LINE__);
+        }
+    }
+}

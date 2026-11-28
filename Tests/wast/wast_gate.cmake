@@ -27,7 +27,10 @@ if(NOT rc EQUAL 0)
     message(FATAL_ERROR "cupel-wast 退出码 ${rc}\n${all}")
 endif()
 
-string(REGEX MATCH "合计 +([0-9]+) +([0-9]+) +([0-9]+)" _m "${all}")
+# 优先解析**纯 ASCII** 的机读行 `TOTAL pass=N fail=N skip=N`。
+# 为什么不用中文"合计"行：CMake 捕获子进程输出时按控制台码页转码（Windows GBK 下 UTF-8 中文会被打散），
+# 门禁于是报"找不到合计行"——那是解析不可靠，不是真的失败。
+string(REGEX MATCH "TOTAL pass=([0-9]+) fail=([0-9]+) skip=([0-9]+)" _m "${all}")
 if(NOT _m)
     message(FATAL_ERROR "cupel-wast 输出里找不到合计行：\n${all}")
 endif()

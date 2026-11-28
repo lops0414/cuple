@@ -180,7 +180,16 @@ inline auto run_all(int argc, char** argv) -> int {
         // 打汇总），根本不知道挂在哪个用例上。定位挂起必须有一行"我跑到这儿了"。
         // 用 stderr + 显式 flush：即使进程随后被超时杀掉，已经跑到的名字也在文件里。
         static const bool trace = [] {
+            // 单点豁免（§18.7.9 的口径：同一个不安全 CRT 调用只在一处压制，
+            // 而不是全文件 `_CRT_SECURE_NO_WARNINGS`）——`/WX` 下 C4996 是编译错误。
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
             const char* v = std::getenv("CUPEL_TEST_TRACE");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
             return v != nullptr && *v != 0 && *v != '0';
         }();
         if (trace) {

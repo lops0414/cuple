@@ -2034,7 +2034,14 @@ main: () -> int = {
 // 4×30 万次才会反复耗尽。40 秒的用例不适合放进默认套件，因此门控。
 // 实测：把 `gc_mu` 的作用域恢复成"包住清扫"（旧 bug）→ 本用例 5/5 挂死；修好后 <45 秒通过。
 CUPEL_TEST(gc, slab_exhaustion_while_sweeping_does_not_deadlock_slow) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const bool slow = std::getenv("CUPEL_SLOW_TESTS") != nullptr;  // NOLINT
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     if (!slow) return;   // 默认跳过：见上面的说明
     auto r = run_source(R"SRC(
 Node: type = {
@@ -2070,8 +2077,15 @@ CUPEL_TEST(gc, four_workers_allocate_while_marking_does_not_deadlock) {
     // 不适合放进单元套件。打开 `CUPEL_GC_STRESS`（每 64 次分配一轮回收）之后，
     // 清扫与 mutator 分配的**重叠密度**提高两个数量级，4×2 万次就足够撞上。
     // 换句话说：这里测的不是"分配量"，而是"清扫与分配同时发生的概率"。
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const bool had_stress =
         std::getenv("CUPEL_GC_STRESS") != nullptr;  // NOLINT(concurrency-mt-unsafe)
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #ifdef _WIN32
     _putenv("CUPEL_GC_STRESS=1");
 #else

@@ -2384,7 +2384,7 @@ auto Vm::fork_for_thread() const -> Vm {
 /// 自己把要观察的对象再锁死一次。
 void Vm::gc_watchdog_start() {
     auto& sh = *shared_;
-    const char* raw = std::getenv("CUPEL_GC_WATCHDOG");
+    const char* raw = env_get("CUPEL_GC_WATCHDOG");   // 单点豁免的入口（见 env_get 定义）
     if (raw == nullptr || *raw == '0' || *raw == '\0') return;
     long long secs = 0;
     const auto [ptr, ec] = std::from_chars(raw, raw + std::strlen(raw), secs);

@@ -11,8 +11,21 @@ import cupel.lower;
 import cupel.wasm;
 import cupel.abi;
 import cupel.interp;
+import cupel.direct;
 
 export namespace cupel::driver {
+
+/// 编译器路径选择（§12.1 快速路径 / §12.2 慢速路径）。
+/// 初稿的终局形态是编译期模板参数（`compile<fast>` / `compile<full>`）；本轮先落在运行期
+/// 选项上（CLI 与差分测试都需要"同一次构建里跑两条路"），选择语义与初稿一致：
+///   * `auto_fast`（默认）：先试单遍直发；子集外**整体回退**到 AST 路径（可观测）。
+///   * `force_direct`：只走直发；子集外报诊断（差分测试/基准用来强制对照）。
+///   * `force_ast`：只走 AST 路径（差分基线；`-O1` 优化档也走这里）。
+enum class Pipeline : std::uint8_t {
+    auto_fast,
+    force_direct,
+    force_ast,
+};
 
 /// 编译选项：一处控制整条流水线的可调参数。
 struct CompileOptions {
@@ -24,10 +37,10 @@ struct CompileOptions {
     /// 允许内联的函数体指令数上限（不含收尾 end；CLI `--inline-max=N`）。
     std::uint32_t inline_max_instrs{12};
     bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
-    /// F5「默认快速路径」的差分骨架：目前与默认路径**行为相同**（同一 AST 慢速路径），
-    /// 保留这个开关是为了让 fast/full 差分测试（check_fast_full_diff）先建立起来，
-    /// 等单遍直发落地后自动变成真正的双路径比对。
+    /// F5 的第一步：跳过产物自校验（decode+validate），产物字节不变。
     bool fast{false};
+    /// 路径选择（§12.1 默认快速路径）。
+    Pipeline pipeline{Pipeline::auto_fast};
     /// 宿主注册表（§9）：`import cpp.mod;` 之后的符号靠它解析与发 import。
     const cupel::abi::HostSchema* host{nullptr};
     /// 可选：各阶段耗时（纳秒），供 --stats / 编译时间预算（§26）观测。
@@ -37,6 +50,7 @@ struct CompileOptions {
         std::uint64_t sema{};
         std::uint64_t lower{};
         std::uint64_t self_check{};
+        std::uint64_t direct{};     // §12.1 单遍直发（含词法；与 parse+sema+lower 对照）
     };
     StageNanos* stages{nullptr};
 };
@@ -56,6 +70,14 @@ struct CompileResult {
     std::vector<std::byte> wasm{};
     bool has_main{false};
     std::size_t opt_folds{0};
+    /// §12.1 双路可观测性：本次实际走的是哪条路，以及为什么。
+    bool used_direct{false};
+    /// 非空 ⇒ 试过直发但子集外，已整体回退到 AST 路径（原因给 `--dump-pipeline`）。
+    std::string direct_fallback{};
+    /// 非空 ⇒ 直发压根没尝试（`optimizer-requested` / `forced-ast`）。
+    std::string direct_skipped{};
+    /// 直发路径的函数槽数（含前向引用预留的槽）。
+    std::uint32_t direct_functions{0};
     /// `--opt` 内联统计（--opt-stats 用）：内联/放弃次数与原因。
     wasm::InlineStats inline_stats{};
     /// §22.4：每个用户类型的分类结果（`--dump-object-kinds` 的验收语料）。
@@ -1029,9 +1051,8 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
 }
 
 auto compile_text(std::string text, std::string name, CompileOptions opt) -> CompileResult {
-    // F5 的第一步（诚实的边界）：`fast` 目前**只跳过产物自校验**（decode + validate），
-    // 不改变产物字节；真正的「单遍直发、不物化 AST」是独立里程碑。
-    // 跳过校验换来的是约 12% 的编译时间，代价是「产物编码错误不再被当场发现」。
+    // `fast` 只跳过产物自校验（decode + validate），不改变产物字节；§12.1 的"默认直发"
+    // 由 `Pipeline` 决定（与 `fast` 正交：`fast` 管自校验，`pipeline` 管前端形态）。
     if (opt.fast) opt.self_check = false;
     CompileResult r{};
     r.source = std::make_shared<SourceFile>(std::move(text), std::move(name));
@@ -1040,6 +1061,99 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
     };
+
+    // 产物自校验（§18.5 CI 不变式）：两条路径共用同一套判据，避免"直发产物没人验"。
+    const auto self_check = [&]() -> bool {
+        auto decoded = wasm::decode(r.wasm);
+        if (!decoded) {
+            r.diagnostics.push_back(Diagnostic{ErrCode::wasm_bad_section, SourcePos{}, Span{0, 0},
+                                               std::format("内部错误：产物无法解码：{}",
+                                                           decoded.error().message)});
+            return false;
+        }
+        if (auto st = wasm::validate(*decoded)) {
+            // 调试用：CUPEL_DUMP_ON_ERROR=1 时把（非法）产物打出来，否则校验错误
+            // 只剩一句"pc=N 栈不符"，定位得靠猜。
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 仅是调试开关；/WX 下必须显式豁免
+#endif
+            const bool dump_on_error = std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+            if (dump_on_error) std::println(std::cerr, "{}", wasm::disassemble(*decoded));
+            r.diagnostics.push_back(Diagnostic{
+                ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
+                std::format("内部错误：产物未通过类型栈校验：{}", st->message)});
+            // 自检失败时可选地把产物打到 stderr：没有反汇编就只能靠猜（2000 行级别）。
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // getenv 只读 /WX 下需要显式豁免（同本函数上方）
+#endif
+            const bool dump_on_fail = std::getenv("CUPEL_DUMP_ON_FAIL") != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+            if (dump_on_fail) std::println(std::cerr, "{}", wasm::disassemble(*decoded));
+            return false;
+        }
+        return true;
+    };
+
+    // —— §12.1 快速路径：Parser 单遍直发（不物化 AST）——
+    //
+    // 默认先试。三条不尝试/回退规则都是**可观测**的，不允许静默换路：
+    //   1) `-O1` 档（常量折叠 / 内联）是慢速路径的能力：直接走 AST，并记录原因；
+    //   2) 子集外语法：丢弃直发产物、**整体**回退到 AST 路径，并记录原因；
+    //   3) 强制直发（`--pipeline=direct`）时子集外不再回退，改为报诊断（差分测试用）。
+    const bool optimizer_requested =
+        opt.lower.fold_constants || opt.inline_calls || opt.lower.checked_bounds;
+    if (opt.pipeline != Pipeline::force_ast) {
+        if (opt.pipeline == Pipeline::auto_fast && optimizer_requested) {
+            r.direct_skipped = "optimizer-requested";
+        } else {
+            const auto t_direct = clock();
+            direct::Options dopt{};
+            dopt.max_depth = opt.max_depth;
+            auto d = direct::compile(r.source, dopt);
+            if (opt.stages != nullptr) opt.stages->direct = elapsed_ns(t_direct, clock());
+            switch (d.outcome) {
+                case direct::Outcome::compiled: {
+                    r.used_direct = true;
+                    r.has_main = d.has_main;
+                    r.direct_functions = d.functions;
+                    r.wasm = std::move(d.wasm);
+                    // 直发产物同样要过 §18.5 自校验：快速路径不是"免检通道"。
+                    const auto t_check = clock();
+                    const bool ok = opt.self_check ? self_check() : true;
+                    if (opt.stages != nullptr) opt.stages->self_check = elapsed_ns(t_check, clock());
+                    (void)ok;
+                    return r;
+                }
+                case direct::Outcome::error:
+                    // 子集**内**的错误（前向引用未定义 / `-> _` 前向引用）不回退：
+                    // 这两条是初稿 §12.1 明确裁决过的诊断，回退会把它们静默吞掉。
+                    // `used_direct` 也标真：诊断是直发路径给出的，`--dump-pipeline` 必须显示 direct。
+                    r.used_direct = true;
+                    r.diagnostics = std::move(d.diagnostics);
+                    return r;
+                case direct::Outcome::out_of_subset: {
+                    r.direct_fallback = std::move(d.fallback_reason);
+                    if (opt.pipeline == Pipeline::force_direct) {
+                        // 强制直发 ⇒ 不给自己留回退后路：把"卡在哪"作为诊断报出去。
+                        r.used_direct = true;
+                        r.diagnostics.push_back(Diagnostic{
+                            ErrCode::low_unsupported, d.fallback_pos, Span{}, r.direct_fallback});
+                        return r;
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        r.direct_skipped = "forced-ast";
+    }
 
     const auto t_parse = clock();
     syntax::ParseOptions popt{};
@@ -1093,46 +1207,7 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
 
     // 自校验：流水线自身产出的模块必须是合法 wasm（§18.5 CI 不变式）。
     const auto t_check = clock();
-    if (opt.self_check) {
-        auto decoded = wasm::decode(r.wasm);
-        if (!decoded) {
-            r.diagnostics.push_back(Diagnostic{ErrCode::wasm_bad_section, SourcePos{}, Span{0, 0},
-                                               std::format("内部错误：lowering 产物无法解码：{}",
-                                                           decoded.error().message)});
-            return r;
-        }
-        if (auto st = wasm::validate(*decoded)) {
-            // 调试用：CUPEL_DUMP_ON_ERROR=1 时把（非法）产物打出来，否则校验错误
-            // 只剩一句"pc=N 栈不符"，定位得靠猜。
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)  // getenv 仅是调试开关；/WX 下必须显式豁免
-#endif
-            const bool dump_on_error = std::getenv("CUPEL_DUMP_ON_ERROR") != nullptr;
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-            if (dump_on_error) {
-                std::println(std::cerr, "{}", wasm::disassemble(*decoded));
-            }
-            r.diagnostics.push_back(Diagnostic{
-                ErrCode::wasm_validate_failed, SourcePos{}, Span{0, 0},
-                std::format("内部错误：lowering 产物未通过类型栈校验：{}", st->message)});
-            // 自检失败时可选地把产物打到 stderr：没有反汇编就只能靠猜（2016 行级别）。
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)  // getenv 只读 /WX 下需要显式豁免（同本函数上方）
-#endif
-            const bool dump_on_fail = std::getenv("CUPEL_DUMP_ON_FAIL") != nullptr;
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-            if (dump_on_fail) {
-                std::println(std::cerr, "{}", wasm::disassemble(*decoded));
-            }
-            return r;
-        }
-    }
+    if (opt.self_check && !self_check()) return r;
     if (opt.stages != nullptr) opt.stages->self_check = elapsed_ns(t_check, clock());
     return r;
 }

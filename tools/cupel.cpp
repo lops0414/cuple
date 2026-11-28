@@ -252,6 +252,9 @@ struct Options {
     std::uint32_t inline_max{12};  ///< 被内联体指令数上限（`--inline-max=N`）
     bool checked_bounds{false};
     bool repl{false};
+    /// §12.1 路径可观测性：`--dump-pipeline` 把实际走的路径与回退原因打到 stderr。
+    bool dump_pipeline{false};
+    cupel::driver::Pipeline pipeline{cupel::driver::Pipeline::auto_fast};
     cupel::interp::RunOptions run{};
     std::vector<std::string> script_args{};
 };
@@ -274,6 +277,9 @@ void usage(std::ostream& os) {
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
     std::println(os, "  --dump-wasm       把编出的模块以 wat 形式打印到 stderr");
     std::println(os, "  --dump-object-kinds 打印每个用户类型的分类（value/resource/graph，§22.4）");
+    std::println(os, "  --dump-pipeline   打印本次实际走的编译器路径（pipeline=direct|ast）与回退原因");
+    std::println(os, "  --pipeline=direct 强制单遍直发（子集外报错，不回退）");
+    std::println(os, "  --pipeline=ast    强制 AST 慢速路径（差分基线）");
     std::println(os, "  --repl            从 stdin 逐行执行（会话式 REPL：顶层绑定跨行存活）");
     std::println(os, "  -h, --help        显示本帮助");
     std::println(os, "  -V, --version     打印版本号");
@@ -601,6 +607,22 @@ int main(int argc, char** argv) {
             opt.dump_object_kinds = true;
             continue;
         }
+        if (a == "--dump-pipeline") {
+            opt.dump_pipeline = true;
+            continue;
+        }
+        if (a == "--pipeline=direct") {
+            opt.pipeline = cupel::driver::Pipeline::force_direct;
+            continue;
+        }
+        if (a == "--pipeline=ast") {
+            opt.pipeline = cupel::driver::Pipeline::force_ast;
+            continue;
+        }
+        if (a.starts_with("--pipeline=")) {
+            std::println(std::cerr, "cupel: --pipeline 只接受 direct|ast，收到 '{}'", a);
+            return 2;
+        }
         if (a == "--repl") {
             opt.repl = true;
             continue;
@@ -681,9 +703,21 @@ int main(int argc, char** argv) {
         co.inline_calls = opt.opt && !opt.no_inline;
         co.inline_max_instrs = opt.inline_max;
         co.lower.checked_bounds = opt.checked_bounds;
+        co.pipeline = opt.pipeline;
         co.stages = &stages;  // --stats 时打印编译各阶段耗时（§26 预算观测）
         return co;
     }());
+    // §12.1 路径可观测性：先报路径，再报诊断——"为什么走了慢路径"必须能看见。
+    if (opt.dump_pipeline) {
+        std::println(std::cerr, "pipeline={}", compiled.used_direct ? "direct" : "ast");
+        if (compiled.used_direct) {
+            if (compiled.ok()) std::println(std::cerr, "direct: functions={}", compiled.direct_functions);
+        } else if (!compiled.direct_fallback.empty()) {
+            std::println(std::cerr, "direct: fallback ({})", compiled.direct_fallback);
+        } else if (!compiled.direct_skipped.empty()) {
+            std::println(std::cerr, "direct: skipped ({})", compiled.direct_skipped);
+        }
+    }
     if (!compiled.ok()) {
         cupel::driver::print_diagnostics(compiled.diagnostics, *compiled.source);
         std::println(std::cerr, "cupel: 编译失败（{} 条诊断）", compiled.diagnostics.size());
@@ -693,8 +727,9 @@ int main(int argc, char** argv) {
         // `--check --stats` 也要给统计：只验不跑时，运行时那行没有意义，但编译阶段耗时正是想看的东西。
         if (opt.stats) {
             std::println(std::cerr,
-                         "[cupel] 编译耗时：词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
+                         "[cupel] 编译耗时：直发 {:.1f}ms，词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
                          "自校验 {:.1f}ms",
+                         static_cast<double>(stages.direct) / 1e6,
                          static_cast<double>(stages.parse) / 1e6,
                          static_cast<double>(stages.sema) / 1e6,
                          static_cast<double>(stages.lower) / 1e6,
@@ -776,8 +811,9 @@ int main(int argc, char** argv) {
                      st.steps, st.max_frames, st.peak_stack, vm->memory_size(),
                      vm->blocked_host_waits(), vm->context_switches());
         std::println(std::cerr,
-                     "[cupel] 编译耗时：词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
+                     "[cupel] 编译耗时：直发 {:.1f}ms，词法+语法 {:.1f}ms，语义 {:.1f}ms，降级 {:.1f}ms，"
                      "自校验 {:.1f}ms",
+                     static_cast<double>(stages.direct) / 1e6,
                      static_cast<double>(stages.parse) / 1e6,
                      static_cast<double>(stages.sema) / 1e6,
                      static_cast<double>(stages.lower) / 1e6,

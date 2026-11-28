@@ -18,12 +18,14 @@ struct Options {
     bool check_only{false};
     bool stats{false};
     bool no_self_check{false};  // 基准/离线场景：跳过 decode+validate（CI 不变式仍默认开启）
-    bool fast{false};           // F5 差分骨架：目前与默认路径行为相同
+    bool fast{false};           // 跳过产物自校验（F5 第一步）
     bool optimize{false};
     bool no_inline{false};      // `-O1` 默认开内联；这个开关关掉它（A/B 对比）
     std::uint32_t inline_max{12};
     std::string cache_dir{};
     std::uint32_t max_depth{65536};
+    bool dump_pipeline{false};
+    cupel::driver::Pipeline pipeline{cupel::driver::Pipeline::auto_fast};
 };
 
 void usage() {
@@ -42,6 +44,8 @@ void usage() {
     std::println("  --no-inline      只关函数内联（保留其它 -O1 优化）");
     std::println("  --inline-max=N   允许内联的函数体指令数上限（默认 12）");
     std::println("  --cache=<dir>    按源码内容缓存 .wasm 产物（同输入直接复用）");
+    std::println("  --dump-pipeline  打印本次实际走的编译器路径（pipeline=direct|ast）与回退原因");
+    std::println("  --pipeline=direct 强制单遍直发（子集外报错，不回退）；ast 强制 AST 慢速路径");
     std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
     std::println("  -h, --help       显示本帮助");
 }
@@ -92,6 +96,22 @@ int main(int argc, char** argv) {
         if (a == "--stats") {
             opt.stats = true;
             continue;
+        }
+        if (a == "--dump-pipeline") {
+            opt.dump_pipeline = true;
+            continue;
+        }
+        if (a == "--pipeline=direct") {
+            opt.pipeline = cupel::driver::Pipeline::force_direct;
+            continue;
+        }
+        if (a == "--pipeline=ast") {
+            opt.pipeline = cupel::driver::Pipeline::force_ast;
+            continue;
+        }
+        if (a.starts_with("--pipeline=")) {
+            std::println("cupelc: --pipeline 只接受 direct|ast，收到 '{}'", a);
+            return 2;
         }
         if (a == "--opt" || a == "-O1") {
             opt.optimize = true;
@@ -183,6 +203,7 @@ int main(int argc, char** argv) {
     copt.lower.fold_constants = opt.optimize;
     copt.inline_calls = opt.optimize && !opt.no_inline;
     copt.inline_max_instrs = opt.inline_max;
+    copt.pipeline = opt.pipeline;
     const auto out_path =
         opt.output.empty() ? derive_output(opt.input, ".wasm") : opt.output;
 
@@ -225,6 +246,17 @@ int main(int argc, char** argv) {
     }
 
     auto result = cupel::driver::compile_file(opt.input, copt);
+
+    if (opt.dump_pipeline) {
+        std::println("pipeline={}", result.used_direct ? "direct" : "ast");
+        if (result.used_direct) {
+            if (result.ok()) std::println("direct: functions={}", result.direct_functions);
+        } else if (!result.direct_fallback.empty()) {
+            std::println("direct: fallback ({})", result.direct_fallback);
+        } else if (!result.direct_skipped.empty()) {
+            std::println("direct: skipped ({})", result.direct_skipped);
+        }
+    }
 
     if (!result.ok()) {
         cupel::driver::print_diagnostics(result.diagnostics, *result.source);
@@ -273,9 +305,11 @@ int main(int argc, char** argv) {
                      decoded ? decoded->exports.size() : 0);
         std::println("cupelc: {}", cupel::wasm::inline_stats_text(result.inline_stats));
         std::println(
-            "cupelc: 阶段 lex={:.1f}ms parse={:.1f}ms sema={:.1f}ms lower={:.1f}ms check={:.1f}ms",
-            static_cast<double>(stages.lex) / 1e6, static_cast<double>(stages.parse) / 1e6,
-            static_cast<double>(stages.sema) / 1e6, static_cast<double>(stages.lower) / 1e6,
+            "cupelc: 阶段 direct={:.1f}ms lex={:.1f}ms parse={:.1f}ms sema={:.1f}ms lower={:.1f}ms "
+            "check={:.1f}ms",
+            static_cast<double>(stages.direct) / 1e6, static_cast<double>(stages.lex) / 1e6,
+            static_cast<double>(stages.parse) / 1e6, static_cast<double>(stages.sema) / 1e6,
+            static_cast<double>(stages.lower) / 1e6,
             static_cast<double>(stages.self_check) / 1e6);
     }
     std::println("cupelc: 已写入 {}（{} 字节）", out_path, result.wasm.size());

@@ -37,6 +37,15 @@ target_sources(cupel_wasm PUBLIC FILE_SET CXX_MODULES FILES
 )
 target_link_libraries(cupel_wasm PUBLIC cupel_core)
 
+# §12.1 快速路径：Parser 单遍直发（不物化 AST）。
+# 依赖边只有这样三条才是"不建树"的编译期证据：core / syntax（只吃词法 token 流）/ wasm（编码器）。
+# 它**不能**依赖 cupel_syntax 的 :ast 分区语义（同域 import 不受依赖审计约束，由模块注释与
+# 单测的"无 AST 标识符"约束守住），更不能依赖 sema / lower —— 否则 check_deps 会立刻报非法边。
+add_library(cupel_direct ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
+target_sources(cupel_direct PUBLIC FILE_SET CXX_MODULES FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.direct.cppm)
+target_link_libraries(cupel_direct PUBLIC cupel_core cupel_syntax cupel_wasm)
+
 add_library(cupel_sema ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_sema PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.sema.cppm)
@@ -90,7 +99,7 @@ target_link_libraries(cupel_umbrella PUBLIC
 add_library(cupel_driver ${CMAKE_CURRENT_SOURCE_DIR}/anchor.cpp)
 target_sources(cupel_driver PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.driver.cppm)
-target_link_libraries(cupel_driver PUBLIC cupel_lower cupel_interp)
+target_link_libraries(cupel_driver PUBLIC cupel_lower cupel_interp cupel_direct)
 
 # wasm 规范测试（.wast）的解析层：只服务 tools/cupel-wast 与它的单测，
 # 所以放在 driver 之后（依赖 wasm 的形状词汇，不依赖 interp）。

@@ -1,15 +1,20 @@
 // ===========================================================================
-// driver_diff_test.cpp —— F5 快速路径的差分骨架
+// driver_diff_test.cpp —— F5 快速路径的差分门禁（§12.1 / §26.6-1）
 //
-// 单遍直发（fast path）落地后，它对同一输入产出的 wasm 必须与 AST 慢速路径
-// **逐字节相同**（语义与产物都不允许漂移）。在 fast 路径真正实现之前，
-// `--fast` 走的就是慢速路径，所以这里先建立"两条路径必须一致"的门禁：
-// 一旦未来有人接上 fast 路径，这个测试会立刻变成真的差分保护。
+// 初稿 §12.1 的默认路径是**单遍直发**：parser 每个产生式直接 emit，不物化 AST。
+// 它不优化的推论是"产物可以与慢速路径不同"，所以验收口径是**行为等价**，不是字节相同：
+//   同一脚本在 `pipeline=direct` 与 `pipeline=force_ast` 下，
+//   stdout 与退出码必须完全一致（§26.3："快速路径产物的验收是行为等价"）。
+// 每条用例都能**逆向验证**：
+//   * "走直发"的断言（`used_direct`）在强制 AST 时必然变红；
+//   * "回退"的断言（`direct_fallback` 非空）在直发被关掉时必然变红；
+//   * 两条专用诊断（E_SEM_0002 / E_SEM_0008）在强制 AST 时会消失（AST 路径能编过）。
 //
 // 特性：FEAT-F5-DIFF-001
 // ===========================================================================
 
 import std;
+import cupel.core;
 import cupel.driver;
 import cupel.interp;
 import cupel.syntax;
@@ -20,18 +25,69 @@ using namespace cupel;
 
 namespace {
 
-constexpr std::string_view kSample = R"(
-import std;
+// —— 一次性编译 + 执行：两条路径共用同一个观察口径（stdout + 退出码）——
+struct PathRun {
+    bool compiled{false};
+    bool ran{false};
+    std::string output{};
+    std::int64_t rc{0};
+    bool used_direct{false};
+    /// 本次编译是否**物化了 AST**。直发路径必须为 false——这是"不建树"的运行时证据
+    /// （与模块源码的 grep 证据互补）。
+    bool has_ast{false};
+    std::string fallback{};
+    std::string skipped{};
+    std::vector<Diagnostic> diagnostics{};
 
-add: (a: i64, b: i64) -> i64 = { return a + b; }
+    [[nodiscard]] auto ok() const -> bool { return compiled && ran; }
+};
 
-main: () -> int = {
-    sum := 0;
-    for 0 ..< 10 do (i) { sum += add(i, 1); }
-    std::println("sum=(sum)$");
-    return 0;
+[[nodiscard]] auto run_via(driver::Pipeline pipeline, std::string_view source) -> PathRun {
+    driver::CompileOptions opt{};
+    opt.pipeline = pipeline;
+    auto compiled = driver::compile_text(std::string{source}, "<f5-diff>", opt);
+    PathRun run{};
+    run.used_direct = compiled.used_direct;
+    run.has_ast = compiled.ast != nullptr;
+    run.fallback = compiled.direct_fallback;
+    run.skipped = compiled.direct_skipped;
+    run.diagnostics = compiled.diagnostics;
+    if (!compiled.ok()) return run;
+    run.compiled = true;
+    auto vm = interp::Vm::load(std::move(compiled.wasm));
+    if (!vm) {
+        run.diagnostics.push_back(vm.error());
+        return run;
+    }
+    auto rc = vm->run("_start");
+    if (!rc) {
+        run.diagnostics.push_back(rc.error());
+        return run;
+    }
+    run.ran = true;
+    run.rc = *rc;
+    run.output = std::string{vm->output()};
+    return run;
 }
-)";
+
+[[nodiscard]] auto has_diagnostic(const PathRun& run, std::string_view needle) -> bool {
+    for (const auto& d : run.diagnostics) {
+        if (d.message.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+/// 差分断言：同一条脚本在两条路径下必须给出同样的 stdout 与退出码。
+void check_same_behavior(std::string_view name, std::string_view source) {
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, source);
+    const auto via_ast = run_via(driver::Pipeline::force_ast, source);
+    CUPEL_CHECK(via_ast.ok());
+    CUPEL_CHECK(via_direct.ok());
+    if (!via_direct.ok() || !via_ast.ok()) return;
+    CUPEL_CHECK_EQ(via_direct.rc, via_ast.rc);
+    CUPEL_CHECK_EQ(via_direct.output, via_ast.output);
+    (void)name;
+}
 
 // —— REPL 行编辑的测试驱动：喂按键，断言状态/动作（不依赖真控制台）——
 auto press(driver::ReplEditorState& state, driver::ReplKeyKind kind, char text = '\0',
@@ -169,18 +225,163 @@ main: () -> int = {
     CUPEL_CHECK(rc.has_value());
     CUPEL_CHECK_EQ(vm->blocked_host_waits(), 0u);
 }
-// FEAT-F5-DIFF-001：fast 与 full 两条路径的产物逐字节一致（当前 fast = full，门禁先立起来）。
-CUPEL_TEST(lang, fast_full_diff_same_output) {
-    cupel::driver::CompileOptions full{};
-    cupel::driver::CompileOptions fast{};
-    fast.fast = true;
-    const auto r_full = cupel::driver::compile_text(std::string{kSample}, "diff.cc2", full);
-    const auto r_fast = cupel::driver::compile_text(std::string{kSample}, "diff.cc2", fast);
-    CUPEL_CHECK(r_full.ok());
-    CUPEL_CHECK(r_fast.ok());
-    CUPEL_CHECK_EQ(r_full.wasm.size(), r_fast.wasm.size());
-    CUPEL_CHECK(r_full.wasm == r_fast.wasm);
-    CUPEL_CHECK_EQ(r_full.opt_folds, r_fast.opt_folds);
+// ————————————————————————————————————————————————————————————————
+// FEAT-F5-DIFF-001：§12.1 单遍直发 vs §12.2 AST 慢速路径的差分门禁
+// ————————————————————————————————————————————————————————————————
+
+// ① 子集内脚本必须走 direct，且 stdout/退出码与 AST 路径逐字节相同。
+// 每条脚本另外断言一个**独立**期望值：两条路径同时错成一样的概率远低于单路出错。
+CUPEL_TEST(lang, direct_subset_matches_ast) {
+    struct Case {
+        std::string_view name;
+        std::string_view source;
+        std::int64_t expect;
+    };
+    const Case cases[] = {
+        {"arith", "main: () -> int = { a := 2 + 3 * 4 - 6 / 2; return a; }", 11},
+        {"if-else",
+         "main: () -> int = {\n a := 5;\n if a > 3 { return 9; } else { return 1; }\n}", 9},
+        {"while",
+         "main: () -> int = {\n n := 0;\n while n < 4 { n = n + 1; }\n return n;\n}", 4},
+        {"for",
+         "main: () -> int = {\n s := 0;\n for 0 ..< 5 do (i) { s = s + i; }\n return s;\n}", 10},
+        {"for-continue",
+         "main: () -> int = {\n s := 0;\n for 0 ..< 6 do (i) { if i == 3 { continue; } s = s + i; }\n"
+         " return s;\n}",
+         12},
+        {"recursion",
+         "fib: (n: i32) -> i32 = {\n if n < 2 { return n; }\n return fib(n - 1) + fib(n - 2);\n}\n"
+         "main: () -> int = { return fib(10); }",
+         55},
+        {"logic",
+         "main: () -> int = {\n a := true;\n b := 3 > 2;\n if a && b { return 1; }\n"
+         " if a || b { return 2; }\n return 3;\n}",
+         1},
+        {"f64",
+         "main: () -> int = {\n x: f64 = 1.5;\n y := x * 2.0;\n if y > 2.9 { return 7; }\n return 8;\n}",
+         7},
+        {"i64",
+         "big: (x: i64) -> i64 = { return x * 1000000000 + 7; }\n"
+         "main: () -> int = {\n v: i64 = big(3);\n if v > 2000000000 { return 5; }\n return 1;\n}",
+         5},
+        {"widen",
+         "widen: (x: i32) -> i64 = { return x; }\n"
+         "main: () -> int = {\n v: i64 = 7;\n w := widen(3) + v;\n if w > 9 { return 9; }\n"
+         " return 1;\n}",
+         9},
+    };
+    for (const auto& c : cases) {
+        const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
+        // 走的是单遍直发（不是"回退后的 AST 路径"）。强制 AST 时这条断言必然变红。
+        CUPEL_CHECK(via_direct.used_direct);
+        // 直发路径**没有**物化 AST（§12.1 硬约束）：编译产物里压根没有树。
+        CUPEL_CHECK(!via_direct.has_ast);
+        CUPEL_CHECK(via_direct.fallback.empty());
+        CUPEL_CHECK(via_direct.ok());
+        if (!via_direct.ok()) continue;
+        CUPEL_CHECK_EQ(via_direct.rc, c.expect);
+        const auto via_ast = run_via(driver::Pipeline::force_ast, c.source);
+        CUPEL_CHECK(via_ast.ok());
+        CUPEL_CHECK_EQ(via_ast.rc, c.expect);
+        check_same_behavior(c.name, c.source);
+    }
+}
+
+// ② 子集外语法必须**整体回退**（不是半截产物），且回退后的行为与强制 AST 一致。
+// 逆向验证：`force_direct` 下这些脚本必须编译失败（说明回退不是"直发其实也能编"）。
+CUPEL_TEST(lang, direct_falls_back_outside_subset) {
+    struct Case {
+        std::string_view name;
+        std::string_view source;
+    };
+    const Case cases[] = {
+        {"string-literal", "main: () -> int = { s := \"hi\"; return 0; }"},
+        {"println",
+         "import std;\nmain: () -> int = { std::println(\"ok\"); return 3; }"},
+        {"if-expression",
+         "main: () -> int = { x := if 1 < 2 { 10; } else { 20; }; return x; }"},
+        {"compound-assign", "main: () -> int = { s := 0; s += 2; return s; }"},
+        {"as-cast", "main: () -> int = { x: i64 = 7; return x as i32; }"},
+        {"class-decl", "T: type = { x: i32 = 0; }\nmain: () -> int = { return 0; }"},
+        {"deduced-return-def", "dbl: (x: i32) -> _ = { return x * 2; }\nmain: () -> int = { return dbl(2); }"},
+        {"block-value", "main: () -> int = { 3; }"},
+    };
+    for (const auto& c : cases) {
+        const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
+        // 回退必须是可观测的：既不能算作 direct，也不能静默等于 AST。
+        CUPEL_CHECK(!via_direct.used_direct);
+        CUPEL_CHECK(!via_direct.fallback.empty());
+        // 回退后确实走了 AST 路径（树被物化了）——与直发用例的 `!has_ast` 正好互为反证。
+        CUPEL_CHECK(via_direct.has_ast);
+        check_same_behavior(c.name, c.source);
+        // 强制直发：子集外不给回退后路，必须报诊断。
+        const auto forced = run_via(driver::Pipeline::force_direct, c.source);
+        CUPEL_CHECK(!forced.compiled);
+        CUPEL_CHECK(!forced.diagnostics.empty());
+    }
+}
+
+// ③ 前向引用：名字→槽位预留 + 惰性签名收集。调用方在后文定义之前调用，
+// 槽索引一次成型（无回填、无字节补丁），收尾时所有槽都已填。
+CUPEL_TEST(lang, direct_forward_reference_uses_reserved_slot) {
+    // 单个前向引用
+    {
+        constexpr std::string_view src =
+            "main: () -> int = { return twice(21); }\n"
+            "twice: (x: i32) -> i32 = { return x + x; }\n";
+        const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+        CUPEL_CHECK(via_direct.used_direct);
+        CUPEL_CHECK(!via_direct.has_ast);
+        CUPEL_CHECK(via_direct.fallback.empty());
+        CUPEL_CHECK(via_direct.ok());
+        if (via_direct.ok()) CUPEL_CHECK_EQ(via_direct.rc, 42);
+        CUPEL_CHECK_EQ(run_via(driver::Pipeline::force_ast, src).rc, 42);
+        check_same_behavior("forward-single", src);
+    }
+    // 多个前向引用 + 互引用（a→b，b 在 a 之后定义）：槽序必须与源序一致。
+    {
+        constexpr std::string_view src =
+            "main: () -> int = { return f(1) + g(2) + h(3); }\n"
+            "f: (x: i32) -> i32 = { return x * 100; }\n"
+            "g: (x: i32) -> i32 = { return h(x) * 10; }\n"
+            "h: (x: i32) -> i32 = { return x; }\n";
+        const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+        CUPEL_CHECK(via_direct.used_direct);
+        CUPEL_CHECK(!via_direct.has_ast);
+        CUPEL_CHECK(via_direct.ok());
+        if (via_direct.ok()) CUPEL_CHECK_EQ(via_direct.rc, 123);
+        check_same_behavior("forward-multi", src);
+    }
+}
+
+// ④ 前向引用一个 `-> _`（返回类型推导）函数：签名收集拿不到返回类型 ⇒ E_SEM_0008。
+// 逆向验证：同一条脚本在 AST 路径下**能编过并返回 42**——错误属于快速路径的已知限制，
+// 所以强制 AST 时本用例必须变红（`compiled` 为真、rc 为 42）。
+CUPEL_TEST(lang, direct_forward_deduced_return_reports_e_sem_0008) {
+    constexpr std::string_view src =
+        "main: () -> int = { return twice(21); }\n"
+        "twice: (x: i32) -> _ = { return x + x; }\n";
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+    CUPEL_CHECK(!via_direct.compiled);
+    CUPEL_CHECK(via_direct.used_direct);  // 诊断由直发路径给出（不是回退后 AST 报的）
+    CUPEL_CHECK(has_diagnostic(via_direct, "E_SEM_0008"));
+    CUPEL_CHECK(has_diagnostic(via_direct, "deduced-return function must be defined before use"));
+
+    const auto via_ast = run_via(driver::Pipeline::force_ast, src);
+    CUPEL_CHECK(via_ast.ok());
+    CUPEL_CHECK_EQ(via_ast.rc, 42);
+}
+
+// ⑤ 前向引用了但模块收尾仍没填的槽：E_SEM_0002（未定义符号）。
+CUPEL_TEST(lang, direct_unfilled_slot_reports_e_sem_0002) {
+    constexpr std::string_view src =
+        "main: () -> int = { return twice(21); }\n"
+        "twice: (x: i32) -> i32;\n";
+    const auto via_direct = run_via(driver::Pipeline::auto_fast, src);
+    CUPEL_CHECK(!via_direct.compiled);
+    CUPEL_CHECK(via_direct.used_direct);
+    CUPEL_CHECK(has_diagnostic(via_direct, "E_SEM_0002"));
+    CUPEL_CHECK(has_diagnostic(via_direct, "twice"));
 }
 
 // FEAT-F9-REPL-001（§24.3）：REPL 会话源码合成的纯逻辑（IO 循环在 tools 里，不进单测）。

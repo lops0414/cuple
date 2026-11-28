@@ -37,6 +37,9 @@ ALLOWED: dict[str, set[str]] = {
     "wasm": {"core"},
     "abi": {"core", "wasm"},
     "lower": {"core", "syntax", "sema", "wasm", "abi"},
+    # 单遍直发快速路径（§12.1）：只吃词法 token 流 + 编码器，**不碰** sema/lower/ast——
+    # 这条边本身就是"不物化 AST"的编译期证据，任何想让它 import cupel.sema 的改动都会在这里失败。
+    "direct": {"core", "syntax", "wasm"},
     "rt": {"core", "wasm"},
     "gc": {"core", "rt"},
     "sched": {"core", "rt", "gc"},
@@ -47,7 +50,7 @@ ALLOWED: dict[str, set[str]] = {
     # 只被伞模块与宿主程序使用，领域模块不得依赖它。
     "host": {"core", "abi", "driver", "interp", "interop"},
     # driver 不是运行时域：只服务 tools/，因此可以横跨前端与执行器
-    "driver": {"core", "syntax", "sema", "wasm", "abi", "lower", "interp"},
+    "driver": {"core", "syntax", "sema", "wasm", "abi", "lower", "interp", "direct"},
     # wast：.wast 解析层（tools/cupel-wast 与它的单测共用）；只服务于工具，不依赖运行时域。
     # `cupel.wast.malformed` 需要把 binary 载体的字节交给 `wasm::decode` 才能判
     # `assert_malformed`，所以 wast → wasm 是一条真实依赖（不含 interp）。

@@ -549,7 +549,7 @@ FEAT-UNCHECKED-001	§2.4	`unchecked_narrow<T>(x)` / `unchecked_cast<T>(x)`：显
 FEAT-UNCHECKED-002	§2.4	`unchecked_cmp_less/greater` 与 `unchecked_div`：显式标注无额外检查（整数除零仍是 trap）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-IMPLICIT-001	§2.2	`implicit` 修饰符（构造/参数）：只接受语法，cupel 无隐式转换	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-USING-001	§2.4	`using n::f;`：名字导入为短名（含插值表达式；子解析器继承别名表）	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-F5-DIFF-001	§12.1	fast/full 两条编译路径对同一输入产出逐字节相同的 wasm（差分门禁；当前 fast=full，为单遍直发预留）	done	Tests/Unit/lang/driver_diff_test.cpp	1
+FEAT-F5-DIFF-001	§12.1	fast/full 两路**行为等价**门禁：同一 ÷ 脚本在 `direct` 与 `ast` 两条路径下的 stdout 与退出码逐字节一致（初稿 §26.6-1 的验收口径是"同一程序输出一致"，不是"产物字节相同"——后者只适用于两路都走 AST 的占位期）	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-OBS-001	§6.6	阻塞宿主线程的计数：cv.wait/atomic.wait/futex/chan 满/定时睡眠各路径累加，`--stats` 打印，纯计算脚本为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-OBS-002	§6.3	多 fiber + 有缓冲通道（收发遇到满/空）不阻塞宿主线程：计数仍为 0，结果正确	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-NS-001	§2.4	限定名声明 `n::f: ...` / `n::k: ... == v`（按整名登记，可直接调用）	done	Tests/Unit/lang/container_test.cpp	1
@@ -609,4 +609,5 @@ FEAT-TAIL-001	§16.2	wasm 尾调用提案：`return_call`(0x12) / `return_call_i
 FEAT-INLINE-001	§26	函数内联 pass（`cupel.wasm:inlining` 分区）：叶子/无 loop/无 br_table/非导出/结果≤1/阈值内才内联；被内联体外包一层 `block` 占住"函数标签"槽位，因此 `br` 深度**一个都不用改**；`return` 改写成跳该 block	done	Tests/Unit/lower/control_flow_test.cpp	6
 FEAT-F22-STATIC-DTOR	§22.3.1	`static` 退出期**逆序**析构：非托管用户类型可作 static；初始化成功才登记 `(槽地址, 析构 thunk)`；`_start` 返回后（含 trap）按 LIFO 销毁，`~Vm` 兜底；登记表在 SharedState（worker 共享同一份静态对象，只登记不收尾）	done	Tests/Unit/lang/container_test.cpp	5
 FEAT-F22-ACCOUNT	§22.1	`make_unique` 用户对象账目单列：新增 `cupel.alloc_graph`（带对象头、计入 **graph_bytes**）；判据 `is_managed`/`dtor`/成员递归含图类型 → alloc_graph，否则仍 alloc（存储账）	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-F5-DIRECT-001	§12.1	**单遍直发器**（`cupel.direct`）：token 流上 Pratt 即发射到 wasm 字节码，**不建 AST**（`CompileResult.ast == nullptr` 可观测；1MB 时 AST 节点数 0 vs 176409）；默认启用、子集外**整体回退**、`--dump-pipeline` 可观测；前向引用走**槽位预留**（无回填无补丁）+ 惰性 token 级签名收集（`E_SEM_0002`），`-> _` 被前向引用报 `E_SEM_0008`；1MB 子集体 **60.3ms vs AST 158.9ms = 2.64×**	done	Tests/Unit/lang/driver_diff_test.cpp	4
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

@@ -325,6 +325,27 @@
 
 - [x] 慢速路径：AST → sema → lower → wasm（当前唯一路径）
 - [ ] **F5** 快速路径：Parser 单遍直发、不物化 AST（初稿默认路径）。**已落地真直发器**（FEAT-F5-DIRECT-001，2026-11-28）：token 流上 Pratt 即发射、**不建 AST**（1MB 时 AST 节点 0 vs 176409）、默认启用 + 子集外整体回退、`--dump-pipeline` 可观测、前向引用走槽位预留（无回填无补丁）+ 惰性签名收集。**1MB 子集体 60.3ms vs AST 158.9ms = 2.64×**。**仍未达标的部分（诚实）**：子集只到"标量 + 函数 + 控制流 + 前向引用"，字符串/`println` 插值、容器、用户类型、泛型都回退 ⇒ **仓库示例语料 100% 回退**，"默认快速路径对真实脚本生效"还差字符串 + 宿主打印通道；另有三条已登记偏差（运行期选路而非 §12.3 编译期标记、`E_SEM_0002/0008` 映射、`-O1` 走 AST）
+
+  **用户 2026-11-28 把验收标准提到"全量"**：17 个 `examples/*.cc2` **全部**走 `pipeline=direct` 且与 AST
+  路径 stdout/退出码**逐字节一致**（没有百分比豁免）。已做成机器门禁 `cupel_direct_coverage`
+  （`tools/ci/check_direct_coverage.py`）：`EXPECTED_FALLBACK` **只许变小**，清零前该门禁一直红。
+  **当前 1/17**（`01_hello.cc2`）。分阶段计划（每阶段可独立验证）：
+  | 阶段 | 内容 | 目标示例 |
+  |---|---|---|
+  | A ✅ | 字符串常量池 / 插值 / `println` | 01 |
+  | B | 用户类型：`type`/成员/构造析构/`this` 修饰符/方法调用/`@value` | 02、04(部分)、11 |
+  | C | 容器与字符串成员 + 全局标量 + `shared`（vector/map/set/pair/optional/string 方法）| 06、16、04、07(部分)|
+  | D | 异常：`try`/`catch`/`throw`/`rethrow`/`expected`/`std::error` | 03、17(部分)|
+  | E | 接口与资源：`@interface`+vtable、`unique_ptr`/`make_unique`、虚析构 | 05 |
+  | F | 并发：`fiber`/`chan`/`atomic`/`select`/`after`/`shared` | 08、09、14 |
+  | G | 泛型/概念（单态化）| 12、13 |
+  | H | 互操作宿主导入（`cpp.mod` 注册表、宿主类型/字段/回调）| 10、15 |
+  | I | 杂项：`@enum`/`concept`/多值返回/`out` 参数/`static` 局部/`defer`/`unsafe`/
+        格式说明符/`runtime.debug_gc`/`fs` | 07、13、17 |
+
+  体量评估（agent 与我一致）：**≥8–15k 行新发射器 + 一个能在 token 流上工作的类型表**，
+  乐观 **4–6 个等量回合**。"一个回合清完 17 个"只能靠 direct 内部转调 AST，
+  被 `check_deps.py` 白名单与 `CompileResult.ast == nullptr` 断言双重挡住——**不做**。
 - [ ] HIR / MIR / SSA 与 pass 管线
 - [x] 优化器：常量折叠 + 代数恒等式
 - [x] 死代码消除：`panic()` 之后的不可达语句

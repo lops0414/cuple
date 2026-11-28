@@ -43,6 +43,18 @@ struct CompileOptions {
     Pipeline pipeline{Pipeline::auto_fast};
     /// 宿主注册表（§9）：`import cpp.mod;` 之后的符号靠它解析与发 import。
     const cupel::abi::HostSchema* host{nullptr};
+    /// 本模块 `import` 的**脚本模块**导入表（§8：跨模块调用 = wasm import + 运行时链接）。
+    /// 由 `compile_program` 按源码里的 `import foo;` 声明填好；单文件编译保持 nullptr。
+    /// 只有表里的模块才允许 `foo::bar(...)`——没有 import 就调用是语义错误。
+    const std::vector<direct::ModuleInterface>* modules{nullptr};
+    /// 以**依赖模块**身份编译：导出全部顶层自由函数（入口模块保持只导出 `_start`/`main`）。
+    /// 单文件编译保持 false ⇒ 既有产物逐字节不变（golden/示例不受影响）。
+    bool export_all{false};
+    /// 只做链接检查（不要求入口、不产出可运行程序）：输入可以是 `.wasm` 产物。
+    /// `cupelc --link` 用它验证"外部导入表 ↔ 导出表"（模块缺失/符号缺失/签名不匹配）。
+    bool link_only{false};
+    /// 以**模块**身份编译单个文件（`--export-all`）：没有 main 也合法，产物就是导出表。
+    bool module_only{false};
     /// 可选：各阶段耗时（纳秒），供 --stats / 编译时间预算（§26）观测。
     struct StageNanos {
         std::uint64_t lex{};        // 单独的词法（parse 里已含；便于定位）
@@ -74,6 +86,8 @@ struct CompileResult {
     bool used_direct{false};
     /// 非空 ⇒ 试过直发但子集外，已整体回退到 AST 路径（原因给 `--dump-pipeline`）。
     std::string direct_fallback{};
+    /// 回退发生在哪个源码位置（多模块导入要求整文件在直发子集内，报错要用它指位）。
+    SourcePos direct_fallback_pos{};
     /// 非空 ⇒ 直发压根没尝试（`optimizer-requested` / `forced-ast`）。
     std::string direct_skipped{};
     /// 直发路径的函数槽数（含前向引用预留的槽）。
@@ -92,6 +106,84 @@ struct CompileResult {
 /// 从内存文本走完整流水线：词法/语法 → 语义 → 降级 → 自校验。
 [[nodiscard]] auto compile_text(std::string text, std::string name, CompileOptions opt = {})
     -> CompileResult;
+
+// ————————————————————————————————————————————————————————————————
+// 多模块编译与链接（§8：模块系统映射 wasm import/export section）
+//
+// 一个 `.cc2` = 一个 wasm 模块；模块名 = 源文件主干（`foo.cc2` → `foo`，因为语言目前
+// 没有 `module name;` 声明，只有无名的 `module;`）。`import foo;` 解析到同名模块的
+// **export 段**：依赖方按符号发 wasm import，链接器负责把 import 与 export 对上。
+//
+// 产物形态（初稿 §8 "跨模块调用 = wasm import 函数 + 运行时链接器"）：
+//   * 每个模块各自是一个**独立实例**（各有自己的线性内存与全局），所以"链接"不是把两个
+//     模块的字节焊成一个（data 段偏移与帧全局都会撞），而是**运行时链接**：装载入口模块时
+//     按符号把导入绑定到依赖模块的导出函数。`cupel::host::run_program` 做的就是这件事。
+// ————————————————————————————————————————————————————————————————
+
+/// 链接期符号表的一行：依赖模块导出的一个函数及其 wasm 签名。
+struct ScriptModuleExport {
+    std::string name{};
+    wasm::FuncType type{};
+    /// 该导出在依赖模块里的函数索引（运行时链接器 `Vm::invoke` 用它）。
+    std::uint32_t func_index{0};
+};
+
+/// 多模块编译结果里的一个模块。
+struct ProgramModule {
+    /// 模块名 = 源文件主干（`foo.cc2` → `foo`）；`import foo;` 按它匹配。
+    std::string name{};
+    std::string path{};
+    std::shared_ptr<SourceFile> source{};
+    /// 本模块的诊断（编译 + 链接检查），位置相对 `source`。
+    std::vector<Diagnostic> diagnostics{};
+    std::vector<std::byte> wasm{};
+    /// 本模块 export 段里的脚本函数（不含 `_start`）。只有依赖模块会导出符号。
+    std::vector<ScriptModuleExport> exports{};
+    /// 源码里 `import` 的脚本模块（去重、按出现顺序）。
+    std::vector<std::string> imports{};
+    /// 与 `imports` 一一对应的声明位置（链接错误要指到 `import foo;` 那一行）。
+    std::vector<SourcePos> import_positions{};
+    bool is_entry{false};
+    bool has_main{false};
+    bool used_direct{false};
+    std::string direct_fallback{};
+
+    [[nodiscard]] auto ok() const noexcept -> bool {
+        return diagnostics.empty() && !wasm.empty();
+    }
+};
+
+inline constexpr std::size_t kNoModule = static_cast<std::size_t>(-1);
+
+/// 一次多模块编译+链接的结果。
+struct ProgramResult {
+    /// 拓扑序：被依赖的模块在前，入口模块在最后（与输入顺序无关地稳定）。
+    std::vector<ProgramModule> modules{};
+    /// 入口模块下标（`kNoModule` = 没找到 `main`）。
+    std::size_t entry{kNoModule};
+    /// 与具体源文件无关的错误（没有输入文件、读文件失败等）。
+    std::vector<Diagnostic> diagnostics{};
+
+    [[nodiscard]] auto ok() const noexcept -> bool {
+        if (!diagnostics.empty()) return false;
+        for (const auto& m : modules) {
+            if (!m.ok()) return false;
+        }
+        return true;  // `entry` 不是 ok 的判据：链接检查模式没有入口也合法
+    }
+};
+
+/// 编译 + 链接一组 `.cc2`（`paths[0]` 不必是入口；入口 = 唯一定义 `main` 的模块）。
+/// 每个模块按依赖顺序编译：被 `import` 的模块先编译、导出全部顶层函数，再由依赖方带着
+/// 导出表编译（符号/签名在编译期就检查，错误码 + 位置齐全）。
+/// 链接期检查写进**出错模块**的 `diagnostics`：每个诊断都有对应的 `SourceFile`。
+[[nodiscard]] auto compile_program(const std::vector<std::string>& paths,
+                                   CompileOptions opt = {}) -> ProgramResult;
+
+/// 跨模块 ABI 的标量映射（§8）：i32/i64/f64 → `abi::Scalar`；`f32` 等没有对应项时返回
+/// nullopt（运行时链接器据此明确拒绝，而不是把 f32 位型硬塞成 i32）。
+/// 放在 driver 是为了让 `cupel.host` 不必 import `cupel.wasm`（依赖白名单）。
+[[nodiscard]] auto module_scalar_of(wasm::ValType t) -> std::optional<abi::Scalar>;
 
 // —— REPL 会话源码合成（§24.3）——
 // 这些是**纯文本**逻辑：给定"已提交的语句列表"，拼出可直接编译/运行的会话源码。
@@ -1136,6 +1228,9 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             dopt.max_depth = opt.max_depth;
             // 打印通道的导入表：direct 不能 import abi，这里按枚举顺序搬运。
             dopt.host = direct_host_table();
+            // 多模块（§8）：脚本模块导入表 + 依赖模块身份由 driver 决定。
+            dopt.modules = opt.modules;
+            dopt.export_all = opt.export_all;
             auto d = direct::compile(r.source, dopt);
             if (opt.stages != nullptr) opt.stages->direct = elapsed_ns(t_direct, clock());
             switch (d.outcome) {
@@ -1160,11 +1255,25 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
                     return r;
                 case direct::Outcome::out_of_subset: {
                     r.direct_fallback = std::move(d.fallback_reason);
+                    r.direct_fallback_pos = d.fallback_pos;
                     if (opt.pipeline == Pipeline::force_direct) {
                         // 强制直发 ⇒ 不给自己留回退后路：把"卡在哪"作为诊断报出去。
                         r.used_direct = true;
                         r.diagnostics.push_back(Diagnostic{
                             ErrCode::low_unsupported, d.fallback_pos, Span{}, r.direct_fallback});
+                        return r;
+                    }
+                    if (opt.modules != nullptr && !opt.modules->empty()) {
+                        // 多模块导入要求整文件在直发子集内：AST 路径没有跨模块名字解析，
+                        // 回退过去只会得到"未声明的函数 'foo::bar'"这种误导性诊断。
+                        // 这里把真实原因（回退到了哪一步）与位置直接报出来。
+                        r.used_direct = true;
+                        r.diagnostics.push_back(Diagnostic{
+                            ErrCode::low_unsupported, d.fallback_pos, Span{},
+                            std::format("多模块导入要求整个文件在直发子集内；"
+                                        "该文件已回退到 AST 路径（{}）。跨模块调用目前只支持"
+                                        "直发子集（标量函数 + std::println/print）",
+                                        r.direct_fallback)});
                         return r;
                     }
                     break;
@@ -1173,6 +1282,17 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
         }
     } else {
         r.direct_skipped = "forced-ast";
+    }
+    // 多模块导入只在直发路径实现（AST 路径没有跨模块名字解析）。走到这里说明直发被
+    // 跳过（-O1 / --pipeline=ast），继续下去只会得到"未声明的函数 'foo::bar'"这种
+    // 误导性诊断——把真实原因说清楚。
+    if (opt.modules != nullptr && !opt.modules->empty()) {
+        r.diagnostics.push_back(Diagnostic{
+            ErrCode::low_unsupported, SourcePos{}, Span{0, 0},
+            std::format("多模块导入要求走直发路径（本次：{}）；"
+                        "跨模块调用暂不支持 -O1 / --pipeline=ast",
+                        r.direct_skipped.empty() ? std::string{"未尝试直发"} : r.direct_skipped)});
+        return r;
     }
 
     const auto t_parse = clock();
@@ -1244,8 +1364,384 @@ auto compile_file(const std::string& path, CompileOptions opt) -> CompileResult 
     return compile_text(std::move(*text), path, opt);
 }
 
-void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src) {
-    for (const auto& d : diags) {
+// ————————————————————————————————————————————————————————————————
+// 多模块编译与链接（§8）
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+/// 模块名 = 源文件主干（`dir/foo.cc2` → `foo`）。语言目前只有无名 `module;` 声明，
+/// 所以文件名就是模块身份——这一点必须写进文档与诊断，不能让用户猜。
+[[nodiscard]] auto module_name_of(const std::string& path) -> std::string {
+    const std::filesystem::path p{path};
+    auto stem = p.stem().string();
+    if (stem.empty()) stem = p.filename().string();
+    return stem;
+}
+
+struct ScriptImportDecl {
+    std::string name{};
+    SourcePos pos{};
+};
+
+/// 扫描源码里的 `import <模块名>;`。与 parser 的 import 声明同形（标识符 + `::`/`.`）。
+/// 只收**脚本模块**：`std`（含 `std.xxx`）是标准库，`cpp.<mod>` 是宿主导入（§9），
+/// 其余名字按脚本模块处理（名字中的分隔符没有意义——模块名 = 文件主干）。
+[[nodiscard]] auto scan_script_imports(const std::shared_ptr<const SourceFile>& src)
+    -> std::vector<ScriptImportDecl> {
+    std::vector<ScriptImportDecl> out{};
+    auto ts = syntax::tokenize(src);
+    const auto& toks = ts.tokens;
+    for (std::size_t i = 0; i < toks.size(); ++i) {
+        if (toks[i].kind != syntax::Tok::kw_import) continue;
+        const auto pos = ts.pos_of(toks[i]);
+        ++i;
+        std::string name{};
+        while (i < toks.size() && (toks[i].kind == syntax::Tok::identifier ||
+                                   toks[i].kind == syntax::Tok::kw_type)) {
+            name += std::string{ts.text_of(toks[i])};
+            ++i;
+            if (i < toks.size() && (toks[i].kind == syntax::Tok::colon_colon ||
+                                    toks[i].kind == syntax::Tok::dot)) {
+                name += (toks[i].kind == syntax::Tok::colon_colon) ? "::" : ".";
+                ++i;
+                continue;
+            }
+            break;
+        }
+        while (i < toks.size() && toks[i].kind != syntax::Tok::semicolon) ++i;
+        if (name.empty()) continue;
+        if (name == "std" || name.starts_with("std.")) continue;  // 标准库
+        if (name.starts_with("cpp.")) continue;                   // 宿主导入（§9）
+        bool dup = false;
+        for (const auto& o : out) {
+            if (o.name == name) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(ScriptImportDecl{std::move(name), pos});
+    }
+    return out;
+}
+
+/// 从 wasm 的 export 段取脚本符号表（跳过 `_start`，它是 CLI 入口别名）。
+/// 依赖模块的符号表就是链接期唯一事实来源：编译期用它给 `import` 侧定签名，
+/// 链接期用它和 import 段逐条比对。
+[[nodiscard]] auto exports_of(const wasm::WasmModule& mod) -> std::vector<ScriptModuleExport> {
+    std::vector<ScriptModuleExport> out{};
+    for (const auto& e : mod.exports) {
+        if (e.kind != wasm::ExternKind::func) continue;
+        if (e.name == "_start") continue;
+        out.push_back(ScriptModuleExport{e.name, mod.func_type(e.index), e.index});
+    }
+    return out;
+}
+
+[[nodiscard]] auto import_pos_of(const ProgramModule& m, std::string_view name) -> SourcePos {
+    for (std::size_t i = 0; i < m.imports.size(); ++i) {
+        if (m.imports[i] == name) return i < m.import_positions.size() ? m.import_positions[i]
+                                                                     : SourcePos{};
+    }
+    return SourcePos{};
+}
+
+}  // namespace
+
+auto compile_program(const std::vector<std::string>& paths, CompileOptions opt) -> ProgramResult {
+    ProgramResult result{};
+    if (paths.empty()) {
+        result.diagnostics.push_back(Diagnostic{ErrCode::sema_missing_return, SourcePos{}, Span{0, 0},
+                                                "没有输入文件（至少需要一个 .cc2）"});
+        return result;
+    }
+
+    // 1) 读入全部输入，确定模块名（= 文件主干）。模块名重复是**链接期**错误：
+    //    两张导出表同名会让 `import foo;` 无法决议，必须当场拒绝。
+    //    `.wasm` 输入按"已编译模块"处理：只取 export 段（`cupelc --link` 与
+    //    "编译 a.cc2 时链接预编译的 foo.wasm" 都走这条）。
+    std::vector<ProgramModule> mods{};
+    mods.reserve(paths.size());
+    for (const auto& p : paths) {
+        ProgramModule m{};
+        m.name = module_name_of(p);
+        m.path = p;
+        const bool is_wasm = std::filesystem::path{p}.extension() == ".wasm";
+        auto text = read_file(p);
+        if (!text) {
+            m.diagnostics.push_back(Diagnostic{ErrCode::rt_script_io, SourcePos{}, Span{0, 0},
+                                               std::format("无法读取输入文件 '{}'", p)});
+            mods.push_back(std::move(m));
+            continue;
+        }
+        if (!is_wasm) {
+            m.source = std::make_shared<SourceFile>(std::move(*text), p);
+            mods.push_back(std::move(m));
+            continue;
+        }
+        std::vector<std::byte> bytes(text->size());
+        if (!bytes.empty()) std::memcpy(bytes.data(), text->data(), text->size());
+        auto decoded = wasm::decode(bytes);
+        if (!decoded) {
+            m.diagnostics.push_back(Diagnostic{
+                ErrCode::wasm_bad_section, SourcePos{}, Span{0, 0},
+                std::format("不是合法的 wasm 模块：{}", p,
+                            decoded.error().message)});
+            mods.push_back(std::move(m));
+            continue;
+        }
+        m.exports = exports_of(*decoded);
+        m.has_main = decoded->find_export("main") != nullptr;
+        // 已编译模块的脚本模块导入也要登记：`--link` 的汇总与诊断位置都靠它。
+        for (const auto& imp : decoded->imports) {
+            if (imp.module == abi::kRuntimeModule || imp.module.starts_with("cpp.")) continue;
+            bool dup = false;
+            for (const auto& seen : m.imports) {
+                if (seen == imp.module) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                m.imports.push_back(imp.module);
+                m.import_positions.push_back(SourcePos{});
+            }
+        }
+        m.used_direct = true;  // 已编译模块：不参与"依赖必须走直发"的检查
+        m.wasm = std::move(bytes);
+        mods.push_back(std::move(m));
+    }
+    for (std::size_t i = 0; i < mods.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (mods[j].name != mods[i].name) continue;
+            mods[i].diagnostics.push_back(Diagnostic{
+                ErrCode::sema_duplicate_symbol, SourcePos{}, Span{0, 0},
+                std::format("模块名 '{}' 重复（{} 与 {}）——模块名由源文件主干决定，"
+                            "两个同名模块的导出表无法决议",
+                            mods[i].name, mods[j].path, mods[i].path)});
+        }
+    }
+
+    // 2) 扫描 import 图。模块不存在时错误位置就是那条 `import foo;` 声明。
+    std::unordered_map<std::string, std::size_t> by_name{};
+    for (std::size_t i = 0; i < mods.size(); ++i) by_name.emplace(mods[i].name, i);
+    for (auto& m : mods) {
+        if (!m.source) continue;
+        for (const auto& d : scan_script_imports(m.source)) {
+            m.imports.push_back(d.name);
+            m.import_positions.push_back(d.pos);
+            if (!by_name.contains(d.name)) {
+                m.diagnostics.push_back(Diagnostic{
+                    // **链接域**错误而不是语义错误：脚本语法没问题，是"没把依赖交给编译器"。
+                    // 用 0501 让人一眼看出该改命令行输入，而不是去翻脚本。
+                    ErrCode::link_missing_module, d.pos, Span{0, 0},
+                    std::format("`import {};` 解析不到模块 '{}'——本次编译的输入里"
+                                "没有 {}.cc2（模块名 = 源文件主干）",
+                                d.name, d.name, d.name)});
+            }
+        }
+    }
+    // 3) 拓扑排序：被 import 的模块先编译（依赖方的 import 表要用它的导出签名）。
+    //    循环 import 不是"还能凑合编"的情况：两边都拿不到对方的完整导出表，必须明确拒绝。
+    std::vector<std::uint8_t> color(mods.size(), 0);  // 0 未访问 / 1 在栈上 / 2 完成
+    std::vector<std::size_t> order{};
+    order.reserve(mods.size());
+    std::function<void(std::size_t)> visit = [&](std::size_t i) {
+        color[i] = 1;
+        for (std::size_t k = 0; k < mods[i].imports.size(); ++k) {
+            const auto it = by_name.find(mods[i].imports[k]);
+            if (it == by_name.end()) continue;
+            const auto j = it->second;
+            if (j == i) {
+                mods[i].diagnostics.push_back(Diagnostic{
+                    ErrCode::low_unsupported, import_pos_of(mods[i], mods[i].imports[k]), Span{0, 0},
+                    std::format("模块 '{}' 不能 import 自己", mods[i].name)});
+                continue;
+            }
+            if (color[j] == 1) {
+                mods[i].diagnostics.push_back(Diagnostic{
+                    ErrCode::low_unsupported, import_pos_of(mods[i], mods[i].imports[k]), Span{0, 0},
+                    std::format("循环模块导入（'{}' → '{}'）——模块导入必须有向无环",
+                                mods[i].name, mods[j].name)});
+                continue;
+            }
+            if (color[j] == 0) visit(j);
+        }
+        color[i] = 2;
+        order.push_back(i);
+    };
+    for (std::size_t i = 0; i < mods.size(); ++i) {
+        if (color[i] == 0) visit(i);
+    }
+
+    // 谁被别人 import 过：这些模块按"依赖模块"编译（导出全部顶层函数）。
+    std::unordered_set<std::string> is_dependency{};
+    for (const auto& m : mods) {
+        for (const auto& imp : m.imports) {
+            if (by_name.contains(imp)) is_dependency.insert(imp);
+        }
+    }
+
+    // 4) 按拓扑序编译。每个模块的 import 表来自**已编译依赖**的 export 段。
+    for (const auto idx : order) {
+        auto& m = mods[idx];
+        if (!m.source || !m.diagnostics.empty()) continue;
+        std::vector<direct::ModuleInterface> tables{};
+        tables.reserve(m.imports.size());
+        bool tables_ready = true;
+        for (const auto& imp : m.imports) {
+            const auto it = by_name.find(imp);
+            if (it == by_name.end()) {
+                tables_ready = false;
+                continue;
+            }
+            if (mods[it->second].wasm.empty()) {
+                // 依赖自己就没编出来：根因诊断在它那里，依赖方不再叠加"没有导出"的噪声。
+                tables_ready = false;
+                continue;
+            }
+            direct::ModuleInterface mi{};
+            mi.name = imp;
+            for (const auto& e : mods[it->second].exports) {
+                mi.exports.push_back(direct::ModuleExportSymbol{e.name, e.type});
+            }
+            tables.push_back(std::move(mi));
+        }
+        if (!tables_ready) continue;  // 诊断已在 import 扫描阶段给出
+
+        CompileOptions co = opt;
+        co.modules = &tables;
+        co.export_all = opt.export_all || is_dependency.contains(m.name);
+        co.stages = nullptr;  // 多模块不做逐阶段计时（--stats 仍走单文件路径）
+        auto r = compile_text(std::string{m.source->text()}, m.path, co);
+        m.used_direct = r.used_direct;
+        m.direct_fallback = r.direct_fallback;
+        m.has_main = r.has_main;
+        if (r.source) m.source = r.source;
+        for (auto& d : r.diagnostics) m.diagnostics.push_back(std::move(d));
+        if (!r.ok()) continue;
+        m.wasm = std::move(r.wasm);
+        auto decoded = wasm::decode(m.wasm);
+        if (!decoded) {
+            m.diagnostics.push_back(Diagnostic{ErrCode::wasm_bad_section, SourcePos{}, Span{0, 0},
+                                               std::format("内部错误：模块 '{}' 的产物无法解码：{}",
+                                                           m.name, decoded.error().message)});
+            continue;
+        }
+        m.exports = exports_of(*decoded);
+        if (co.export_all && !m.used_direct) {
+            // 依赖模块必须由直发路径编译：AST 路径（lower）本轮不产出跨模块导出表。
+            // 不早说清楚的话，依赖方只会看到"模块 foo 没有导出 add"这种次生错误。
+            m.diagnostics.push_back(Diagnostic{
+                ErrCode::low_unsupported, SourcePos{}, Span{0, 0},
+                std::format("依赖模块 '{}' 由 AST 路径编译（未走直发）；"
+                            "跨模块导出目前只在直发子集内实现（标量函数）",
+                            m.name)});
+        }
+    }
+
+    // 5) 入口决议：**唯一**定义 main 的模块。多于一个 / 一个都没有都明确报错。
+    //    `link_only` 模式没有入口概念（只验导入/导出是否对得上）。
+    std::vector<std::size_t> mains{};
+    for (std::size_t i = 0; i < mods.size(); ++i) {
+        if (mods[i].has_main) mains.push_back(i);
+    }
+    std::size_t entry = kNoModule;
+    if (!opt.link_only && !opt.module_only) {
+        bool any_module_failed = false;
+        for (const auto& m : mods) {
+            if (!m.ok()) any_module_failed = true;
+        }
+        if (mains.empty()) {
+            // 有模块没编出来时，"没有 main"只是次生现象，不叠加噪声。
+            if (!mods.empty() && !any_module_failed) {
+                mods.front().diagnostics.push_back(Diagnostic{
+                    ErrCode::sema_bad_main, SourcePos{}, Span{0, 0},
+                    "本次编译的模块里没有 main——多模块程序必须有一个入口"});
+            }
+        } else if (mains.size() > 1) {
+            for (std::size_t k = 1; k < mains.size(); ++k) {
+                mods[mains[k]].diagnostics.push_back(Diagnostic{
+                    ErrCode::sema_bad_main, SourcePos{}, Span{0, 0},
+                    std::format("模块 '{}' 也定义了 main——入口必须唯一（另一处在 '{}'）",
+                                mods[mains[k]].name, mods[mains[0]].name)});
+            }
+        } else {
+            entry = mains.front();
+            mods[entry].is_entry = true;
+            if (is_dependency.contains(mods[entry].name)) {
+                mods[entry].diagnostics.push_back(Diagnostic{
+                    ErrCode::sema_bad_main, SourcePos{}, Span{0, 0},
+                    std::format("模块 '{}' 既被 import 又定义 main——依赖模块不能是入口",
+                                mods[entry].name)});
+            }
+        }
+    }
+
+    // 6) 链接检查：每个模块的**脚本模块 import** 必须能在本次输入里找到同签名导出。
+    //    主机导入（`cupel` / `cpp.*`）不在这里解析（那是 §9 宿主注册表的事）。
+    for (auto& m : mods) {
+        if (m.wasm.empty()) continue;
+        auto decoded = wasm::decode(m.wasm);
+        if (!decoded) continue;  // 上面的诊断已覆盖
+        for (const auto& imp : decoded->imports) {
+            if (imp.module == abi::kRuntimeModule || imp.module.starts_with("cpp.")) continue;
+            const auto it = by_name.find(imp.module);
+            const auto pos = import_pos_of(m, imp.module);
+            if (it == by_name.end()) {
+                m.diagnostics.push_back(Diagnostic{
+                    ErrCode::link_missing_module, pos, Span{0, 0},
+                    std::format("链接失败——模块 '{}' 的导入模块 '{}' 不在本次链接"
+                                "的输入里（把 {}.cc2 或 {}.wasm 一起传给 cupelc）",
+                                m.name, imp.module, imp.module, imp.module)});
+                continue;
+            }
+            const auto& dep = mods[it->second];
+            const ScriptModuleExport* found = nullptr;
+            for (const auto& e : dep.exports) {
+                if (e.name == imp.name) {
+                    found = &e;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                m.diagnostics.push_back(Diagnostic{
+                    ErrCode::link_missing_export, pos, Span{0, 0},
+                    std::format("链接失败——模块 '{}' 没有导出 '{}::{}'",
+                                dep.name, imp.module, imp.name)});
+                continue;
+            }
+            if (!(found->type == imp.type)) {
+                m.diagnostics.push_back(Diagnostic{
+                    ErrCode::link_signature_mismatch, pos, Span{0, 0},
+                    std::format("链接失败——'{}::{}' 的签名不匹配（导入 {}，导出 {}）",
+                                imp.module, imp.name, imp.type.to_string(),
+                                found->type.to_string())});
+            }
+        }
+    }
+
+    // 7) 按拓扑序输出（依赖在前、入口在后），入口下标换算到新位置。
+    std::vector<std::size_t> new_index(mods.size(), kNoModule);
+    result.modules.reserve(order.size());
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        new_index[order[k]] = k;
+        result.modules.push_back(std::move(mods[order[k]]));
+    }
+    result.entry = entry == kNoModule ? kNoModule : new_index[entry];
+    return result;
+}
+
+auto module_scalar_of(wasm::ValType t) -> std::optional<abi::Scalar> {
+    switch (t) {
+        case wasm::ValType::i32: return abi::Scalar::i32;
+        case wasm::ValType::i64: return abi::Scalar::i64;
+        case wasm::ValType::f64: return abi::Scalar::f64;
+        default: return std::nullopt;
+    }
+}
+
+void print_diagnostics(const std::vector<Diagnostic>& diags, const SourceFile& src) {    for (const auto& d : diags) {
         std::println(std::cerr, "{}:{}:{}: {} {}", src.path(), d.pos.line, d.pos.col,
                      to_code_string(d.code), d.message);
         auto line = std::string{src.line_text(d.pos.line)};

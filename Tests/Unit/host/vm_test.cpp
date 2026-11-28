@@ -10,6 +10,7 @@ import cupel.core;
 import cupel.driver;
 import cupel.interop;
 import cupel.host;
+import cupel.wasm;
 import cupel.test;
 #include "framework.hpp"
 
@@ -28,6 +29,41 @@ struct vm_host {
         m.function<&host_answer>("answer");
     }
 };
+
+// —— 多模块（§8）测试的临时文件夹具 ——
+// 模块名 = 源文件主干，所以测试用例之间用**不同前缀**避免撞车；ctest 的单元测试
+// 是单进程串行，固定目录不会互相踩。
+[[nodiscard]] auto link_test_dir() -> std::filesystem::path {
+    const auto dir = std::filesystem::temp_directory_path() / "cupel_link_tests";
+    std::error_code ec{};
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+[[nodiscard]] auto write_text_file(const std::string& name, std::string_view text) -> std::string {
+    const auto path = link_test_dir() / name;
+    std::error_code ec{};
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return path.string();
+}
+
+void write_wasm_file(const std::string& name, const std::vector<std::byte>& bytes) {
+    const auto path = link_test_dir() / name;
+    std::error_code ec{};
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
+[[nodiscard]] auto has_diag(const std::vector<Diagnostic>& diags, ErrCode code,
+                            std::string_view needle) -> bool {
+    return std::ranges::any_of(diags, [&](const Diagnostic& d) {
+        return d.code == code && d.message.find(needle) != std::string::npos;
+    });
+}
 
 }  // namespace
 
@@ -132,4 +168,209 @@ main: () -> int = {
     CUPEL_CHECK(r.has_value());  // 没绑上会是 E_LINK_0500
     CUPEL_CHECK(r->output.find("sqrt=3") != std::string::npos);
     CUPEL_CHECK(r->output.find("answer=42") != std::string::npos);
+}
+
+// ===========================================================================
+// 多模块：编译 → 链接 → 运行时绑定（§8 / TODO §24 "cupelc 模块编译/链接"）
+//
+// 逆向验证方式（每条都写明）：
+//   * 去掉 direct 的模块导出/导入分支，用例①会在编译期报"模块没有导出"或输出为空；
+//   * 去掉符号/模块检查，用例②③会拿不到 E_SEMA_0200；
+//   * 去掉重复定义检查，用例④会静默产出后一个定义（run_program 反而成功）；
+//   * 去掉链接期签名比对，用例⑤会"链接通过"（--link 检查退化成空转）。
+// ===========================================================================
+
+CUPEL_TEST(host_vm, run_program_links_modules_and_prints) {
+    // ① 两文件真的跑出正确输出：math.cc2 的 add/scale/hello 被 app.cc2 import 并调用。
+    const auto math = write_text_file("link_math.cc2", R"(import std;
+
+add: (a: int, b: int) -> int = {
+    return a + b;
+}
+
+scale: (x: int) -> int = {
+    return x * 3;
+}
+
+hello: () -> int = {
+    std::println("from math");
+    return 1;
+}
+)");
+    const auto app = write_text_file("link_app.cc2", R"(import std;
+import link_math;
+
+main: () -> int = {
+    total := link_math::add(2, 3);
+    std::println("sum = {}", total);
+    link_math::hello();
+    std::println("scaled = {}", link_math::scale(total));
+    return 0;
+}
+)");
+    VM vm{};
+    auto r = vm.run_program({app, math});
+    CUPEL_CHECK(r.has_value());
+    CUPEL_CHECK_EQ(r->code, std::int64_t{0});
+    // 依赖模块自己的 println 按**调用位置**并入输出（link_output 通路）。
+    CUPEL_CHECK_EQ(r->output, std::string{"sum = 5\nfrom math\nscaled = 15\n"});
+
+    // 逆向证据：入口产物里**必须**是 wasm import（不是把依赖函数偷编进入口）。
+    auto program = driver::compile_program({app, math});
+    CUPEL_CHECK(program.ok());
+    bool entry_imports_add = false;
+    bool dep_exports_scale = false;
+    for (const auto& m : program.modules) {
+        auto decoded = wasm::decode(m.wasm);
+        CUPEL_CHECK(decoded.has_value());
+        if (!decoded) continue;
+        if (m.name == "link_app") {
+            for (const auto& imp : decoded->imports) {
+                if (imp.module == "link_math" && imp.name == "add") entry_imports_add = true;
+            }
+        }
+        if (m.name == "link_math") {
+            for (const auto& e : decoded->exports) {
+                if (e.name == "scale" && e.kind == wasm::ExternKind::func) dep_exports_scale = true;
+            }
+        }
+    }
+    CUPEL_CHECK(entry_imports_add);   // 去掉 import 发射 → 依赖调用变成未声明函数/本地 call
+    CUPEL_CHECK(dep_exports_scale);   // 去掉 export_all → 依赖模块只有 _start/main
+}
+
+CUPEL_TEST(host_vm, run_program_reports_missing_module) {
+    // ②a `import` 了一个不存在的模块：错误码 + 位置（import 那一行）。
+    const auto app = write_text_file("link_missing_module_app.cc2", R"(import std;
+import link_no_such_module;
+
+main: () -> int = {
+    std::println("never");
+    return 0;
+}
+)");
+    VM vm{};
+    auto r = vm.run_program({app});
+    CUPEL_CHECK(!r.has_value());
+    const auto& diags = vm.last_diagnostics();
+    // 缺模块是**链接域**错误（E_LINK_0501），不是语义错误——修法在命令行输入而不是脚本。
+    CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_module, "link_no_such_module"));
+    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 2; }));
+}
+
+CUPEL_TEST(host_vm, run_program_reports_missing_symbol) {
+    // ②b 模块存在但没有这个导出：指到调用点，不是一句"未声明的函数"。
+    const auto math = write_text_file("link_missing_symbol_math.cc2", R"(import std;
+
+add: (a: int, b: int) -> int = {
+    return a + b;
+}
+)");
+    const auto app = write_text_file("link_missing_symbol_app.cc2", R"(import std;
+import link_missing_symbol_math;
+
+main: () -> int = {
+    x := link_missing_symbol_math::nope(1, 2);
+    std::println("{}", x);
+    return 0;
+}
+)");
+    VM vm{};
+    auto r = vm.run_program({app, math});
+    CUPEL_CHECK(!r.has_value());
+    const auto& diags = vm.last_diagnostics();
+    CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_export, "没有导出"));
+    CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_export, "nope"));
+    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 5; }));
+}
+
+CUPEL_TEST(host_vm, run_program_reports_duplicate_definition) {
+    // ③a 同一模块里两个同名函数 = 重复导出：直发路径必须报 E_SEMA_0204（旧实现静默覆盖）。
+    const auto app = write_text_file("link_dup_def.cc2", R"(import std;
+
+f: () -> int = {
+    return 1;
+}
+
+f: () -> int = {
+    return 2;
+}
+
+main: () -> int = {
+    std::println("{}", f());
+    return 0;
+}
+)");
+    VM vm{};
+    auto r = vm.run_program({app});
+    CUPEL_CHECK(!r.has_value());
+    CUPEL_CHECK(has_diag(vm.last_diagnostics(), ErrCode::sema_duplicate_symbol, "重复定义"));
+}
+
+CUPEL_TEST(host_vm, run_program_reports_duplicate_module_name) {
+    // ③b 两个输入主干同名（不同目录）= 两张同名导出表，`import` 无法决议。
+    const auto a = write_text_file("dup/dupmod.cc2", "import std;\n\nmain: () -> int = { return 0; }\n");
+    const auto b = write_text_file("dup2/dupmod.cc2", "import std;\n\nmain: () -> int = { return 1; }\n");
+    VM vm{};
+    auto r = vm.run_program({a, b});
+    CUPEL_CHECK(!r.has_value());
+    CUPEL_CHECK(has_diag(vm.last_diagnostics(), ErrCode::sema_duplicate_symbol, "模块名"));
+}
+
+CUPEL_TEST(host_vm, link_check_reports_signature_mismatch) {
+    // ④ 链接期签名不匹配（`--link` 的核心判据）：
+    //    app.wasm 按 v1 的 sig_math::add(i32,i32)->i32 编译；链接时给的是 v2
+    //    sig_math::add(i64,i64)->i64 —— 导入/导出表对不上，必须报出来。
+    //    依赖模块用 `export_all` 编成 .wasm（等价 CLI 的 `cupelc foo.cc2 --export-all`）。
+    const auto v1_src = std::string{R"(import std;
+
+add: (a: int, b: int) -> int = {
+    return a + b;
+}
+)"};
+    driver::CompileOptions dep_opt{};
+    dep_opt.export_all = true;
+    auto v1 = driver::compile_text(v1_src, "sig_math.cc2", dep_opt);
+    CUPEL_CHECK(v1.ok());
+    write_wasm_file("sigv1/sig_math.wasm", v1.wasm);
+
+    const auto app_src = write_text_file("sig_app.cc2", R"(import std;
+import sig_math;
+
+main: () -> int = {
+    std::println("sum = {}", sig_math::add(2, 3));
+    return 0;
+}
+)");
+    // 编译 app：依赖是**预编译**的 v1 .wasm（模块名 = 文件主干 sig_math）。
+    auto prog = driver::compile_program(
+        {app_src, (link_test_dir() / "sigv1" / "sig_math.wasm").string()});
+    CUPEL_CHECK(prog.ok());
+    CUPEL_CHECK(prog.entry != driver::kNoModule);
+    write_wasm_file("sigv1/sig_app.wasm", prog.modules[prog.entry].wasm);
+
+    // v2：同样叫 sig_math，但签名换成 i64。
+    const auto v2_src = std::string{R"(import std;
+
+add: (a: i64, b: i64) -> i64 = {
+    return a + b;
+}
+)"};
+    auto v2 = driver::compile_text(v2_src, "sig_math.cc2", dep_opt);
+    CUPEL_CHECK(v2.ok());
+    write_wasm_file("sigv2/sig_math.wasm", v2.wasm);
+
+    // 只做链接检查：app 的导入表 ↔ v2 的导出表。
+    driver::CompileOptions link_opt{};
+    link_opt.link_only = true;
+    auto checked = driver::compile_program(
+        {(link_test_dir() / "sigv1" / "sig_app.wasm").string(),
+         (link_test_dir() / "sigv2" / "sig_math.wasm").string()},
+        link_opt);
+    CUPEL_CHECK(!checked.ok());
+    bool mismatch = false;
+    for (const auto& m : checked.modules) {
+        if (has_diag(m.diagnostics, ErrCode::link_signature_mismatch, "签名不匹配")) mismatch = true;
+    }
+    CUPEL_CHECK(mismatch);
 }

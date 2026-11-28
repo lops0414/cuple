@@ -124,6 +124,13 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 | 码 | 枚举 | 含义 | 典型触发 |
 |---|---|---|---|
 | `E_LINK_0500` | `link_missing_host` | 脚本要求宿主提供该导入，但注册表里没有 | 编译期带了注册表（`import cpp.host_demo;` 能过），执行期没 `bind_host` |
+| `E_LINK_0501` | `link_missing_module` | 脚本模块不在本次链接的输入集合里 | `cupelc a.cc2 --run` 而 `a.cc2` 里有 `import math;`，却没把 `math.cc2`/`math.wasm` 传进来 |
+| `E_LINK_0502` | `link_missing_export` | 模块存在，但没有该导出符号 | `math::add(...)` 而 `math` 模块没导出 `add` |
+| `E_LINK_0503` | `link_signature_mismatch` | 导入符号与导出符号的类型签名不一致 | `math.wasm` 的 `add` 是 `(i32,i32)->i32`，调用方按 `(i64,i64)->i64` 导入 |
+
+**脚本模块 vs 宿主模块**：`0501`–`0503` 管的是**脚本模块之间**的链接（另一个 `.cc2` 编出的
+wasm 模块，经 import/export 段 + 运行时链接器绑定）；`0500` 管的是**宿主导入**（`cpp.*` / `cupel.*`，
+宿主注册表里没有）。两者修法完全不同：前者改命令行输入或导出表，后者改宿主 `register_into`。
 
 **为什么单独一段**：这不是"脚本写错了"，也不是"运行时环境坏了"，而是**宿主没接这一棒**。
 把它混进 `E_RT_04xx` 会让人去改脚本，而正确的修法在宿主的 `register_into` 里：

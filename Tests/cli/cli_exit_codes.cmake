@@ -189,6 +189,48 @@ if(DEFINED CUPEL AND DEFINED OUT)
     file(REMOVE "${OUT}/_repl_in.txt")
 endif()
 
+# ⑬ cupelc 多模块（§8 / TODO §24 "cupelc 模块编译/链接"）：
+#   a) 两文件 `--run` 必须真的跑出正确输出（运行时链接，不是"编译通过"）；
+#   b) 产物链路 `--export-all` → 编译依赖方 → `--link` 三件套都能走通。
+if(DEFINED CUPELC AND DEFINED OUT)
+    file(WRITE "${OUT}/linkcli_math.cc2"
+         "import std;\n\nadd: (a: int, b: int) -> int = {\n    return a + b;\n}\n\nmul: (a: int, b: int) -> int = {\n    return a * b;\n}\n")
+    file(WRITE "${OUT}/linkcli_app.cc2"
+         "import std;\nimport linkcli_math;\n\nmain: () -> int = {\n    std::println(\"add = {}\", linkcli_math::add(2, 3));\n    std::println(\"mul = {}\", linkcli_math::mul(4, 5));\n    return 0;\n}\n")
+    math(EXPR n "${checks} + 1")
+    set(checks ${n})
+    execute_process(COMMAND "${CUPELC}" "${OUT}/linkcli_app.cc2" "${OUT}/linkcli_math.cc2" --run
+                    OUTPUT_VARIABLE lo ERROR_VARIABLE le RESULT_VARIABLE lrc)
+    if(NOT lrc EQUAL 0 OR NOT lo MATCHES "add = 5" OR NOT lo MATCHES "mul = 20")
+        message(SEND_ERROR "  ✗ cupelc 多模块 --run: rc=${lrc} out=\"${lo}\" err=${le}")
+        math(EXPR f "${failures} + 1")
+        set(failures ${f})
+    else()
+        message(STATUS "  ✓ cupelc 多模块 --run（add=5 mul=20）")
+    endif()
+
+    # b) 文件化链路：模块单独编（--export-all）→ 依赖方带着 .wasm 编 → --link 校验。
+    math(EXPR n "${checks} + 1")
+    set(checks ${n})
+    execute_process(COMMAND "${CUPELC}" "${OUT}/linkcli_math.cc2" --export-all
+                            -o "${OUT}/linkcli_math.wasm"
+                    RESULT_VARIABLE mrc OUTPUT_QUIET ERROR_VARIABLE me)
+    execute_process(COMMAND "${CUPELC}" "${OUT}/linkcli_app.cc2" "${OUT}/linkcli_math.wasm"
+                            -o "${OUT}/linkcli_app.wasm"
+                    RESULT_VARIABLE arc OUTPUT_QUIET ERROR_VARIABLE ae)
+    execute_process(COMMAND "${CUPELC}" --link "${OUT}/linkcli_app.wasm" "${OUT}/linkcli_math.wasm"
+                    RESULT_VARIABLE krc OUTPUT_VARIABLE ko ERROR_VARIABLE ke)
+    if(NOT mrc EQUAL 0 OR NOT arc EQUAL 0 OR NOT krc EQUAL 0)
+        message(SEND_ERROR "  ✗ cupelc 模块产物链路: ${mrc}/${arc}/${krc}; ${me}${ae}${ke}")
+        math(EXPR f "${failures} + 1")
+        set(failures ${f})
+    else()
+        message(STATUS "  ✓ cupelc 模块产物链路（--export-all → 依赖方 → --link）")
+    endif()
+    file(REMOVE "${OUT}/linkcli_math.cc2" "${OUT}/linkcli_app.cc2"
+                "${OUT}/linkcli_math.wasm" "${OUT}/linkcli_app.wasm")
+endif()
+
 if(failures GREATER 0)
     message(FATAL_ERROR "CLI 契约：${checks} 项里 ${failures} 项不符")
 endif()

@@ -258,7 +258,8 @@ struct Topology {
 
 /// 绑定亲和性。Windows 用位掩码；Linux 传的是**CPU 列表字符串**（`0-7` / `0,2,4`），
 /// 因为在异构机上"第 N 位"和"第 N 号 CPU"经常不是一回事（见 `--cpus` 的拓扑输出）。
-[[nodiscard]] auto set_affinity(unsigned long long mask, std::string_view linux_cpus = {}) -> bool {
+[[nodiscard]] auto set_affinity(unsigned long long mask,
+                                [[maybe_unused]] std::string_view linux_cpus = {}) -> bool {
 #if defined(_WIN32)
     if (mask == 0) return true;
     return SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;

@@ -1,8 +1,8 @@
 # cupel 工具集（§17.1：cupelc / cupel / cupel-wat / cupel-golden 各自独立 target）
 
-# 编译器：源码 → 标准 wasm
+# 编译器：源码 → 标准 wasm（多模块时还要做运行时链接，因此也要 cupel_host）
 add_executable(cupelc cupelc.cpp)
-target_link_libraries(cupelc PRIVATE cupel_driver cupel_flags)
+target_link_libraries(cupelc PRIVATE cupel_driver cupel_host cupel_flags)
 
 # 运行器：编译 + 内置 VM 执行
 add_executable(cupel cupel.cpp)

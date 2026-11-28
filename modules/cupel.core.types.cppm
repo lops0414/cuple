@@ -102,6 +102,9 @@ enum class ErrCode : u32 {
     // 与 RT 分开的原因：LINK 发生在"还没有开始执行"的时刻，调用方该做的是
     // 补齐注册项（宿主代码问题），而不是改脚本（§9.4）。
     link_missing_host = 500,         // E_LINK_0500 脚本 import 的宿主模块/符号未注册
+    link_missing_module = 501,       // E_LINK_0501 脚本模块（另一个 .cc2/.wasm）不在输入集合里
+    link_missing_export = 502,       // E_LINK_0502 模块在，但没有该导出符号
+    link_signature_mismatch = 503,   // E_LINK_0503 导入与导出的 FuncType 不一致
 };
 
 /// 脚本侧 `std::error` 的稳定错误码（§10 错误模型 / §23.5）。
@@ -306,6 +309,9 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_static_recursion: return "E_RT_0409";
         case ErrCode::rt_script_io: return "E_RT_0406";
         case ErrCode::link_missing_host: return "E_LINK_0500";
+        case ErrCode::link_missing_module: return "E_LINK_0501";
+        case ErrCode::link_missing_export: return "E_LINK_0502";
+        case ErrCode::link_signature_mismatch: return "E_LINK_0503";
     }
     return "E_UNKNOWN";
 }
@@ -359,6 +365,9 @@ auto describe(ErrCode c) noexcept -> std::string_view {
         case ErrCode::rt_static_recursion: return "static 局部递归初始化";
         case ErrCode::rt_script_io: return "脚本文件打不开";
         case ErrCode::link_missing_host: return "脚本要求宿主提供该导入，但注册表里没有";
+        case ErrCode::link_missing_module: return "脚本模块不在本次链接的输入集合里";
+        case ErrCode::link_missing_export: return "脚本模块存在，但没有导出该符号";
+        case ErrCode::link_signature_mismatch: return "导入符号与导出符号的类型签名不一致";
     }
     return "未知错误";
 }

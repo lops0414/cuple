@@ -370,7 +370,7 @@
 - [x] `main(args)` argv 注入（CLI → Vm::set_argv → argv_vector）
 - [x] `cupelc` 的 `--opt` / `-O1` / `-O0` 档位
 - [x] `cupelc` 输出缓存（`--cache=<dir>`，按源码内容寻址）
-- [ ] `cupelc` 模块编译/链接
+- [x] **`cupelc` 模块编译/链接**（FEAT-LINK-001/002，2026-11-28）：多文件输入 `cupelc a.cc2 b.cc2`，按 `import` 依赖 **DFS 拓扑排序**、每模块编成**独立 wasm 实例**、依赖导出写入 export 段、依赖方发 `import` 函数，运行时 `bind_modules` 绑到依赖实例导出（不是静态焊成一个大模块——各实例 data 段都从 `kDataBase=1024` 起，静态合并会撞地址；这也正是初稿 §8「跨模块调用 = wasm import 函数 + 运行时链接器」的形态）。`.wasm` 输入按"已编译模块"参与，`--link` 只做导入表↔导出表检查。新增三个精确链接码 `E_LINK_0501/0502/0503`（缺模块/缺导出/签名不匹配），与 `E_LINK_0500` 的"宿主导入未注册"分开。实测 `cupelc app.cc2 math.cc2 --run` → `add = 5 / mul = 20`。**已知边界**：跨模块 ABI 只支持 i32/i64/f64 标量（字符串跨模块编译期拒绝）；AST 路径尚无跨模块支持（子集外文件回退时报 `E_LOW_0300` 并说明原因）
 - [x] 产物自校验（lower 后 decode + validate + golden 快照）
 - [ ] `wasm-tools` 外部集成与签名
 

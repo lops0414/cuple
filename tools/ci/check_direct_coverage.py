@@ -29,7 +29,14 @@ EXPECTED_FALLBACK: set[str] = {
 
 
 def run(cmd: list[str]) -> tuple[int, str, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # **必须显式 utf-8**：Windows 默认按 ANSI 代码页（中文机器是 GBK）解码子进程输出，
+    # 而这个仓库的 CLI 全用 UTF-8 输出中文诊断 —— 默认解码会抛 UnicodeDecodeError，
+    # 把 `err` 变成 None，接着在下面抛 TypeError，于是门禁"红"得毫无道理（不是覆盖率问题）。
+    # 这是本脚本第一版的真 bug，被 cupelc 那个 agent 撞出来。
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False,
+                       encoding="utf-8", errors="replace")
+    if p.returncode != 0 and not p.stderr and not p.stdout:
+        raise RuntimeError(f"子进程无输出且返回 {p.returncode}: {cmd}")
     return p.returncode, p.stdout, p.stderr
 
 

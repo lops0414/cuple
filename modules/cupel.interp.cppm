@@ -163,6 +163,9 @@ public:
     /// 捕获的 stdout 内容（CLI 负责转发到真实 stdout）。
     [[nodiscard]] auto output() const noexcept -> std::string_view { return shared_->output; }
     void clear_output() { shared_->output.clear(); }
+    /// 运行时链接器（§8）用：把被调实例本次产生的输出并入调用者，保持输出顺序。
+    /// 只由链接器在同一执行线程上调用（脚本里的打印仍走解释器自己的 out_begin/out_end）。
+    void link_output(std::string_view text) { append_output(text); }
     /// 设置脚本 `main(args)` 的命令行参数（argv 不含程序名）。
     void set_argv(std::vector<std::string> args) {
         argv_ = std::move(args);
@@ -776,6 +779,14 @@ public:
         init_host_ctx();
         resolve_host_imports();
     }
+
+    /// 运行时链接（§8）：把**脚本模块**导入（模块名既不是 `cupel` 也不是 `cpp.*`）
+    /// 交给这个分发器。`invoker` 形如 `(模块名, 导出名, 实参位模式) -> 结果位模式`，
+    /// 由链接器（`cupel::host::run_program`）实现为"调用依赖模块实例里的导出函数"。
+    ///
+    /// 不调用它时，脚本模块导入按"导入没有实现"失败（E_RT_0404）——这正是
+    /// 单独运行一个未链接的多模块入口产物时应有的诊断。
+    void bind_modules(abi::HostInvoker invoker) { module_invoker_ = std::move(invoker); }
 
     /// 构造一次 HostContext（捕获 this 的 6 个回调），之后每次宿主调用复用。
     void init_host_ctx() {
@@ -1393,6 +1404,8 @@ struct SharedState {
     /// 宿主注册表（§9）：为空 = 这个 VM 不认识任何宿主模块。
     const abi::HostSchema* host_schema_{nullptr};
     abi::HostInvoker host_invoker_{};
+    /// 运行时链接器（§8）：脚本模块导入的分发器（`bind_modules` 安装；为空 = 未链接）。
+    abi::HostInvoker module_invoker_{};
     /// 导入的宿主符号在 bind_host 时解析一次：避免每次调用都 std::format + 线性查找
     /// （§9.8 调用开销预算的第一刀）。
     std::vector<std::string> import_qualified_{};
@@ -4684,13 +4697,20 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         // 宿主模块（§9）：`cpp.<mod>`。先看注册表里有没有这个符号——没有就是
         // 链接错误（E_LINK_0500），不是运行错误：宿主该做的是补注册，不是改脚本。
         constexpr std::string_view kHostPrefix = "cpp.";
-        if (!imp.module.starts_with(kHostPrefix)) {
+        const bool host_module = imp.module.starts_with(kHostPrefix);
+        if (!host_module && !module_invoker_) {
+            // 脚本模块导入（§8）：模块名不是 `cpp.*`，要有运行时链接器把它绑到依赖模块实例。
+            // 没有链接器就单独跑入口模块 —— 这不是"未知模块"，而是"产物没被链接"。
+            // 码沿用 E_RT_0404（导入没有实现），与"未知导入模块"是同一类运行时缺失；
+            // 链接期（编译期）的模块/符号缺失另有 E_LINK_0500。
             return failure(ErrCode::rt_missing_import, SourcePos{},
-                           std::format("未知导入模块 '{}'（运行时只提供 '{}'，宿主模块必须以 "
-                                       "'cpp.' 开头）",
-                                       imp.module, abi::kRuntimeModule));
+                           std::format("脚本模块 '{}' 的导入 '{}' 尚未链接——多模块产物需要先"
+                                       "装载依赖模块并绑定链接器（cupel::host::run_program 负责），"
+                                       "单独运行入口模块不构成一个可执行程序",
+                                       imp.module, imp.name));
         }
-        const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
+        const auto mod = host_module ? std::string_view{imp.module}.substr(kHostPrefix.size())
+                                     : std::string_view{imp.module};
         // §9.8 快路径：`bind_host` 时已经把链接名解析成了 thunk 指针。
         // 非空就说明"这个导入确实有宿主实现"，于是整个慢路径（线性扫描 + 3 次字符串比较 +
         // `std::function` 分发）都可以跳过，直接间接调用 thunk。
@@ -4698,7 +4718,8 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                                ? import_thunks_[import_index]
                                                : nullptr;
         const auto* sym = import_index < import_syms_.size() ? import_syms_[import_index] : nullptr;
-        if (fast_thunk == nullptr && (sym == nullptr || host_invoker_ == nullptr)) {
+        if (host_module && fast_thunk == nullptr &&
+            (sym == nullptr || host_invoker_ == nullptr)) {
             const auto& qualified = import_index < import_qualified_.size()
                                         ? import_qualified_[import_index]
                                         : imp.name;
@@ -4736,8 +4757,10 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             abi::tls_host_ctx = &host_ctx_;
             if (fast_thunk != nullptr) {
                 out = (*fast_thunk)(std::span<const std::uint64_t>{aptr, nargs});
-            } else {
+            } else if (host_module) {
                 out = host_invoker_(mod, imp.name, std::span<const std::uint64_t>{aptr, nargs});
+            } else {
+                out = module_invoker_(mod, imp.name, std::span<const std::uint64_t>{aptr, nargs});
             }
             // §9.4 多返回值：结果个数必须与导入签名一致。不一致说明宿主 thunk 与
             // schema 不是同一份形状（ABI 错位）——明确 trap，不补零、不截断。

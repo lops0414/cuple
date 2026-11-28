@@ -86,6 +86,23 @@ struct HostImport {
     wasm::FuncType type{};
 };
 
+/// 一个脚本模块（另一个 `.cc2`）导出的函数（初稿 §8：模块系统映射 wasm import/export
+/// section，跨模块调用 = wasm `import` 函数 + 运行时链接器）。
+///
+/// 直发子集的形参/返回类型只有 i32/i64/f64/bool（`std::string` 形参根本不进子集），
+/// 所以线上类型与脚本层类型一一对应，不需要额外的类型标签。跨模块调用**不共享线性内存**，
+/// 因此本轮只允许标量：这不是限制偷懒，而是"字符串句柄在对方内存里没有意义"的直接后果。
+struct ModuleExportSymbol {
+    std::string name{};
+    wasm::FuncType type{};
+};
+
+/// 一个可被 `import` 的脚本模块：名字 + 它的完整导出表。
+struct ModuleInterface {
+    std::string name{};
+    std::vector<ModuleExportSymbol> exports{};
+};
+
 /// 直发选项。
 struct Options {
     /// 递归深度上限。超限按"子集外"回退（AST 路径会给出规范的 E_SYN_0102）。
@@ -95,6 +112,13 @@ struct Options {
     /// 宿主打印通道（`std::println`/`std::print` 的导入）。下标 = `HostFn` 的枚举值。
     /// 空表 ⇒ `std::print*` 不在子集内（整文件回退到 AST 路径，而不是发一个坏模块）。
     std::array<HostImport, static_cast<std::size_t>(HostFn::count)> host{};
+    /// 本文件 `import` 的脚本模块（driver 按 import 声明填好）。空表 ⇒ 与既有行为逐字节一致。
+    /// 只有出现在这张表里的模块才允许 `模块名::符号(...)`：没有 `import` 就调用是语义错误，
+    /// 不允许"只要给了模块表就能调"。
+    const std::vector<ModuleInterface>* modules{nullptr};
+    /// 以**依赖模块**身份编译：把全部顶层自由函数导出（入口模块保持只导出 `_start`/`main`）。
+    /// 导出集合由链接需求在 driver 侧决定——单文件编译（golden/示例）产物因此逐字节不变。
+    bool export_all{false};
 };
 
 /// 直发结果。
@@ -311,6 +335,14 @@ private:
     /// 顶层预扫描：出现 `std::println(` / `std::print(` 就立刻登记打印通道的全部导入。
     /// **必须在任何 declare_func 之前**（wasm 的 funcidx 空间导入在前，晚加会整体错位）。
     auto prescan_host() -> bool;
+    /// 顶层预扫描：为 `Options::modules` 里每个模块的**每个导出**登记一条 wasm import。
+    /// 与 `prescan_host` 一样必须在任何 `declare_func` 之前（funcidx 空间导入在前）。
+    auto prescan_modules() -> bool;
+    /// `模块名::符号(...)`：发一条 import 调用（实参按导出签名逐个发射）。
+    auto emit_module_call(std::uint32_t module_index, std::uint32_t export_index,
+                          const Token& callee_tok, ValueTy& out) -> bool;
+    /// 第一段名字是否是一个被 `import` 的脚本模块；是则返回下标，否则 `kNoSlot`。
+    [[nodiscard]] auto module_of(std::string_view name) const -> std::uint32_t;
     /// 字符串 token → 反转义后的内容（与 parser 的 `string_value` 同规则）。
     auto decode_string_token(const Token& t, std::string& out) -> bool;
     /// 文本里是否含 `(expr)$` 插值（与 parser 的判定同构）。
@@ -393,6 +425,9 @@ private:
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};
     /// 宿主导入的 funcidx（`kNoSlot` = 未登记）。只在顶层预扫描里一次填满。
     std::array<std::uint32_t, static_cast<std::size_t>(HostFn::count)> host_idx_{};
+    /// 脚本模块导入的 funcidx：`module_funcidx_[模块下标][导出下标]`。
+    /// 与宿主导入同一次预扫描里填满；`kNoSlot` = 未登记（不会发生，防御内部错序）。
+    std::vector<std::vector<std::uint32_t>> module_funcidx_{};
     /// 是否已经声明过本地函数槽（= funcidx 空间里导入之后的部分已经开张）。
     /// 之后任何新导入都会让已发出的 `call` 立即数错位，必须当场报内部错误。
     bool funcs_declared_{false};
@@ -560,8 +595,93 @@ auto Emitter::prescan_host() -> bool {
     return true;
 }
 
-auto Emitter::decode_string_token(const Token& t, std::string& out) -> bool {
-    auto text = ts_.text_of(t);
+auto Emitter::module_of(std::string_view name) const -> std::uint32_t {
+    if (opt_.modules == nullptr) return kNoSlot;
+    for (std::size_t i = 0; i < opt_.modules->size(); ++i) {
+        if ((*opt_.modules)[i].name == name) return static_cast<std::uint32_t>(i);
+    }
+    return kNoSlot;
+}
+
+auto Emitter::prescan_modules() -> bool {
+    if (opt_.modules == nullptr || opt_.modules->empty()) return true;
+    if (funcs_declared_) {
+        // 与宿主导入同一条硬约束：导入永远排在本地函数之前，晚登记会让已发出的 `call`
+        // 立即数整体错位。内部顺序错了就宁可回退，也不发一个错位的模块。
+        return bail("内部错误：脚本模块导入在本地函数声明之后才登记（funcidx 会错位）");
+    }
+    module_funcidx_.assign(opt_.modules->size(), {});
+    for (std::size_t mi = 0; mi < opt_.modules->size(); ++mi) {
+        const auto& m = (*opt_.modules)[mi];
+        auto& funcs = module_funcidx_[mi];
+        funcs.reserve(m.exports.size());
+        for (const auto& e : m.exports) {
+            funcs.push_back(builder_.import_func(m.name, e.name, e.type));
+        }
+    }
+    return true;
+}
+
+auto Emitter::emit_module_call(std::uint32_t module_index, std::uint32_t export_index,
+                               const Token& callee_tok, ValueTy& out) -> bool {
+    const auto& mod = (*opt_.modules)[module_index];
+    const auto& sym = mod.exports[export_index];
+    const auto& ft = sym.type;
+    if (ft.results.size() > 1) {
+        // 直发子集本来就不产出多返回值；跨模块这条通道先明确拒绝，免得静默截断。
+        return fail_with(ErrCode::low_unsupported, callee_tok,
+                         std::format("跨模块调用不支持多返回值（'{}::{}' 有 {} 个结果）",
+                                     mod.name, sym.name, ft.results.size()));
+    }
+    if (module_index >= module_funcidx_.size() ||
+        export_index >= module_funcidx_[module_index].size()) {
+        return fail_with(ErrCode::low_unsupported, callee_tok,
+                         "内部错误：脚本模块导入未登记（预扫描漏了导出）");
+    }
+    if (!match(Tok::l_paren)) return bail("调用缺少 '('");
+    for (std::size_t p = 0; p < ft.params.size(); ++p) {
+        if (p > 0 && !match(Tok::comma)) {
+            return fail_with(ErrCode::sema_arity_mismatch, callee_tok,
+                             std::format("调用 '{}::{}' 需要 {} 个实参，实际 {}",
+                                         mod.name, sym.name, ft.params.size(), p));
+        }
+        ValueTy arg{};
+        if (!emit_expr(arg, ft.params[p])) return false;
+        if (arg.is_str) {
+            // 字符串句柄是"本实例线性内存里的偏移"：跨模块实例没有意义，必须当场拒绝。
+            return fail_with(ErrCode::sema_type_mismatch, callee_tok,
+                             std::format("字符串不能跨模块传递（'{}::{}' 的第 {} 个"
+                                         "实参；模块各有独立线性内存）",
+                                         mod.name, sym.name, p + 1));
+        }
+        const auto want = ft.params[p];
+        const bool convertible = arg.type == want ||
+                                 (arg.type == wasm::ValType::i32 &&
+                                  (want == wasm::ValType::i64 || want == wasm::ValType::f64)) ||
+                                 (arg.type == wasm::ValType::i64 && want == wasm::ValType::f64);
+        if (!convertible) {
+            return fail_with(ErrCode::sema_type_mismatch, callee_tok,
+                             std::format("调用 '{}::{}' 的第 {} 个实参应为 {}，实际 {}",
+                                         mod.name, sym.name, p + 1, wasm::valtype_name(want),
+                                         wasm::valtype_name(arg.type)));
+        }
+        if (!coerce(arg, want)) return false;
+    }
+    if (!match(Tok::r_paren)) {
+        if (kind() == Tok::comma) {
+            return fail_with(ErrCode::sema_arity_mismatch, callee_tok,
+                             std::format("调用 '{}::{}' 需要 {} 个实参，实际更多",
+                                         mod.name, sym.name, ft.params.size()));
+        }
+        return bail("调用缺少 ')'");
+    }
+    cb_.call(module_funcidx_[module_index][export_index]);
+    out = ValueTy{};
+    if (!ft.results.empty()) out.type = ft.results[0];
+    return true;
+}
+
+auto Emitter::decode_string_token(const Token& t, std::string& out) -> bool {    auto text = ts_.text_of(t);
     if ((t.flags & syntax::kTokIsRawCpp) != 0) {
         return bail("C++ 原始字符串 R\"delim(...)\" 不在子集内");
     }
@@ -1041,7 +1161,9 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
         case Tok::identifier: {
             const auto name = ts_.text_of(tok);
             if (kind(1) == Tok::colon_colon) {
-                // 限定名：本子集只认 `std::print` / `std::println`（宿主导入通道）。
+                // 限定名的两条合法形态：
+                //   ① `std::println` / `std::print`（宿主导入通道）；
+                //   ② `模块名::符号(...)`，模块必须是本文件 `import` 过的脚本模块（§8）。
                 if (kind(2) == Tok::identifier && kind(3) == Tok::l_paren) {
                     const auto callee = ts_.text_of(at(2));
                     if (name == "std" && (callee == "println" || callee == "print")) {
@@ -1050,6 +1172,30 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         (void)take();  // println/print
                         if (!match(Tok::l_paren)) return bail("调用缺少 '('");
                         return emit_print_call(callee, out);
+                    }
+                    const auto mi = module_of(name);
+                    if (mi != kNoSlot) {
+                        const auto callee_tok = at(2);
+                        const auto& mod = (*opt_.modules)[mi];
+                        std::uint32_t ei = kNoSlot;
+                        for (std::uint32_t i = 0; i < mod.exports.size(); ++i) {
+                            if (mod.exports[i].name == callee) {
+                                ei = i;
+                                break;
+                            }
+                        }
+                        if (ei == kNoSlot) {
+                            // 模块存在但没导出这个符号：明确诊断，绝不静默按"未声明"处理。
+                            return fail_with(
+                                ErrCode::link_missing_export, callee_tok,
+                                std::format("模块 '{}' 没有导出 '{}'（`import {};` "
+                                            "已解析到该模块）",
+                                            mod.name, callee, mod.name));
+                        }
+                        (void)take();  // 模块名
+                        (void)take();  // ::
+                        (void)take();  // 符号
+                        return emit_module_call(mi, ei, callee_tok, out);
                     }
                 }
                 return bail("限定名（`a::b`）不在子集内");
@@ -1643,6 +1789,15 @@ auto Emitter::emit_toplevel_function() -> bool {
     slots_[index].bool_result = result_is_bool;
     FnSlot& slot = slots_[index];
 
+    // 重复定义：同一个名字的第二个函数体。wasm 的导出按名字去重，静默覆盖会让"导出表"
+    // 与源码里看到的定义对不上（链接期也会拿到后一个定义）——必须当场报 E_SEMA_0204。
+    // 原型（无函数体）不在此列：它只是给前向引用占位。
+    if (slot.defined && kind() != Tok::semicolon) {
+        return fail_with(ErrCode::sema_duplicate_symbol, name_tok,
+                         std::format("函数 '{}' 重复定义（第一处定义在 {}:{}）",
+                                     name, slot.pos.line, slot.pos.col));
+    }
+
     // 原型（`f: (a: i32) -> i32;`）：
     //   * 被前向引用预留过 ⇒ 允许留空，模块收尾报 E_SEM_0002（初稿 §12.1 的槽位断言）；
     //   * 没人引用过 ⇒ 子集外（AST 路径会报它自己的 E_LOW_0300），整体回退。
@@ -1753,6 +1908,17 @@ auto Emitter::finish_module() -> Result {
         builder_.add_export("main", wasm::ExternKind::func, main_func);
         result.has_main = true;
     }
+    // 依赖模块身份（§8：模块系统映射 wasm export section）：把全部顶层自由函数按名字导出。
+    // 入口模块**不**走这条分支——单文件编译（golden/示例/CLI 契约）的产物因此逐字节不变。
+    // 导出集合由 driver 按"谁 import 了我"决定，不是无条件全开。
+    if (opt_.export_all) {
+        for (const auto& slot : slots_) {
+            if (!slot.defined) continue;  // 只有原型的槽没有函数体
+            if (slot.name == "main") continue;
+            if (slot.name.starts_with("_lambda_")) continue;  // 提升出来的 lambda 不是导出符号
+            builder_.add_export(std::string{slot.name}, wasm::ExternKind::func, slot.funcidx);
+        }
+    }
     result.outcome = Outcome::compiled;
     result.wasm = builder_.finish();
     result.functions = static_cast<std::uint32_t>(slots_.size());
@@ -1777,6 +1943,8 @@ auto Emitter::run() -> Result {
     builder_.set_memory(1, 65536);
     // 宿主导入必须在任何本地函数声明之前登记（funcidx 空间：导入在前）。
     if (!prescan_host()) return finish_module();
+    // 脚本模块导入同理：也要在任何 declare_func 之前一次登记齐（顺序：宿主 → 脚本模块）。
+    if (!prescan_modules()) return finish_module();
     while (!failed() && !at_end()) {
         if (kind() == Tok::kw_import) {
             // `import std;` 等导入声明：直发子集不解析任何宿主符号，直接跳过。

@@ -14,6 +14,8 @@ __declspec(dllimport) void* __stdcall GetCurrentProcess();
 __declspec(dllimport) int __stdcall K32GetProcessMemoryInfo(void*, void*, unsigned long);
 __declspec(dllimport) int __stdcall GetLogicalProcessorInformation(void*, unsigned long*);
 __declspec(dllimport) int __stdcall SetProcessAffinityMask(void*, unsigned long long);
+__declspec(dllimport) int __stdcall GetSystemCpuSetInformation(void*, unsigned long, unsigned long*,
+                                                             void*, unsigned long);
 }
 #endif
 
@@ -61,50 +63,122 @@ namespace {
 }
 
 
-/// 物理核拓扑：按 `RelationProcessorCore` 枚举物理核，`Flags` bit0（`LTP_PC_SMT`）为 1
-/// 即"带超线程"的核（Intel 的 P 核）。E 核不带 SMT —— 这是不依赖 `EfficiencyClass`
-/// 也能把 P/E 分开的最稳判据（用户 2026-11-28 指出）。
+/// 物理核拓扑：**三个簇**（6P / 8E / 2LP-E）。
 ///
-/// 为什么需要它：§6.10 的「8 核 ≥6.5×」必须在**同构核**上验收。本机是 6P(带 HT) + 10E，
-/// 8 个线程必然落进异构集合（6P+2E 或 8E），不把核组分开测就永远得不出结论。
+/// 判据用 `GetSystemCpuSetInformation` 而不是 `RelationProcessorCore`+SMT 位：
+/// 后者只能分出"带不带超线程"，会把 **LP-E 混进 E**——本机正好是这种形态
+/// （6P + 8E + 2LP-E = 22 线程），于是"8 个 E 核"看起来像"10 个 E 核"，
+/// 而 §6.10 要的恰恰是 **8 个同构 E 核**这一组。这个错误我犯过一次，写在这儿防复发。
+///
+/// 三簇的实测特征（Meteor Lake 形态）：
+///   · **P**  —— `EfficiencyClass` 最高，且**带 SMT**（一个物理核两个逻辑处理器）；
+///   · **E**  —— `EfficiencyClass` 最低，不带 SMT，**与 P 共享同一 `LastLevelCacheIndex`**（同计算片）；
+///   · **LP-E**—— `EfficiencyClass` 也最低，不带 SMH，但 `LastLevelCacheIndex` **不同**（SoC 片）。
+/// 所以"E 还是 LP-E"靠**末级缓存是否与 P 相同**区分，不能只看效率等级。
 struct CoreGroup {
+    std::string name{};
     unsigned long long mask{0};
-    unsigned count{0};
+    unsigned cores{0};
+    unsigned logicals{0};
+    unsigned long long llc{0};
 };
 
 struct Topology {
-    CoreGroup p{};
-    CoreGroup e{};
-    std::vector<std::pair<unsigned long long, unsigned>> cores{};  // (mask, bit0 是否 SMT)
+    std::vector<CoreGroup> groups{};  // [0]=P, [1]=E, [2]=LP-E（存在才有）
+    std::vector<std::pair<unsigned long long, std::string>> cores{};  // (mask, 簇名)
 };
 
 [[nodiscard]] auto topology() -> Topology {
     Topology out{};
 #if defined(_WIN32)
-    // `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` 在 x64 上是 32 字节（8 mask + 4 rel + 4 pad + 16 union）。
-    struct Slpi {
-        unsigned long long mask;
-        unsigned int relationship;
-        unsigned int pad;
-        unsigned char flags;
-        unsigned char tail[15];
+    struct CpuSet {           // SYSTEM_CPU_SET_INFORMATION::CpuSet 的紧凑镜像
+        unsigned int id;                  // @8
+        unsigned short group;             // @12
+        unsigned char lpi;                // @14
+        unsigned char core_index;         // @15
+        unsigned char llc_index;          // @16
+        unsigned char numa_node;          // @17
+        unsigned char efficiency;         // @18
+        unsigned char flags;              // @19
+        unsigned char pad[3];
+        unsigned int size;                // 反向存 e->Size 用不到，留位对齐
     };
-    static_assert(sizeof(Slpi) == 32);
+    (void)sizeof(CpuSet);
     unsigned long len = 0;
-    (void)GetLogicalProcessorInformation(nullptr, &len);
+    (void)GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
     if (len == 0) return out;
     std::vector<char> buf(len);
-    if (GetLogicalProcessorInformation(buf.data(), &len) == 0) return out;
-    const auto n = len / sizeof(Slpi);
-    const auto* info = reinterpret_cast<const Slpi*>(buf.data());
-    for (std::size_t i = 0; i < n; ++i) {
-        if (info[i].relationship != 0) continue;  // 0 = RelationProcessorCore
-        const bool smt = (info[i].flags & 1u) != 0;
-        out.cores.emplace_back(info[i].mask, smt ? 1u : 0u);
-        auto& g = smt ? out.p : out.e;
-        g.mask |= info[i].mask;
-        g.count += 1;   // 物理核个数（不是逻辑处理器个数；带 HT 的核 mask 有两位）
+    if (GetSystemCpuSetInformation(buf.data(), len, &len, GetCurrentProcess(), 0) == 0) {
+        return out;
     }
+    struct Raw {           // 只取需要的偏移，其余忽略（布局见 winnt.h）
+        unsigned int size;      // @0
+        unsigned int type;      // @4
+        unsigned int id;        // @8
+        unsigned short group;   // @12
+        unsigned char lpi;      // @14
+        unsigned char core_index;
+        unsigned char llc_index;
+        unsigned char numa_node;
+        unsigned char efficiency;
+    };
+    unsigned max_eff = 0;
+    std::size_t off = 0;
+    std::vector<const Raw*> raws{};
+    while (off + sizeof(Raw) <= len) {
+        const auto* e = reinterpret_cast<const Raw*>(buf.data() + off);
+        if (e->size == 0) break;
+        if (e->type == 0) {  // CpuSetInformation
+            raws.push_back(e);
+            max_eff = std::max<unsigned>(max_eff, e->efficiency);
+        }
+        off += e->size;
+    }
+    if (raws.empty()) return out;
+    // P 簇的末级缓存索引（"E 还是 LP-E"按是否与它相同来分）。
+    unsigned long long p_llc = 0;
+    for (const auto* e : raws) {
+        if (e->efficiency == max_eff) { p_llc = e->llc_index; break; }
+    }
+    // 先按 (是否 P, 是否与 P 同 LLC) 归类，再聚合成 mask。
+    auto cluster_of = [&](const Raw* e) -> int {
+        if (e->efficiency == max_eff) return 0;              // P
+        return e->llc_index == p_llc ? 1 : 2;                // E / LP-E
+    };
+    CoreGroup g[3]{};
+    g[0].name = "P(带超线程)";
+    g[1].name = "E";
+    g[2].name = "LP-E(SoC 片)";
+    std::array<std::set<unsigned char>, 3> core_seen{};
+    std::array<std::set<unsigned char>, 3> llc_seen{};
+    for (const auto* e : raws) {
+        const int c = cluster_of(e);
+        const auto bit = static_cast<unsigned long long>(1) << e->lpi;
+        g[c].mask |= bit;
+        g[c].logicals += 1;
+        core_seen[c].insert(e->core_index);
+        llc_seen[c].insert(e->llc_index);
+    }
+    for (int c = 0; c < 3; ++c) {
+        if (g[c].logicals == 0) continue;
+        g[c].cores = static_cast<unsigned>(core_seen[c].size());
+        g[c].llc = llc_seen[c].empty() ? 0 : *llc_seen[c].begin();
+        out.groups.push_back(g[c]);
+    }
+    // 每个物理核一行（同 core_index 的多个逻辑处理器合成一个 mask）。
+    for (int c = 0; c < 3; ++c) {
+        if (g[c].logicals == 0) continue;
+        for (auto ci : core_seen[c]) {
+            unsigned long long m = 0;
+            for (const auto* e : raws) {
+                if (cluster_of(e) == c && e->core_index == ci) {
+                    m |= static_cast<unsigned long long>(1) << e->lpi;
+                }
+            }
+            out.cores.emplace_back(m, g[c].name);
+        }
+    }
+    std::ranges::sort(out.cores, [](const auto& a, const auto& b) { return a.first < b.first; });
 #endif
     return out;
 }
@@ -147,18 +221,17 @@ int main(int argc, char** argv) {
         }
         if (a == "--cpus") {
             const auto t = topology();
-            std::println("逻辑处理器 {}", t.cores.empty() ? 0 : std::accumulate(
-                t.cores.begin(), t.cores.end(), 0u,
-                [](unsigned acc, const auto& c) { return acc + static_cast<unsigned>(std::popcount(c.first)); }));
-            for (const auto& [mask, smt] : t.cores) {
-                std::println("  物理核 mask=0x{:x} {}{}", mask, smt ? "P(带超线程)" : "E",
-                             static_cast<unsigned>(std::popcount(mask)) > 1 ? "（2 逻辑）" : "");
+            unsigned logicals = 0;
+            for (const auto& g : t.groups) logicals += g.logicals;
+            std::println("逻辑处理器 {}", logicals);
+            for (const auto& [mask, name] : t.cores) {
+                std::println("  物理核 mask=0x{:x} {}", mask, name);
             }
-            std::println("P 组 {} 个物理核（{} 个逻辑）mask=0x{:x}", t.p.count,
-                         static_cast<unsigned>(std::popcount(t.p.mask)), t.p.mask);
-            std::println("E 组 {} 个物理核（{} 个逻辑）mask=0x{:x}", t.e.count,
-                         static_cast<unsigned>(std::popcount(t.e.mask)), t.e.mask);
-            std::println("（§6.10 的「8 核 ≥6.5×」请在**同一组**内验收：用 --affinity= 绑到 P 组或 E 组）");
+            for (const auto& g : t.groups) {
+                std::println("{} 组：{} 个物理核 / {} 个逻辑，末级缓存 {}，mask=0x{:x}", g.name,
+                             g.cores, g.logicals, g.llc, g.mask);
+            }
+            std::println("（§6.10 的「N 核 ≥X×」必须绑到**单一簇**上验收：--affinity=<该簇 mask>）");
             return 0;
         }
         if (a.starts_with("--affinity=")) {

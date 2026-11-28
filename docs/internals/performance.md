@@ -368,32 +368,47 @@ worker 各自高强度分配的基准（`bench/thread_scaling` 目前主要压�
 
 ## 线程扩展性验收口径（§6.10）
 
-**本机拓扑（2026-11-28 实测，`cupel-bench --cpus`）**：22 个逻辑处理器 =
-**6 个 P 核（带超线程，12 逻辑，mask `0xffc03`）** + **10 个 E 类核（不带 SMT，mask `0x3003fc`）**。
+**本机拓扑（2026-11-28 实测，`cupel-bench --cpus`）**：22 个逻辑处理器，分**三个簇**：
 
-判据：按 `RelationProcessorCore` 枚举物理核，`Flags` bit0（`LTP_PC_SMT`）为 1 即带超线程
-（Intel 的 P 核）——不依赖 `EfficiencyClass`，也不依赖猜。
+| 簇 | 物理核 | 逻辑 | 末级缓存 | mask |
+|---|---:|---:|---:|---|
+| **P（带超线程）** | **6** | 12 | 0（计算片） | `0xffc03` |
+| **E** | **8** | 8 | 0（与 P 同一片） | `0x3fc` |
+| **LP-E** | 2 | 2 | 20（SoC 片，独立） | `0x300000` |
 
-**为什么必须绑核**：§6.10 要求「8 核 ≥6.5×」，而这台机器**没有 8 个同构核**——
-8 个线程只能落成 6P+2E 或 8E，两种组合的分母都不一样（P 核单核快、E 核慢）。
-不把核组分开测，这个数字**永远得不出结论**，只会得到"异构混跑"的既不是线性也不是串行的怪数。
+判定方法：`GetSystemCpuSetInformation` 取每个逻辑处理器的 `EfficiencyClass`、`CoreIndex`、
+`LastLevelCacheIndex`。**只靠 `RelationProcessorCore` 的 SMT 位不够**——那只能分出"带不带超线程"，
+会把 **LP-E 混进 E**，于是"8 个 E 核"看起来像"10 个 E 核"。这个错误我犯过一次：
+本机确实是 **8 个同构 E 核**（bits 2–9，`0x3fc`），另有 2 个 LP-E 在 SoC 片上（bits 20–21，
+末级缓存索引 20，与 P/E 的 0 不同）。区分 E 与 LP-E 靠**末级缓存是否与 P 相同**，不能只看效率等级。
+
+**为什么必须绑核**：§6.10 要求「N 核 ≥X×」，而三个簇的单核性能不同（P 快、E 慢、LP-E 更慢）。
+不绑到**单一簇**上，8 个线程就会跨簇混跑，分母不一致，测出来的既不是线性也不是串行。
+**8 个同构 E 核恰好是这台机器上唯一能直接对照「8 核」目标的组合。**
 
 **可复现命令**：
 
 ```powershell
 cupel-bench --cpus                                        # 打印 P/E 两组与各自 mask
 python bench/diag/gen_indep.py --out build/perfrun --tasks 1,2,3,4,5,6
-cupel-bench build/perfrun/indep_6.cc2 --iterations=5 --affinity=0xffc03   # 6 个 P 核
+cupel-bench build/perfrun/indep_6.cc2 --iterations=5 --affinity=0xffc03   # 6 个 P 核（12 逻辑）
 python bench/diag/gen_indep.py --out build/perfrun --tasks 1,2,3,4,5,6,7,8
-cupel-bench build/perfrun/indep_8.cc2 --iterations=5 --affinity=0x3fc     # 8 个 E 核
+cupel-bench build/perfrun/indep_8.cc2 --iterations=5 --affinity=0x3fc     # 8 个 E 核（同构，§6.10 口径）
 ```
 
-**测量前提（踩过的坑）**：这台机器上**并行跑构建/测试会让数字完全失效**——
-同一组配置测出来 1 任务 44ms、2 任务 103ms、6 任务 113ms，毫无单调性。
-所以扩展性测量必须在**没有并发编译/测试**时做，且绑核只解决"跑在哪些核"、
-不能解决"被别的进程抢"。
+**测量前提（踩过两次的坑）**：这台机器上**并行跑构建/测试会让数字完全失效**。
+两次实测：
+- 一组配置测出 1 任务 44ms、2 任务 103ms、6 任务 113ms（毫无单调性）；
+- **单线程配置**（只开 1 个线程，理论上最稳）连跑 5 次：**120 / 134 / 138 / 120 / 140 ms**，
+  同一配置早前是 **95.7ms** —— **±47% 波动**。
 
-（本节数字待机器空闲后补，见 TODO §6.10。）
+在这个噪声下，"6×"和"3×"都落在区间里，算加速比等于编数字。
+**所以扩展性测量必须在无并发编译/测试时做**；绑核只解决"跑在哪些核"，
+解决不了"被别的进程抢 CPU 与末级缓存"。
+
+**判据要求（写进验收流程）**：同一配置连跑 5 次的极差必须 **< 10%**，否则该轮数据作废、重测。
+
+
 
 ## 互操作调用开销（§9.8 预算）
 

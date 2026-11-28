@@ -233,21 +233,34 @@ public:
         // 1.5) 模块级变量（§6.3）：0 号索引留给帧指针，用户全局从 1 开始。
         // 帧指针的基址要等数据段与帧大小定下来才知道，所以这里只占位、稍后回填。
         const bool has_user_globals = !sema_.globals.empty();
+        static_obj_addr_.assign(sema_.globals.size(), kNoSlot);
+        static_dtor_fn_.assign(sema_.globals.size(), kNoSlot);
         if (has_user_globals) {
             (void)mb_.add_global(cupel::wasm::Global{cupel::wasm::ValType::i32, true, 0});
-            for (const auto& g : sema_.globals) {
+            for (std::uint32_t gi = 0; gi < sema_.globals.size(); ++gi) {
+                const auto& g = sema_.globals[gi];
                 const auto vt = sema::to_valtype(ast_.type(g.type));
                 auto bits = g.init_bits;
-                if (ast_.type(g.type).prim == Prim::user && !is_managed(g.type)) {
-                    // §22.3.1 第 6 条：用户类型全局 = 静态槽，全局里存它的地址。
-                    // 每个 Vm 有自己的线性内存 ⇒ 天然是"每线程一份"。
+                const bool user_object =
+                    ast_.type(g.type).prim == Prim::user && !is_managed(g.type);
+                if (user_object) {
+                    // §22.3.1 第 6 条：非托管用户类型（模块级变量与 `static` 局部）
+                    // = 数据区里的静态槽，wasm global 存槽地址。槽在 `kDataBase`
+                    // 之后、方法表/字符串池之前，零初始化 ⇒ "默认初值"即全零。
                     const auto* gti = type_info(g.type);
                     const auto sz = gti != nullptr ? gti->size : 8u;
                     const auto al = gti != nullptr ? gti->align : 8u;
                     const auto a = static_cast<std::uint32_t>((obj_area_ + al - 1) / al * al);
-                    global_obj_addr_.push_back(static_cast<std::uint32_t>(kDataBase) + a);
+                    const auto addr = static_cast<std::uint32_t>(kDataBase) + a;
                     obj_area_ = a + sz;
-                    bits = global_obj_addr_.back();
+                    bits = addr;
+                    if (g.is_static_local) {
+                        // 条件初始化：仅在 guard 的成功分支里就地构造，退出期按
+                        // 初始化顺序逆序销毁（`static_register` 登记，见 interp）。
+                        static_obj_addr_[gi] = addr;
+                    } else {
+                        global_obj_addr_.emplace_back(gi, addr);
+                    }
                 }
                 if (vt == cupel::wasm::ValType::i32) bits &= 0xFFFF'FFFFull;
                 user_globals_.push_back(mb_.add_global(cupel::wasm::Global{vt, true, bits}));
@@ -261,6 +274,16 @@ public:
             }
             obj_area_ = (obj_area_ + 15u) / 16u * 16u;
             data_base_ = static_cast<std::uint32_t>(kDataBase) + obj_area_;
+        }
+        // 1.6) §22.3.1 第 6 条：`static` 局部用户对象的退出期析构 thunk。
+        // 先只**声明**（函数索引空间在函数体降级前固定下来），函数体等全部用户函数
+        // 降级完再定义（见下面 2.5）：thunk 里要调用按需生成的完整析构函数，
+        // 那套生成器只在函数体降级期间可用（依赖 func_index_ 已就绪）。
+        for (std::uint32_t gi = 0; gi < sema_.globals.size(); ++gi) {
+            if (static_obj_addr_[gi] == kNoSlot) continue;
+            if (!needs_destroy(sema_.globals[gi].type)) continue;
+            static_dtor_fn_[gi] =
+                mb_.declare_func(cupel::wasm::FuncType{{cupel::wasm::ValType::i32}, {}});
         }
         if (has_closures_) {
             // §2.9 闭包环境指针：每次间接调用前由调用点写入，函数体序言读进局部。
@@ -286,6 +309,26 @@ public:
         }
         // 2) 逐个函数降级函数体
         for (const auto& info : sema_.funcs) lower_function(info);
+        // 2.5) `static` 退出期析构 thunk 的函数体：`dtor(addr)` → 完整析构该对象。
+        // 必须在所有用户函数体之后：`destroy_fn_of` 按需声明/定义内部函数，
+        // 依赖 `func_index_`（用户析构）已全部就绪。
+        for (std::uint32_t gi = 0; gi < sema_.globals.size(); ++gi) {
+            if (static_dtor_fn_[gi] == kNoSlot) continue;
+            const auto type_index = type_idx(sema_.globals[gi].type);
+            if (type_index == sema::kNoType) continue;
+            CodeBuilder tcb{};
+            auto* saved_cb = cb_;
+            auto saved_ctrl = std::move(ctrl_);
+            ctrl_.clear();
+            cb_ = &tcb;
+            cb_->local_get(0);
+            const auto fn = destroy_fn_of(type_index);
+            if (fn != kNoImport) cb_->call(fn);
+            tcb.end();
+            cb_ = saved_cb;
+            ctrl_ = std::move(saved_ctrl);
+            mb_.define_func(static_dtor_fn_[gi], {}, std::move(tcb).take());
+        }
         const auto t_run3 = std::chrono::steady_clock::now();
         if (kLowerProfile) {
             const auto us = [&](auto a, auto b) {
@@ -345,13 +388,23 @@ public:
                 const auto idx = mb_.declare_func(cupel::wasm::FuncType{{}, {}});
                 CodeBuilder ecb{};
                 auto* saved_cb = cb_;
+                auto saved_ctrl = std::move(ctrl_);
+                ctrl_.clear();
                 cb_ = &ecb;
+                // 按声明序**逆序**（后构造的先析构）。`global_obj_addr_` 与 sema 下标
+                // 成对存放：旧实现用紧凑数组下标直接索引 sema_.globals，只要前面
+                // 有标量全局就会错位（把标量当对象析构、真正的对象反而漏掉）。
                 for (std::size_t i = global_obj_addr_.size(); i-- > 0;) {
-                    const auto addr = global_obj_addr_[i];
-                    emit_destroy_value(sema_.globals[i].type,
-                                       [&] { cb_->i32_const(static_cast<std::int32_t>(addr)); });
+                    const auto [gi, addr] = global_obj_addr_[i];
+                    const auto tidx = type_idx(sema_.globals[gi].type);
+                    if (tidx == sema::kNoType) continue;
+                    const auto fn = destroy_fn_of(tidx);
+                    if (fn == kNoImport) continue;
+                    cb_->i32_const(static_cast<std::int32_t>(addr));
+                    cb_->call(fn);
                 }
                 cb_ = saved_cb;
+                ctrl_ = std::move(saved_ctrl);
                 ecb.end();
                 mb_.define_func(idx, {}, std::move(ecb).take());
                 exit_index = idx;
@@ -495,7 +548,10 @@ private:
     /// wasm 内存是零初始化的，对象槽的"默认初值"就是全零，不需要 data 段内容。
     std::uint32_t data_base_{kDataBase};
     std::uint32_t obj_area_{0};                    ///< 对象全局区字节数
-    std::vector<std::uint32_t> global_obj_addr_{};  ///< 每个对象全局的静态地址
+    /// 模块级（非 `static`）用户类型全局：`(sema 全局下标, 数据区静态槽地址)`。
+    /// 必须成对存：退出期要按**真正的类型**析构，用紧凑下标去索引 sema_.globals 会在
+    /// "前面还有标量全局"时错位（旧实现的实际缺陷）。
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> global_obj_addr_{};
     /// 源码里出现过的节点种类（一次遍历填充，供 prescan 查询；替代多次全树 uses_kind）。
     std::array<bool, 128> kind_seen_{};
     /// std::vector<T> 的帧内布局：{ptr:i32@0, len:i32@4, cap:i32@8}
@@ -1143,6 +1199,69 @@ private:
         return out;
     }
 
+    /// 成员/元素位置是否存放**图类型句柄**（GC 必须扫描的 4 字节槽）。
+    /// 与 `build_gc_layout_payload` 的字段登记口径一致：直接图类型、`optional<图类型>`、
+    /// 以及（任意层）`vector<图类型>` / `vector<optional<图类型>>` 的最内层。
+    [[nodiscard]] auto holds_graph_handle(TypeId t) const -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::user) return is_managed(t);
+        if (p == Prim::optional_) {
+            const auto args = ast_.type_args_at(ast_.type(t).args);
+            return args.size() == 1 && is_managed(args[0]);
+        }
+        if (p == Prim::vector_) {
+            auto cur = vector_elem(t);
+            int depth = 0;
+            while (cur != kInvalidType && ast_.type(cur).prim == Prim::vector_ && ++depth < 8) {
+                cur = vector_elem(cur);
+            }
+            return cur != kInvalidType && holds_graph_handle(cur);
+        }
+        return false;
+    }
+
+    /// `std::make_unique<T>` 的用户对象是否走第一本账 `alloc_graph`（§22.1 用户语义账）。
+    ///
+    /// 判据直接引用 `sema::TypeInfo` 的字段：
+    ///   ① `TypeInfo::is_managed`（图类型：引用语义、GC 回收点析构，对象头必须有）；
+    ///   ② `TypeInfo::dtor != kNoNode`（用户写了 `operator=(move this)`：对象头里的
+    ///      析构索引就是它的 funcidx；退出期析构要能找到同一段代码）；
+    ///   ③ 成员递归满足 ①/②，或成员是**图类型句柄**（`holds_graph_handle`：直接图类型 /
+    ///      `optional<图类型>` / `vector<图类型>`）：对象头 + 字段图登记后才能被 GC 扫到。
+    /// 其余（纯标量字段、无用户析构）就是"原始存储" → `cupel.alloc`（stdlib 存储账）。
+    [[nodiscard]] auto make_unique_uses_graph(TypeId t, std::vector<std::uint32_t>& seen) const
+        -> bool {
+        if (ast_.type(t).prim != Prim::user) return false;
+        const auto idx = type_idx(t);
+        if (idx == sema::kNoType) return false;
+        const auto& ti = sema_.types[idx];
+        if (ti.is_managed) return true;
+        if (ti.dtor != kNoNode) return true;
+        if (std::ranges::find(seen, idx) != seen.end()) return false;
+        seen.push_back(idx);
+        for (const auto& m : ti.members) {
+            if (holds_graph_handle(m.type)) return true;
+            if (make_unique_uses_graph(m.type, seen)) return true;
+        }
+        return false;
+    }
+    [[nodiscard]] auto make_unique_uses_graph(TypeId t) const -> bool {
+        std::vector<std::uint32_t> seen{};
+        return make_unique_uses_graph(t, seen);
+    }
+
+    /// 预扫描：哪些 `make_unique<T>` 节点要发 `alloc_graph` 导入（必须在声明用户函数之前）。
+    void scan_make_unique_imports(NodeId id) {
+        for (auto c = ast_.node(id).first_child; c != kNoNode; c = ast_.node(c).next_sibling) {
+            const auto& n = ast_.node(c);
+            if (n.kind == NodeKind::make_unique && n.b != kInvalidType &&
+                make_unique_uses_graph(n.b)) {
+                needed_[static_cast<std::size_t>(abi::Rt::alloc_graph)] = true;
+            }
+            scan_make_unique_imports(c);
+        }
+    }
+
     void prescan_imports() {
         collect_kinds(ast_.root());
         needed_.fill(false);
@@ -1368,15 +1487,27 @@ private:
         if (uses_std_error_value(ast_.root()) || opt_.checked_bounds) {
             needed_[static_cast<std::size_t>(abi::Rt::alloc_runtime)] = true;
         }
-        // 只要程序里定义了 @managed 类型，构造点就需要 gc_alloc 这个导入。
-        // 静态就能判定，不必等真正降级到构造点才发现"少了导入"。
+        // §22.1 第一本账（用户语义账）：图类型的构造点走 `alloc_graph`（带对象头 +
+        // 析构索引 + 字段图登记），不再直调原始 `gc_alloc`。静态就能判定：只要程序里
+        // 定义了图类型，就可能有构造点（真正的 per-call 记账在 alloc_graph 里）。
         for (const auto& ti : sema_.types) {
             if (!ti.is_managed) continue;
-            needed_[static_cast<std::size_t>(abi::Rt::gc_alloc)] = true;
+            needed_[static_cast<std::size_t>(abi::Rt::alloc_graph)] = true;
             // 句柄字段的写要过 SATB 屏障（并发标记期间记录旧值），同样静态可判定。
             needed_[static_cast<std::size_t>(abi::Rt::gc_barrier)] = true;
             // 句柄字段/元素 load 后要打标（动态栈位图）。
             needed_[static_cast<std::size_t>(abi::Rt::gc_tag_handle)] = true;
+            break;
+        }
+        // `std::make_unique<T>` 的用户对象：判据见 `make_unique_uses_graph`（T 是图类型 /
+        // 有用户析构 / 含图类型字段）。命中就进第一本账，否则仍是 `cupel.alloc` 存储账。
+        scan_make_unique_imports(ast_.root());
+        // §22.3.1 第 6 条：只要有一个 `static` 用户对象需要析构，就要登记退出期 LIFO。
+        for (const auto& g : sema_.globals) {
+            if (!g.is_static_local) continue;
+            if (ast_.type(g.type).prim != Prim::user || is_managed(g.type)) continue;
+            if (!needs_destroy(g.type)) continue;
+            needed_[static_cast<std::size_t>(abi::Rt::static_register)] = true;
             break;
         }
         // 契约违反走 print_str + unreachable（§2.1：默认"可恢复"的完整形态随
@@ -2016,6 +2147,11 @@ private:
         bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
         bool copy_param{false};             // copy 参数：序言把实参对象复制到本帧
         std::uint32_t copy_src_slot{kNoSlot};  // copy 参数进入时的源地址（参数局部槽）
+        /// §22.3.1 第 6 条：`static` 局部对象。存储不在本帧，而在数据区的静态槽
+        /// （`static_obj_addr_`）；`ptr_slot` 是运行期填"静态槽地址"的局部，
+        /// 序言不设它（见 lower_function 的 obj_slots 循环），出口也**不**析构
+        /// （销毁由 `_start` 返回后的 LIFO 登记表负责，见 `Vm::finalize_statics`）。
+        bool is_static{false};
     };
 
     std::vector<ObjSlot> obj_slots_{};
@@ -2119,6 +2255,13 @@ private:
                 // 旧实现只在 `return_stmt` 预留，于是"函数不返回 expected、但局部声明了它"会在
                 // lowering 报 `E_WASM_0304 局部索引越界`——循环体里声明一次就撞上。
                 if (cn.b != kInvalidType && ast_.type(cn.b).prim == Prim::expected_) {
+                    out.push_back(ValType::i32);
+                }
+                // §22.3.1 第 6 条：`static` 用户对象的构造走局部对象的同一条路径
+                // （聚合拷贝 / 调用点装箱需要一个源地址暂存 + 一个临时）。
+                if ((cn.flags & kFlagStatic) != 0 && cn.b != kInvalidType &&
+                    ast_.type(cn.b).prim == Prim::user && !is_managed(cn.b)) {
+                    out.push_back(ValType::i32);
                     out.push_back(ValType::i32);
                 }
             } else if (cn.kind == NodeKind::throw_stmt) {
@@ -2522,6 +2665,198 @@ private:
                 cb_->call(f->second);
             }
         }
+    }
+
+    // —— 退出期析构（§22.3.1 第 6 条）：静态槽 / 模块级对象的**完整**析构函数 ——
+    //
+    // 与 `emit_destroy_value` 的关系：后者是作用域出口的内联快捷路径（只递归用户类型
+    // 成员）；退出期析构要把**资源**也放掉——`std::vector` 成员逐元素析构、
+    // `unique_ptr` 成员 delete 一格——而且必须在独立函数里做（需要自己的局部槽做
+    // 元素循环，不能借用调用者的 scratch）。因此这里为每个可析构类型生成一个
+    // `(i32 this) -> ()`，可被静态槽登记表按函数索引直接调用。
+    //
+    // 生成时机：在函数体降级期间**按需**声明（`declare_func`），与 `synth_member_dtor`
+    // 同一机制——内部函数索引只追加、不改写已发出的 call 立即数。函数体先在映射表里
+    // 占位再发射，保证 `Node { xs: vector<Node> }` 这类自引用能自然收敛。
+
+    /// 该类型在退出期是否需要跑析构代码（成员递归；图类型交给 GC，不算）。
+    [[nodiscard]] auto needs_destroy(TypeId t, std::vector<std::uint32_t>& seen) const -> bool {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::user) {
+            const auto idx = type_idx(t);
+            if (idx == sema::kNoType) return false;
+            const auto& ti = sema_.types[idx];
+            if (ti.is_managed) return false;  // 销毁终点是 GC 回收点（§22.6）
+            if (std::ranges::find(seen, idx) != seen.end()) return false;
+            seen.push_back(idx);
+            if (ti.dtor != kNoNode) return true;
+            for (const auto& m : ti.members) {
+                if (needs_destroy(m.type, seen)) return true;
+            }
+            return false;
+        }
+        if (p == Prim::vector_) {
+            const auto e = vector_elem(t);
+            return e != kInvalidType && needs_destroy(e, seen);
+        }
+        if (p == Prim::unique_ptr_) return unique_ptr_elem(t) != kInvalidType;
+        if (p == Prim::pair_) {
+            for (const auto a : ast_.type_args_at(ast_.type(t).args)) {
+                if (needs_destroy(a, seen)) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    [[nodiscard]] auto needs_destroy(TypeId t) const -> bool {
+        std::vector<std::uint32_t> seen{};
+        return needs_destroy(t, seen);
+    }
+
+    /// 生成/复用一个 `(i32 this) -> ()` 的完整析构函数（成员逆序 + 自身 dtor）。
+    auto destroy_fn_of(std::uint32_t type_index) -> std::uint32_t {
+        if (const auto it = destroy_fn_.find(type_index); it != destroy_fn_.end()) {
+            return it->second;
+        }
+        if (type_index >= sema_.types.size()) return kNoImport;
+        const auto& ti = sema_.types[type_index];
+        if (ti.is_managed) return kNoImport;
+        const auto fn = mb_.declare_func(cupel::wasm::FuncType{{ValType::i32}, {}});
+        destroy_fn_[type_index] = fn;
+        CodeBuilder cb{};
+        auto* saved_cb = cb_;
+        auto saved_ctrl = std::move(ctrl_);
+        ctrl_.clear();
+        cb_ = &cb;
+        for (auto it = ti.members.rbegin(); it != ti.members.rend(); ++it) {
+            const auto off = it->offset;
+            const auto push_addr = [&] {
+                cb.local_get(0);
+                if (off != 0) {
+                    cb.i32_const(static_cast<std::int32_t>(off));
+                    cb.op(WOp::i32_add);
+                }
+            };
+            // unique_ptr 成员：地址是"指针格"，delete 语义由 emit_delete_cell 给出。
+            if (ast_.type(it->type).prim == Prim::unique_ptr_) {
+                emit_delete_cell(it->type, push_addr);
+                continue;
+            }
+            const auto sub = destroy_at_fn(it->type);
+            if (sub == kNoImport) continue;
+            push_addr();
+            cb.call(sub);
+        }
+        // 基类子对象不单独递归：`ti.members` 已含继承成员（sema 复制进派生表），
+        // 与 `emit_destroy_value` 的口径一致。
+        if (ti.dtor != kNoNode) {
+            if (auto f = func_index_.find(ti.dtor); f != func_index_.end()) {
+                cb.local_get(0);
+                cb.call(f->second);
+            }
+        }
+        cb.end();
+        cb_ = saved_cb;
+        ctrl_ = std::move(saved_ctrl);
+        mb_.define_func(fn, {}, std::move(cb).take());
+        return fn;
+    }
+
+    /// vector 的元素循环析构函数 `(i32 hdr_addr) -> ()`：逐元素调用元素的析构，
+    /// 最后把 len 清零（幂等）。元素没有析构时返回 kNoImport（不生成代码）。
+    auto destroy_vec_fn_of(TypeId vec_type) -> std::uint32_t {
+        if (const auto it = destroy_vec_fn_.find(vec_type); it != destroy_vec_fn_.end()) {
+            return it->second;
+        }
+        const auto elem = vector_elem(vec_type);
+        if (elem == kInvalidType) return kNoImport;
+        const auto elem_fn = destroy_at_fn(elem);
+        if (elem_fn == kNoImport) return kNoImport;
+        const auto esize = static_cast<std::int32_t>(vector_elem_size(elem));
+        const auto fn = mb_.declare_func(cupel::wasm::FuncType{{ValType::i32}, {}});
+        destroy_vec_fn_[vec_type] = fn;
+        CodeBuilder cb{};
+        auto* saved_cb = cb_;
+        auto saved_ctrl = std::move(ctrl_);
+        ctrl_.clear();
+        cb_ = &cb;
+        cb.local_get(0);
+        cb.load(WOp::i32_load, 2, kVecLenOff);
+        cb.if_(ValType::empty);
+        push_ctrl();
+        cb.i32_const(0);
+        cb.local_set(1);
+        const int exit_level = level();
+        cb.block(ValType::empty);
+        push_ctrl();
+        const int loop_level = level();
+        cb.loop(ValType::empty);
+        push_ctrl();
+        cb.local_get(1);
+        cb.local_get(0);
+        cb.load(WOp::i32_load, 2, kVecLenOff);
+        cb.op(WOp::i32_ge_s);
+        cb.br_if(static_cast<std::uint32_t>(level() - 1 - exit_level));
+        cb.local_get(0);
+        cb.load(WOp::i32_load, 2, kVecPtrOff);
+        cb.local_get(1);
+        cb.i32_const(esize);
+        cb.op(WOp::i32_mul);
+        cb.op(WOp::i32_add);
+        cb.call(elem_fn);
+        cb.local_get(1);
+        cb.i32_const(1);
+        cb.op(WOp::i32_add);
+        cb.local_set(1);
+        cb.br(static_cast<std::uint32_t>(level() - 1 - loop_level));
+        cb.end();  // loop
+        pop_ctrl();
+        cb.end();  // block
+        pop_ctrl();
+        cb.local_get(0);
+        cb.i32_const(0);
+        cb.load(WOp::i32_store, 2, kVecLenOff);
+        cb.end();  // if
+        pop_ctrl();
+        cb.end();  // 函数体 end
+        cb_ = saved_cb;
+        ctrl_ = std::move(saved_ctrl);
+        mb_.define_func(fn, {ValType::i32}, std::move(cb).take());
+        return fn;
+    }
+
+    /// unique_ptr 的一格删除函数 `(i32 cell_addr) -> ()`（供容器元素使用）。
+    auto destroy_uptr_fn_of(TypeId t) -> std::uint32_t {
+        if (const auto it = destroy_uptr_fn_.find(t); it != destroy_uptr_fn_.end()) {
+            return it->second;
+        }
+        if (unique_ptr_elem(t) == kInvalidType) return kNoImport;
+        const auto fn = mb_.declare_func(cupel::wasm::FuncType{{ValType::i32}, {}});
+        destroy_uptr_fn_[t] = fn;
+        CodeBuilder cb{};
+        auto* saved_cb = cb_;
+        auto saved_ctrl = std::move(ctrl_);
+        ctrl_.clear();
+        cb_ = &cb;
+        emit_delete_cell(t, [&] { cb.local_get(0); });
+        cb.end();
+        cb_ = saved_cb;
+        ctrl_ = std::move(saved_ctrl);
+        mb_.define_func(fn, {}, std::move(cb).take());
+        return fn;
+    }
+
+    /// 任一类型 → 它的 `(i32 addr) -> ()` 析构函数索引；没有析构返回 kNoImport。
+    auto destroy_at_fn(TypeId t) -> std::uint32_t {
+        const auto p = ast_.type(t).prim;
+        if (p == Prim::user) {
+            const auto idx = type_idx(t);
+            if (idx == sema::kNoType || !needs_destroy(t)) return kNoImport;
+            return destroy_fn_of(idx);
+        }
+        if (p == Prim::vector_) return destroy_vec_fn_of(t);
+        if (p == Prim::unique_ptr_) return destroy_uptr_fn_of(t);
+        return kNoImport;
     }
 
     /// 销毁一个作用域槽（带生命周期标志，天然幂等）。
@@ -3954,8 +4289,16 @@ private:
                                    sema_.symbols[fcs[1]].index, false);
                 }
             } else if (n.kind == NodeKind::decl) {
+                const bool is_static_decl = (n.flags & kFlagStatic) != 0;
                 if (needs_object_slot(n.b) || is_managed(n.b)) {
-                    add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                    if (is_static_decl) {
+                        // `static` 用户对象：存储是数据区的静态槽，不在本帧。地址在
+                        // guard 的成功分支里写入 ptr_slot（运行期才知道要填哪一格）。
+                        add_frame_slot(c, n.b, kNoSlot, /*live_init=*/false,
+                                       /*from_param=*/false, /*is_static=*/true);
+                    } else {
+                        add_frame_slot(c, n.b, sema_.symbols[c].index, false);
+                    }
                 } else if (ast_.type(n.b).prim == Prim::optional_) {
                     const auto args = ast_.type_args_at(ast_.type(n.b).args);
                     if (args.size() == 1 && is_managed(args[0])) {
@@ -3978,19 +4321,32 @@ private:
     }
 
     void add_frame_slot(NodeId decl, TypeId type, std::uint32_t ptr_slot, bool live_init,
-                        bool from_param = false) {
+                        bool from_param = false, bool is_static = false) {
         if (obj_of_decl_.contains(decl)) return;
         const auto base = static_cast<std::uint32_t>(current_func_->slot_types.size());
         ObjSlot o{};
         o.decl = decl;
         o.type = type;
+        // `static` 对象没有 sema 分配的局部槽（它绑成 global），这里单独要一格 i32
+        // 存静态槽地址：地址在 guard 的成功分支里才知道，所以必须运行期写。
+        if (is_static && ptr_slot == kNoSlot) ptr_slot = next_local(base, ValType::i32);
         o.ptr_slot = ptr_slot;
         o.live_init = live_init;
         o.from_param = from_param;
+        o.is_static = is_static;
         const auto prim = ast_.type(type).prim;
         o.is_vector = prim == Prim::vector_;
         if (is_managed(type)) note_handle_local(ptr_slot);
         o.is_ptr_object = prim == Prim::unique_ptr_;
+        if (o.is_ptr_object) {
+            // §22.1：`make_unique<T>` 的 T 若走 `alloc_graph`，指针格里的值就是 GC 载荷
+            // 地址（句柄）——必须按句柄局部登记进 gcmap，否则根位图精确的函数会漏扫它，
+            // 对象在 unique_ptr 还活着时就被回收（UAF）。
+            const auto inner = unique_ptr_elem(type);
+            if (inner != kInvalidType && make_unique_uses_graph(inner)) {
+                note_handle_local(ptr_slot);
+            }
+        }
         o.is_managed = prim == Prim::user && is_managed(type);
         // span 是聚合头（12 字节，{ptr,len,cap=0}），既不是宿主句柄也不是 vector：
         // 出口**不**走 vector 的逐元素析构/释放。
@@ -4015,12 +4371,15 @@ private:
             o.offset = 0;  // 句柄就存在 sema 分配的局部槽里，不额外占帧
         } else if (from_param) {
             o.offset = 0;  // 不占本帧存储：对象本体属于调用者
+        } else if (is_static) {
+            o.offset = 0;  // 存储是数据区的静态槽，本帧只留 ptr_slot 一格
         } else {
             frame_size_ = (frame_size_ + align - 1) / align * align;
             o.offset = frame_size_;
             frame_size_ += size;
         }
-        o.live_local = o.is_managed ? kNoSlot : next_local(base);
+        // `static` 不经作用域出口析构（销毁由退出期 LIFO 登记表负责）⇒ 不要 live 标志。
+        o.live_local = (o.is_managed || is_static) ? kNoSlot : next_local(base);
         if (o.is_vector) o.iter_slot = next_local(base);
         obj_of_decl_.emplace(decl, static_cast<std::uint32_t>(obj_slots_.size()));
         obj_slots_.push_back(o);
@@ -4363,6 +4722,8 @@ private:
             cb.global_set(0);
             for (const auto& o : obj_slots_) {
                 if (o.ptr_slot == kNoSlot || o.is_host || o.from_param || o.is_managed) continue;
+                // `static` 对象：ptr_slot 由 guard 成功分支写入静态槽地址，序言不碰。
+                if (o.is_static) continue;
                 if (o.copy_param && o.copy_src_slot != kNoSlot) {
                     // copy 参数是**独立副本**（§2.1 v0.20 默认 copy）：容器成员递归
                     // 深拷贝，而不是整块按位搬（后者会让两个所有者共享同一缓冲）。
@@ -4819,7 +5180,13 @@ private:
     }
 
     /// `std::make_unique<T>(args...)`：在宿主堆上就地构造 T，返回对象地址。
-    /// 与"帧内临时对象"的唯一差别是地址来源（alloc 而不是帧偏移）。
+    /// 与"帧内临时对象"的唯一差别是地址来源（分配而不是帧偏移）。
+    ///
+    /// §22.1 账目分流（F22 剩余项）：`T` 是图类型 / 有用户析构 / 含图类型字段时，
+    /// 对象属于**用户语义账** → `alloc_graph`（带对象头，计入 `graph_bytes`）；
+    /// 否则是纯数据存储 → `alloc`（stdlib 存储账）。
+    /// `alloc_graph` 的析构索引传 0：这个对象的清理终点是 `unique_ptr`（静态终点），
+    /// GC 回收点不能再析构一次（§22.1 I1：一个对象只有一种清理机制）。
     void lower_make_unique(NodeId e, const Node& n, ValType& out_type) {
         const auto t = n.b;
         const auto* ti = type_info(t);
@@ -4833,8 +5200,16 @@ private:
             out_type = ValType::i32;
             return;
         }
+        const bool user_account = make_unique_uses_graph(t);
         cb_->i32_const(static_cast<std::int32_t>(size));
-        cb_->call(rt_index(abi::Rt::alloc));
+        if (user_account) {
+            cb_->i32_const(0);  // fin：unique_ptr 是唯一清理机制，GC 不再析构
+            cb_->i32_const(static_cast<std::int32_t>(
+                ast_.type(t).prim == Prim::user && is_managed(t) ? layout_id(t) : 0u));
+            cb_->call(rt_index(abi::Rt::alloc_graph));
+        } else {
+            cb_->call(rt_index(abi::Rt::alloc));
+        }
         cb_->local_set(slot);
         ObjSlot cell{};
         cell.ptr_slot = slot;
@@ -4996,6 +5371,21 @@ private:
             return;
         }
 
+        // 公共构造路径：零初始化 → vptr/成员默认值 → 构造函数/初始化器。
+        lower_object_construct(s, n, o);
+        if (o.live_local != kNoSlot) {
+            cb_->i32_const(1);
+            cb_->local_set(o.live_local);
+        }
+        scopes_.back().push_back(oi);
+    }
+
+    /// 把对象 `n` 就地构造进 `o.ptr_slot` 指向的存储（零初始化 + 成员默认值 + 构造函数）。
+    /// 调用方负责准备好 `o.ptr_slot`（帧偏移由序言算好；`static` 局部在 guard 的成功
+    /// 分支里写入静态槽地址），以及生命周期标志/作用域登记。
+    void lower_object_construct(NodeId s, const Node& n, const ObjSlot& o) {
+        (void)s;  // 诊断定位走 n / init 的结点
+        NodeId init = n.first_child;
         const auto* ti = type_info(o.type);
         const auto size = (o.is_vector || ast_.type(o.type).prim == Prim::span_)
                               ? kVectorBytes
@@ -5140,10 +5530,6 @@ private:
         } else if (init != kNoNode) {
             error(ErrCode::low_unsupported, init, "该初始化表达式在 v0.1 子集中尚未实现");
         }
-
-        cb_->i32_const(1);
-        cb_->local_set(o.live_local);
-        scopes_.back().push_back(oi);
     }
 
     /// 按槽号找回对象槽（move 传参时要把源对象标记为"已移出"）。
@@ -5510,13 +5896,18 @@ private:
     /// **回滚块**（对齐 `__cxa_guard_abort`）：初值抛异常时 guard 不能停在 1，
     /// 否则后续进入者会一直等到 30s 兜底。运行时只做 1→0 的 CAS + 唤醒等待方，
     /// 下一次进入因此能重新抢到初始化权（CAS 0→1 只有一个赢家，不会并行重试）。
-    /// **退出时的逆序析构（§22.3.1 第 6 条后半句）有意不发码**：static 只允许
-    /// 标量/枚举/`std::string`——标量没有析构；字符串句柄指向线性内存 arena 里的块，
-    /// 运行时不回收字符串，`run()` 结束时整块内存一起丢弃，所以"逆序销毁 + 句柄清零"
-    /// 没有任何可观测效果。等用户类型能作 static（静态对象槽 + 逆序登记表）时再补；
-    /// 论证见 docs/deviations.md 的 2026-11-28 §22.3.1 第 6 条条目。
+    ///
+    /// **退出时的逆序析构**（§22.3.1 第 6 条后半句）：
+    ///   - 标量/枚举/`std::string`：没有可观测的析构（字符串句柄指向 arena，运行时不回收），
+    ///     不登记、不发码；
+    ///   - **非托管用户类型**：静态对象槽 + guard 成功后 `static_register(槽地址, thunk)`，
+    ///     `_start` 返回后由运行期按初始化顺序**逆序**调用（见 `Vm::finalize_statics`）。
     void lower_static_decl(NodeId s, const Node& n) {
         const auto sym = sema_.symbols[s];
+        if (sym.index < static_obj_addr_.size() && static_obj_addr_[sym.index] != kNoSlot) {
+            lower_static_object_decl(s, n, sym.index);
+            return;
+        }
         const auto gi = sym.index < user_globals_.size() ? user_globals_[sym.index] : kNoSlot;
         const auto guard = static_guard_index(sym.index);
         if (gi == kNoSlot || guard == kNoSlot) {
@@ -5557,6 +5948,83 @@ private:
             pop_ctrl();
             // 只有异常路径能到这里：回滚 guard（1→0 + 唤醒等待方），再原样重抛。
             // throw_ref 保持异常对象身份，外层 `catch(e: T)` 照常按 tag 匹配。
+            cb_->i32_const(static_cast<std::int32_t>(guard));
+            cb_->call(rt_index(abi::Rt::once_abort));
+            cb_->throw_ref();
+            cb_->end();  // $done end
+            pop_ctrl();
+        }
+        cb_->end();  // if end
+        pop_ctrl();
+    }
+
+    /// `static x: T = <init>`，`T` 是**非托管用户类型**（§22.3.1 第 6 条）。
+    ///
+    /// 与标量路径共用同一套 magic-static guard 控制流；差别全在"初值怎么写"和
+    /// "成功后做什么"：
+    /// ```
+    /// if (once_begin(guard)) {
+    ///   try {
+    ///     ptr_slot = <静态槽常量地址>;
+    ///     <零初始化 + vptr/成员默认值 + 构造函数>       ;; 就地构造，语义同局部对象
+    ///     once_end(guard);                             ;; 初值成功
+    ///     static_register(槽地址, 析构 thunk);          ;; 退出期 LIFO 登记
+    ///     br $done
+    ///   } catch { once_abort(guard); throw_ref }
+    /// }
+    /// ```
+    /// 登记**只**发生在成功路径：trap/throw 掉进 catch 时 `once_abort` 把 guard 回滚，
+    /// 对象未完成构造，退出期不应该也不允许析构它（"只销毁已成功初始化的那些"）。
+    /// 槽地址是编译期常量（数据区 `kDataBase..data_base_`），跨线程共享同一份线性内存，
+    /// 所以每个 static 只会登记一次（guard 的 CAS 0→1 只有一个赢家）。
+    void lower_static_object_decl(NodeId s, const Node& n, std::uint32_t sema_gi) {
+        const auto guard = static_guard_index(sema_gi);
+        const auto addr = static_obj_addr_[sema_gi];
+        const auto oi_it = obj_of_decl_.find(s);
+        if (guard == kNoSlot || addr == kNoSlot || oi_it == obj_of_decl_.end()) {
+            error(ErrCode::low_unsupported, s,
+                  "内部错误：static 用户对象缺少 guard/静态槽/对象槽（sema 与 lower 不一致）");
+            return;
+        }
+        const ObjSlot o = obj_slots_[oi_it->second];
+        if (o.ptr_slot == kNoSlot) {
+            error(ErrCode::low_unsupported, s,
+                  "内部错误：static 用户对象缺少地址暂存局部（预扫描没算够）");
+            return;
+        }
+        const auto dtor_fn = sema_gi < static_dtor_fn_.size() ? static_dtor_fn_[sema_gi] : kNoSlot;
+        cb_->i32_const(static_cast<std::int32_t>(guard));
+        cb_->call(rt_index(abi::Rt::once_begin));
+        cb_->if_(cupel::wasm::ValType::empty);
+        push_ctrl();
+        {
+            const auto done_level = level();
+            cb_->block(cupel::wasm::ValType::empty);
+            push_ctrl();
+            cb_->block(cupel::wasm::ValType::exnref);
+            push_ctrl();
+            std::vector<cupel::wasm::CatchClause> clauses(1);
+            clauses[0].kind = cupel::wasm::CatchClause::Kind::catch_all_ref;
+            clauses[0].label_depth = 0;
+            cb_->try_table(cupel::wasm::ValType::empty, clauses);
+            // 对象本体在数据区静态槽里：把地址写进 ptr_slot，后续构造/成员默认值
+            // /构造函数都按"对象地址"使用它（与局部对象同一条代码路径）。
+            cb_->i32_const(static_cast<std::int32_t>(addr));
+            cb_->local_set(o.ptr_slot);
+            lower_object_construct(s, n, o);
+            // 构造成功才置 guard = 2（release）：等待方 acquire 后能看到完整对象。
+            cb_->i32_const(static_cast<std::int32_t>(guard));
+            cb_->call(rt_index(abi::Rt::once_end));
+            // 初始化成功之后才登记退出期析构（LIFO 顺序 = 初始化完成顺序）。
+            if (dtor_fn != kNoSlot) {
+                cb_->i32_const(static_cast<std::int32_t>(addr));
+                cb_->i32_const(static_cast<std::int32_t>(dtor_fn));
+                cb_->call(rt_index(abi::Rt::static_register));
+            }
+            cb_->br(static_cast<std::uint32_t>(level() - 1 - done_level));
+            cb_->end();  // try_table end（try_table 不占标签，ctrl_ 不变）
+            cb_->end();  // 落点块 end → exnref 在栈上
+            pop_ctrl();
             cb_->i32_const(static_cast<std::int32_t>(guard));
             cb_->call(rt_index(abi::Rt::once_abort));
             cb_->throw_ref();
@@ -8318,7 +8786,7 @@ private:
                 cb_->i32_const(static_cast<std::int32_t>(size));
                 cb_->i32_const(fin);
                 cb_->i32_const(static_cast<std::int32_t>(layout_id(ctor_type)));
-                cb_->call(rt_index(abi::Rt::gc_alloc));
+                cb_->call(rt_index(abi::Rt::alloc_graph));
                 cb_->local_set(slot);
                 ObjSlot cell{};
                 cell.ptr_slot = slot;
@@ -12368,6 +12836,14 @@ void emit_enum_name(TypeId et, NodeId at) {
     /// `static` 局部（sema_.globals 下标）→ 它的 guard 全局索引；非 static 局部为 kNoSlot。
     /// guard 与存储全局同寿：0 = 未初始化 / 1 = 正在初始化 / 2 = 已完成。
     std::vector<std::uint32_t> static_guard_of_{};
+    /// `static` 局部用户对象（sema_.globals 下标）→ 数据区静态槽地址；非此类为 kNoSlot。
+    std::vector<std::uint32_t> static_obj_addr_{};
+    /// 同上 → 退出期析构函数（`(i32) -> ()`）的 funcidx；无需析构时为 kNoSlot。
+    std::vector<std::uint32_t> static_dtor_fn_{};
+    /// 退出期完整析构函数的缓存（按需生成，见 `destroy_fn_of`）。
+    std::unordered_map<std::uint32_t, std::uint32_t> destroy_fn_{};       // 类型下标 → 析构
+    std::unordered_map<TypeId, std::uint32_t> destroy_vec_fn_{};          // vector 类型 → 元素循环
+    std::unordered_map<TypeId, std::uint32_t> destroy_uptr_fn_{};         // unique_ptr 类型 → delete
     std::array<bool, abi::kRtCount> needed_{};
     /// 初值**必须**是 kNoImport。默认的零初始化会让"没预扫描到的导入"读到 0，
     /// 而 0 是合法 funcidx（`print_str`）——于是漏登记会退化成"调到别人的函数"，

@@ -18,6 +18,11 @@ export namespace cupel::driver {
 struct CompileOptions {
     std::uint32_t max_depth{65536};        // 语法嵌套上限（§2.4 协程帧预算）
     lower::LowerOptions lower{};           // 内存页数、是否写 gcmap 自定义节
+    /// 受控函数内联（§26）：默认关；CLI `--opt` 打开、`--no-inline` 关闭。
+    /// 实现在 `cupel.wasm:inlining`（lower 之后的指令级重写），不是 AST 变换。
+    bool inline_calls{false};
+    /// 允许内联的函数体指令数上限（不含收尾 end；CLI `--inline-max=N`）。
+    std::uint32_t inline_max_instrs{12};
     bool self_check{true};                 // 产物自校验：decode + validate（CI 不变式）
     /// F5「默认快速路径」的差分骨架：目前与默认路径**行为相同**（同一 AST 慢速路径），
     /// 保留这个开关是为了让 fast/full 差分测试（check_fast_full_diff）先建立起来，
@@ -51,6 +56,8 @@ struct CompileResult {
     std::vector<std::byte> wasm{};
     bool has_main{false};
     std::size_t opt_folds{0};
+    /// `--opt` 内联统计（--opt-stats 用）：内联/放弃次数与原因。
+    wasm::InlineStats inline_stats{};
     /// §22.4：每个用户类型的分类结果（`--dump-object-kinds` 的验收语料）。
     std::vector<ObjectKindRow> object_kinds{};
 
@@ -1073,6 +1080,16 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
     if (!r.diagnostics.empty()) return r;
     r.wasm = std::move(lowered.wasm);
     r.opt_folds = lowered.opt_folds;
+
+    // 受控函数内联（§26）：lower 之后、自校验之前的指令级重写。pass 自带
+    // decode+validate 安全网，自检失败会原样退回未优化字节（绝不产出坏模块）。
+    if (opt.inline_calls) {
+        const auto t_inline = clock();
+        auto inlined = wasm::inline_functions(r.wasm, wasm::InlineOptions{true, opt.inline_max_instrs});
+        r.inline_stats = inlined.stats;
+        if (inlined.applied) r.wasm = std::move(inlined.wasm);
+        if (opt.stages != nullptr) opt.stages->lower += elapsed_ns(t_inline, clock());
+    }
 
     // 自校验：流水线自身产出的模块必须是合法 wasm（§18.5 CI 不变式）。
     const auto t_check = clock();

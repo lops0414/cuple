@@ -1141,10 +1141,20 @@ private:
         return slot;
     }
 
-    /// `static` 局部当前允许的存储类型：标量与 std::string。
-    /// 判据与 lower 的模块级 global 通路一致（to_valtype 只有 i32/i64/f32/f64 四类）；
-    /// 用户类型/容器需要静态对象槽、拷贝构造与退出析构，尚未交付 → 明确拒绝。
-    [[nodiscard]] static auto static_local_storage_ok(const TypeRef& t) noexcept -> bool {
+    /// `static` 局部允许的存储类型：标量、`std::string`、枚举，以及**非托管的用户类型**
+    /// （§22.3.1 第 6 条 / F22：静态对象槽 + 退出期逆序析构）。
+    ///
+    /// 判据（与 lower 的静态槽通路一一对应）：
+    ///   - 标量/string/枚举：模块级 wasm global 直接承载（既有通路）；
+    ///   - `Prim::user` 且 `TypeInfo::is_managed == false`：数据区里的静态对象槽，
+    ///     global 存槽地址；lowering 在 guard 的成功分支里就地构造，并把
+    ///     `(槽地址, 析构函数索引)` 登记进退出期 LIFO 表；
+    ///   - **图类型**（`TypeInfo::is_managed == true`）仍拒绝：它的销毁终点是 GC
+    ///     回收点（§22.6），没有"退出期析构"可登记；变量里只是 4 字节句柄，
+    ///     也没有静态对象槽可用。
+    ///   - 容器（vector/map/set/optional/pair/unique_ptr/…）仍拒绝：它们是 12/4 字节
+    ///     控制块，静态槽布局与析构登记还没接（不在本轮范围）。
+    [[nodiscard]] auto static_local_storage_ok(const TypeRef& t) const noexcept -> bool {
         switch (t.prim) {
             case Prim::bool_:
             case Prim::int8:
@@ -1161,6 +1171,10 @@ private:
             case Prim::char16:
             case Prim::string_:
             case Prim::enum_: return true;
+            case Prim::user: {
+                const auto idx = result_.type_of_name(t.pointee);
+                return idx != kNoType && !result_.types[idx].is_managed;
+            }
             default: return false;
         }
     }
@@ -3555,9 +3569,10 @@ private:
                     }
                     error_at(ErrCode::low_unsupported, s,
                              std::format("static 局部 '{}' 的存储类型 {} 尚未支持：目前只支持"
-                                         "标量（i8..u64 / bool / f32 / f64 / char / 枚举）"
-                                         "与 std::string；用户类型与容器（vector/map/set/"
-                                         "optional/pair/…）没有静态存储布局",
+                                         "标量（i8..u64 / bool / f32 / f64 / char / 枚举）、"
+                                         "std::string 与非托管的用户值类型；图类型（GC 回收点"
+                                         "销毁，无退出期析构）与容器（vector/map/set/"
+                                         "optional/pair/…，没有静态存储布局）仍不支持",
                                          ast_.name_text(name), tname(declared)));
                     // 编译已经失败；回退成普通局部只是为了让后续语句继续分析，
                     // 避免级联成一片"未声明的标识符"。

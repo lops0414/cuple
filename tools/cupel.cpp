@@ -248,6 +248,8 @@ struct Options {
     bool check_only{false};
     bool opt{false};
     bool opt_stats{false};
+    bool no_inline{false};        ///< `--opt` 默认开内联；这个开关关掉它（做 A/B 基准）
+    std::uint32_t inline_max{12};  ///< 被内联体指令数上限（`--inline-max=N`）
     bool checked_bounds{false};
     bool repl{false};
     cupel::interp::RunOptions run{};
@@ -262,9 +264,11 @@ void usage(std::ostream& os) {
     std::println(os, "");
     std::println(os, "选项：");
     std::println(os, "  --check           只做词法/语法/语义/校验，不执行");
-    std::println(os, "  --opt             常量折叠（快速优化路径的最小实现）");
+    std::println(os, "  --opt             常量折叠 + 函数内联（快速优化路径）");
+    std::println(os, "  --no-inline       关闭函数内联（--opt 时默认打开，用来做 A/B 对比）");
+    std::println(os, "  --inline-max=N    允许内联的函数体指令数上限（默认 12）");
     std::println(os, "  --checked-bounds  越界插桩：越界抛 std::error，可被 catch(e: std::error) 捕获");
-    std::println(os, "  --opt-stats       同 --opt，并把折叠次数打到 stderr");
+    std::println(os, "  --opt-stats       同 --opt，并把折叠/内联统计打到 stderr");
     std::println(os, "  --stats           打印指令数、调用栈峰值、操作数栈峰值");
     std::println(os, "  --gc-stats        打印 GC 三本账（graph/storage/runtime 与 live）");
     std::println(os, "  --max-steps=N     指令预算（默认 200000000，防死循环）");
@@ -609,6 +613,22 @@ int main(int argc, char** argv) {
             opt.opt = true;
             continue;
         }
+        if (a == "--no-inline") {
+            opt.no_inline = true;
+            continue;
+        }
+        if (a.starts_with("--inline-max=")) {
+            const auto digits = a.substr(13);
+            std::uint32_t n = 0;
+            const auto [ptr, ec] =
+                std::from_chars(digits.data(), digits.data() + digits.size(), n);
+            if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
+                std::println(std::cerr, "cupel: --inline-max 需要一个非负整数，收到 '{}'", digits);
+                return 2;
+            }
+            opt.inline_max = n;
+            continue;
+        }
         if (a == "--checked-bounds") {
             opt.checked_bounds = true;
             continue;
@@ -658,6 +678,8 @@ int main(int argc, char** argv) {
     auto compiled = cupel::driver::compile_file(opt.input, [&] {
         cupel::driver::CompileOptions co{};
         co.lower.fold_constants = opt.opt;
+        co.inline_calls = opt.opt && !opt.no_inline;
+        co.inline_max_instrs = opt.inline_max;
         co.lower.checked_bounds = opt.checked_bounds;
         co.stages = &stages;  // --stats 时打印编译各阶段耗时（§26 预算观测）
         return co;
@@ -684,6 +706,8 @@ int main(int argc, char** argv) {
     }
     if (opt.opt_stats) {
         std::println(std::cerr, "[cupel] opt folds = {}", compiled.opt_folds);
+        std::println(std::cerr, "[cupel] inline: {}",
+                     cupel::wasm::inline_stats_text(compiled.inline_stats));
     }
 
     if (opt.dump_object_kinds) {
@@ -727,8 +751,18 @@ int main(int argc, char** argv) {
         // 与 `--stats` 分开：`--stats` 是解释器执行统计，`--gc-stats` 是内存账目。
         const auto g = vm->gc_stats();
         std::println(std::cerr,
-                     "[cupel] GC 三本账：graph {} 字节，storage {} 字节，runtime {} 字节（当前占用 {}）",
+                     "[cupel] GC 三本账：graph {} 字节（alloc_graph：用户图类型对象），"
+                     "storage {} 字节（alloc：容器/字符串存储），"
+                     "runtime {} 字节（alloc_runtime：运行时内部对象，当前占用 {}）",
                      g.graph_bytes, g.storage_bytes, g.runtime_bytes, g.runtime_live_bytes);
+        // 对账：GC 分区累计只含 `gc_alloc` 的载荷。lower 产物全部走 alloc_graph，
+        // 所以正常情况下 total == graph；差额只可能来自手工模块直调 gc_alloc。
+        // storage/runtime 分别在 bump arena 与宿主堆上，**不是** GC 分区的分解项。
+        const auto direct_gc = g.total_bytes >= g.graph_bytes ? g.total_bytes - g.graph_bytes : 0;
+        std::println(std::cerr,
+                     "[cupel] GC 分区累计 {} 字节 = graph {} + 直调 gc_alloc {}；"
+                     "storage/runtime 不在 GC 分区账内（不计入该总数）",
+                     g.total_bytes, g.graph_bytes, direct_gc);
         std::println(std::cerr,
                      "[cupel] GC 回收：{} 轮（并发 {} 轮），存活 {} 字节，目标 {} 字节，"
                      "STW 等待 {} µs（最大 {} µs / {} 轮）",

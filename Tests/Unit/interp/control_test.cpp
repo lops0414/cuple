@@ -364,3 +364,125 @@ CUPEL_TEST(interp_control, memory_init_after_data_drop_traps) {
     CUPEL_CHECK(!r.has_value());
     if (!r) CUPEL_CHECK_EQ(r.error().code, ErrCode::rt_oob);
 }
+
+// ————————————————————————————————————————————————————————————————
+// 尾调用提案（tail-call）：`return_call` / `return_call_indirect`（§3.3.2.7）
+// ————————————————————————————————————————————————————————————————
+
+// ① 基本语义：A 尾调 B，返回值就是 B 的结果（不是 A 的栈底残留值）。
+// 同时断言 max_frames == 1：尾调用**替换**当前帧，不能压新帧。
+CUPEL_TEST(interp_control, return_call_returns_callee_result) {
+    ModuleBuilder mb{};
+    const auto callee = mb.declare_func(FuncType{{ValType::i32}, {ValType::i32}});
+    const auto caller = mb.declare_func(FuncType{{}, {ValType::i32}});
+
+    CodeBuilder c0{};
+    c0.local_get(0);
+    c0.i32_const(1);
+    c0.op(Op::i32_add);  // B(x) = x + 1
+    c0.end();
+    mb.define_func(callee, {}, std::move(c0).take());
+
+    CodeBuilder c1{};
+    c1.i32_const(41);
+    c1.return_call(callee);  // A() = return_call B(41)
+    c1.end();
+    mb.define_func(caller, {}, std::move(c1).take());
+    mb.add_export("_start", ExternKind::func, caller);
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    auto r = vm->invoke(caller, {});
+    CUPEL_CHECK(r.has_value());
+    if (r) CUPEL_CHECK_EQ(*r, std::uint64_t{42});
+    // 入口帧被被调帧**替换**，全程只有 1 层。
+    CUPEL_CHECK_EQ(vm->run_stats().max_frames, 1u);
+}
+
+// ② 尾递归不爆栈：count(100000) 的帧数必须恒为 1。
+// 逆向验证：把 tail_enter 换成"call 之后再 return"（帧栈每层 +1），
+// 100000 > 默认 max_frames(100000) ⇒ 这里会以 rt_stack_overflow 变红。
+CUPEL_TEST(interp_control, tail_recursion_does_not_grow_frame_stack) {
+    ModuleBuilder mb{};
+    const auto count = mb.declare_func(FuncType{{ValType::i64}, {ValType::i64}});
+    CodeBuilder cb{};
+    cb.local_get(0);
+    cb.op(Op::i64_eqz);
+    cb.if_(ValType::i64);
+    cb.local_get(0);  // n == 0 → 0
+    cb.else_();
+    cb.local_get(0);
+    cb.i64_const(1);
+    cb.op(Op::i64_sub);
+    cb.return_call(count);  // 尾递归
+    cb.end();               // if
+    cb.end();               // func
+    mb.define_func(count, {}, std::move(cb).take());
+    mb.add_export("_start", ExternKind::func, count);
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    std::array<std::uint64_t, 1> args{100'000};
+    auto r = vm->invoke(count, args);
+    if (!r) {
+        ::cupel::test::check(false, std::string{"尾递归意外 trap："} + r.error().message,
+                             __FILE__, __LINE__);
+        return;
+    }
+    CUPEL_CHECK_EQ(*r, std::uint64_t{0});
+    // 关键断言：100000 次尾递归后调用栈深度仍是 1（等价于"帧栈没有增长"）。
+    CUPEL_CHECK_EQ(vm->run_stats().max_frames, 1u);
+}
+
+// ③ return_call_indirect：经表派发到不同函数。
+CUPEL_TEST(interp_control, return_call_indirect_dispatches_through_table) {
+    ModuleBuilder mb{};
+    // 派发签名 (i32) -> i32；三个函数共用同一个类型索引（add_type 会去重）。
+    const auto sig = mb.add_type(FuncType{{ValType::i32}, {ValType::i32}});
+    const auto inc = mb.declare_func(FuncType{{ValType::i32}, {ValType::i32}});
+    const auto dbl = mb.declare_func(FuncType{{ValType::i32}, {ValType::i32}});
+    const auto caller = mb.declare_func(FuncType{{ValType::i32, ValType::i32}, {ValType::i32}});
+    CUPEL_CHECK_EQ(mb.add_type(FuncType{{ValType::i32}, {ValType::i32}}), sig);
+
+    CodeBuilder c0{};
+    c0.local_get(0);
+    c0.i32_const(1);
+    c0.op(Op::i32_add);
+    c0.end();
+    mb.define_func(inc, {}, std::move(c0).take());
+
+    CodeBuilder c1{};
+    c1.local_get(0);
+    c1.i32_const(2);
+    c1.op(Op::i32_mul);
+    c1.end();
+    mb.define_func(dbl, {}, std::move(c1).take());
+
+    // caller(value, slot) = return_call_indirect(type, table 0) value slot
+    CodeBuilder c2{};
+    c2.local_get(0);  // 实参
+    c2.local_get(1);  // 表槽下标（栈顶）
+    c2.return_call_indirect(sig, 0);
+    c2.end();
+    mb.define_func(caller, {}, std::move(c2).take());
+    mb.add_export("_start", ExternKind::func, caller);
+
+    (void)mb.add_table(Table{ValType::funcref, 2, 2});
+    (void)mb.add_elem(ElemSegment{0, 0, {inc, dbl}});
+
+    auto vm = Vm::load(mb.finish());
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+    std::array<std::uint64_t, 2> slot0{5, 0};
+    std::array<std::uint64_t, 2> slot1{5, 1};
+    auto r0 = vm->invoke(caller, slot0);
+    auto r1 = vm->invoke(caller, slot1);
+    CUPEL_CHECK(r0.has_value());
+    CUPEL_CHECK(r1.has_value());
+    if (r0) CUPEL_CHECK_EQ(*r0, std::uint64_t{6});
+    if (r1) CUPEL_CHECK_EQ(*r1, std::uint64_t{10});
+    CUPEL_CHECK_EQ(vm->run_stats().max_frames, 1u);
+}
+

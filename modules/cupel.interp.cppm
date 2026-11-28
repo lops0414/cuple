@@ -285,8 +285,11 @@ public:
     [[nodiscard]] auto memory_size() const noexcept -> std::size_t { return shared_->memory.size_bytes(); }
     /// GC 只读统计（调试/单测；脚本侧不暴露，§5.2）。
     /// §22.1 **三本账**（分开计数、各自机器可查、互不重叠）：
-    ///   - `graph_bytes`：用户图类型对象的载荷（走 `gc_alloc`，带对象头、被 GC 扫描）——
-    ///     这是"用户选择了 GC 语义"的唯一来源。**累计分配（只增）**；
+    ///   - `graph_bytes`：**用户图类型对象**的载荷（走 `cupel.alloc_graph`，带对象头、
+    ///     被 GC 扫描）——这是"用户选择了 GC 语义"的唯一来源。**累计分配（只增）**，
+    ///     在分配点独立累加，不再是从 GC 分区总量派生的别名。lower 产物里的
+    ///     `@managed` 构造点与 `make_unique` 的"用户对象"都走这个入口；手工模块
+    ///     直调 `gc_alloc` 的字节不计入这里（因此 `graph_bytes <= total_bytes`）。
     ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc` 与解释器内部
     ///     `str_*`/`vector_*` 的缓冲分配，无对象头）——有容器就有它，与"用户选了 GC"正交。
     ///     **累计分配（只增）**。所有落点都走 `host_alloc_storage()`，不再有绕过记账的
@@ -591,6 +594,10 @@ private:
     /// trap 不是 wasm 异常，lowering 的 catch 清理块不会运行，所以必须有这个收口，
     /// 否则 guard 永远停在 1、其它线程要等 30s 兜底。
     void rollback_static_inits(ExecCtx& c);
+    /// §22.3.1 第 6 条：程序退出时按**初始化顺序的逆序**销毁已成功初始化的 static 对象。
+    /// 正常路径由 `run()` 在 `_start` 返回后调用；`~Vm` 作为兜底（对象由 `invoke` 直接
+    /// 跑过、没走 `run()` 时）。只有 `owns_shared_` 的 Vm 执行，worker Vm 不执行。
+    void finalize_statics();
     auto switch_to_runnable() -> bool;
     /// F4-b2e 协作量子计数：每 1024 条指令检查一次「是否该让出」。
     std::uint32_t quantum_tick_{0};
@@ -1305,6 +1312,11 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_stw_allow_bytes{4 * 1024 * 1024};
         /// §22.1 第二本账：容器/字符串存储的累计字节（`cupel.alloc`）。
         std::atomic<std::uint64_t> stats_storage_bytes{0};
+        /// §22.1 第一本账：**用户图类型对象**的累计分配字节（只增），由
+        /// `cupel.alloc_graph` 在分配点累加。语义上不再等于 GC 分区累计
+        /// （`total_bytes` 仍是"GC 堆里一切 gc_alloc 的载荷"；lower 产物全部走
+        /// `alloc_graph`，所以二者相等；手工模块直调 `gc_alloc` 时 graph 会更小）。
+        std::atomic<std::uint64_t> stats_graph_bytes{0};
         /// §22.1 第三本账：运行时内部对象的**累计分配**字节（只增）。
         /// 覆盖：闭包环境 / channel 缓冲与宿主对象 / fiber 栈容量 / ThreadTask /
         /// 宿主 mutex 与信号量 / optional 箱子。口径见 `GcStats` 的注释。
@@ -1315,6 +1327,25 @@ struct SharedState {
         std::atomic<std::uint64_t> stats_runtime_live_bytes{0};
         std::atomic<std::uint32_t> gc_runs{0};
         std::unordered_set<std::uint32_t> gc_roots{};
+        // —— §22.3.1 第 6 条：`static` 局部的退出期逆序析构 ——
+        /// 一次登记：静态槽地址 + 析构 thunk 的 wasm 函数索引。
+        struct StaticDtor {
+            std::uint32_t addr{};
+            std::uint32_t fn{};
+        };
+        /// 按**初始化完成顺序**追加；退出期从尾部往前调用（LIFO）。
+        /// 为什么放在 `SharedState`（而不是每个 `Vm` 各一份）：静态槽在线性内存里，
+        /// 而线性内存与 `SharedState` 同寿——`fork_for_thread` 出来的 worker Vm 共享
+        /// 同一份内存、同一个静态对象，所以"每个 worker 各销毁一份"会双重析构。
+        /// 归属规则：只有**创建** SharedState 的 Vm（`owns_shared_`）在 `_start`
+        /// 返回后/析构时执行析构；worker Vm 只登记、从不收尾。
+        std::vector<StaticDtor> static_dtors{};
+        /// 保护 `static_dtors` 与 `statics_finalized`。登记每个 static 只发生一次
+        /// （guard 的 CAS 0→1 只有一个赢家），不在热路径上；用 atomic_flag 自旋锁
+        /// 而不是 mutex：临界区只有一次 push_back，且不与任何解释器调用/等待重叠。
+        std::atomic_flag static_lock{};
+        /// 收尾只跑一次（正常 `run()` 一次；`~Vm` 再调用时直接返回）。
+        bool statics_finalized{false};
     };
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -1325,6 +1356,10 @@ struct SharedState {
     auto drain_satb_chunks() -> std::size_t;
 
     std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
+    /// §22.3.1 第 6 条：本 Vm 是否**拥有** `shared_`（只有 `instantiate()` 造出来的
+    /// 主 Vm 是 true）。worker Vm 由 `fork_for_thread` 共享同一份 SharedState，
+    /// 不能各自跑一遍 static 退出析构（静态对象全局只有一份）。
+    bool owns_shared_{false};
     /// 本执行线程的 GC 分区：分配只碰它（无全局锁）。线程 ↔ 分区按需绑定一次，
     /// 下标 = **轮转取模**：分区数不足时多个线程共享一个分区（由分区锁串行化，
     /// 语义安全）；0 号分区与其它分区等价，因此**没有**"超限回落到特殊分区"的路径
@@ -2318,6 +2353,8 @@ auto Vm::fork_for_thread() const -> Vm {
     Vm vm;
     vm.module_ = module_;  // 共享同一份模块（不再按值复制）
     vm.shared_ = shared_;
+    // 共享内存/静态对象 ⇒ 这个 Vm 不拥有 SharedState，**不**执行 static 退出析构。
+    vm.owns_shared_ = false;
     vm.host_schema_ = host_schema_;
     vm.host_invoker_ = host_invoker_;
     vm.host_thunk_resolver_ = host_thunk_resolver_;
@@ -2385,6 +2422,8 @@ void Vm::gc_watchdog_start() {
 auto Vm::instantiate() -> Status {
     shared_ = std::make_shared<SharedState>();
     gc_watchdog_start();
+    // 本 Vm 创建了这份 SharedState ⇒ 它拥有静态对象与退出期析构的收尾权。
+    owns_shared_ = true;
     // 1) 线性内存：页数上限来自 memory 段（未声明 max 时按规范上限 65536 页）
     std::uint32_t min_pages = 0;
     std::uint32_t max_pages = rt::kMaxPages;
@@ -2509,6 +2548,12 @@ auto Vm::run(std::string_view entry, RunOptions options) -> Result<std::int64_t>
     // §14：一次运行结束、所有 join 都已完成——把退役的 worker Vm 真正销毁。
     // 放在这里而不是只靠安全点：安全点由 GC 纪元驱动，短脚本可能一次都不触发。
     (void)release_vm_pool();
+    // §22.3.1 第 6 条：`_start` 返回后（正常或 trap 终止）按初始化顺序的**逆序**
+    // 销毁已成功初始化的 `static` 对象。trap 路径同样要收尾：成功初始化的那些
+    // 已经登记在表里，失败的那次初始化 guard 已被回滚、不会出现在表里
+    // （"只销毁已成功初始化的那些"）。
+    // 只有主 Vm 收尾（worker Vm 共享同一份静态对象，各自再跑一遍就是双重析构）。
+    finalize_statics();
     if (!raw) return std::unexpected(raw.error());
 
     const auto& ft = module_->func_type(e->index);
@@ -3469,8 +3514,55 @@ auto Vm::alloc_new_slab(std::uint32_t need) -> std::uint32_t {
 // 并发 GC（§5.1）：SATB 屏障 + 快照根 + 后台标记 + 并发清扫
 // ============================================================================
 
+void Vm::finalize_statics() {
+    if (!shared_ || !module_ || !owns_shared_ || gc_thread_ == nullptr) return;
+    // 收尾只跑一次：正常路径由 `run()` 在 `_start` 返回后调用；`~Vm` 只是兜底
+    // （对象由 `invoke` 直接跑过、没走 `run()` 时），此时这里直接返回。
+    {
+        while (shared_->static_lock.test_and_set(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        if (shared_->statics_finalized) {
+            shared_->static_lock.clear(std::memory_order_release);
+            return;
+        }
+        shared_->statics_finalized = true;
+        shared_->static_lock.clear(std::memory_order_release);
+    }
+    // 反复取空登记表：析构函数自己也可能首次进入某个 static（合法），那会在
+    // finalize 期间追加新条目；按同样的 LIFO 规则把它们也销毁掉，直到表空。
+    // `invoke` 会重置 `stats_`（每次 exec 都把它清零）：析构是退出收尾，不能把
+    // 脚本本体的执行统计（`--stats` 读的就是它）覆盖成最后一次析构的数字。
+    const auto saved_stats = stats_;
+    for (;;) {
+        std::vector<SharedState::StaticDtor> batch{};
+        {
+            while (shared_->static_lock.test_and_set(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            batch.swap(shared_->static_dtors);
+            shared_->static_lock.clear(std::memory_order_release);
+        }
+        if (batch.empty()) break;
+        // **LIFO**：后初始化的先销毁（表按初始化完成顺序追加）。
+        for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+            const std::array<std::uint64_t, 1> args{it->addr};
+            // 析构抛异常/trap 不能打断其余对象的销毁（C++ 语义是 terminate，
+            // 这里选择"继续按 LIFO 销毁，不掩盖原始退出状态"）；错误已写入
+            // `ctx_.trap`，下一次 `invoke` 会在 exec 入口清掉它。
+            (void)invoke(it->fn, args);
+        }
+    }
+    // 收尾不是"脚本本体"：把执行统计还原回 `_start` 的数字（`--stats` 可观测）。
+    stats_ = saved_stats;
+}
+
 Vm::~Vm() {
     gc_join();
+    // §22.3.1 第 6 条兜底：若调用方直接用 `invoke` 跑过脚本、没有走 `run()`，
+    // static 对象仍然要在 Vm 销毁前按 LIFO 析构。worker Vm（`owns_shared_ == false`）
+    // 在这里什么都不做——静态对象属于创建 SharedState 的主 Vm。
+    finalize_statics();
     // §22.1 第三本账：销毁前把本实例仍持有的运行时对象从**当前占用**里扣回；
     // 累计分配不回溯（它记的是"曾经分配过多少"）。`shared_` 是成员，
     // 在函数体执行期间仍然有效。
@@ -3919,12 +4011,18 @@ auto Vm::gc_stats() -> GcStats {
         live += p.live_bytes;
     }
     std::lock_guard lk(shared_->gc_mu);
-    // §22.1 三本账：graph_bytes 就是 GC 累计分配（用户图类型对象的载荷+对象头），
-    // storage/runtime 各自由对应导入/记账点累加，三者互不重叠。
+    // §22.1 三本账：
+    //   - `graph_bytes` 现在是在**分配点**独立累加的第一本账（`cupel.alloc_graph`），
+    //     语义 = 用户图类型对象的载荷字节，不再是从 GC 分区总量派生的别名；
+    //   - `total_bytes` 仍是 GC 分区累计（一切 `gc_alloc` 的载荷，含未走 alloc_graph
+    //     的直调分配）。lower 产物全部走 alloc_graph ⇒ 两者相等；手工模块直调
+    //     `gc_alloc` 时 `graph_bytes < total_bytes`，差额就是那些"非用户语义"的 GC 对象；
+    //   - `storage_bytes` / `runtime_bytes` 分别来自 bump arena 与宿主堆，**不在**
+    //     GC 分区账里，因此"三本账相加 == total_bytes"并不成立（见 --gc-stats 输出）。
     // `runtime_bytes` 是**累计**、`runtime_live_bytes` 是**当前**；两者语义不同，
     // 不得互换（累计只增，当前可因执行体销毁而下降）。
     return GcStats{total,
-                   total,
+                   shared_->stats_graph_bytes.load(std::memory_order_relaxed),
                    shared_->stats_storage_bytes.load(std::memory_order_relaxed),
                    shared_->stats_runtime_bytes.load(std::memory_order_relaxed),
                    shared_->stats_runtime_live_bytes.load(std::memory_order_relaxed),
@@ -4683,6 +4781,7 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
         }
     }
     for (const auto rt : {abi::Rt::once_begin, abi::Rt::once_end, abi::Rt::once_abort,
+                          abi::Rt::alloc_graph, abi::Rt::static_register,
                           abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64,
                           abi::Rt::print_f64, abi::Rt::print_bool, abi::Rt::print_nl,
                           abi::Rt::out_begin, abi::Rt::out_end, abi::Rt::gc_barrier, abi::Rt::thread_detach, abi::Rt::thread_joinable, abi::Rt::thread_id, abi::Rt::thread_current_id, abi::Rt::thread_list, abi::Rt::thread_name, abi::Rt::thread_set_name,
@@ -5521,6 +5620,45 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
             // —— `static` 局部的一次性初始化（§22.3.1 第 6 条）——
             // guard：0 = 未初始化，1 = 正在初始化，2 = 完成。语义对齐 C++11 magic
             // statics：并发首次进入时只有一个执行体求值初值，其余等它完成。
+            case abi::Rt::alloc_graph: {
+                // §22.1 第一本账（用户语义账）：带对象头的用户图类型对象载荷。
+                // 与 `gc_alloc` 是**同一个 GC 堆**（同一套对象头/扫描/回收），差别只在
+                // 记账：载荷字节（按 gc_alloc 的 8 字节对齐口径）累加进 `graph_bytes`。
+                const auto layout = as_u32(pop());
+                const auto fin = as_u32(pop());
+                auto size = as_u32(pop());
+                if (size == 0) size = 4;
+                size = (size + 7u) & ~7u;
+                const auto handle = gc_alloc(size, fin, layout);
+                if (!ctx_.trap && handle != 0) {
+                    shared_->stats_graph_bytes.fetch_add(size, std::memory_order_relaxed);
+                }
+                push(handle, true);
+                return std::nullopt;
+            }
+            case abi::Rt::static_register: {
+                // §22.3.1 第 6 条：首次初始化**成功后**登记（槽地址, 析构函数索引）。
+                // 登记表在 SharedState 上（与线性内存/静态对象同寿），退出期由
+                // 拥有它的主 Vm 按 LIFO 调用；worker Vm 只登记、不收尾。
+                const auto fn = as_u32(pop());
+                const auto addr = as_u32(pop());
+                const auto total_funcs =
+                    module_->imported_func_count() + static_cast<std::uint32_t>(module_->funcs.size());
+                if (fn >= total_funcs) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   std::format("static 析构登记的函数索引 {} 越界（内部错误）", fn));
+                }
+                if (addr == 0) {
+                    return failure(ErrCode::rt_trap, SourcePos{},
+                                   "static 析构登记的静态槽地址为 0（内部错误）");
+                }
+                while (shared_->static_lock.test_and_set(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                shared_->static_dtors.push_back(SharedState::StaticDtor{addr, fn});
+                shared_->static_lock.clear(std::memory_order_release);
+                return std::nullopt;
+            }
             case abi::Rt::once_begin: {
                 const auto gi = as_u32(pop());
                 if (gi >= shared_->shared_values.size()) {
@@ -8139,6 +8277,48 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         ctx_.trap = Diagnostic{code, SourcePos{}, Span{0, 0}, std::move(msg)};
     };
 
+    // —— 尾调用（tail-call 提案，§3.3.2.7）：**替换当前帧**，帧栈不增长 ——
+    //
+    // `return_call` 的语义 = 调用 + 立即 return；但如果按"call 之后再 return"实现，
+    // 被调帧会压在当前帧之上，尾递归的帧数仍随深度线性增长（压力用例必然撞
+    // `max_frames`）。规范允许实现直接复用调用者的帧，这里就是这么做：
+    //   ① 栈顶 nparams 个值 = 被调函数的实参，先搬进**当前帧的 locals 区**
+    //      （两块缓冲独立，搬完才能裁剪，否则会被新帧的 locals 覆盖）；
+    //   ② 把操作数栈 / 局部区 / 控制栈裁回当前帧的三个基址，弹出当前帧；
+    //   ③ 以**同样的基址**压入被调帧 → frames.size() 不变，尾递归恒定 1 帧。
+    // 被调函数的结果类型由校验器保证与当前函数一致，所以结果会原样落回调用者。
+    auto tail_enter = [this, &trap_now](const wasm::Func& callee) {
+        auto& top = ctx_.frames.back();
+        const auto nparams = callee.type.params.size();
+        const auto stack_base = top.stack_base;
+        const auto local_base = top.local_base;
+        const auto ctrl_base = top.ctrl_base;
+        if (nparams > ctx_.stack.size() || ctx_.stack.size() - nparams < stack_base) {
+            trap_now(ErrCode::rt_trap, "尾调用的实参不足");
+            return;
+        }
+        const auto args_at = ctx_.stack.size() - nparams;
+        // ① 先扩充/裁剪 locals 到被调函数的局部空间，再搬运实参（栈尚未动）。
+        ctx_.locals.resize(local_base + callee.total_locals(), 0);
+        ctx_.local_tags.resize(local_base + callee.total_locals(), 0);
+        for (std::size_t k = 0; k < nparams; ++k) {
+            ctx_.locals[local_base + k] = ctx_.stack[args_at + k];
+            ctx_.local_tags[local_base + k] = ctx_.stack_tags[args_at + k];
+        }
+        // ② 当前帧的 try_table 保护随帧一起消失（与 finish_frame 的正常返回一致）。
+        while (!ctx_.handlers.empty() &&
+               ctx_.handlers.back().frame_index + 1 == ctx_.frames.size()) {
+            ctx_.handlers.pop_back();
+        }
+        ctx_.stack.resize(stack_base);
+        ctx_.stack_tags.resize(stack_base);
+        ctx_.ctrls.resize(ctrl_base);
+        ctx_.frames.pop_back();
+        // ③ 同一深度上换成被调帧：基址全部沿用，帧栈规模不变。
+        ctx_.frames.push_back(Frame{&callee, 0, local_base, ctrl_base, stack_base});
+        push_func_label(ctx_.ctrls, callee, stack_base);
+    };
+
     while (true) {
         if (ctx_.frames.empty()) {
             if (current_fiber_ == 0 && !main_finished_) {
@@ -8570,6 +8750,90 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
                 push_func_label(ctx_.ctrls, callee, stack_base);
                 stats_.max_frames =
                     std::max(stats_.max_frames, static_cast<std::uint32_t>(ctx_.frames.size()));
+                break;
+            }
+
+            // —— 尾调用（tail-call 提案）——
+            // 与 call/call_indirect 的区别只有一处：**不压新帧**，而是用被调帧替换当前帧
+            // （tail_enter）；宿主导入没法"替换"成脚本帧，但它本身就是一次调用，
+            // 于是"调用后立刻收掉当前帧"等价于尾调用，也不会多留一层。
+            case wasm::Op::return_call: {
+                const auto target = ins.a;
+                const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
+                if (target >= total) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("return_call 目标索引 {} 超出函数空间 {}", target, total));
+                    break;
+                }
+                if (target < imported) {
+                    // 宿主导入：结果已在栈顶 ⇒ 直接收当前帧（= call + return，帧数不增）。
+                    if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    if (host_raised_) {
+                        host_raised_ = false;
+                        continue;  // 帧已被 do_throw 回退，重取当前帧
+                    }
+                    if (ctx_.trap) break;
+                    if (ctx_.yield_requested) {
+                        ctx_.yield_requested = false;
+                        // pc 未前进：让出后恢复会重放这条尾调用（与 call 分支同语义）。
+                        if (switch_to_runnable()) {
+                            shared_->context_switches.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
+                    (void)finish_frame(result);
+                    break;
+                }
+                tail_enter(module_->funcs[target - imported]);
+                break;
+            }
+            case wasm::Op::return_call_indirect: {
+                // 栈顶是表槽下标；其下是实参（与 call_indirect 相同）。
+                const auto slot = as_u32(pop());
+                if (ins.b >= module_->tables.size()) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("return_call_indirect 的表索引 {} 越界", ins.b));
+                    break;
+                }
+                const auto& slot_table = (ins.b == 0) ? table_funcs_ : funcref_funcs_;
+                if (slot >= slot_table.size()) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("return_call_indirect 表槽 {} 越界（表 {} 大小 {}）", slot,
+                                         ins.b, slot_table.size()));
+                    break;
+                }
+                const auto target = slot_table[slot];
+                const auto total = imported + static_cast<std::uint32_t>(module_->funcs.size());
+                if (target >= total) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("return_call_indirect 表槽 {} 未初始化", slot));
+                    break;
+                }
+                if (ins.a >= module_->types.size() ||
+                    !(module_->func_type(target) == module_->types[ins.a])) {
+                    trap_now(ErrCode::rt_trap,
+                             std::format("return_call_indirect 类型不匹配（表槽 {} → 函数 {}）", slot,
+                                         target));
+                    break;
+                }
+                if (target < imported) {
+                    if (auto st = invoke_host(target)) ctx_.trap = *st;
+                    if (host_raised_) {
+                        host_raised_ = false;
+                        continue;
+                    }
+                    if (ctx_.trap) break;
+                    if (ctx_.yield_requested) {
+                        ctx_.yield_requested = false;
+                        if (switch_to_runnable()) {
+                            shared_->context_switches.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
+                    (void)finish_frame(result);
+                    break;
+                }
+                tail_enter(module_->funcs[target - imported]);
                 break;
             }
 

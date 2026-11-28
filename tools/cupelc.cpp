@@ -7,6 +7,7 @@ import cupel.core.fatal;
 import cupel.syntax;
 import cupel.wasm;
 import cupel.driver;
+import cupel.wasm;
 
 namespace {
 
@@ -19,6 +20,8 @@ struct Options {
     bool no_self_check{false};  // 基准/离线场景：跳过 decode+validate（CI 不变式仍默认开启）
     bool fast{false};           // F5 差分骨架：目前与默认路径行为相同
     bool optimize{false};
+    bool no_inline{false};      // `-O1` 默认开内联；这个开关关掉它（A/B 对比）
+    std::uint32_t inline_max{12};
     std::string cache_dir{};
     std::uint32_t max_depth{65536};
 };
@@ -35,7 +38,9 @@ void usage() {
     std::println("  --stats          输出 AST 节点数、代码大小等统计");
     std::println("  --no-self-check  跳过产物 decode+validate（仅基准/离线；CI 默认开启）");
     std::println("  --fast           F5 第一步：跳过产物自校验（decode+validate），产物字节不变");
-    std::println("  --opt / -O1      开启常量折叠/代数恒等式/死代码消除（-O0 关闭）");
+    std::println("  --opt / -O1      开启常量折叠/代数恒等式/死代码消除 + 函数内联（-O0 关闭）");
+    std::println("  --no-inline      只关函数内联（保留其它 -O1 优化）");
+    std::println("  --inline-max=N   允许内联的函数体指令数上限（默认 12）");
     std::println("  --cache=<dir>    按源码内容缓存 .wasm 产物（同输入直接复用）");
     std::println("  --max-nesting=N  语法嵌套上限（默认 65536）");
     std::println("  -h, --help       显示本帮助");
@@ -94,6 +99,22 @@ int main(int argc, char** argv) {
         }
         if (a == "-O0") {
             opt.optimize = false;
+            continue;
+        }
+        if (a == "--no-inline") {
+            opt.no_inline = true;
+            continue;
+        }
+        if (a.starts_with("--inline-max=")) {
+            const auto digits = a.substr(13);
+            std::uint32_t n = 0;
+            const auto [ptr, ec] =
+                std::from_chars(digits.data(), digits.data() + digits.size(), n);
+            if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
+                std::println("cupelc: --inline-max 需要一个非负整数，收到 '{}'", digits);
+                return 2;
+            }
+            opt.inline_max = n;
             continue;
         }
         if (a.starts_with("--emit=")) {
@@ -160,6 +181,8 @@ int main(int argc, char** argv) {
     copt.fast = opt.fast;
     copt.max_depth = opt.max_depth;
     copt.lower.fold_constants = opt.optimize;
+    copt.inline_calls = opt.optimize && !opt.no_inline;
+    copt.inline_max_instrs = opt.inline_max;
     const auto out_path =
         opt.output.empty() ? derive_output(opt.input, ".wasm") : opt.output;
 
@@ -177,6 +200,10 @@ int main(int argc, char** argv) {
             };
             mix(*text);
             mix(opt.optimize ? "O1" : "O0");
+            // 缓存键必须包含内联开关与阈值：否则 `-O1` 与 `-O1 --no-inline` 会撞键，
+            // 拿到对方的产物（缓存命中会跳过编译，产物静默不一致）。
+            mix(opt.optimize && !opt.no_inline ? "I1" : "I0");
+            mix(std::to_string(opt.inline_max));
             std::error_code ec{};
             std::filesystem::create_directories(opt.cache_dir, ec);
             cache_path = (std::filesystem::path{opt.cache_dir} /
@@ -244,6 +271,7 @@ int main(int argc, char** argv) {
                      decoded ? decoded->funcs.size() : 0,
                      decoded ? decoded->imports.size() : 0,
                      decoded ? decoded->exports.size() : 0);
+        std::println("cupelc: {}", cupel::wasm::inline_stats_text(result.inline_stats));
         std::println(
             "cupelc: 阶段 lex={:.1f}ms parse={:.1f}ms sema={:.1f}ms lower={:.1f}ms check={:.1f}ms",
             static_cast<double>(stages.lex) / 1e6, static_cast<double>(stages.parse) / 1e6,

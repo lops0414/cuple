@@ -32,6 +32,7 @@ target_sources(cupel_wasm PUBLIC FILE_SET CXX_MODULES FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wasm.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wasm.types.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wasm.binary.cppm
+    ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wasm.inlining.cppm
     ${CMAKE_CURRENT_SOURCE_DIR}/cupel.wasm.validate.cppm
 )
 target_link_libraries(cupel_wasm PUBLIC cupel_core)

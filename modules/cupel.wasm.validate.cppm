@@ -580,6 +580,17 @@ auto validate(const WasmModule& module) -> Status {
             return nullptr;
         };
 
+        /// 尾调用（return_call / return_call_indirect）的结果类型必须与**当前函数**的
+        /// 返回类型逐位一致（§3.3.2.7：`[t1*] -> [t2*]` 里 t2* 就是当前函数的返回类型，
+        /// 因为被调帧直接取代当前帧，结果会原样落回调用者）。不做子类型放宽。
+        auto same_results = [&](const std::vector<ValType>& rs) {
+            if (rs.size() != f.type.results.size()) return false;
+            for (std::size_t k = 0; k < rs.size(); ++k) {
+                if (rs[k] != f.type.results[k]) return false;
+            }
+            return true;
+        };
+
         for (std::uint32_t pc = 0; pc < f.code.size(); ++pc) {
             const auto& ins = f.code[pc];
             const auto op = ins.op;
@@ -755,6 +766,50 @@ auto validate(const WasmModule& module) -> Status {
                         if (!pop_expect(*it)) return fail_at(pc, "call_indirect 的实参类型不符");
                     }
                     for (auto r : ft.results) stack.push_back(r);
+                    break;
+                }
+                case Op::return_call: {
+                    // 尾调用：实参与 `call` 同规则（目标必须存在），但**结果类型必须与
+                    // 当前函数的返回类型完全一致**；之后本帧进入不可达区（同 br/return）。
+                    if (ins.a >= module.imports.size() + module.funcs.size()) {
+                        return fail_at(pc, "return_call 的函数索引越界（unknown function）");
+                    }
+                    const auto& ft = module.func_type(ins.a);
+                    for (auto it = ft.params.rbegin(); it != ft.params.rend(); ++it) {
+                        if (!pop_expect(*it)) return fail_at(pc, "return_call 的实参类型不符");
+                    }
+                    if (!same_results(ft.results)) {
+                        return fail_at(pc,
+                                       "return_call 的结果类型与当前函数的返回类型不一致（type mismatch）");
+                    }
+                    mark_unreachable();
+                    break;
+                }
+                case Op::return_call_indirect: {
+                    // 栈序与 call_indirect 一致：先弹表槽下标（i32），再弹实参；
+                    // 类型索引必须存在，表必须存在且元素类型是 funcref。
+                    if (ins.a >= module.types.size()) {
+                        return fail_at(pc, "return_call_indirect 的类型索引越界（unknown type）");
+                    }
+                    if (ins.b >= module.tables.size()) {
+                        return fail_at(pc, "return_call_indirect 的表索引越界（unknown table）");
+                    }
+                    if (module.tables[ins.b].elem_type != ValType::funcref) {
+                        return fail_at(pc, "return_call_indirect 的表元素类型不是 funcref（type mismatch）");
+                    }
+                    if (!pop_expect(wasm::ValType::i32)) {
+                        return fail_at(pc, "return_call_indirect 缺少表下标");
+                    }
+                    const auto& ft = module.types[ins.a];
+                    for (auto it = ft.params.rbegin(); it != ft.params.rend(); ++it) {
+                        if (!pop_expect(*it)) return fail_at(pc, "return_call_indirect 的实参类型不符");
+                    }
+                    if (!same_results(ft.results)) {
+                        return fail_at(pc,
+                                       "return_call_indirect 的结果类型与当前函数的返回类型不一致"
+                                       "（type mismatch）");
+                    }
+                    mark_unreachable();
                     break;
                 }
                 case Op::try_table: {

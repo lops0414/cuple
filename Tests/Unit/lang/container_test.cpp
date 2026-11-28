@@ -6958,18 +6958,24 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"2 6 7\n"});
 }
 
-// ⑥ 用户类型 / 容器没有静态存储布局：必须给出稳定错误码，不能静默按普通局部处理。
-CUPEL_TEST(sema, static_local_rejects_unsupported_storage) {
+// ⑥ 用户类型现在**支持**（§22.3.1 第 6 条补齐：静态对象槽 + 退出期逆序析构）；
+//    容器仍然没有静态存储布局，必须给稳定错误码，不能静默按普通局部处理。
+CUPEL_TEST(sema, static_local_storage_rules) {
+    // ① 非托管用户类型：静态槽在数据区，`p.x = 5` 通过对象地址写，退出期走析构。
     auto r1 = run_source(R"(
 import std;
 Point: type = { x: i64 = 0; }
 main: () -> int = {
     static p: Point = Point();
+    p.x = 5;
+    std::println("(p.x)$");
     return 0;
 }
 )");
-    CUPEL_CHECK(!r1.compiled);
-    CUPEL_CHECK(r1.has_code(ErrCode::low_unsupported));
+    CUPEL_CHECK(r1.compiled);
+    if (!r1.compiled) return;
+    CUPEL_CHECK(r1.ran);
+    CUPEL_CHECK_EQ(r1.output, std::string{"5\n"});
 
     auto r2 = run_source(R"(
 import std;
@@ -7242,4 +7248,144 @@ main: () -> int = {
     if (!r.compiled) return;
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"dtor f\ncaught bang attempts=1\n"});
+}
+
+// —— F22 / §22.3.1 第 6 条：`static` 用户对象的退出期逆序析构 ——
+// 旧实现只允许标量/string 作 static，且"退出期析构"被论证为"无可观测语义"；
+// 现在用户类型可以作 static（静态对象槽），首次初始化成功后把
+// (槽地址, 析构函数索引) 压进运行期 LIFO 表，`_start` 返回后逆序销毁。
+// 下面四条各自用**可观测副作用**（析构里的 println）证明语义，而不是只看编译通过。
+
+// ① 单个 static 用户对象：程序退出时析构真的跑（main 返回之后）。
+CUPEL_TEST(sema, static_user_object_dtor_runs_at_exit) {
+    auto r = run_source(R"(
+import std;
+Guard: type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+main: () -> int = {
+    static g: Guard = Guard("solo");
+    std::println("main end");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 顺序：main 先返回，析构在其后（退出期），所以 "dtor solo" 必须在最后。
+    CUPEL_CHECK_EQ(r.output, std::string{"main end\ndtor solo\n"});
+}
+
+// ② 多个 static：销毁顺序 = **初始化顺序的逆序**（不是源码声明顺序）。
+//    这里故意让 "second"(b) 先初始化、"first"(a) 后初始化：LIFO 应打印
+//    dtor first 再 dtor second；若按源码声明顺序销毁（a 在前）就会反过来。
+CUPEL_TEST(sema, static_user_objects_destroy_in_reverse_init_order) {
+    auto r = run_source(R"(
+import std;
+Guard: type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+first: () = { static a: Guard = Guard("first"); }
+second: () = { static b: Guard = Guard("second"); }
+main: () -> int = {
+    second();
+    first();
+    std::println("main end");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"main end\ndtor first\ndtor second\n"});
+}
+
+// ③ trap 终止：只销毁**已成功初始化**的 static，仍按 LIFO。
+//    b 的声明在 panic 之后，永不执行 ⇒ 不登记、不析构。
+CUPEL_TEST(sema, static_user_objects_after_trap_only_initialized_are_destroyed) {
+    auto r = run_source(R"(
+import std;
+Guard: type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+main: () -> int = {
+    static a: Guard = Guard("a");
+    panic("stop\n");
+    static b: Guard = Guard("b");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(!r.ran);  // trap 终止
+    CUPEL_CHECK(r.has_code(ErrCode::rt_trap));
+    CUPEL_CHECK_EQ(r.output, std::string{"stop\ndtor a\n"});
+    CUPEL_CHECK(r.output.find("dtor b") == std::string::npos);
+}
+
+// ④ static 对象持有资源（`std::vector<Tracked>` 成员）：退出期析构必须真的
+//    逐元素跑 Tracked 的析构，再跑 Bag 自己的析构——只发 "~Bag" 而不发元素析构
+//    就是"资源没释放"。
+//    注意 push_back 是**值语义拷贝**：`Tracked(7)` 临时对象在 main 作用域出口
+//    先析构一次（8、7），静态对象里的两份拷贝在退出期析构（7、8，按元素顺序）。
+CUPEL_TEST(sema, static_object_with_vector_member_releases_at_exit) {
+    auto r = run_source(R"(
+import std;
+Tracked: type = {
+    id: i64 = 0;
+    operator=: (out this, v: i64) = { id = v; }
+    operator=: (move this) = { std::println("~Tracked (id)$"); }
+}
+Bag: type = {
+    xs: std::vector<Tracked> = {};
+    operator=: (move this) = { std::println("~Bag"); }
+}
+main: () -> int = {
+    static b: Bag = Bag();
+    b.xs.push_back(Tracked(7));
+    b.xs.push_back(Tracked(8));
+    std::println("main end");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    // 静态对象的销毁段：元素 7、8 各一次，然后 Bag 自身。
+    const auto tail = r.output.find("~Tracked 7\n~Tracked 8\n~Bag\n");
+    CUPEL_CHECK(tail != std::string::npos);
+    if (tail == std::string::npos) {
+        std::println("static vector member destroy output: [{}]", r.output);
+    }
+    CUPEL_CHECK(r.output.find("main end\n") != std::string::npos);
+}
+// ⑤ 归属（worker Vm 不能各销毁一份）：static 在 worker 线程里首次初始化，
+//    登记落在 SharedState 上；收尾只由**拥有** SharedState 的主 Vm 做一次。
+//    若 worker Vm 的析构也跑 finalize，这里会出现两条 "dtor worker"。
+CUPEL_TEST(sema, static_in_worker_thread_is_destroyed_once_at_exit) {
+    auto r = run_source(R"(
+import std;
+Guard: type = {
+    name: std::string = "";
+    operator=: (out this, n: std::string) = { name = n; }
+    operator=: (move this) = { std::println("dtor (name)$"); }
+}
+worker: () = { static w: Guard = Guard("worker"); }
+main: () -> int = {
+    t := thread::spawn(worker);
+    t.join();
+    std::println("joined");
+    return 0;
+}
+)");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);
+    CUPEL_CHECK_EQ(r.output, std::string{"joined\ndtor worker\n"});
 }

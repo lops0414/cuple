@@ -356,7 +356,95 @@ CUPEL_TEST(wasm_binary, f32_snan_roundtrip_f64_counterpart_also_exact) {
     CUPEL_CHECK_EQ(f->consts.get_f64_bits(f->code[0].a), kSnan64);
 }
 
-// §6.4：0xFE 前缀的原子访存族（0x10..0x4E，9 组 × 7 条）必须**全部**可解码、
+// 尾调用提案（tail-call）：0x12 = return_call（u32 funcidx）、
+// 0x13 = return_call_indirect（u32 typeidx + u32 tableidx）。这两条指令以前被当成
+// "未知 opcode"，解码器的 `op_is_known` 表与 `imm_of` 分类都必须登记它们。
+CUPEL_TEST(binary_instr, tail_call_opcodes_decode_immediates) {
+    auto bytes = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(1);
+        cb.return_call(0);  // 自尾调用：funcidx = 0
+    });
+    auto m = expect_decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    const auto* f = cupel_test::first_func(*m);
+    if (f == nullptr) return;
+    CUPEL_CHECK_EQ(f->code.size(), std::size_t{3});  // i32.const + return_call + end
+    CUPEL_CHECK(f->code[1].op == Op::return_call);
+    CUPEL_CHECK_EQ(f->code[1].a, 0u);  // funcidx 原样保留
+    CUPEL_CHECK_EQ(f->code[2].op, Op::end);
+
+    auto bytes2 = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(0);                  // 表槽下标
+        cb.return_call_indirect(0, 1);    // typeidx=0, tableidx=1
+    });
+    auto m2 = expect_decode(bytes2);
+    CUPEL_CHECK(m2.has_value());
+    if (!m2) return;
+    const auto* f2 = cupel_test::first_func(*m2);
+    if (f2 == nullptr) return;
+    CUPEL_CHECK(f2->code[1].op == Op::return_call_indirect);
+    CUPEL_CHECK_EQ(f2->code[1].a, 0u);  // typeidx
+    CUPEL_CHECK_EQ(f2->code[1].b, 1u);  // tableidx
+}
+
+// ④ 校验：`return_call` 的结果类型必须与**当前函数**的返回类型完全一致。
+// （spec return_call.wast:146-167 的 "type mismatch"；这里当前函数返回 i32，
+// 被调函数返回 i64 ⇒ decode 成功、validate 必须拒。）
+CUPEL_TEST(wasm_validate, return_call_result_type_mismatch_rejected) {
+    ModuleBuilder mb{};
+    const auto callee = mb.declare_func(FuncType{{}, {ValType::i64}});
+    const auto caller = mb.declare_func(FuncType{{}, {ValType::i32}});
+    CodeBuilder c0{};
+    c0.i64_const(1);
+    c0.end();
+    mb.define_func(callee, {}, std::move(c0).take());
+    CodeBuilder c1{};
+    c1.return_call(callee);
+    c1.end();
+    mb.define_func(caller, {}, std::move(c1).take());
+    mb.add_export("_start", ExternKind::func, caller);
+
+    auto m = decode(mb.finish());
+    CUPEL_CHECK(m.has_value());  // decode 必须成功——错的是类型，不是编码
+    if (!m) return;
+    const auto st = validate(*m);
+    CUPEL_CHECK(st.has_value());
+    if (st) {
+        CUPEL_CHECK_EQ(st->code, ErrCode::wasm_validate_failed);
+        // 拒绝理由必须是"结果类型不一致"，不能是别的检查凑巧先失败。
+        CUPEL_CHECK(st->message.contains("结果类型"));
+    }
+}
+
+// ④' 校验：`return_call_indirect` 的 typeidx 必须存在、table 必须存在。
+CUPEL_TEST(wasm_validate, return_call_indirect_unknown_type_or_table_rejected) {
+    // (a) typeidx 越界：模块只有一个类型，指令却用 type 7。
+    auto bytes = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(0);
+        cb.return_call_indirect(7, 0);
+    });
+    auto m = decode(bytes);
+    CUPEL_CHECK(m.has_value());
+    if (m) {
+        const auto st = validate(*m);
+        CUPEL_CHECK(st.has_value());
+        if (st) CUPEL_CHECK(st->message.contains("类型索引越界"));
+    }
+
+    // (b) table 不存在：模块没有任何表。
+    auto bytes2 = cupel_test::single_func_module({}, {ValType::i32}, {}, [](CodeBuilder& cb) {
+        cb.i32_const(0);
+        cb.return_call_indirect(0, 0);
+    });
+    auto m2 = decode(bytes2);
+    CUPEL_CHECK(m2.has_value());
+    if (m2) {
+        const auto st = validate(*m2);
+        CUPEL_CHECK(st.has_value());
+        if (st) CUPEL_CHECK(st->message.contains("表索引越界"));
+    }
+}
+
 // 可通过校验；名字、宽度表、自然对齐三者一致。这是一条"漏登记"哨兵：将来新增
 // 某条窄形态却忘了接进解码器 / 校验器时，这里会立刻变红。
 CUPEL_TEST(binary_instr, all_atomic_opcodes_decode_and_validate) {

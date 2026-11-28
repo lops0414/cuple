@@ -50,6 +50,10 @@ enum class Op : std::uint16_t {
     return_ = 0x0F,
     call = 0x10,
     call_indirect = 0x11,
+    // 尾调用提案（tail-call，§3.3.2.7）：`return_call` / `return_call_indirect` 与
+    // `call` / `call_indirect` 参数一致，但**替换当前帧**而不是压新帧。
+    return_call = 0x12,
+    return_call_indirect = 0x13,
     drop = 0x1A,
     select = 0x1B,
     try_table = 0x1F,
@@ -707,6 +711,8 @@ auto op_name(Op op) noexcept -> std::string_view {
         case Op::return_: return "return";
         case Op::call: return "call";
         case Op::call_indirect: return "call_indirect";
+        case Op::return_call: return "return_call";
+        case Op::return_call_indirect: return "return_call_indirect";
         case Op::drop: return "drop";
         case Op::select: return "select";
         case Op::try_table: return "try_table";
@@ -957,7 +963,7 @@ auto op_is_known(std::uint8_t byte) noexcept -> bool {
     static constexpr bool kKnown[256] = {
     true , true , true , true , true , true , false, false,
     true , false, true , true , true , true , true , true ,
-    true , true , false, false, false, false, false, false,
+    true , true , true , true , false, false, false, false,
     false, false, true , true , false, false, false, true ,
     true , true , true , true , true , false, false, false,
     true , true , true , true , true , true , true , true ,

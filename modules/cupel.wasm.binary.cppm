@@ -383,6 +383,18 @@ public:
         u32(type_index);
         u32(table_index);
     }
+    /// 尾调用提案：`return_call funcidx`。语义 = 调用后立即以被调函数的结果结束当前帧，
+    /// 但**不压新帧**（见 interp 的 tail_enter）。
+    void return_call(std::uint32_t func_index) {
+        op(Op::return_call);
+        u32(func_index);
+    }
+    /// `return_call_indirect typeidx tableidx`：栈顶是表槽下标（i32），其下是实参。
+    void return_call_indirect(std::uint32_t type_index, std::uint32_t table_index = 0) {
+        op(Op::return_call_indirect);
+        u32(type_index);
+        u32(table_index);
+    }
     void local_get(std::uint32_t idx) {
         op(Op::local_get);
         u32(idx);
@@ -980,10 +992,12 @@ enum class Imm : std::uint8_t {
         case Op::br:
         case Op::br_if: return Imm::label;
         case Op::br_table: return Imm::br_table;
-        case Op::call: return Imm::funcidx;
+        case Op::call:
+        case Op::return_call: return Imm::funcidx;
         // try_table 的立即数（blocktype + catch 列表）在指令分派处单独解码
         case Op::throw_: return Imm::tagidx;
-        case Op::call_indirect: return Imm::typeidx_table;
+        case Op::call_indirect:
+        case Op::return_call_indirect: return Imm::typeidx_table;
         case Op::local_get:
         case Op::local_set:
         case Op::local_tee: return Imm::localidx;
@@ -1487,6 +1501,7 @@ struct OpenStruct {
                 break;
             }
             case Op::call:
+            case Op::return_call:
             case Op::local_get:
             case Op::local_set:
             case Op::local_tee:
@@ -2290,6 +2305,7 @@ auto disassemble(const WasmModule& module) -> std::string {
                     out += std::format(" {}", f.consts.get_f64(ins.a));
                     break;
                 case Op::call:
+                case Op::return_call:
                 case Op::local_get:
                 case Op::local_set:
                 case Op::local_tee:
@@ -2310,6 +2326,7 @@ auto disassemble(const WasmModule& module) -> std::string {
                     out += std::format(" $e{}", ins.a);
                     break;
                 case Op::call_indirect:
+                case Op::return_call_indirect:
                     out += std::format(" (type $t{}) (table {})", ins.a, ins.b);
                     break;
                 // 访存指令必须打印静态偏移：降级期的"字段错位"类 bug 全靠它定位

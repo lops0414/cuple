@@ -338,13 +338,31 @@ enum class Rt : std::uint8_t {
     /// 由 lowering 在初值的 `catch_all_ref` 清理块里调用，随后 `throw_ref` 原样重抛；
     /// 只做 1→0 的 CAS（若已被别人推进就不动），所以不会出现"两个赢家同时重试"。
     once_abort = 219,
+    // —— §22.1 第一本账：**用户语义账**的专用分配入口 ——
+    /// (i32 size, i32 fin, i32 layout) -> i32：分配**带对象头**的用户图类型对象载荷。
+    /// 与 `gc_alloc` 走同一个 GC 堆（对象头 = 16 字节 `abi::kGcHeaderBytes`，载荷被
+    /// GC 扫描/回收），区别只在**记账**：本入口把载荷字节累加进 `graph_bytes`
+    /// （用户语义账），而 `gc_alloc` 是 GC 的原始分配原语、不写任何"用户账"。
+    ///
+    /// 语义边界（§22.1 I1：同一个对象只能有一种清理机制）：
+    ///   - `std::make_unique<T>` **自己**是对象的静态终点（作用域出口调用 T 的析构），
+    ///     因此这里 `fin` 传 0——GC 回收点不再调用第二次析构；
+    ///   - lower 的 `@managed` 构造点（T 是图类型、变量里存 4 字节句柄）传真实的
+    ///     析构索引 `fin`，销毁终点是 GC（§22.6），与 `gc_alloc` 完全一致。
+    /// `layout` 是 `cupel.gcmap` 的 layout id（0 = 保守扫描整块载荷）。
+    alloc_graph = 220,
+    // —— §22.3.1 第 6 条：`static` 局部的退出期逆序析构登记 ——
+    /// (i32 slot_addr, i32 dtor_fn) -> ()：首次初始化**成功后**把"静态槽地址 +
+    /// 析构函数索引"压进本实例的初始化顺序栈（运行期在 `SharedState` 上，见
+    /// `Vm::finalize_statics`）。`_start` 正常返回后 / trap 收口时按 **LIFO** 调用。
+    static_register = 221,
 };
 
 /// 导入项总数（下标上限 + 1）。表驱动代码用它定数组长度，避免"加了一行忘了改 7"。
 // 必须是**枚举值最大者**的 +1：lower 的 needed_ 数组按它开大小，
 // 新增 Rt 忘记同步会直接越界（Debug 下 assert，Release 下写坏内存）。
-// 目前最大枚举值 = 最后声明的 `once_abort = 219`；将来追加更大的编号时要同步这里。
-inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::once_abort) + 1;
+// 目前最大枚举值 = 最后声明的 `static_register = 221`；将来追加更大的编号时要同步这里。
+inline constexpr std::size_t kRtCount = static_cast<std::size_t>(Rt::static_register) + 1;
 
 /// 通道元素槽宽度（字节）。`chan<T>` 的 T 在 v0.3 限定为整数/布尔，
 /// 上栈时统一宽度到 i64——见 chan_send/chan_recv 的签名。
@@ -580,6 +598,8 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::once_begin: return "once_begin";
         case Rt::once_end: return "once_end";
         case Rt::once_abort: return "once_abort";
+        case Rt::alloc_graph: return "alloc_graph";
+        case Rt::static_register: return "static_register";
     }
     return "?";
 }
@@ -802,6 +822,10 @@ inline constexpr std::uint32_t kGcHeaderBytes = 16;
         case Rt::once_begin: return cupel::wasm::FuncType{{V::i32}, {V::i32}};
         case Rt::once_end:
         case Rt::once_abort: return cupel::wasm::FuncType{{V::i32}, {}};
+        // 用户语义账分配：与 gc_alloc 同形（size, finalizer, layout），另记 graph_bytes。
+        case Rt::alloc_graph: return cupel::wasm::FuncType{{V::i32, V::i32, V::i32}, {V::i32}};
+        // 退出期析构登记：静态槽地址 + 析构函数索引。
+        case Rt::static_register: return cupel::wasm::FuncType{{V::i32, V::i32}, {}};
         // mutex_new 返回句柄（与 file_open 同形）：宿主分配后把句柄交回脚本
         case Rt::mutex_new: return cupel::wasm::FuncType{{}, {V::i32}};
         case Rt::file_open: return cupel::wasm::FuncType{{V::i32}, {V::i32}};

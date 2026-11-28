@@ -605,4 +605,8 @@ FEAT-WAST-011	§16.3	`assert_malformed` 真判定：binary 载体交 `wasm::deco
 FEAT-INTERP-NAN-001	§11.3	浮点算术结果显式置 **quiet 位**（`quiet_nan32/64`）：`/O2` 下 `roundss`/`addss` 会原样带出 sNaN 载荷、不置 quiet；`copysign` 改纯位操作（不经 double，保留 sNaN payload）	done	Tests/Unit/interp/arith_test.cpp	2
 FEAT-PERF-002	§9.8	宿主调用**快路径**：`bind_host(..., resolver)` 在绑定期把每个 `cpp.*` 导入解析成 thunk 指针，逐调用直连——不再做 `thunk_of` 的线性扫描 + 3 次字符串比较 + `std::function` 分发（同二进制 A/B 实测 −8.5 ns/call）	done	Tests/Unit/lang/interop_test.cpp	2
 FEAT-F4-GC-005	§6.7	并发 GC **锁序**修复：清扫曾把 `gc_mu` 的 `lock_guard` 作用域包住整个清扫（`gc_mu → p.mu`），与分配路径 `p.mu → gc_mu`（`alloc_new_slab`）构成 ABBA 死锁；作用域收窄到"最后一次 drain"	done	Tests/Unit/lang/gc_test.cpp	2
+FEAT-TAIL-001	§16.2	wasm 尾调用提案：`return_call`(0x12) / `return_call_indirect`(0x13) 全链路（枚举/解码/校验/解释器/驱动）；**真正的尾调用**——复用当前帧的三个基址直接换被调函数，`frames.size()` 不增长	done	Tests/Unit/interp/control_test.cpp	3
+FEAT-INLINE-001	§26	函数内联 pass（`cupel.wasm:inlining` 分区）：叶子/无 loop/无 br_table/非导出/结果≤1/阈值内才内联；被内联体外包一层 `block` 占住"函数标签"槽位，因此 `br` 深度**一个都不用改**；`return` 改写成跳该 block	done	Tests/Unit/lower/control_flow_test.cpp	6
+FEAT-F22-STATIC-DTOR	§22.3.1	`static` 退出期**逆序**析构：非托管用户类型可作 static；初始化成功才登记 `(槽地址, 析构 thunk)`；`_start` 返回后（含 trap）按 LIFO 销毁，`~Vm` 兜底；登记表在 SharedState（worker 共享同一份静态对象，只登记不收尾）	done	Tests/Unit/lang/container_test.cpp	5
+FEAT-F22-ACCOUNT	§22.1	`make_unique` 用户对象账目单列：新增 `cupel.alloc_graph`（带对象头、计入 **graph_bytes**）；判据 `is_managed`/`dtor`/成员递归含图类型 → alloc_graph，否则仍 alloc（存储账）	done	Tests/Unit/lang/gc_test.cpp	1
 SYN-FUNC-007	§2.1	`operator+` / `operator[]` / `operator<=>` 声明名合并成单个标识符	done	Tests/Unit/syntax/parse_function_test.cpp	1

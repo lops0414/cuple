@@ -200,13 +200,16 @@ int main(int argc, char** argv) {
     std::string input{};
     std::size_t iterations{7};
     bool json{false};
+    bool optimize{false};
+    bool no_inline{false};
+    std::uint32_t inline_max{12};
     unsigned long long affinity{0};
 
     for (int i = 1; i < argc; ++i) {
         std::string_view a{argv[i]};
         if (a == "-h" || a == "--help") {
-            std::println("cupel-bench <src.cpp2> [--iterations=N] [--json]");
-            std::println("             [--cpus] [--affinity=<mask>]");
+            std::println("cupel-bench <src.cpp2> [--iterations=N] [--opt] [--no-inline]"
+                         " [--inline-max=N] [--json] [--cpus] [--affinity=<mask>]");
             std::println("  --cpus              打印物理核拓扑（P = 带超线程 / E = 不带）");
             std::println("  --affinity=0x..    绑核后再测（§6.10 要求同构核验收）");
             return 0;
@@ -217,6 +220,18 @@ int main(int argc, char** argv) {
         }
         if (a == "--json") {
             json = true;
+            continue;
+        }
+        if (a == "--opt") {
+            optimize = true;
+            continue;
+        }
+        if (a == "--no-inline") {
+            no_inline = true;
+            continue;
+        }
+        if (a.starts_with("--inline-max=")) {
+            inline_max = static_cast<std::uint32_t>(std::stoul(std::string{a.substr(13)}));
             continue;
         }
         if (a == "--cpus") {
@@ -256,12 +271,18 @@ int main(int argc, char** argv) {
     }
     if (affinity != 0) std::println("亲和性         0x{:x}", affinity);
 
+    // 优化开关对编译与执行两条计时路径都生效（否则两边跑的不是同一份产物）。
+    cupel::driver::CompileOptions copt{};
+    copt.lower.fold_constants = optimize;
+    copt.inline_calls = optimize && !no_inline;
+    copt.inline_max_instrs = inline_max;
+
     // 编译时间：中位数（含解码/校验，等价于脚本冷启动成本）
     std::vector<std::uint64_t> compile_ns{};
     std::size_t bytes = 0;
     for (std::size_t k = 0; k < iterations; ++k) {
         const auto t0 = now_ns();
-        auto compiled = cupel::driver::compile_file(input);
+        auto compiled = cupel::driver::compile_file(input, copt);
         const auto t1 = now_ns();
         if (!compiled.ok()) {
             cupel::driver::print_diagnostics(compiled.diagnostics, *compiled.source);
@@ -272,7 +293,7 @@ int main(int argc, char** argv) {
         compile_ns.push_back(t1 - t0);
     }
 
-    auto compiled = cupel::driver::compile_file(input);
+    auto compiled = cupel::driver::compile_file(input, copt);
     if (!compiled.ok()) return 1;
 
     // 执行时间：每次都用全新 VM（避免状态泄漏影响测量）
@@ -303,8 +324,15 @@ int main(int argc, char** argv) {
     const auto run_med = median(run_ns);
 
     if (json) {
+        // JSON 字符串里的 Windows 路径必须转义反斜杠，否则 `"input": "bench\x.cc2"`
+        // 是非法 JSON（\x 不是合法转义），下游解析器会直接拒绝整份输出。
+        std::string json_input{};
+        for (const char ch : input) {
+            if (ch == '\\' || ch == '"') json_input += '\\';
+            json_input += ch;
+        }
         std::println(R"({{)");
-        std::println(R"(  "input": "{}",)", input);
+        std::println(R"(  "input": "{}",)", json_input);
         std::println(R"(  "compile_ns": {},)", compile_med);
         std::println(R"(  "run_ns": {},)", run_med);
         std::println(R"(  "steps": {},)", steps);
@@ -323,6 +351,8 @@ int main(int argc, char** argv) {
     }
 
     std::println("输入           {}", input);
+    std::println("优化           {}", optimize ? (no_inline ? "-O1（内联关）" : "-O1（内联开）")
+                                                   : "-O0");
     std::println("编译中位数     {:.3f} ms", static_cast<double>(compile_med) / 1e6);
     std::println("执行中位数     {:.3f} ms", static_cast<double>(run_med) / 1e6);
     std::println("指令数         {}", steps);

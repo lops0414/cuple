@@ -186,7 +186,7 @@ auto is_unimplemented_instruction(std::string_view name) -> bool {
     };
     static constexpr std::string_view kExact[] = {
         "try",          "try_table", "catch",     "catch_all",   "delegate",
-        "throw",        "throw_ref", "rethrow",   "return_call", "return_call_indirect",
+        "throw",        "throw_ref", "rethrow",
         "return_call_ref", "call_ref", "br_on_null", "br_on_non_null", "br_on_cast",
         "br_on_cast_fail", "atomic.fence",
     };
@@ -499,6 +499,8 @@ private:
     /// 数据段索引（`memory.init $d` / `data.drop 1`）。
     auto resolve_data(const Node& n, std::uint32_t& index) -> bool;
     auto resolve_global(const Node& n, std::uint32_t& index) -> bool;
+    /// 表索引（`return_call_indirect $tab3 (type ...) ...` 里的那个操作数）。
+    auto resolve_table(const Node& n, std::uint32_t& index) -> bool;
     auto parse_global_type(const Node& n, wasm::ValType& t, bool& mut) -> bool;
     auto eval_init(const Node& n, const std::vector<std::uint64_t>& values,
                    std::uint64_t& out) -> bool;
@@ -533,6 +535,8 @@ private:
     std::vector<std::string> elem_names_{};
     /// 表/内存的标识符（只为 malformed 模式的重复名检查保留；不参与编码）。
     std::vector<std::string> table_names_{};
+    /// 表标识符 → 表索引：`return_call_indirect` 的 tableidx 允许写 `$tab`。
+    std::unordered_map<std::string, std::uint32_t> table_index_names_{};
     std::vector<std::string> memory_names_{};
     std::vector<ExportDef> exports_{};
     std::unordered_map<std::string, std::uint32_t> export_funcs_{};
@@ -1066,6 +1070,20 @@ auto ModuleCompiler::resolve_data(const Node& n, std::uint32_t& index) -> bool {
     return idx < data_.size();
 }
 
+auto ModuleCompiler::resolve_table(const Node& n, std::uint32_t& index) -> bool {
+    std::string name;
+    std::uint32_t idx = 0;
+    const bool named = parse_ref(n, name, idx);
+    if (named) {
+        const auto it = table_index_names_.find(name);
+        if (it == table_index_names_.end()) return false;
+        index = it->second;
+        return true;
+    }
+    index = idx;
+    return idx < tables_.size();
+}
+
 auto ModuleCompiler::resolve_global(const Node& n, std::uint32_t& index) -> bool {
     std::string name;
     std::uint32_t idx = 0;
@@ -1336,6 +1354,15 @@ auto ModuleCompiler::parse_imports() -> void {
                 t.min = 10;
                 t.max = 20;
                 t.has_max = true;
+                for (const auto& it : desc.items) {
+                    if (it.kind == Node::Kind::atom && it.text.starts_with("$")) {
+                        t.name = it.text.substr(1);
+                        break;
+                    }
+                }
+                if (!t.name.empty()) {
+                    table_index_names_[t.name] = static_cast<std::uint32_t>(tables_.size());
+                }
                 tables_.push_back(t);
             } else {
                 fail("不支持的 import 描述");
@@ -1457,6 +1484,15 @@ auto ModuleCompiler::parse_imports() -> void {
             t.min = 10;
             t.max = 20;
             t.has_max = true;
+            for (const auto& it : f->items) {
+                if (it.kind == Node::Kind::atom && it.text.starts_with("$")) {
+                    t.name = it.text.substr(1);
+                    break;
+                }
+            }
+            if (!t.name.empty()) {
+                table_index_names_[t.name] = static_cast<std::uint32_t>(tables_.size());
+            }
             tables_.push_back(t);
         }
     }
@@ -2057,6 +2093,15 @@ auto ModuleCompiler::parse_memories_tables() -> void {
                 t.min = 10;
                 t.max = 20;
                 t.has_max = true;
+                for (const auto& it : f->items) {
+                    if (it.kind == Node::Kind::atom && it.text.starts_with("$")) {
+                        t.name = it.text.substr(1);
+                        break;
+                    }
+                }
+                if (!t.name.empty()) {
+                    table_index_names_[t.name] = static_cast<std::uint32_t>(tables_.size());
+                }
                 tables_.push_back(t);
                 continue;
             }
@@ -2143,6 +2188,7 @@ auto ModuleCompiler::parse_memories_tables() -> void {
             for (const auto& ex : t.exports) {
                 exports_.push_back(ExportDef{ex, wasm::ExternKind::table, idx});
             }
+            if (!t.name.empty()) table_index_names_[t.name] = idx;
             tables_.push_back(std::move(t));
         }
     }
@@ -2684,9 +2730,10 @@ private:
                 }
                 break;
             }
-            case wasm::Op::call: {
+            case wasm::Op::call:
+            case wasm::Op::return_call: {
                 if (idx >= parent.items.size()) {
-                    why_ = "call 缺少函数";
+                    why_ = std::format("{} 缺少函数", opname);
                     return false;
                 }
                 if (!resolve_func(parent.items[idx], imm1)) return false;
@@ -2694,19 +2741,31 @@ private:
                 ++idx;
                 break;
             }
-            case wasm::Op::call_indirect: {
+            case wasm::Op::call_indirect:
+            case wasm::Op::return_call_indirect: {
                 uses_call_indirect_ = true;
+                // 尾调用提案的文本格式把 tableidx 放在 typeuse **之前**：
+                //   `return_call_indirect tableidx? typeuse`
+                // （call_indirect 的历史写法把 tableidx 放在末尾，下面保留原路径不动。）
+                if (op == wasm::Op::return_call_indirect && idx < parent.items.size() &&
+                    parent.items[idx].kind == Node::Kind::atom) {
+                    if (!mc_.resolve_table(parent.items[idx], imm2)) {
+                        why_ = "return_call_indirect 的表索引不支持";
+                        return false;
+                    }
+                    ++idx;
+                }
                 if (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::list &&
                     (parent.items[idx].is_list("type") || parent.items[idx].is_list("param") ||
                      parent.items[idx].is_list("result"))) {
                     const auto& tu = parent.items[idx];
                     if (tu.is_list("type")) {
                         if (tu.items.size() < 2 || !mc_.resolve_type(tu.items[1], imm1)) {
-                            why_ = "call_indirect 的 type 索引不支持";
+                            why_ = std::format("{} 的 type 索引不支持", opname);
                             return false;
                         }
                         if (mc_.types_[imm1].rewritten) {
-                            why_ = "call_indirect 使用了被 i32 占位改写的类型";
+                            why_ = std::format("{} 使用了被 i32 占位改写的类型", opname);
                             return false;
                         }
                     } else {
@@ -2715,23 +2774,25 @@ private:
                         if (mc_.malformed_mode() && tu.is_list("param") && tu.items.size() >= 2 &&
                             tu.items[1].kind == Node::Kind::atom &&
                             tu.items[1].text.starts_with("$")) {
-                            return reject("call_indirect 的 typeuse 缩写里不能给参数起名字");
+                            return reject(std::format(
+                                "{} 的 typeuse 缩写里不能给参数起名字", opname));
                         }
                         SignatureDecl sig{};
                         if (tu.is_list("param")) mc_.parse_params(tu, sig);
                         if (tu.is_list("result")) mc_.parse_results(tu, sig);
                         if (sig.unsupported) {
-                            why_ = "call_indirect 的签名不支持";
+                            why_ = std::format("{} 的签名不支持", opname);
                             return false;
                         }
                         imm1 = mc_.add_implicit_type(sig.type, false);
                     }
                     ++idx;
                 } else {
-                    why_ = "call_indirect 缺少 type use";
+                    why_ = std::format("{} 缺少 type use", opname);
                     return false;
                 }
-                if (idx < parent.items.size() && parent.items[idx].kind == Node::Kind::atom) {
+                if (op == wasm::Op::call_indirect && idx < parent.items.size() &&
+                    parent.items[idx].kind == Node::Kind::atom) {
                     std::uint64_t v = 0;
                     if (wast::detail::parse_u64(parent.items[idx].text, v)) {
                         imm2 = static_cast<std::uint32_t>(v);
@@ -2913,6 +2974,7 @@ private:
             case wasm::Op::br:
             case wasm::Op::br_if:
             case wasm::Op::call:
+            case wasm::Op::return_call:
             case wasm::Op::local_get:
             case wasm::Op::local_set:
             case wasm::Op::local_tee:
@@ -2927,6 +2989,7 @@ private:
                 break;
             }
             case wasm::Op::call_indirect:
+            case wasm::Op::return_call_indirect:
                 put_u32(out_, imm1);
                 put_u32(out_, imm2);
                 break;
@@ -3105,9 +3168,10 @@ private:
                 }
                 break;
             }
-            case wasm::Op::call: {
+            case wasm::Op::call:
+            case wasm::Op::return_call: {
                 if (i >= n.items.size() || n.items[i].kind != Node::Kind::atom) {
-                    why_ = "call 缺函数";
+                    why_ = std::format("{} 缺函数", opname);
                     return false;
                 }
                 if (!resolve_func(n.items[i], imm1)) return false;
@@ -3115,39 +3179,50 @@ private:
                 ++i;
                 break;
             }
-            case wasm::Op::call_indirect: {
+            case wasm::Op::call_indirect:
+            case wasm::Op::return_call_indirect: {
                 uses_call_indirect_ = true;
+                // 同 parse_flat：return_call_indirect 的 tableidx 在 typeuse 之前。
+                if (op == wasm::Op::return_call_indirect && i < n.items.size() &&
+                    n.items[i].kind == Node::Kind::atom) {
+                    if (!mc_.resolve_table(n.items[i], imm2)) {
+                        why_ = "return_call_indirect 的表索引不支持";
+                        return false;
+                    }
+                    ++i;
+                }
                 if (i < n.items.size() && n.items[i].kind == Node::Kind::list &&
                     (n.items[i].is_list("type") || n.items[i].is_list("param") ||
                      n.items[i].is_list("result"))) {
                     const auto& tu = n.items[i];
                     if (tu.is_list("type")) {
                         if (tu.items.size() < 2 || !mc_.resolve_type(tu.items[1], imm1)) {
-                            why_ = "call_indirect 的 type 索引不支持";
+                            why_ = std::format("{} 的 type 索引不支持", opname);
                             return false;
                         }
                         if (mc_.types_[imm1].rewritten) {
-                            why_ = "call_indirect 使用了被 i32 占位改写的类型";
+                            why_ = std::format("{} 使用了被 i32 占位改写的类型", opname);
                             return false;
                         }
                     } else {
                         if (mc_.malformed_mode() && tu.is_list("param") && tu.items.size() >= 2 &&
                             tu.items[1].kind == Node::Kind::atom &&
                             tu.items[1].text.starts_with("$")) {
-                            return reject("call_indirect 的 typeuse 缩写里不能给参数起名字");
+                            return reject(std::format(
+                                "{} 的 typeuse 缩写里不能给参数起名字", opname));
                         }
                         SignatureDecl sig{};
                         if (tu.is_list("param")) mc_.parse_params(tu, sig);
                         if (tu.is_list("result")) mc_.parse_results(tu, sig);
                         if (sig.unsupported) {
-                            why_ = "call_indirect 的签名不支持";
+                            why_ = std::format("{} 的签名不支持", opname);
                             return false;
                         }
                         imm1 = mc_.add_implicit_type(sig.type, false);
                     }
                     ++i;
                 } else {
-                    why_ = "call_indirect 缺 type use";
+                    why_ = std::format("{} 缺 type use", opname);
                     return false;
                 }
                 break;
@@ -3325,6 +3400,7 @@ private:
             case wasm::Op::br:
             case wasm::Op::br_if:
             case wasm::Op::call:
+            case wasm::Op::return_call:
             case wasm::Op::local_get:
             case wasm::Op::local_set:
             case wasm::Op::local_tee:
@@ -3339,6 +3415,7 @@ private:
                 break;
             }
             case wasm::Op::call_indirect:
+            case wasm::Op::return_call_indirect:
                 put_u32(out_, imm1);
                 put_u32(out_, imm2);
                 break;

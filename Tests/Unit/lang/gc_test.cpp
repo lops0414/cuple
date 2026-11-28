@@ -1090,6 +1090,75 @@ main: () -> int = {
                  expected_only.stats.graph_bytes);
 }
 
+// F22 / §22.1：`std::make_unique<T>` 的**用户对象**必须进第一本账 `graph_bytes`
+// （对象头 + 析构索引 + 字段图登记），纯数据对象仍是第二本账 `storage_bytes`。
+// 三个脚本都刻意不产生字符串/容器（无插值、无 println），所以 storage_bytes == 0
+// 就是"没落进存储账"的直接证据；观测返回值用 main 的整数返回码（不分配字符串）。
+CUPEL_TEST(gc, make_unique_object_accounting) {
+    // ① 图类型（自引用 ⇒ managed）：走 alloc_graph，graph > 0、storage == 0。
+    auto graph = run_source(R"(
+import std;
+Node: type = {
+    id: i32 = 0;
+    next: std::optional<Node> = {};
+}
+main: () -> int = {
+    p := std::make_unique<Node>();
+    p->id = 7;
+    return p->id;
+}
+)");
+    CUPEL_CHECK(graph.compiled);
+    if (!graph.compiled) return;
+    CUPEL_CHECK(graph.ran);
+    CUPEL_CHECK_EQ(graph.rc, std::int64_t{7});
+    // Node 载荷 = 4（id）+ 4（optional 句柄）。
+    CUPEL_CHECK(graph.stats.graph_bytes >= 8u);
+    CUPEL_CHECK_EQ(graph.stats.storage_bytes, 0u);
+    // 对账：lower 产物全部走 alloc_graph ⇒ 第一本账 == GC 分区累计。
+    CUPEL_CHECK_EQ(graph.stats.graph_bytes, graph.stats.total_bytes);
+
+    // ② 有用户析构的值类型：对象头必须能登记析构索引 ⇒ 同样进第一本账。
+    auto dtor = run_source(R"(
+import std;
+Tracked: type = {
+    id: i32 = 0;
+    operator=: (out this, v: i32) = { id = v; }
+    operator=: (move this) = { id = id + 100; }
+}
+main: () -> int = {
+    p := std::make_unique<Tracked>();
+    p->id = 5;
+    return p->id;
+}
+)");
+    CUPEL_CHECK(dtor.compiled);
+    if (!dtor.compiled) return;
+    CUPEL_CHECK(dtor.ran);
+    CUPEL_CHECK_EQ(dtor.rc, std::int64_t{5});
+    CUPEL_CHECK(dtor.stats.graph_bytes >= 4u);
+    CUPEL_CHECK_EQ(dtor.stats.storage_bytes, 0u);
+
+    // ③ 平凡值类型（无析构、无图字段）：仍是 `cupel.alloc` 原始存储 ⇒ 存储账，
+    //    graph 必须为 0（这是"用户语义账没有被通用分配污染"的反向证据）。
+    auto plain = run_source(R"(
+import std;
+Box: type = { v: i32 = 0; w: i32 = 0; }
+main: () -> int = {
+    p := std::make_unique<Box>();
+    p->v = 9;
+    return p->v;
+}
+)");
+    CUPEL_CHECK(plain.compiled);
+    if (!plain.compiled) return;
+    CUPEL_CHECK(plain.ran);
+    CUPEL_CHECK_EQ(plain.rc, std::int64_t{9});
+    CUPEL_CHECK_EQ(plain.stats.graph_bytes, 0u);
+    CUPEL_CHECK(plain.stats.storage_bytes >= 8u);
+    CUPEL_CHECK_EQ(plain.stats.total_bytes, 0u);  // 没碰 GC 分区
+}
+
 // FEAT-GC-031（§22.1 归位验收）：三个"只做一件事"的小程序，分别打印三本账。
 // ① expected 失败构造：箱子（24B/次）→ `runtime_bytes`，`storage_bytes` 必须为 0；
 // ② 大量字符串拼接：每次 `str_concat` 的缓冲 → `storage_bytes`，`graph_bytes` 必须为 0；

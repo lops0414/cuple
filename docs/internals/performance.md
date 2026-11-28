@@ -366,6 +366,35 @@ worker 各自高强度分配的基准（`bench/thread_scaling` 目前主要压�
 （parse 33 + sema 24 + lower 75 + check 24），距 -O1 的 120ms 还差一段，
 主要剩余空间在 lower 的函数体降级（每函数三次预扫描遍历）与自校验。
 
+## 线程扩展性验收口径（§6.10）
+
+**本机拓扑（2026-11-28 实测，`cupel-bench --cpus`）**：22 个逻辑处理器 =
+**6 个 P 核（带超线程，12 逻辑，mask `0xffc03`）** + **10 个 E 类核（不带 SMT，mask `0x3003fc`）**。
+
+判据：按 `RelationProcessorCore` 枚举物理核，`Flags` bit0（`LTP_PC_SMT`）为 1 即带超线程
+（Intel 的 P 核）——不依赖 `EfficiencyClass`，也不依赖猜。
+
+**为什么必须绑核**：§6.10 要求「8 核 ≥6.5×」，而这台机器**没有 8 个同构核**——
+8 个线程只能落成 6P+2E 或 8E，两种组合的分母都不一样（P 核单核快、E 核慢）。
+不把核组分开测，这个数字**永远得不出结论**，只会得到"异构混跑"的既不是线性也不是串行的怪数。
+
+**可复现命令**：
+
+```powershell
+cupel-bench --cpus                                        # 打印 P/E 两组与各自 mask
+python bench/diag/gen_indep.py --out build/perfrun --tasks 1,2,3,4,5,6
+cupel-bench build/perfrun/indep_6.cc2 --iterations=5 --affinity=0xffc03   # 6 个 P 核
+python bench/diag/gen_indep.py --out build/perfrun --tasks 1,2,3,4,5,6,7,8
+cupel-bench build/perfrun/indep_8.cc2 --iterations=5 --affinity=0x3fc     # 8 个 E 核
+```
+
+**测量前提（踩过的坑）**：这台机器上**并行跑构建/测试会让数字完全失效**——
+同一组配置测出来 1 任务 44ms、2 任务 103ms、6 任务 113ms，毫无单调性。
+所以扩展性测量必须在**没有并发编译/测试**时做，且绑核只解决"跑在哪些核"、
+不能解决"被别的进程抢"。
+
+（本节数字待机器空闲后补，见 TODO §6.10。）
+
 ## 互操作调用开销（§9.8 预算）
 
 日期：2026-11-24；Windows Release 构建；工具 `tools/interop-bench.cpp`（`interop-bench`）。

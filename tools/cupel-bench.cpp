@@ -12,6 +12,8 @@ import cupel.interp;
 extern "C" {
 __declspec(dllimport) void* __stdcall GetCurrentProcess();
 __declspec(dllimport) int __stdcall K32GetProcessMemoryInfo(void*, void*, unsigned long);
+__declspec(dllimport) int __stdcall GetLogicalProcessorInformation(void*, unsigned long*);
+__declspec(dllimport) int __stdcall SetProcessAffinityMask(void*, unsigned long long);
 }
 #endif
 
@@ -58,6 +60,65 @@ namespace {
     return v[v.size() / 2];
 }
 
+
+/// 物理核拓扑：按 `RelationProcessorCore` 枚举物理核，`Flags` bit0（`LTP_PC_SMT`）为 1
+/// 即"带超线程"的核（Intel 的 P 核）。E 核不带 SMT —— 这是不依赖 `EfficiencyClass`
+/// 也能把 P/E 分开的最稳判据（用户 2026-11-28 指出）。
+///
+/// 为什么需要它：§6.10 的「8 核 ≥6.5×」必须在**同构核**上验收。本机是 6P(带 HT) + 10E，
+/// 8 个线程必然落进异构集合（6P+2E 或 8E），不把核组分开测就永远得不出结论。
+struct CoreGroup {
+    unsigned long long mask{0};
+    unsigned count{0};
+};
+
+struct Topology {
+    CoreGroup p{};
+    CoreGroup e{};
+    std::vector<std::pair<unsigned long long, unsigned>> cores{};  // (mask, bit0 是否 SMT)
+};
+
+[[nodiscard]] auto topology() -> Topology {
+    Topology out{};
+#if defined(_WIN32)
+    // `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` 在 x64 上是 32 字节（8 mask + 4 rel + 4 pad + 16 union）。
+    struct Slpi {
+        unsigned long long mask;
+        unsigned int relationship;
+        unsigned int pad;
+        unsigned char flags;
+        unsigned char tail[15];
+    };
+    static_assert(sizeof(Slpi) == 32);
+    unsigned long len = 0;
+    (void)GetLogicalProcessorInformation(nullptr, &len);
+    if (len == 0) return out;
+    std::vector<char> buf(len);
+    if (GetLogicalProcessorInformation(buf.data(), &len) == 0) return out;
+    const auto n = len / sizeof(Slpi);
+    const auto* info = reinterpret_cast<const Slpi*>(buf.data());
+    for (std::size_t i = 0; i < n; ++i) {
+        if (info[i].relationship != 0) continue;  // 0 = RelationProcessorCore
+        const bool smt = (info[i].flags & 1u) != 0;
+        out.cores.emplace_back(info[i].mask, smt ? 1u : 0u);
+        auto& g = smt ? out.p : out.e;
+        g.mask |= info[i].mask;
+        g.count += 1;   // 物理核个数（不是逻辑处理器个数；带 HT 的核 mask 有两位）
+    }
+#endif
+    return out;
+}
+
+[[nodiscard]] auto set_affinity(unsigned long long mask) -> bool {
+#if defined(_WIN32)
+    if (mask == 0) return true;
+    return SetProcessAffinityMask(GetCurrentProcess(), mask) != 0;
+#else
+    (void)mask;
+    return true;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,11 +126,15 @@ int main(int argc, char** argv) {
     std::string input{};
     std::size_t iterations{7};
     bool json{false};
+    unsigned long long affinity{0};
 
     for (int i = 1; i < argc; ++i) {
         std::string_view a{argv[i]};
         if (a == "-h" || a == "--help") {
             std::println("cupel-bench <src.cpp2> [--iterations=N] [--json]");
+            std::println("             [--cpus] [--affinity=<mask>]");
+            std::println("  --cpus              打印物理核拓扑（P = 带超线程 / E = 不带）");
+            std::println("  --affinity=0x..    绑核后再测（§6.10 要求同构核验收）");
             return 0;
         }
         if (a.starts_with("--iterations=")) {
@@ -78,6 +143,26 @@ int main(int argc, char** argv) {
         }
         if (a == "--json") {
             json = true;
+            continue;
+        }
+        if (a == "--cpus") {
+            const auto t = topology();
+            std::println("逻辑处理器 {}", t.cores.empty() ? 0 : std::accumulate(
+                t.cores.begin(), t.cores.end(), 0u,
+                [](unsigned acc, const auto& c) { return acc + static_cast<unsigned>(std::popcount(c.first)); }));
+            for (const auto& [mask, smt] : t.cores) {
+                std::println("  物理核 mask=0x{:x} {}{}", mask, smt ? "P(带超线程)" : "E",
+                             static_cast<unsigned>(std::popcount(mask)) > 1 ? "（2 逻辑）" : "");
+            }
+            std::println("P 组 {} 个物理核（{} 个逻辑）mask=0x{:x}", t.p.count,
+                         static_cast<unsigned>(std::popcount(t.p.mask)), t.p.mask);
+            std::println("E 组 {} 个物理核（{} 个逻辑）mask=0x{:x}", t.e.count,
+                         static_cast<unsigned>(std::popcount(t.e.mask)), t.e.mask);
+            std::println("（§6.10 的「8 核 ≥6.5×」请在**同一组**内验收：用 --affinity= 绑到 P 组或 E 组）");
+            return 0;
+        }
+        if (a.starts_with("--affinity=")) {
+            affinity = std::stoull(std::string{a.substr(11)}, nullptr, 0);
             continue;
         }
         if (!a.empty() && a.front() != '-') {
@@ -92,6 +177,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (iterations == 0) iterations = 1;
+    if (!set_affinity(affinity)) {
+        std::println(std::cerr, "cupel-bench: 设置亲和性 0x{:x} 失败", affinity);
+        return 2;
+    }
+    if (affinity != 0) std::println("亲和性         0x{:x}", affinity);
 
     // 编译时间：中位数（含解码/校验，等价于脚本冷启动成本）
     std::vector<std::uint64_t> compile_ns{};

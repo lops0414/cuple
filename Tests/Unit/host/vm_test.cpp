@@ -182,7 +182,8 @@ main: () -> int = {
 
 CUPEL_TEST(host_vm, run_program_links_modules_and_prints) {
     // ① 两文件真的跑出正确输出：math.cc2 的 add/scale/hello 被 app.cc2 import 并调用。
-    const auto math = write_text_file("link_math.cc2", R"(import std;
+    const auto math = write_text_file("link_math.cc2", R"(module link_math;
+import std;
 
 add: (a: int, b: int) -> int = {
     return a + b;
@@ -197,7 +198,8 @@ hello: () -> int = {
     return 1;
 }
 )");
-    const auto app = write_text_file("link_app.cc2", R"(import std;
+    const auto app = write_text_file("link_app.cc2", R"(module link_app;
+import std;
 import link_math;
 
 main: () -> int = {
@@ -241,7 +243,8 @@ main: () -> int = {
 
 CUPEL_TEST(host_vm, run_program_reports_missing_module) {
     // ②a `import` 了一个不存在的模块：错误码 + 位置（import 那一行）。
-    const auto app = write_text_file("link_missing_module_app.cc2", R"(import std;
+    const auto app = write_text_file("link_missing_module_app.cc2", R"(module link_missing_module_app;
+import std;
 import link_no_such_module;
 
 main: () -> int = {
@@ -255,18 +258,21 @@ main: () -> int = {
     const auto& diags = vm.last_diagnostics();
     // 缺模块是**链接域**错误（E_LINK_0501），不是语义错误——修法在命令行输入而不是脚本。
     CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_module, "link_no_such_module"));
-    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 2; }));
+    // 第 3 行（`module ...;` 占第 1 行之后，import 落在这里）——位置必须指到那条 import。
+    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 3; }));
 }
 
 CUPEL_TEST(host_vm, run_program_reports_missing_symbol) {
     // ②b 模块存在但没有这个导出：指到调用点，不是一句"未声明的函数"。
-    const auto math = write_text_file("link_missing_symbol_math.cc2", R"(import std;
+    const auto math = write_text_file("link_missing_symbol_math.cc2", R"(module link_missing_symbol_math;
+import std;
 
 add: (a: int, b: int) -> int = {
     return a + b;
 }
 )");
-    const auto app = write_text_file("link_missing_symbol_app.cc2", R"(import std;
+    const auto app = write_text_file("link_missing_symbol_app.cc2", R"(module link_missing_symbol_app;
+import std;
 import link_missing_symbol_math;
 
 main: () -> int = {
@@ -281,12 +287,14 @@ main: () -> int = {
     const auto& diags = vm.last_diagnostics();
     CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_export, "没有导出"));
     CUPEL_CHECK(has_diag(diags, ErrCode::link_missing_export, "nope"));
-    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 5; }));
+    // 调用点在 `module`/`import` 之后：第 6 行（模块声明占掉第 1 行）。
+    CUPEL_CHECK(std::ranges::any_of(diags, [](const Diagnostic& d) { return d.pos.line == 6; }));
 }
 
 CUPEL_TEST(host_vm, run_program_reports_duplicate_definition) {
     // ③a 同一模块里两个同名函数 = 重复导出：直发路径必须报 E_SEMA_0204（旧实现静默覆盖）。
-    const auto app = write_text_file("link_dup_def.cc2", R"(import std;
+    const auto app = write_text_file("link_dup_def.cc2", R"(module link_dup_def;
+import std;
 
 f: () -> int = {
     return 1;
@@ -322,7 +330,8 @@ CUPEL_TEST(host_vm, link_check_reports_signature_mismatch) {
     //    app.wasm 按 v1 的 sig_math::add(i32,i32)->i32 编译；链接时给的是 v2
     //    sig_math::add(i64,i64)->i64 —— 导入/导出表对不上，必须报出来。
     //    依赖模块用 `export_all` 编成 .wasm（等价 CLI 的 `cupelc foo.cc2 --export-all`）。
-    const auto v1_src = std::string{R"(import std;
+    const auto v1_src = std::string{R"(module sig_math;
+import std;
 
 add: (a: int, b: int) -> int = {
     return a + b;
@@ -334,7 +343,8 @@ add: (a: int, b: int) -> int = {
     CUPEL_CHECK(v1.ok());
     write_wasm_file("sigv1/sig_math.wasm", v1.wasm);
 
-    const auto app_src = write_text_file("sig_app.cc2", R"(import std;
+    const auto app_src = write_text_file("sig_app.cc2", R"(module sig_app;
+import std;
 import sig_math;
 
 main: () -> int = {

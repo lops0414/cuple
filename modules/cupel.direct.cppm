@@ -1706,6 +1706,13 @@ auto Emitter::collect_signatures() -> bool {
             if (i <= last && toks()[i].kind == Tok::semicolon) ++i;
             continue;
         }
+        if (k == Tok::kw_module) {
+            // `module foo;` / `module;`：模块身份由 driver 扫描声明决定（用户 2026-11-28 裁定
+            // "必须要有 module foo; 声明语法"），直发器只跳过它，不参与发射。
+            while (i <= last && toks()[i].kind != Tok::semicolon && toks()[i].kind != Tok::eof) ++i;
+            if (i <= last && toks()[i].kind == Tok::semicolon) ++i;
+            continue;
+        }
         if (k == Tok::identifier && i + 2 <= last && toks()[i + 1].kind == Tok::colon &&
             toks()[i + 2].kind == Tok::l_paren) {
             std::string_view name{};
@@ -1951,6 +1958,15 @@ auto Emitter::run() -> Result {
             while (!at_end() && kind() != Tok::semicolon) (void)take();
             if (!match(Tok::semicolon)) {
                 (void)bail("import 声明缺少 ';'");
+                return finish_module();
+            }
+            continue;
+        }
+        if (kind() == Tok::kw_module) {
+            // `module foo;`：模块身份由 driver 按声明决定，这里只想跳过去。
+            while (!at_end() && kind() != Tok::semicolon) (void)take();
+            if (!match(Tok::semicolon)) {
+                (void)bail("module 声明缺少 ';'");
                 return finish_module();
             }
             continue;

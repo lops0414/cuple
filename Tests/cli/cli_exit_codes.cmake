@@ -194,9 +194,11 @@ endif()
 #   b) 产物链路 `--export-all` → 编译依赖方 → `--link` 三件套都能走通。
 if(DEFINED CUPELC AND DEFINED OUT)
     file(WRITE "${OUT}/linkcli_math.cc2"
-         "import std;\n\nadd: (a: int, b: int) -> int = {\n    return a + b;\n}\n\nmul: (a: int, b: int) -> int = {\n    return a * b;\n}\n")
+         "module linkcli_math;
+import std;\n\nadd: (a: int, b: int) -> int = {\n    return a + b;\n}\n\nmul: (a: int, b: int) -> int = {\n    return a * b;\n}\n")
     file(WRITE "${OUT}/linkcli_app.cc2"
-         "import std;\nimport linkcli_math;\n\nmain: () -> int = {\n    std::println(\"add = {}\", linkcli_math::add(2, 3));\n    std::println(\"mul = {}\", linkcli_math::mul(4, 5));\n    return 0;\n}\n")
+         "module linkcli_app;
+import std;\nimport linkcli_math;\n\nmain: () -> int = {\n    std::println(\"add = {}\", linkcli_math::add(2, 3));\n    std::println(\"mul = {}\", linkcli_math::mul(4, 5));\n    return 0;\n}\n")
     math(EXPR n "${checks} + 1")
     set(checks ${n})
     execute_process(COMMAND "${CUPELC}" "${OUT}/linkcli_app.cc2" "${OUT}/linkcli_math.cc2" --run

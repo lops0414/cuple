@@ -110,8 +110,9 @@ struct CompileResult {
 // ————————————————————————————————————————————————————————————————
 // 多模块编译与链接（§8：模块系统映射 wasm import/export section）
 //
-// 一个 `.cc2` = 一个 wasm 模块；模块名 = 源文件主干（`foo.cc2` → `foo`，因为语言目前
-// 没有 `module name;` 声明，只有无名的 `module;`）。`import foo;` 解析到同名模块的
+// 一个 `.cc2` = 一个 wasm 模块；模块名 = 文件里 `module foo;` 的**声明**（不按文件名推断，
+// 用户 2026-11-28 裁定："必须要有 module foo; 声明语法，不然直接拒绝"）。
+// `import foo;` 解析到同名模块的
 // **export 段**：依赖方按符号发 wasm import，链接器负责把 import 与 export 对上。
 //
 // 产物形态（初稿 §8 "跨模块调用 = wasm import 函数 + 运行时链接器"）：
@@ -130,8 +131,12 @@ struct ScriptModuleExport {
 
 /// 多模块编译结果里的一个模块。
 struct ProgramModule {
-    /// 模块名 = 源文件主干（`foo.cc2` → `foo`）；`import foo;` 按它匹配。
+    /// 模块名 = 源文件里 `module <名字>;` 的**声明**；`import foo;` 按它匹配。
+    /// **不按文件名推断**（用户 2026-11-28 裁定："必须要有 module foo; 声明语法，不然直接拒绝"）。
+    /// `.wasm` 输入取文件主干（那是已编译产物，没有源码声明可读）。
     std::string name{};
+    /// 源码里是否出现了**具名** `module <名字>;` 声明。
+    bool declares_module{false};
     std::string path{};
     std::shared_ptr<SourceFile> source{};
     /// 本模块的诊断（编译 + 链接检查），位置相对 `source`。
@@ -1370,13 +1375,35 @@ auto compile_file(const std::string& path, CompileOptions opt) -> CompileResult 
 
 namespace {
 
-/// 模块名 = 源文件主干（`dir/foo.cc2` → `foo`）。语言目前只有无名 `module;` 声明，
-/// 所以文件名就是模块身份——这一点必须写进文档与诊断，不能让用户猜。
-[[nodiscard]] auto module_name_of(const std::string& path) -> std::string {
-    const std::filesystem::path p{path};
-    auto stem = p.stem().string();
-    if (stem.empty()) stem = p.filename().string();
-    return stem;
+/// 扫描源文件里的 `module <名字>;` 声明，取出**模块身份**。
+///
+/// **模块身份只能来自声明，绝不按文件名推断**（用户 2026-11-28 裁定：
+/// "必须要有 module foo; 声明语法，不然直接拒绝"）。所以这里做一次 token 级扫描：
+/// 不建 AST、不看第 2 条以后的 `module` 出现的其它语境（`module` 是关键字，
+/// 只有语句开头这一种合法位置，误判风险极低）。
+/// 返回 `{}` 表示"没有具名声明"——调用方据此决定是拒绝还是当作单文件脚本。
+[[nodiscard]] auto scan_module_decl(const std::shared_ptr<const SourceFile>& src) -> std::string {
+    auto ts = syntax::tokenize(src);
+    const auto& toks = ts.tokens;
+    for (std::size_t i = 0; i + 1 < toks.size(); ++i) {
+        if (toks[i].kind != syntax::Tok::kw_module) continue;
+        if (toks[i + 1].kind == syntax::Tok::semicolon) return {};  // 无名 module;
+        std::string name;
+        for (auto j = i + 1; j < toks.size(); ++j) {
+            const auto k = toks[j].kind;
+            if (k == syntax::Tok::identifier || k == syntax::Tok::kw_type) {
+                name += std::string{ts.text_of(toks[j])};
+            } else if (k == syntax::Tok::colon_colon) {
+                name += "::";
+            } else if (k == syntax::Tok::dot) {
+                name += ".";
+            } else {
+                break;
+            }
+        }
+        return name;
+    }
+    return {};
 }
 
 struct ScriptImportDecl {
@@ -1464,7 +1491,6 @@ auto compile_program(const std::vector<std::string>& paths, CompileOptions opt) 
     mods.reserve(paths.size());
     for (const auto& p : paths) {
         ProgramModule m{};
-        m.name = module_name_of(p);
         m.path = p;
         const bool is_wasm = std::filesystem::path{p}.extension() == ".wasm";
         auto text = read_file(p);
@@ -1476,9 +1502,16 @@ auto compile_program(const std::vector<std::string>& paths, CompileOptions opt) 
         }
         if (!is_wasm) {
             m.source = std::make_shared<SourceFile>(std::move(*text), p);
+            // **模块身份只认声明**：文件名不参与（用户 2026-11-28 裁定）。
+            m.name = scan_module_decl(m.source);
+            m.declares_module = !m.name.empty();
             mods.push_back(std::move(m));
             continue;
         }
+        // `.wasm` 输入：已编译产物，没有源码里的 `module <名字>;` 可读，
+        // 所以**只能**取文件主干当模块身份（这是唯一一处允许用文件名的地方，
+        // 因为它不是"推断源码身份"，而是"给没有身份的二进制起个引用名"）。
+        m.name = std::filesystem::path{p}.stem().string();
         std::vector<std::byte> bytes(text->size());
         if (!bytes.empty()) std::memcpy(bytes.data(), text->data(), text->size());
         auto decoded = wasm::decode(bytes);
@@ -1516,9 +1549,33 @@ auto compile_program(const std::vector<std::string>& paths, CompileOptions opt) 
             if (mods[j].name != mods[i].name) continue;
             mods[i].diagnostics.push_back(Diagnostic{
                 ErrCode::sema_duplicate_symbol, SourcePos{}, Span{0, 0},
-                std::format("模块名 '{}' 重复（{} 与 {}）——模块名由源文件主干决定，"
-                            "两个同名模块的导出表无法决议",
+                std::format("模块名 '{}' 重复（{} 与 {}）——两处 `module` 声明同名，"
+                            "两张导出表无法决议",
                             mods[i].name, mods[j].path, mods[i].path)});
+        }
+    }
+
+    // 1.5) **模块身份必须显式声明**（用户 2026-11-28 裁定："必须要有 module foo; 声明语法，
+    //      不然直接拒绝"）。判据：只要一个源码模块需要"被当作模块对待"，就必须有具名声明——
+    //      ① 它被别的模块 `import`；② 本次编译要求导出（`--export-all`）；
+    //      ③ 本次是多文件链接（链在一起的东西必须有身份，否则诊断里的模块名无从谈起）。
+    //      单文件脚本（无 import、不导出、单独编译运行）不受影响：那是"脚本"，不是"模块"。
+    {
+        std::set<std::string> imported_names{};
+        for (const auto& m : mods) {
+            if (!m.source) continue;
+            for (const auto& d : scan_script_imports(m.source)) imported_names.insert(d.name);
+        }
+        const bool linking = mods.size() > 1;
+        for (auto& m : mods) {
+            if (!m.source || m.declares_module) continue;
+            if (!linking && !opt.export_all) continue;   // 单文件脚本：允许无名
+            m.diagnostics.push_back(Diagnostic{
+                ErrCode::link_module_undeclared, SourcePos{1, 1}, Span{0, 0},
+                std::format("'{}' 缺少 `module <名字>;` 声明——模块身份必须显式声明，"
+                            "**不按文件名推断**。请在文件首行（`import` 之前）加一行，"
+                            "例如 `module {};`",
+                            m.path, std::filesystem::path{m.path}.stem().string())});
         }
     }
 
@@ -1536,7 +1593,7 @@ auto compile_program(const std::vector<std::string>& paths, CompileOptions opt) 
                     // 用 0501 让人一眼看出该改命令行输入，而不是去翻脚本。
                     ErrCode::link_missing_module, d.pos, Span{0, 0},
                     std::format("`import {};` 解析不到模块 '{}'——本次编译的输入里"
-                                "没有 {}.cc2（模块名 = 源文件主干）",
+                                "没有声明 `module {};` 的文件（模块身份只认声明，不按文件名推断）",
                                 d.name, d.name, d.name)});
             }
         }

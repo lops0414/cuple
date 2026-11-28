@@ -105,6 +105,7 @@ enum class ErrCode : u32 {
     link_missing_module = 501,       // E_LINK_0501 脚本模块（另一个 .cc2/.wasm）不在输入集合里
     link_missing_export = 502,       // E_LINK_0502 模块在，但没有该导出符号
     link_signature_mismatch = 503,   // E_LINK_0503 导入与导出的 FuncType 不一致
+    link_module_undeclared = 504,    // E_LINK_0504 源码缺 `module <名字>;` 声明
 };
 
 /// 脚本侧 `std::error` 的稳定错误码（§10 错误模型 / §23.5）。
@@ -312,6 +313,7 @@ auto to_code_string(ErrCode c) noexcept -> std::string_view {
         case ErrCode::link_missing_module: return "E_LINK_0501";
         case ErrCode::link_missing_export: return "E_LINK_0502";
         case ErrCode::link_signature_mismatch: return "E_LINK_0503";
+        case ErrCode::link_module_undeclared: return "E_LINK_0504";
     }
     return "E_UNKNOWN";
 }
@@ -368,6 +370,7 @@ auto describe(ErrCode c) noexcept -> std::string_view {
         case ErrCode::link_missing_module: return "脚本模块不在本次链接的输入集合里";
         case ErrCode::link_missing_export: return "脚本模块存在，但没有导出该符号";
         case ErrCode::link_signature_mismatch: return "导入符号与导出符号的类型签名不一致";
+        case ErrCode::link_module_undeclared: return "源码缺少 `module <名字>;` 声明";
     }
     return "未知错误";
 }

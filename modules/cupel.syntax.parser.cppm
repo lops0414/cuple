@@ -1004,8 +1004,29 @@ auto Parser::parse_item() -> coro::Task<NodeId> {
     }
     if (check(Tok::kw_module)) {
         take();
+        // `module;`（无名）允许：单文件编译里它没有副作用。
+        // `module foo;` / `module a.b;` / `module a::b;` 记下**模块身份**——
+        // 多模块链接时这就是导出表的 key，**不按源文件名推断**（用户 2026-11-28 裁定）。
+        if (check(Tok::semicolon)) {
+            take();
+            ast_->set_module_name({});
+            co_return kNoNode;
+        }
+        std::string name;
+        while (check(Tok::identifier) || check(Tok::kw_type)) {
+            name += std::string{ts_.text_of(take())};
+            if (check(Tok::colon_colon)) { take(); name += "::"; continue; }
+            if (check(Tok::dot)) { take(); name += "."; continue; }
+            break;
+        }
+        if (name.empty()) {
+            report(ErrCode::syn_invalid_decl, peek(),
+                   "`module` 后面要么是 `;`（无名模块），要么是模块名");
+            co_return kNoNode;
+        }
         if (!expect(Tok::semicolon)) co_return kNoNode;
-        co_return kNoNode;  // module; 声明在单文件编译里无副作用
+        ast_->set_module_name(std::move(name));
+        co_return kNoNode;
     }
     if (check(Tok::kw_import)) {
         const auto t = take();

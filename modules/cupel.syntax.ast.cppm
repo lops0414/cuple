@@ -286,6 +286,20 @@ public:
         return static_cast<NodeId>(nodes_.size() - 1);
     }
 
+    // —— 模块声明（`module foo;`）——
+    //
+    // **模块身份只来自这条声明，绝不按文件名推断**（用户 2026-11-28 裁定）。
+    // 用字段而不是新增节点：AST dump 的 golden 快照不能因为"多了一个 module 节点"而变，
+    // 而 `module;`（无名）在单文件编译里本来就没有副作用。
+    void set_module_name(std::string name) {
+        module_name = std::move(name);
+        has_module_decl = true;
+    }
+    /// 是否出现了 `module` 声明（含无名的 `module;`）。
+    [[nodiscard]] auto declared_module() const noexcept -> bool { return has_module_decl; }
+    /// 声明的模块名；无名 `module;` 或没有声明时为空。
+    [[nodiscard]] auto module() const noexcept -> const std::string& { return module_name; }
+
     [[nodiscard]] auto node(NodeId id) noexcept -> Node& { return nodes_[id]; }
     [[nodiscard]] auto node(NodeId id) const noexcept -> const Node& { return nodes_[id]; }
     [[nodiscard]] auto node_count() const noexcept -> std::size_t { return nodes_.size(); }
@@ -616,6 +630,9 @@ private:
 
     /// 节点池用 deque：泛型实例化会在分析途中追加节点，vector 扩容会让
     /// 分析器手里持有的 `Node&` 悬垂（`n.type` 写坏是那种 bug 的表现）。
+    std::string module_name{};
+    bool has_module_decl{false};
+
     std::deque<Node> nodes_{};
     std::vector<std::string> names_{};
     std::unordered_map<std::string, std::uint32_t> name_index_{};

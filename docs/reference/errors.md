@@ -127,6 +127,11 @@ file.cpp2:2:21: E_SEMA_0202 'f' 需要 1 个实参，实际 2
 | `E_LINK_0501` | `link_missing_module` | 脚本模块不在本次链接的输入集合里 | `cupelc a.cc2 --run` 而 `a.cc2` 里有 `import math;`，却没把 `math.cc2`/`math.wasm` 传进来 |
 | `E_LINK_0502` | `link_missing_export` | 模块存在，但没有该导出符号 | `math::add(...)` 而 `math` 模块没导出 `add` |
 | `E_LINK_0503` | `link_signature_mismatch` | 导入符号与导出符号的类型签名不一致 | `math.wasm` 的 `add` 是 `(i32,i32)->i32`，调用方按 `(i64,i64)->i64` 导入 |
+| `E_LINK_0504` | `link_module_undeclared` | 源码缺 `module <名字>;` 声明 | 多文件链接时被 `import` 的那个 `.cc2` 没写 `module math;` |
+
+**模块身份只来自声明**：`import foo;` 匹配的是对方 `module foo;` 里的名字，**不按文件名推断**。
+单文件脚本（没有任何 `import`、不导出）可以不写 `module`；一旦作为**被依赖的模块**参与链接，
+或编译时要求导出（`--export-all`），就必须有具名声明。
 
 **脚本模块 vs 宿主模块**：`0501`–`0503` 管的是**脚本模块之间**的链接（另一个 `.cc2` 编出的
 wasm 模块，经 import/export 段 + 运行时链接器绑定）；`0500` 管的是**宿主导入**（`cpp.*` / `cupel.*`，

@@ -994,3 +994,43 @@ CUPEL_TEST(driver, repl_render_and_format) {
     const std::span<const std::string> no_candidates{};
     CUPEL_CHECK(driver::repl_format_candidates(no_candidates, 80).empty());
 }
+
+CUPEL_TEST(driver, module_declaration_is_the_only_identity_source) {
+    // 用户 2026-11-28 裁定："必须要有 module foo; 声明语法，不然直接拒绝"。
+    // 即模块身份**只认声明**，不按文件名推断：
+    //   ① 有声明 → 能链接（`import math;` 找到 `module math;` 的文件，文件名无所谓）；
+    //   ② 缺声明但作为依赖参与链接 → E_LINK_0504，直接拒绝；
+    //   ③ 缺声明的**单文件脚本**仍然合法（那是脚本，不是模块）。
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "cupel_mod_decl";
+    fs::create_directories(dir);
+    // 故意让**文件名**与模块名不一致：证明身份来自声明。
+    const auto importer = (dir / "importer.cc2").string();
+    const auto provider = (dir / "whatever_name.cc2").string();
+    const auto nameless = (dir / "nameless.cc2").string();
+    { std::ofstream o{importer}; o << "module app;\nimport math;\nmain: () -> int = {\n"
+                                       "    std::println(\"(math::twice(21))$\");\n    return 0;\n}\n"; }
+    { std::ofstream o{provider}; o << "module math;\ntwice: (x: i32) -> i32 = { return x * 2; }\n"; }
+    { std::ofstream o{nameless}; o << "twice: (x: i32) -> i32 = { return x * 2; }\n"; }
+
+    // ① 声明即身份：文件名 `whatever_name.cc2` 也能被 `import math;` 解析。
+    auto ok = driver::compile_program({importer, provider}, {});
+    CUPEL_CHECK(ok.ok());
+
+    // ② 缺声明做依赖 → E_LINK_0504（不是"找不到模块"那种间接错误）。
+    auto bad = driver::compile_program({importer, nameless}, {});
+    CUPEL_CHECK(!bad.ok());
+    // 诊断挂在**出问题的那个模块**上（这里是缺声明的依赖），所以要遍历 modules；
+    // `result.diagnostics` 只装"与具体源文件无关"的错误。
+    bool has_0504 = false;
+    for (const auto& m : bad.modules) {
+        for (const auto& d : m.diagnostics) {
+            if (d.code == ErrCode::link_module_undeclared) has_0504 = true;
+        }
+    }
+    CUPEL_CHECK(has_0504);
+
+    // ③ 缺声明的单文件脚本仍然合法（向后兼容：示例与单测全是这种形态）。
+    auto single = driver::compile_file(nameless);
+    CUPEL_CHECK(single.ok());
+}

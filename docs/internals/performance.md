@@ -392,11 +392,53 @@ VM 上，每次调用只切换 TLS 指针 —— inline 109.9 → **68.1 ns/op**
 与 try/catch。预算要求「近零调用开销」，只有把宿主调用在降级期绑定到固定导入索引、
 直连 thunk（并去掉解释器循环的通用分发）才可能接近，属 F5/§9.8 的后续里程碑。
 
+## 第三刀（2026-11-28）：绑定期解析 thunk，逐调用直连（FEAT-PERF-002）
+
+**先说一个测量方法上的错误，它比优化本身更重要。**
+
+上面两刀用的口径是"带 `call` 的循环"减"`s = s + 1.0` 的循环"。但**那个基线形状不对**：
+`v = v + 1.0` 能被超指令融合，而带 `call` 的循环体不能 —— 差值里混进了"失去融合"的代价，
+把宿主调用开销算大了好几倍。同一份实现按**脚本函数调用**做基线，只有约 1/5。
+
+所以工具新增了**形状匹配口径**：`_script_add(1.0, 2.0)`（脚本函数）做基线，
+测"宿主调用相对脚本函数调用的额外开销"。这也正是 §9.8「近零调用开销」的本意 ——
+宿主调用不该比脚本自己的函数调用更贵。
+
+**结论（6 次独立运行，符号一致）**：宿主调用比脚本函数调用**便宜 69–148 ns/call**。
+也就是说按"近零开销"的本意，这项**已经满足**；而按字面的 10ns 绝对预算，它无法满足 ——
+见下面的"为什么 10ns 不可达"。
+
+### 本刀做了什么
+
+`HostRegistry::resolver()` 在 `bind_host` 时把每个 `cpp.*` 导入的链接名解析成
+`const abi::HostThunk*`（`thunk_of` 的线性扫描 + 3 次字符串比较 + 歧义判定），
+缓存在 `import_thunks_[导入下标]`；之后每次调用直接 `(*thunk)(args)`，
+**不再**逐调用做那套查表，也不再经 `std::function<HostInvoker>` 分发。
+
+- `abi::HostThunk` / `abi::HostThunkResolver` 放进 `abi`（`interp` 只依赖 `abi`，
+  而 `interop` 反过来依赖 `interp`），`interop::HostThunk` 是它的别名。
+- `bind_host(schema, invoker, resolver = {})`：**不给 resolver 就退回慢路径**，
+  诊断与行为逐字节不变（既有 46 条 interop 用例覆盖）。
+
+**同二进制 A/B**（`--ab`，交替 9 轮取最小，200k 次）：快路径 **86.4ms** vs 慢路径 **88.1ms**
+→ **−8.5 ns/call**。这个数**小于旧口径的噪声带**（同一二进制同一命令，inline ns/op 在
+49–133 之间跳），所以旧口径根本没法验证这一刀 —— 也是上面说"测量方法要先修"的另一个理由。
+
+### 为什么 10ns 不可达（诚实的边界）
+
+逐调用剩下的固定成本已经不是 ABI 了，而是**解释器执行一条 `call` 指令本身**：
+取指/译码、`CtrlFrame` 压栈、实参搬运、栈/标签数组同步、以及事后 `pc` 前进。
+证据：脚本自己的函数调用（同样走一条 `call`）比宿主调用还贵 69–148 ns。
+把它压到 10ns 需要 F5 的"降级期绑定固定导入索引 + 去掉通用分发"甚至 JIT，
+属 §19.5/F5 的里程碑，不是本项能收口的。
+
 复现：
 
 ```powershell
 cmake --build --preset release
-build/release/tools/interop-bench.exe --iterations=200000
+build/release/tools/interop-bench.exe --iterations=200000        # 三种口径一起报
+build/release/tools/interop-bench.exe --iterations=200000 --ab   # 同二进制 A/B
+build/release/tools/interop-bench.exe --iterations=200000 --slow-host  # 强制慢路径
 ```
 
 **自校验的代价**：`cupelc --no-self-check`（仅基准/离线用；CI 默认仍开启 decode+validate）

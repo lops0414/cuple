@@ -283,9 +283,9 @@
 - [x] `gc::root<script_ref>` + 宿主 root 集：宿主持有的脚本对象按强根扫描（F8 收口）
 - [x] 字符串跨边界（std::string 形参/返回值，§9.5）
 - [x] **span 跨边界**（§9.5，FEAT-SPAN-001/002）：脚本侧 `std::span<T>` 是 12 字节视图头（`v.span()` 不复制元素、`[]`/`at` 越界 trap、可作形参/返回值/结构体字段）；跨边界按初稿映射成 `(ptr,len)` 两个 i64，宿主 `span_function<&f>` 零拷贝重建 `std::span`，可写 span 的回写对脚本立即可见。**边界**：仅标量元素、无 subspan/迭代、调用点未自动展开（需手写 `s.data(), s.len()`）、`const` 只读未强制
-- [ ] 枚举/重载/多返回值跨边界（span 已交付，其余仍缺）
+- [x] **枚举/重载/多返回值跨边界**（§9，2026-11-28 核实：**三项都已交付**，原条目过期）：**枚举**——宿主侧只看到底层 i32，脚本侧需显式 `c as int` / `n as Color`（`enum.host_boundary_roundtrip`、`enum.reject_implicit_int`）；**重载**——同名不同形参签名，编译期按类型/个数据决议，链接名由注册表生成为 `名字$(签名)`（6 条 `interop.overload_*`：按类型、按个数、歧义拒绝、无匹配拒绝、重复签名拒绝、链接名唯一）；**多返回值**——宿主返回 `std::pair<A,B>`，线上是 wasm multi-value，脚本侧 `.first/.second` 直取（8 条 `interop.multi_return_*`，含结果个数不匹配 trap、不可坍缩成标量等负向）。实测 `--filter=interop` 46 用例 / 157 断言、`--filter=enum` 全绿
 - [x] **C++ 异常 → 脚本 `std::error` 的 thunk 映射**（§9.4，FEAT-ERR-HOST-001，2026-11-28）：`invoke_host` 的 try 覆盖"实参编码 → thunk 本体 → 结果解码"整段，宿主抛异常时构造 16 字节 error 块（code/category/message）并走既有 catch 展开路径。映射：`system_error`→`io`（code=`error_code().value()`）、`invalid_argument`/`out_of_range`→`bounds`、其余 `std::exception`→`runtime`；**非 `std::exception`（如 `throw 42`）也给固定 message 而不是 trap**。message 按 UTF-8 边界截断到 512 字节。新增自定义节 `cupel.err` 携带 `std::error` tag（否则跨模块 catch 没有匹配键）。**边界**：仓外/手工 wasm 没有该节时退化为 trap；宿主返回 `std::expected` 的 ABI 仍未支持（只能脚本组合 catch+unexpected）
-- [ ] 性能预算（§9.8：inline <10ns / handle <25ns；2026-11-24 实测 inline 241.9ns、handle 307.4ns，见 docs/internals/performance.md，未达标）
+- [ ] 性能预算（§9.8）。**2026-11-28 三件事**：①**发现测量口径错了**——原基线用`s = s + 1.0`（能被超指令融合），带 `call` 的循环体不能，差值混进"失去融合"的代价，把开销算大了数倍；新增**形状匹配口径**（以脚本函数调用为基线）后，6 次运行符号一致：宿主调用比**脚本函数调用便宜 69–148 ns/call**。②**第三刀已落地**（FEAT-PERF-002）：`bind_host` 时把链接名解析成 thunk 指针、逐调用直连，同二进制 A/B 实测 **−8.5 ns/call**（旧口径噪声 ±40ns，比改进还大，所以加了 `--ab`）。③**按字面 10ns 不可达**：剩余 ~100ns 是解释器执行一条 `call` 指令自身的成本（脚本函数调用比宿主调用更贵即证），要压下去需 F5/§19.5。**待用户裁定验收口径**（已登记 deviations）
 
 ## 8. 错误模型（§10 / §23）
 

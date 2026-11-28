@@ -743,6 +743,9 @@ private:
     std::vector<std::set<std::int64_t>> sets_{};
     /// 命令行参数（main(args) 用）。
     std::vector<std::string> argv_{};
+    /// §9.8 快路径：与 `import_syms_` 平行的 thunk 指针表（`bind_host` 时解析，非空即直连）。
+    std::vector<const abi::HostThunk*> import_thunks_{};
+    abi::HostThunkResolver host_thunk_resolver_{};
     std::uint32_t argv_header_{0};
     /// thread_begin 保存的非 shared 全局快照栈（嵌套 spawn 安全）。
     // —— 宿主互操作（§9）——
@@ -750,9 +753,15 @@ private:
 public:
     /// 绑定宿主注册表：`schema` 决定"哪些导入合法"，`invoker` 负责真正调用。
     /// 两者一起给：只给 schema 会让合法导入调用到空实现（静默返回 0）。
-    void bind_host(const abi::HostSchema* schema, abi::HostInvoker invoker) {
+    /// `resolver` 可选：给了就启用 §9.8 的**快路径**——`bind_host` 时逐导入把链接名换成
+    /// thunk 指针，之后每次宿主调用直接间接调用，**不再逐调用做线性扫描 + 字符串比较**
+    ///（那正是预算里 68ns → 目标 10ns 的主要固定成本）。不给则退回按名字查表的慢路径，
+    /// 行为与诊断逐字节不变。
+    void bind_host(const abi::HostSchema* schema, abi::HostInvoker invoker,
+                   abi::HostThunkResolver resolver = {}) {
         host_schema_ = schema;
         host_invoker_ = std::move(invoker);
+        host_thunk_resolver_ = std::move(resolver);
         init_host_ctx();
         resolve_host_imports();
     }
@@ -800,6 +809,8 @@ public:
     void resolve_host_imports() {
         import_qualified_.assign(module_->imports.size(), std::string{});
         import_syms_.assign(module_->imports.size(), nullptr);
+        // 快路径的 thunk 指针表与导入下标一一对应；没有 resolver 时全是 nullptr。
+        import_thunks_.assign(module_->imports.size(), nullptr);
         if (host_schema_ == nullptr) return;
         constexpr std::string_view kHostPrefix = "cpp.";
         for (std::size_t i = 0; i < module_->imports.size(); ++i) {
@@ -808,6 +819,8 @@ public:
             const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
             import_qualified_[i] = std::format("{}::{}", mod, imp.name);
             import_syms_[i] = host_schema_->find_link(mod, imp.name);
+            // 逐导入解析一次（不是逐调用）：``thunk_of`` 的线性扫描只在这里发生。
+            if (host_thunk_resolver_) import_thunks_[i] = host_thunk_resolver_(mod, imp.name);
         }
     }
 
@@ -2275,6 +2288,7 @@ auto Vm::fork_for_thread() const -> Vm {
     vm.shared_ = shared_;
     vm.host_schema_ = host_schema_;
     vm.host_invoker_ = host_invoker_;
+    vm.host_thunk_resolver_ = host_thunk_resolver_;
     vm.globals_ = globals_;
     // F4 迁移：worker 接手 fiber 执行体时，`resume_fiber` 会把 `globals_` 设成 `base_globals_`，
     // 这里必须一并复制，否则接手过来的 fiber 看不到任何全局变量。
@@ -4399,8 +4413,14 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                                        imp.module, abi::kRuntimeModule));
         }
         const auto mod = std::string_view{imp.module}.substr(kHostPrefix.size());
+        // §9.8 快路径：`bind_host` 时已经把链接名解析成了 thunk 指针。
+        // 非空就说明"这个导入确实有宿主实现"，于是整个慢路径（线性扫描 + 3 次字符串比较 +
+        // `std::function` 分发）都可以跳过，直接间接调用 thunk。
+        const abi::HostThunk* fast_thunk = import_index < import_thunks_.size()
+                                               ? import_thunks_[import_index]
+                                               : nullptr;
         const auto* sym = import_index < import_syms_.size() ? import_syms_[import_index] : nullptr;
-        if (sym == nullptr || host_invoker_ == nullptr) {
+        if (fast_thunk == nullptr && (sym == nullptr || host_invoker_ == nullptr)) {
             const auto& qualified = import_index < import_qualified_.size()
                                         ? import_qualified_[import_index]
                                         : imp.name;
@@ -4436,7 +4456,11 @@ auto Vm::invoke_host(std::uint32_t import_index) -> Status {
                 ~TlsGuard() { abi::tls_host_ctx = prev; }
             } tls_guard{abi::tls_host_ctx};
             abi::tls_host_ctx = &host_ctx_;
-            out = host_invoker_(mod, imp.name, std::span<const std::uint64_t>{aptr, nargs});
+            if (fast_thunk != nullptr) {
+                out = (*fast_thunk)(std::span<const std::uint64_t>{aptr, nargs});
+            } else {
+                out = host_invoker_(mod, imp.name, std::span<const std::uint64_t>{aptr, nargs});
+            }
             // §9.4 多返回值：结果个数必须与导入签名一致。不一致说明宿主 thunk 与
             // schema 不是同一份形状（ABI 错位）——明确 trap，不补零、不截断。
             if (ft.results.size() > abi::kMaxHostResults) {

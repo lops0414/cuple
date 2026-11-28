@@ -85,7 +85,7 @@ private:
         -> std::expected<RunResult, Diagnostic> {
         auto vm = interp::Vm::load(std::move(bytes));
         if (!vm) return std::unexpected(vm.error());
-        vm->bind_host(&registry_.schema(), registry_.invoker());
+        vm->bind_host(&registry_.schema(), registry_.invoker(), registry_.resolver());
         auto rc = vm->run("_start");
         if (!rc) return std::unexpected(rc.error());
         return RunResult{*rc, std::string{vm->output()}};

@@ -309,7 +309,9 @@ template <class T>
 // ————————————————————————————————————————————————————————————————————————
 
 /// 一个可调用的宿主实现：实参是位模式数组，返回结果位模式集合（§9.4 多返回值）。
-using HostThunk = std::function<abi::HostResult(std::span<const std::uint64_t>)>;
+/// 宿主符号实现。**类型住在 `abi`**（解释器要按 §9.8 直连 thunk，而 interp 不依赖 interop），
+/// 这里只做别名，两边是同一个类型。
+using HostThunk = abi::HostThunk;
 
 class HostRegistry;
 
@@ -780,7 +782,14 @@ public:
     [[nodiscard]] auto symbol_count() const noexcept -> std::size_t { return thunks_.size(); }
 
     /// 给 interp 用的分发器：一次调用落到某个注册项的实现上。
+    ///
+    /// **慢路径**：它内部还要 `thunk_of(mod, sym)` —— 逐调用做线性扫描 + 字符串比较。
+    /// 保留它是为了"只给 invoker、不给 resolver"的宿主（含测试）行为逐字节不变。
     [[nodiscard]] auto invoker() const -> abi::HostInvoker;
+
+    /// **快路径**用的解析器：`bind_host` 时逐导入调用一次，把 (模块名, 链接名) 换成 thunk 指针，
+    /// 解释器缓存到导入下标上，之后每次调用直接间接调用，不再查表（§9.8）。
+    [[nodiscard]] auto resolver() const -> abi::HostThunkResolver;
 
 private:
     friend class ModuleBuilder;
@@ -837,6 +846,10 @@ inline void HostRegistry::add(abi::HostModuleDesc desc, std::vector<HostThunk> t
         thunks_.push_back(std::move(b));
     }
     schema_.modules.push_back(std::move(desc));
+}
+
+inline auto HostRegistry::resolver() const -> abi::HostThunkResolver {
+    return [this](std::string_view mod, std::string_view sym) { return thunk_of(mod, sym); };
 }
 
 inline auto HostRegistry::invoker() const -> abi::HostInvoker {

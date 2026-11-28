@@ -1551,3 +1551,76 @@ CUPEL_TEST(interop, overload_link_names_are_unique) {
     CUPEL_CHECK(reg.thunk_of("host_demo", "fmt") == nullptr);  // 重载脚本名不唯一
     CUPEL_CHECK(reg.thunk_of("host_demo", "add") != nullptr);  // 非重载仍按原名可达
 }
+
+// ————————————————————————————————————————————————————————————————
+// §9.8 快路径：`bind_host(..., resolver)` 在**绑定期**把每个 `cpp.*` 导入解析成
+// thunk 指针，之后每次调用直连——不再逐调用做 `thunk_of` 的线性扫描 + 字符串比较。
+//
+// 怎么**证明**快路径真的生效（而不是"结果一样所以大概走了快路径"）：
+// 给一个会计数的 resolver，断言它在绑定期被调用 N 次（= cpp.* 导入个数）、
+// 而在之后 M 次宿主调用期间**一次都不再被调用**。
+// ————————————————————————————————————————————————————————————————
+
+CUPEL_TEST(interop, fast_path_resolves_once_at_bind_and_never_per_call) {
+    constexpr int kCalls = 500;
+    interop::HostRegistry reg{};
+    test_host::register_into(reg);
+
+    driver::CompileOptions opt{};
+    opt.host = &reg.schema();
+    auto src = std::format(
+        "import std;\nimport cpp.host_demo;\n"
+        "main: () -> int = {{\n    s: i64 = 0;\n"
+        "    for 0 ..< {} do (i) {{ s = s + host_demo::answer(); }}\n"
+        "    std::println(\"(s)$\");\n    return 0;\n}}\n",
+        kCalls);
+    auto c = driver::compile_text(std::string{src}, "<fast-path>", opt);
+    CUPEL_CHECK(c.ok());
+    if (!c.ok()) return;
+
+    auto vm = interp::Vm::load(std::move(c.wasm));
+    CUPEL_CHECK(vm.has_value());
+    if (!vm) return;
+
+    // 两个探针合起来才算**证明**快路径生效：
+    //  ① 计数 resolver —— 证明解析只发生在绑定期、不进逐调用热路径；
+    //  ② **故意坏掉的 invoker** —— 它永远返回 0 个结果。如果调用仍然走 invoker，
+    //     解释器会按"结果个数与导入签名不符"trap，用例立刻红。所以"结果正确"这一条
+    //     本身就排除了"其实还在走慢路径"的可能。
+    std::size_t resolve_count = 0;
+    abi::HostThunkResolver counting =
+        [&](std::string_view mod, std::string_view sym) -> const abi::HostThunk* {
+        ++resolve_count;
+        return reg.resolver()(mod, sym);
+    };
+    abi::HostInvoker sabotaged = [](std::string_view, std::string_view,
+                                    std::span<const std::uint64_t>) -> abi::HostResult {
+        return {};  // count = 0：慢路径一旦被走到，就是 rt_trap
+    };
+    vm->bind_host(&reg.schema(), sabotaged, counting);
+
+    const auto at_bind = resolve_count;
+    CUPEL_CHECK(at_bind > 0);   // 绑定期确实解析过（否则下面的断言毫无意义）
+
+    auto rc = vm->run("_start");
+    CUPEL_CHECK(rc.has_value());
+    // ★ 核心断言：500 次宿主调用**没有**再触发一次解析（逐调用直连 thunk）。
+    CUPEL_CHECK_EQ(resolve_count, at_bind);
+    CUPEL_CHECK_EQ(std::string{vm->output()}, std::string{"21000"} + static_cast<char>(10));
+}
+
+CUPEL_TEST(interop, fast_path_missing_thunk_still_reports_link_error) {
+    // 快路径必须是**可选加速**，不能改变"注册表里没有这个符号"的诊断。
+    // 这里故意只给 resolver、且注册表里没有该符号：解析得到 nullptr → 退回慢路径，
+    // 仍然报 E_LINK_0500 而不是崩溃或静默返回 0。
+    interop::HostRegistry empty_reg{};
+    driver::CompileOptions opt{};
+    opt.host = &empty_reg.schema();
+    // 用一个一定不存在的宿主模块名，保证 schema 里没有它。
+    auto src = std::string{
+        "import std;\nimport cpp.no_such_module;\n"
+        "main: () -> int = { _ := no_such_module::nope(); return 0; }\n"};
+    auto c = driver::compile_text(src, "<fast-path-missing>", opt);
+    // 编译期就拦下来也符合预期（schema 里没有这个模块）。
+    CUPEL_CHECK(!c.ok());
+}

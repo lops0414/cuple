@@ -1038,6 +1038,18 @@ using HostInvoker =
     std::function<HostResult(std::string_view mod, std::string_view sym,
                              std::span<const std::uint64_t> args)>;
 
+/// 单个宿主符号的实现（不带名字参数——名字在 `bind_host` 时已经解析掉了）。
+///
+/// 这个别名放在 `abi` 而不是 `interop`：`interp` 只依赖 `abi`（`interop` 反过来依赖 `interp`），
+/// 而 §9.8 的快路径要求解释器**逐调用不再按名字查表**，所以它必须能持有 thunk 指针。
+/// `interop::HostThunk` 是它的别名，两边是同一个类型。
+using HostThunk = std::function<HostResult(std::span<const std::uint64_t> args)>;
+
+/// 把 (模块名, 链接名) 解析成 thunk 指针。**只在 `bind_host` 时逐导入调用一次**，
+/// 不进每次调用的热路径——这正是 §9.8 预算里"逐调用固定成本"的主要来源。
+using HostThunkResolver =
+    std::function<const HostThunk*(std::string_view mod, std::string_view sym)>;
+
 /// `std::expected<T, E>` 的装箱布局（§23.5：一个 bool + 一个联合体）。
 /// 脚本侧只持有这 24 字节箱子的地址（i32 句柄），因此 expected 是值语义的标量。
 /// §22.1 口径：箱子是**运行时内部对象**，由 `alloc_runtime` 分配、计入第三本账

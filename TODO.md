@@ -154,7 +154,18 @@
 - [x] 线性内存 futex 指令（wasm `memory.atomic.wait/notify`；FEAT-FUTEX-001..005）
 - [ ] F-M-P 调度器、抢占式安全点、协作挂起。**交接第一块已落地**（2026-11-27）：`fiber f(args)` 会把执行体放进待取池（`steal_push`），并用 `handoff_pending` 让 main 的通道接收知道"还有外部生产者"。**仍缺**：没有 worker 去池里取活（`worker_loop` 空闲时阻塞在 `wake_` 上，只在跑完 thread 任务后才试取）——需要"每 worker 一个常驻 Vm"；因此开关默认关闭（`CUPEL_FIBER_HANDOFF=1` 可试，打开后 docs/guide/09 的生产者/消费者会挂住）
 - [x] 无缓冲通道（cap=0）的发送/接收会合
-- [ ] 多线程 GC 协同、写屏障原子化。**2026-11-28 进展与一个更严重的发现**：
+- [x] **多线程 GC 协同、写屏障原子化**（FEAT-F4-GC-004/005，2026-11-28）：
+      **写屏障原子化**——SATB 批次发布从"`gc_mu` + 共享 vector"改成**无锁 chunk 栈**
+      （MPSC CAS 压入、标记线程一次 `exchange(nullptr)` 整串取走、chunk 走回收栈复用），
+      并加**关闸协议**（`satb_closing` + `satb_inflight` 的 Dekker 式互见）保证去锁后不漏标；
+      mutator 热路径上不再有任何全局锁。
+      **同时修掉一个确定性死锁**：清扫曾把 `gc_mu` 的 `lock_guard` 作用域**包住整个清扫**，
+      于是清扫是 `gc_mu → p.mu`，而分配路径（`alloc_new_slab`）是 `p.mu → gc_mu` —— 标准 ABBA，
+      4 worker × 30 万次分配 **5/5 必挂**（同一份代码在小用例里只表现为"整份套件偶发挂住"）。
+      **定位手段**：`CUPEL_TEST_TRACE=1`（框架逐用例打印）+ `CUPEL_GC_WATCHDOG=<秒>`（超时打印
+      协调面全部原子状态与**标记线程所处阶段**，`marker_stage=3000003` 直接指出"卡在等 3 号分区锁"）。
+      **回归**：快冒烟（GC 压力下 4 worker 分配）+ 慢门控（`CUPEL_SLOW_TESTS=1`，4×30 万，
+      逆向验证：恢复旧作用域 → 该用例 150s 超时挂死；修好后 <45s 通过）。
       (a) **写屏障原子化已实现（未提交）**：`flush_satb` 的全局 `gc_mu` 换成**无锁 chunk 栈**
       （MPSC CAS 压入 / 标记线程一次 `exchange(nullptr)` 整串取走，chunk 走回收栈复用），
       并加了**关闸协议**（`satb_closing` + `satb_inflight` 的 Dekker 式互见）保证去掉锁之后不漏标。

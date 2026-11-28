@@ -468,8 +468,12 @@ private:
     void gc_mark_roots_of(Vm& v);
     /// 停止世界：在解释器安全点检查 GC 请求并停车。
     void gc_poll_stop();
+    /// `CUPEL_GC_WATCHDOG=<秒>`：超时把 GC 协调面状态打到 stderr（排查挂起用）。
+    void gc_watchdog_start();
     /// 阶段 B：本地 SATB 批大小与发布函数。
     static constexpr std::size_t kSatbBatch = 64;
+    /// 一个 SATB chunk 能装多少个 4 字节字（1 KiB）。发布时一次装一个 chunk。
+    static constexpr std::size_t kSatbChunkCap = 256;
     void flush_satb();
     /// 线性内存 futex（§6.4）：0=ok / 1=not-equal / 2=timed-out；notify 返回唤醒数。
     auto futex_wait(std::uint32_t addr, std::uint64_t expected, bool wide,
@@ -1225,8 +1229,31 @@ struct SharedState {
         std::atomic<std::uint64_t> gc_starter_id{0};
         /// 阶段 B：非发起者完成的标记对象数——>0 就是"标记真的并行"的直接证据。
         std::atomic<std::uint64_t> gc_mark_by_others{0};
-        /// 阶段 B：共享 SATB 屏障队列（各 Vm 按批发布到这里，标记线程统一取）。
-        std::vector<std::uint32_t> gc_satb_shared{};
+        /// **写屏障原子化（F4-b2d）**：SATB 批次的共享发布改成**无锁 chunk 栈**。
+        ///
+        /// 旧实现是 `std::vector<uint32_t> gc_satb_shared` + `gc_mu`：标记期间每 64 次屏障
+        /// 就要抢一次**全局锁**，等于给 mutator 的句柄写操作串行化——这是"并发标记反而更慢"
+        /// 的主因。现在：各 Vm 把本地批次装进 chunk，用 CAS 压进 `satb_head`；
+        /// 标记线程一次 `exchange(nullptr)` 取走整串。**热路径上没有锁**。
+        struct SatbChunk {
+            std::atomic<SatbChunk*> next{nullptr};
+            std::uint32_t n{0};
+            std::uint32_t words[Vm::kSatbChunkCap]{};
+        };
+        std::atomic<SatbChunk*> satb_head{nullptr};   ///< 待标记（MPSC 压入，单消费者整串取走）
+        std::atomic<SatbChunk*> satb_free{nullptr};   ///< 回收池（标记线程归还，发布者取用）
+        /// 在途屏障调用数。**关闸协议**的两端之一：标记线程决定收尾时先置 `satb_closing`，
+        /// 再等它归零，然后做最后一次 drain——保证"已经读到 phase==1 的屏障"不会被漏掉。
+        std::atomic<std::uint32_t> satb_inflight{0};
+        /// 关闸标志：置位后新的屏障调用直接返回（它们看到的是"标记已结束"的语义）。
+        std::atomic<bool> satb_closing{false};
+        /// 诊断探针：标记线程当前停在哪个阶段（阶段*100000 + 分区号）。
+        /// `std::stacktrace` 只能打**当前**线程的栈，拿不到"卡住的另一条线程"；
+        /// 所以改成让卡住的那条线程**把自己的位置写进原子量**，看门狗读它即可定位。
+        std::atomic<std::uint64_t> gc_marker_stage{0};
+        /// chunk 的所有权池：只在**回收栈为空**时才追加（低频），因此可以用一把
+        /// 已有的低频锁保护，不进热路径。chunk 本身由 unique_ptr 持有，随 SharedState 释放。
+        std::vector<std::unique_ptr<SatbChunk>> satb_arena{};
         /// §4.2/§5.1（v0.21 硬约束）：**染色反转**的堆级颜色位。
         /// 三色 = 「对象 1 bit 标记位 × 本翻转位」：`marked == color` 即本轮已标（黑），
         /// 不等即白。每轮 GC 只 `color ^= 1`（O(1)），**禁止**遍历对象清零标记位。
@@ -1292,6 +1319,11 @@ struct SharedState {
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+    /// 从回收栈取一个 SATB chunk（池空则新建，低频）。
+    [[nodiscard]] auto acquire_satb_chunk() -> SharedState::SatbChunk*;
+    /// 把一串 chunk 的字并入 `ts.gray`，并把 chunk 归还回收栈（单消费者）。
+    auto drain_satb_chunks() -> std::size_t;
+
     std::shared_ptr<SharedState> shared_{std::make_shared<SharedState>()};
     /// 本执行线程的 GC 分区：分配只碰它（无全局锁）。线程 ↔ 分区按需绑定一次，
     /// 下标 = **轮转取模**：分区数不足时多个线程共享一个分区（由分区锁串行化，
@@ -2305,8 +2337,54 @@ auto Vm::fork_for_thread() const -> Vm {
     return vm;
 }
 
+/// **GC 协调看门狗**（`CUPEL_GC_WATCHDOG=<秒>` 开启，默认关闭）。
+///
+/// 为什么需要它：并发 GC 挂住时进程没有任何输出（CLI 模式），也拿不到线程栈，
+/// 只能靠"把协调面的所有原子状态打出来"来判定卡在哪个条件上。
+/// 这是排查「多线程 GC 协同」缺陷的唯一低成本手段，保留在代码里供以后复用。
+///
+/// 只读原子量与 size()（size 在挂起时是稳定的），**不取任何锁**——不能因为看门狗
+/// 自己把要观察的对象再锁死一次。
+void Vm::gc_watchdog_start() {
+    auto& sh = *shared_;
+    const char* raw = std::getenv("CUPEL_GC_WATCHDOG");
+    if (raw == nullptr || *raw == '0' || *raw == '\0') return;
+    long long secs = 0;
+    const auto [ptr, ec] = std::from_chars(raw, raw + std::strlen(raw), secs);
+    if (ec != std::errc{} || secs <= 0) secs = 10;
+    std::thread([&sh, secs] {
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        std::println(std::cerr, "\n[gc-watchdog] 触发（{}s）：协调面状态", secs);
+        std::println(std::cerr, "  stop_request={} stw_seq={} parked={} stw_owner={} deferred={}",
+                     sh.gc_stop_request.load(), sh.gc_stw_seq.load(), sh.gc_parked.load(),
+                     sh.gc_stw_owner.load(), sh.gc_deferred.load());
+        std::println(std::cerr, "  workers_active={} live_threads={} detached={} satb_inflight={} closing={}",
+                     sh.workers_active.load(), sh.live_threads.load(), sh.detached_running.load(),
+                     sh.satb_inflight.load(), sh.satb_closing.load());
+        std::println(std::cerr, "  marker_stage={} （1=关闸 2=gc_mu 3=等分区锁 4=扫分区；后两者 +分区号）",
+                     sh.gc_marker_stage.load());
+        std::println(std::cerr, "  vms={} graveyard={} free={} root_shard={}", sh.vms.size(),
+                     sh.vm_graveyard.size(), sh.vm_free.size(), sh.gc_root_shard);
+        std::size_t i = 0;
+        for (Vm* v : sh.vms) {
+            if (v == nullptr || v->gc_thread_ == nullptr) { ++i; continue; }
+            const auto& t = *v->gc_thread_;
+            std::println(std::cerr,
+                         "  vm[{}] phase={} parked_seq={} blocking={} leaving={} assist={} "
+                         "gray={} satb_local={} barrier={} frames={} pc={}",
+                         i, t.phase.load(), t.parked_seq.load(), t.blocking_active.load(),
+                         t.leaving.load(), t.assist_active, t.gray.size(), t.satb_local.size(),
+                         t.barrier.size(), v->ctx_.frames.size(),
+                         v->ctx_.frames.empty() ? 0U : v->ctx_.frames.back().pc);
+            ++i;
+        }
+        std::cerr.flush();
+    }).detach();
+}
+
 auto Vm::instantiate() -> Status {
     shared_ = std::make_shared<SharedState>();
+    gc_watchdog_start();
     // 1) 线性内存：页数上限来自 memory 段（未声明 max 时按规范上限 65536 页）
     std::uint32_t min_pages = 0;
     std::uint32_t max_pages = rt::kMaxPages;
@@ -3580,6 +3658,21 @@ auto Vm::gc_steal_gray() -> std::uint32_t {
 void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
     shared_->gc_barrier_calls.fetch_add(1, std::memory_order_relaxed);
     if (gc_thread_->phase.load(std::memory_order_acquire) != 1) return;
+    if (shared_->satb_closing.load(std::memory_order_acquire)) return;
+    // **关闸协议**（去掉全局锁之后正确性的关键）：
+    //   mutator：inflight++ → 再读一次 closing → 干活 → inflight--（全部 acq_rel）
+    //   marker ：closing=true → 读 inflight → 等 0 → 最后一次 drain → 才 phase=2
+    // 两个 acq_rel 组成 Dekker 式的互相可见：要么 marker 看到 inflight>0 并等我们，
+    // 要么我们看到 closing=true 直接返回 —— 不会出现"两边都没看到对方"的漏标窗口。
+    shared_->satb_inflight.fetch_add(1, std::memory_order_acq_rel);
+    if (shared_->satb_closing.load(std::memory_order_acquire)) {
+        shared_->satb_inflight.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+    struct InflightGuard {
+        std::atomic<std::uint32_t>* counter;
+        ~InflightGuard() { counter->fetch_sub(1, std::memory_order_release); }
+    } inflight_guard{&shared_->satb_inflight};
     // SATB：覆盖前把旧字记下来（新值由调用方在写后再次调用本函数记录）。
     const auto base = static_cast<std::uint64_t>(addr);
     if (!shared_->memory.in_bounds(base, n)) return;
@@ -3599,12 +3692,69 @@ void Vm::gc_barrier_range(std::uint32_t addr, std::uint32_t n) {
 /// 而标记线程通常不是这一台（会漏标，活对象被回收）。
 void Vm::flush_satb() {
     auto& local = gc_thread_->satb_local;
-    if (local.empty()) return;
-    shared_->gc_satb_items.fetch_add(local.size(), std::memory_order_relaxed);
-    shared_->gc_satb_flushes.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard lk(shared_->gc_mu);
-    shared_->gc_satb_shared.insert(shared_->gc_satb_shared.end(), local.begin(), local.end());
-    local.clear();
+    while (!local.empty()) {
+        auto* c = acquire_satb_chunk();
+        if (c == nullptr) return;   // 极端情况下拿不到 chunk：留在本地，下次再发（不会漏标）
+        const auto take = std::min(local.size(), kSatbChunkCap);
+        c->n = static_cast<std::uint32_t>(take);
+        for (std::size_t i = 0; i < take; ++i) c->words[i] = local[i];
+        local.erase(local.begin(), local.begin() + static_cast<std::ptrdiff_t>(take));
+        shared_->gc_satb_items.fetch_add(take, std::memory_order_relaxed);
+        shared_->gc_satb_flushes.fetch_add(1, std::memory_order_relaxed);
+        // MPSC 压栈：`exchange` 也能保证不丢（单消费者整串取走），CAS 版更省一次全序。
+        auto* head = shared_->satb_head.load(std::memory_order_relaxed);
+        do {
+            c->next.store(head, std::memory_order_relaxed);
+        } while (!shared_->satb_head.compare_exchange_weak(
+            head, c, std::memory_order_release, std::memory_order_relaxed));
+    }
+}
+
+/// 从回收池取一个 chunk；池空则新建并记进 `satb_arena`。
+/// **不进热路径的锁**：只有在池空时才取一次 `graveyard_lock`（已有的低频锁）。
+auto Vm::acquire_satb_chunk() -> SharedState::SatbChunk* {
+    auto* c = shared_->satb_free.load(std::memory_order_acquire);
+    while (c != nullptr) {
+        auto* next = c->next.load(std::memory_order_relaxed);
+        if (shared_->satb_free.compare_exchange_weak(c, next, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+            c->next.store(nullptr, std::memory_order_relaxed);
+            c->n = 0;
+            return c;
+        }
+    }
+    // 池空：低频路径，用已有的低频锁保护 arena 的追加。
+    while (shared_->graveyard_lock.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    auto owned = std::make_unique<SharedState::SatbChunk>();
+    auto* raw = owned.get();
+    shared_->satb_arena.push_back(std::move(owned));
+    shared_->graveyard_lock.clear(std::memory_order_release);
+    return raw;
+}
+
+/// 把共享 chunk 栈上的字并入本 Vm 的灰队列，并把 chunk 归还回收栈。
+/// **单消费者**：调用方必须是持 `gc_mu` 的标记线程（或 STW 收尾路径），
+/// 因此 `exchange(nullptr)` 一次取走整串即可，不需要逐节点 CAS。
+auto Vm::drain_satb_chunks() -> std::size_t {
+    auto* list = shared_->satb_head.exchange(nullptr, std::memory_order_acq_rel);
+    std::size_t taken = 0;
+    while (list != nullptr) {
+        auto* next = list->next.load(std::memory_order_relaxed);
+        for (std::uint32_t i = 0; i < list->n; ++i) {
+            gc_thread_->gray.push_back(list->words[i]);
+            ++taken;
+        }
+        list->n = 0;
+        auto* free_head = shared_->satb_free.load(std::memory_order_relaxed);
+        do {
+            list->next.store(free_head, std::memory_order_relaxed);
+        } while (!shared_->satb_free.compare_exchange_weak(
+            free_head, list, std::memory_order_release, std::memory_order_relaxed));
+        list = next;
+    }
+    return taken;
 }
 
 void Vm::gc_mark_roots_of(Vm& v) {
@@ -3709,7 +3859,10 @@ void Vm::gc_start_async() {
         shared_->gc_color_flips.fetch_add(1, std::memory_order_relaxed);
         gc_thread_->barrier.clear();
         gc_thread_->satb_local.clear();
-        shared_->gc_satb_shared.clear();
+        // 上一轮可能残留未取的共享批次：并进灰队列再清，别把它们留在栈上
+        // （否则下一轮会当成"本轮新屏障"重复标记——重复标不会漏标，但会让统计虚高）。
+        (void)drain_satb_chunks();
+        shared_->satb_closing.store(false, std::memory_order_release);
         gc_thread_->gray.clear();
         gc_thread_->assist_active = 0;
         if (snapshot_valid_) {
@@ -3881,8 +4034,8 @@ void Vm::gc_assist(std::uint32_t size) {
             if (ts.gray.empty()) {
                 if (!ts.barrier.empty()) {
                     ts.gray.swap(ts.barrier);
-                } else if (!shared_->gc_satb_shared.empty()) {
-                    ts.gray.swap(shared_->gc_satb_shared);
+                } else if (drain_satb_chunks() == 0) {
+                    // 共享 chunk 栈空：保持 gray 空，下面走偷取/收尾判定。
                 }
             }
             if (ts.gray.empty()) {
@@ -3927,11 +4080,11 @@ void Vm::gc_mark_worker() {
                 have = true;
             } else if (!ts.barrier.empty()) {
                 ts.gray.swap(ts.barrier);
-            } else if (!shared_->gc_satb_shared.empty()) {
-                ts.gray.swap(shared_->gc_satb_shared);
+            } else if (drain_satb_chunks() != 0) {
+                // 共享批次已并入 ts.gray，下一轮取。
             } else {
                 // 阶段 B：自己的队列与屏障都空了，先去别的 Vm 偷（并行标记），
-                // 全局都空了、且没有 assist 在跑，才切清扫。
+                // 全局都空了、且没有 assist 在跑，才进入**关闸收尾**。
                 const auto stolen = gc_steal_gray();
                 if (stolen != 0) {
                     h = stolen;
@@ -3942,11 +4095,38 @@ void Vm::gc_mark_worker() {
             }
         }
         if (sweep_now) {
-            // 标记结束：逐分区清扫（分区锁 → gc_mu 的锁序；每个分区独立，互不嵌套）。
+            // **关闸收尾**：先把 closing 置起来（release），再等所有在途屏障退出，
+            // 然后做最后一次 drain。任何"读到过 phase==1"的屏障都在这之前完成发布，
+            // 所以这一次 drain 之后不会再有本轮的新条目进栈。
+            shared_->gc_marker_stage.store(1, std::memory_order_relaxed);  // 1=关闸等待
+            shared_->satb_closing.store(true, std::memory_order_release);
+            while (shared_->satb_inflight.load(std::memory_order_acquire) != 0) {
+                std::this_thread::yield();
+            }
+            shared_->gc_marker_stage.store(2, std::memory_order_relaxed);  // 2=等 gc_mu 收尾
+            {
+                // **`gc_mu` 只保护"最后一次 drain"这一小段，绝不能被带进清扫循环。**
+                // 踩过的死锁：旧写的 `lock_guard` 作用域包住了整个清扫，
+                // 于是清扫变成 `gc_mu → p.mu`，而分配路径（`gc_alloc` / `alloc_new_slab`）
+                // 是 `p.mu → gc_mu` —— 标准 ABBA，4 个 worker 分配 30 万次必挂。
+                // 看门狗（`CUPEL_GC_WATCHDOG`）+ `gc_marker_stage=3000003` 一眼定位到这里。
+                std::lock_guard lk(shared_->gc_mu);
+                if (drain_satb_chunks() != 0 || !ts.barrier.empty()) {
+                    // 关闸前还有发布/本地批次：**不开闸不标记**，把 closing 撤回，
+                    // 把活干完再来一轮收尾判定。撤回是安全的：此刻已没有在途屏障，
+                    // 新屏障会看到 closing==false 继续工作，与正常标记期一致。
+                    shared_->satb_closing.store(false, std::memory_order_release);
+                    continue;
+                }
+            }
+            // 标记结束：逐分区清扫（**锁序 p.mu → gc_mu**，与分配路径一致；
+            // 每个分区在循环内单独加锁、单独释放，互不嵌套）。
             ts.phase.store(2, std::memory_order_release);
             for (std::uint32_t pi = 0; pi < shared_->gc_partition_count; ++pi) {
                 auto& p = shared_->gc_parts[pi];
+                shared_->gc_marker_stage.store(3'000'000u + pi, std::memory_order_relaxed);  // 3=等分区锁
                 std::lock_guard plk(p.mu);
+                shared_->gc_marker_stage.store(4'000'000u + pi, std::memory_order_relaxed);  // 4=扫该分区
                 const bool sweep_color =
                     (shared_->gc_color.load(std::memory_order_acquire) & 1u) != 0;
                 for (std::size_t i = 0; i < p.objects.size(); ++i) {

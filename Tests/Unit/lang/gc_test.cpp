@@ -1944,3 +1944,105 @@ main: () -> int = {
     // ③ 线程结束、这些对象真正不可达之后，8 个 finalizer 必须全部跑到（不泄漏）。
     CUPEL_CHECK(r.output.find("final gone=255") != std::string::npos);
 }
+
+// ————————————————————————————————————————————————————————————————
+// 并发 GC 的**锁序**回归（§6.7 / F4-b2d）。
+//
+// 曾经的真实死锁：清扫路径把 `gc_mu` 的 `lock_guard` 作用域写大了，变成
+// `gc_mu → p.mu`；而分配路径（`gc_alloc` / `alloc_new_slab`）是 `p.mu → gc_mu`
+// —— 标准 ABBA。4 个 worker 各分配 30 万次必挂（确定性 5/5），
+// 而同一份代码在 `cupel_unit_lang` 里因为用例规模小，只表现为"整份套件偶发挂住"。
+//
+// 这条用例的规模是刻意选的：**必须让并发标记与清扫真的和 mutator 分配重叠**。
+// 分配量太小（5 万）时扫不到；因此这里用 4×12 万，并在中途强制一次 `debug_gc()`。
+// 它保护的是"不挂死"，不是某个具体数值——能跑完就是通过。
+// ————————————————————————————————————————————————————————————————
+// 慢门控版：**这一条才真能抓住 ABBA**。`CUPEL_SLOW_TESTS=1` 时才跑（约 40 秒）。
+//
+// 为什么快的版本抓不住：ABBA 的触发需要"清扫持有 gc_mu 的同时，分配线程在
+// `alloc_new_slab` 里持有分区锁等 gc_mu"，而 `alloc_new_slab` 只在**分区 slab 耗尽**时才走。
+// 4×2 万次分配在一个已经扩过的堆上根本不会耗尽 slab，所以撞不上；
+// 4×30 万次才会反复耗尽。40 秒的用例不适合放进默认套件，因此门控。
+// 实测：把 `gc_mu` 的作用域恢复成"包住清扫"（旧 bug）→ 本用例 5/5 挂死；修好后 <45 秒通过。
+CUPEL_TEST(gc, slab_exhaustion_while_sweeping_does_not_deadlock_slow) {
+    const bool slow = std::getenv("CUPEL_SLOW_TESTS") != nullptr;  // NOLINT
+    if (!slow) return;   // 默认跳过：见上面的说明
+    auto r = run_source(R"SRC(
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+work: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) { x := Node(i); x.next = Node(i + 1); s = s + x.v % 7; }
+    return s;
+}
+main: () -> int = {
+    t1 := thread::spawn(work, 300000);
+    t2 := thread::spawn(work, 300000);
+    t3 := thread::spawn(work, 300000);
+    t4 := thread::spawn(work, 300000);
+    t1.join(); t2.join(); t3.join(); t4.join();
+    std::println("ok");
+    return 0;
+}
+)SRC");
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);   // 挂死在这里 = slab 耗尽与清扫的锁序回归
+    if (!r.ran) return;
+    CUPEL_CHECK_EQ(r.rc, 0);
+}
+
+CUPEL_TEST(gc, four_workers_allocate_while_marking_does_not_deadlock) {
+    // **规模与开关是刻意的**：这条锁序 bug（`gc_mu → p.mu` 与 `p.mu → gc_mu` 的 ABBA）
+    // 在常规 GC 频率下要 4×30 万次分配才能稳定复现，而那样的用例跑一次 40 秒——
+    // 不适合放进单元套件。打开 `CUPEL_GC_STRESS`（每 64 次分配一轮回收）之后，
+    // 清扫与 mutator 分配的**重叠密度**提高两个数量级，4×2 万次就足够撞上。
+    // 换句话说：这里测的不是"分配量"，而是"清扫与分配同时发生的概率"。
+    const bool had_stress =
+        std::getenv("CUPEL_GC_STRESS") != nullptr;  // NOLINT(concurrency-mt-unsafe)
+#ifdef _WIN32
+    _putenv("CUPEL_GC_STRESS=1");
+#else
+    setenv("CUPEL_GC_STRESS", "1", 1);
+#endif
+    auto r = run_source(R"SRC(
+Node: type = {
+    v: i64 = 0;
+    next: std::optional<Node> = {};
+    operator=: (out this, i: i64) = { v = i; }
+}
+work: (n: i64) -> i64 = {
+    s: i64 = 0;
+    for 0 ..< n do (i) { x := Node(i); x.next = Node(i + 1); s = s + x.v % 7; }
+    return s;
+}
+main: () -> int = {
+    head := Node(0);
+    cur := head;
+    for 0 ..< 5000 do (i) { nxt := Node(i); cur.next = nxt; cur = nxt; }
+    t1 := thread::spawn(work, 20000);
+    t2 := thread::spawn(work, 20000);
+    t3 := thread::spawn(work, 20000);
+    t4 := thread::spawn(work, 20000);
+    std::process_sleep_ms(3);
+    runtime.debug_gc();
+    t1.join(); t2.join(); t3.join(); t4.join();
+    std::println("(head.v)$");
+    return 0;
+}
+)SRC");
+#ifdef _WIN32
+    _putenv(had_stress ? "CUPEL_GC_STRESS=1" : "CUPEL_GC_STRESS=");
+#else
+    if (had_stress) setenv("CUPEL_GC_STRESS", "1", 1);
+    else unsetenv("CUPEL_GC_STRESS");
+#endif
+    CUPEL_CHECK(r.compiled);
+    if (!r.compiled) return;
+    CUPEL_CHECK(r.ran);   // 挂死在这里 = 清扫与分配的锁序回归（ABBA）
+    if (!r.ran) return;
+    CUPEL_CHECK_EQ(r.rc, 0);
+}

@@ -175,6 +175,18 @@ inline auto run_all(int argc, char** argv) -> int {
         const auto before = Registry::failures();
         Registry::current() = full;
         fatal::set_current_test(full);
+        // `CUPEL_TEST_TRACE=1`：**逐用例**把名字刷到 stderr 再跑。
+        // 为什么需要它：整份套件挂住时，输出是全空的（stdout 有块缓冲，且框架只在最后
+        // 打汇总），根本不知道挂在哪个用例上。定位挂起必须有一行"我跑到这儿了"。
+        // 用 stderr + 显式 flush：即使进程随后被超时杀掉，已经跑到的名字也在文件里。
+        static const bool trace = [] {
+            const char* v = std::getenv("CUPEL_TEST_TRACE");
+            return v != nullptr && *v != 0 && *v != '0';
+        }();
+        if (trace) {
+            std::println(std::cerr, "[trace] {}", full);
+            std::cerr.flush();
+        }
         c.fn();
         ++ran;
         if (Registry::failures() != before) ++failed_tests;

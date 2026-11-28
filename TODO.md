@@ -69,11 +69,11 @@
 - [x] **wast 根因（已修）**：validator：多态 `select` 把缺失操作数默认成 i32…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
 - [x] **wast 根因（已修）**：validator：用 loop 的结果元数当**分支**元数…… 见 FEAT-WAST-003/004；20 文件合计 **6940 → 7292** 通过（失败 447 → 95），`br_if` 25→114、`loop` 13→80、`select` 25→113、`if` 138→145、`return` 62→83
 - [x] **wast 根因（已修）**：解释器 `finish_frame` 从 `stack_base` 取结果 → 改为从**栈顶**（FEAT-WAST-002）。规范里 `return`/`br` 不弹栈、多余值随后丢弃，所以结果只看栈顶 arity 个；旧实现在"return 前还留着别的值"时返回**旧值**（`(i32.const 0) (return (i32.const 6))` → 0）。实测 `return` 62→**76** 通过、`if` 138→**139**，20 文件合计 6925→**6940** 通过
-- [ ] **wast 根因**：validator：block/if 的 end 不要求精确栈高、if 无 else 时也接受结果（10 条）
-- [ ] **wast 根因**：validator：`br`/`return` 可越过当前 block 高度取操作数（9 条）
-- [ ] **wast 根因**：validator：global 初值表达式未校验（10 条）
-- [ ] **wast 根因**：validator：memory limits / data 在无 memory 时未校验（10 条）
-- [ ] **wast 根因**：decoder：`f32.const` signaling NaN 在 float 往返中被 quiet（`nan:0x0f1e2` → 0x7fc0… 而非 0x7f80…，1 条）
+- [x] **wast 根因（已修）**：validator：block/if 的 end 不要求精确栈高、if 无 else 时也接受结果……（FEAT-WAST-004；实测 `block` 173/0、`if` 145/0）
+- [x] **wast 根因（已修）**：validator：`br`/`return` 可越过当前 block 高度取操作数……（FEAT-WAST-004；实测 `br` 94/0、`return` 83/0）
+- [x] **wast 根因（已修）**：validator：global 初值表达式未校验……（FEAT-WAST-006；实测 `global` 82/0）
+- [x] **wast 根因（已修）**：validator：memory limits / data 在无 memory 时未校验……（FEAT-WAST-006；实测 `memory` 69/0）
+- [x] **wast 根因（已修）**：decoder：`f32.const` signaling NaN 在 float 往返中被 quiet……（FEAT-WAST-003；实测 `local_tee` 96/0）
 - [ ] threads / atomics / futex 指令落地（§6.4）：futex 的 wait/notify 已落地；原子访存 i32/i64 `atomic.load/store` 已能解码+校验+执行（INT-ATOMIC-001，2026-11-26）；剩余 `atomic.rmw.*` 的其它算子（add/xchg/cmpxchg 已落地，INT-ATOMIC-002/003）、`atomic.fence` 已能解码执行（INT-ATOMIC-003）、8/16/32 位窄访存待补；脚本层原子 API 仍是顺序语义模拟
 - [ ] 尾调用、SIMD、多内存等其余提案（按初稿范围核对）
 - [ ] 解释器优化：**超指令融合已交付**（FEAT-PERF-001，2026-11-28）：192 条指令对 / 38 个私有合成 opcode，`fib` **+11.7%**、`method_call` +2.8%、`binary_trees` +3.7%（分配主导）；`CUPEL_NO_SUPER=1` 可关。**仍缺**：TOS 缓存（要同步 60+ 处访问点，含 **GC 根扫描**，漏一处就是漏根，需独立变更）、类型特化快速路径

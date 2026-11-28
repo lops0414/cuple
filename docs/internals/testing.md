@@ -25,7 +25,7 @@
 | `dev`（Release） | ✅ 27/27 | 2026-11-28 实测 |
 | `debug`（Debug） | ✅ 27/27 | 2026-11-28 实测 |
 | `ci`（Release + `/WX`） | ✅ 27/27 | 2026-11-28 实测（**此前连编译都过不去**，见下） |
-| `asan` | ✅ 27/27 | MSVC ASan |
+| `asan` | ✅ 31/31（除 F5 全量门禁）| MSVC ASan；**GC 压力 + 慢速用例也跑过**：`CUPEL_GC_STRESS=1 CUPEL_SLOW_TESTS=1 --filter=gc` = 53 用例 / 289 断言 / **0 条 ASan 报告**（含并发标记与 4×30 万分配的慢速锁序用例）|
 | `asan-strict` | ✅ 27/27 | MSVC ASan + 严格选项（`abort_on_error`/`detect_stack_use_after_return` 等）|
 | `asan-strict`（**预设** `ctest --preset asan-strict`） | ✅ 27/27 | 预设自带 `CUPEL_GC_STRESS=1`；CI 里只在 nightly 跑 |
 | `ubsan` / `tsan` / `coverage` | ⛔ 预设不适用 | `CMakePresets.json` 里带 `hostSystemName != Windows` 条件：MSVC 没有 TSan、UBSan 与 gcov 那套工具链 |
@@ -194,6 +194,48 @@ FEAT-INT-004 §9.4  编译时有注册、运行期未绑 → E_LINK_0500  done  
 3. `status` 只能是 `done` / `pending` / `partial`，`pending` 的条目必须真的没有用例。
 
 所以"删了一个用例忘了改表"和"加了一个用例没登记"都会在 `cupel_ci_feature_map` 上失败。
+
+## 2.9 挂起/崩溃怎么查（cdb）
+
+**工具**：`cdb`（Windows Debugging Tools，本机 `~/bin/cdb`，版本 10.0.29680）。它给出**完整符号化栈**，
+所以定位挂起/崩溃不再需要自造探针。此前我为查一个并发 GC 死锁临时加过
+`CUPEL_GC_WATCHDOG=<秒>`（超时打印协调面状态 + 标记线程阶段）——它仍有价值（拿不到线程栈时的替代品），
+但**首选 cdb**。
+
+**① 崩溃**（用仓库自带的自测入口验证过）：
+
+```bash
+cdb -c "g; ~*k; q" ./build/Tests/Unit/cupel_unit_lang.exe --die=av_read
+```
+
+`-c "g"` 先跑、`~*k` 打**所有线程**的栈、`q` 退出。实测输出（已符号化）：
+
+```
+(b4f4.b578): Access violation - code c0000005 (first chance)
+  cupel_unit_lang!cupel.core.fatal::cupel::fatal::die_by_name+0x721
+  cupel_unit_lang!cupel.test::cupel::test::run_all+0x301
+  cupel_unit_lang!main+0x1c
+```
+
+**② 挂起**（附着到活进程——这是挂起唯一可靠的诊断方式）：
+
+```bash
+# 1) 找 Windows PID（Git Bash 的 $! 是 MSYS 的 PID，不是 Windows 的，别用）
+MSYS_NO_PATHCONV=1 cmd /c "tasklist /FO CSV /NH" | grep -i cupel
+# 2) 附着并 dump 全部线程栈
+cdb -p <PID> -c "~*k 10; q"
+# 3) 收尾
+MSYS_NO_PATHCONV=1 cmd /c "taskkill /F /PID <PID>"
+```
+
+实测（附着到正在跑慢速锁序用例的 `cupel_unit_lang`）：8 条线程，主线程停在 `Vm::invoke_host`、
+一个 worker 停在 `Vm::exec` —— **一眼看出谁在等谁**，不用猜。
+看单个线程完整栈：`cdb -p <PID> -c "~3s; ~3k; q"`（`~Ns` 选线程）。
+
+**③ 两个坑**：
+- Git Bash 里 `cmd //c` 与 `MSYS_NO_PATHCONV=1 cmd /c` **不一样**——带 `MSYS_NO_PATHCONV=1` 时必须用
+  **单斜杠** `/c`，否则 `cmd` 进交互模式（我踩过，表现为只回显版本号）。
+- `cdb` 启动时会打一堆 `Repository/Nuget` 环境准备噪声，过滤掉或重定向到文件再看。
 
 ## 3. Golden 快照
 

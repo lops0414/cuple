@@ -719,6 +719,8 @@ private:
     auto emit_str_member_chain(std::uint32_t str_local, ValueTy& out) -> bool;
     /// 合成 `std::optional<T>` 类型（tag@0 + value 内联）。
     auto ensure_optional_type(wasm::ValType elem) -> std::uint32_t;
+    /// 对堆上对象按 4 字节写零（make_unique 的零初始化）。
+    auto emit_zero_at(std::uint32_t type, std::uint32_t addr_local) -> bool;
     /// 合成 `std::error` 类型（code@0 + category@8 + message@16）。
     auto ensure_error_type() -> std::uint32_t;
     /// `std::sort/unique/sum/find`（对 `std::vector<i64>` 的自由函数）。
@@ -4360,6 +4362,16 @@ auto Emitter::find_global(std::string_view name) const -> const GlobalVar* {
     return it == global_by_name_.end() ? nullptr : &globals_[it->second];
 }
 
+auto Emitter::emit_zero_at(std::uint32_t type, std::uint32_t addr_local) -> bool {
+    const auto size = types_[type].size;
+    for (std::uint32_t off = 0; off < size; off += 4) {
+        cb_.local_get(addr_local);
+        cb_.i32_const(0);
+        cb_.load(wasm::Op::i32_store, 2, off);
+    }
+    return true;
+}
+
 auto Emitter::ensure_optional_type(wasm::ValType elem) -> std::uint32_t {
     const auto found = optional_types_.find(elem);
     if (found != optional_types_.end()) return found->second;
@@ -4927,6 +4939,7 @@ auto Emitter::prescan_host() -> bool {
     bool has_container = false;
     bool has_file = false;
     bool has_mutex = false;
+    bool has_make_unique = false;
     for (std::size_t i = 0; i < toks().size(); ++i) {
         const auto& tok = toks()[i];
         if (tok.kind == Tok::string_lit) has_string = true;
@@ -4947,6 +4960,7 @@ auto Emitter::prescan_host() -> bool {
             }
             if (name == "fs") has_file = true;
             if (name == "mutex" || name == "unique_lock") has_mutex = true;
+            if (name == "make_unique") has_make_unique = true;
         }
     }
     const auto set = [&](HostFn fn) { need[static_cast<std::size_t>(fn)] = true; };
@@ -5019,7 +5033,7 @@ auto Emitter::prescan_host() -> bool {
         set(HostFn::mutex_lock);
         set(HostFn::mutex_unlock);
     }
-    if (saw_exceptions_) set(HostFn::alloc_runtime);
+    if (saw_exceptions_ || has_make_unique) set(HostFn::alloc_runtime);
     // 表必须由 driver 填满（名字/签名只有 abi 一份来源）。
     for (std::size_t k = 0; k < host_idx_.size(); ++k) {
         if (need[k] && opt_.host[k].name.empty()) {
@@ -6034,7 +6048,7 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         return true;
                     }
                     if (name == "std" && callee == "make_unique") {
-                        return bail("std::make_unique 的 GC 记账交给 AST（direct 只支持 new）");
+                        return bail("std::make_unique 暂回退 AST（GC 对象头/析构索引未集成）");
                     }
                     if (name == "std" && callee == "make_unique") {
                         (void)take();
@@ -6048,8 +6062,17 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         if (!consume_type_gt()) return bail("make_unique 缺少 '>'");
                         if (!match(Tok::l_paren)) return bail("make_unique 缺少 '('");
                         if (!match(Tok::r_paren)) return bail("make_unique 只支持无参构造");
-                        const auto addr = alloc_object_slot(ut);
-                        emit_zero_init(ut, addr);
+                        if (type_needs_dtor(ut)) {
+                            return bail("make_unique 的元素类型带用户析构（GC 对象头交给 AST）");
+                        }
+                        // 普通类型：宿主 alloc_runtime（第三本账 runtime_bytes）+ 零初始化。
+                        const auto ar = host_index(HostFn::alloc_runtime);
+                        if (ar == kNoSlot) return bail("宿主导入 alloc_runtime 未登记");
+                        cb_.i32_const(static_cast<std::int32_t>(types_[ut].size));
+                        cb_.call(ar);
+                        const auto addr = alloc_local(wasm::ValType::i32);
+                        cb_.local_set(addr);
+                        emit_zero_at(ut, addr);
                         // 接口子对象头：type_id = 实现类型下标（offset 0）。
                         cb_.local_get(addr);
                         cb_.i32_const(static_cast<std::int32_t>(ut));
@@ -7196,8 +7219,18 @@ auto Emitter::emit_inspect(bool& terminates) -> bool {
             if (!scan_fat_arrow()) return false;
             if (subject.is_ptr ||
                 (subject.user_type != kNoSlot && types_[subject.user_type].is_interface)) {
-                // 运行时类型判定（vtable/type_id）不在直发子集内 → 交给 AST。
-                return bail("接口/指针的运行时 inspect 不在直发子集内（交给 AST）");
+                // 运行时类型判定：读接口子对象头的 type_id（offset 0），与实现类型下标比较。
+                if (ti == kNoSlot) {
+                    return bail("接口的运行时 inspect 目标类型未声明（顺序敏感）");
+                }
+                cb_.local_get(subj);
+                cb_.load(wasm::Op::i32_load, 2, 0);
+                cb_.i32_const(static_cast<std::int32_t>(ti));
+                cb_.op(wasm::Op::i32_eq);
+                open_if(wasm::ValType::empty);
+                opened = true;
+                if (!emit_block(terminated)) return false;
+                continue;
             }
             if (ti != kNoSlot && subject.user_type == ti) {
                 if (!emit_block(terminated)) return false;

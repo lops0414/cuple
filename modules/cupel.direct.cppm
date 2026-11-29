@@ -995,6 +995,10 @@ private:
         std::uint32_t user_type{kNoSlot};
         std::string p0{};
         std::string p1{};
+        /// sort 比较器（pair 形态）；否则是通用 lambda（params/ret）。
+        bool is_sort_cmp{false};
+        std::vector<std::pair<std::string, wasm::ValType>> params{};
+        wasm::ValType ret{wasm::ValType::empty};
     };
     std::vector<PendingLambda> pending_lambdas_{};
     std::vector<PostClause> post_clauses_{};
@@ -1761,9 +1765,9 @@ auto Emitter::emit_lambda_bodies() -> bool {
         stmt_temps_.clear();
         loops_.clear();
         open_labels_ = 0;
-        param_count_ = 2;
+        param_count_ = pl.is_sort_cmp ? 2u : static_cast<std::uint32_t>(pl.params.size());
         expr_depth_ = 0;
-        fn_result_ = wasm::ValType::i32;
+        fn_result_ = pl.is_sort_cmp ? wasm::ValType::i32 : pl.ret;
         fp_local_ = kNoSlot;
         sret_slot_ = kNoSlot;
         cur_this_type_ = kNoSlot;
@@ -1778,14 +1782,21 @@ auto Emitter::emit_lambda_bodies() -> bool {
         try_exit_stack_.clear();
         try_obj_depth_.clear();
 
-        Binding a{0, wasm::ValType::i32};
-        a.user_type = pl.user_type;
-        a.readonly_object = true;
-        declare_name(pl.p0, a);
-        Binding b{1, wasm::ValType::i32};
-        b.user_type = pl.user_type;
-        b.readonly_object = true;
-        declare_name(pl.p1, b);
+        if (pl.is_sort_cmp) {
+            Binding a{0, wasm::ValType::i32};
+            a.user_type = pl.user_type;
+            a.readonly_object = true;
+            declare_name(pl.p0, a);
+            Binding b{1, wasm::ValType::i32};
+            b.user_type = pl.user_type;
+            b.readonly_object = true;
+            declare_name(pl.p1, b);
+        } else {
+            for (std::uint32_t k = 0; k < pl.params.size(); ++k) {
+                Binding pb{k, pl.params[k].second};
+                declare_name(pl.params[k].first, pb);
+            }
+        }
 
         cur_ = pl.start;
         bool terminates = false;
@@ -1981,7 +1992,9 @@ auto Emitter::emit_vec_member_chain(const VecInfo& info, std::uint32_t vec_addr,
         ft.results = {wasm::ValType::i32};
         synth_names_.push_back(std::format("__sort_cmp_{}", pending_lambdas_.size()));
         const auto slot = reserve_slot(synth_names_.back(), std::move(ft), pos_of(at()), false);
-        pending_lambdas_.push_back(PendingLambda{slot, start, end, pt, p0, p1});
+        PendingLambda plrec{slot, start, end, pt, p0, p1};
+        plrec.is_sort_cmp = true;
+        pending_lambdas_.push_back(std::move(plrec));
         if (!emit_sort_call(vec_addr, info, slots_[slot].funcidx)) return false;
         out = ValueTy{};
         return true;

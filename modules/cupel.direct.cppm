@@ -259,8 +259,13 @@ struct ValueTy {
     /// 宿主对象标记（File / mutex / unique_lock）。
     bool is_mutex{false};
     bool is_lock{false};
+    /// `@enum` 值：打印成员名、`as` 后清标记。
+    bool is_enum{false};
+    std::uint32_t enum_type{kNoSlot};
     /// `std::unexpected(...)`：错误通道值（字符串句柄）。
     bool is_unexpected{false};
+    /// 多值返回：调用结果的多个 wasm 类型（顺序 = 返回元组顺序）。
+    std::vector<wasm::ValType> multi{};
 };
 
 /// 一个名字绑定：局部变量 = (local 索引, 类型)。
@@ -284,6 +289,9 @@ struct Binding {
     /// 宿主对象标记。
     bool is_mutex{false};
     bool is_lock{false};
+    /// `@enum` 值标记。
+    bool is_enum{false};
+    std::uint32_t enum_type{kNoSlot};
     /// `std::unexpected(...)`：错误通道值（字符串句柄）。
     bool is_unexpected{false};
 };
@@ -355,6 +363,8 @@ struct FnSlot {
     std::vector<std::optional<MapInfo>> param_maps{};
     std::optional<VecInfo> ret_vec{};
     std::optional<MapInfo> ret_map{};
+    /// 多值返回（`-> (q: i64, r: i64)`）：results 顺序与类型。
+    std::vector<wasm::ValType> multi_rets{};
     SourcePos pos{};
 };
 
@@ -425,6 +435,9 @@ struct TypeDef {
     std::uint32_t size{0};
     std::uint32_t align{1};
     bool is_value{false};
+    /// `@enum`：成员名 → 值（0,1,2...）；布局固定 i32。
+    bool is_enum{false};
+    std::vector<std::pair<std::string_view, std::int64_t>> enum_members{};
     bool defined{false};
     std::vector<FieldDef> fields{};
     std::vector<MethodDef> methods{};
@@ -611,8 +624,8 @@ private:
     [[nodiscard]] auto type_index_of_name(std::string_view name) const -> std::uint32_t;
     /// 顶层 `Name: [@value] type = { ... }`：解析字段布局与方法签名，函数体只记 token 区间。
     auto parse_user_type_decl() -> bool;
-    /// 解析类型体（从 `{` 之后开始）：字段/方法/布局/方法槽。
-    auto parse_type_body(std::string_view name, bool is_value) -> bool;
+    /// 解析类型体（从 `{` 之后开始）：字段/方法/布局/方法槽；`is_enum` 时解析枚举成员。
+    auto parse_type_body(std::string_view name, bool is_value, bool is_enum) -> bool;
     /// 成员类型：内置标量名或已声明的用户类型名。
     auto parse_member_type(FieldDef& field) -> bool;
     /// 只看前方 token 是否是 `std::string`（用于给出"字符串成员待后续阶段"的明确回退）。
@@ -694,6 +707,10 @@ private:
     auto emit_map_assign() -> bool;
     /// 预判 `name [ ... ] =` / `name [ ... ] +=` 形态（不消费 token）。
     [[nodiscard]] auto looks_like_map_assign() const -> bool;
+    /// 预判 `(a, b) := ...` 多值绑定形态。
+    [[nodiscard]] auto looks_like_multi_bind() const -> bool;
+    /// 多值绑定：`(q, r) := f(...)`。
+    auto emit_multi_bind() -> bool;
     /// 把 `address_local` 指向的对象清零（按字段宽度逐段 store 0）。
     void emit_zero_init(std::uint32_t type, std::uint32_t address_local);
     /// 成员默认值：按字段声明序回放初值 token 并写入 `address_local`。
@@ -834,6 +851,8 @@ private:
     std::uint32_t cur_this_type_{kNoSlot};
     /// 当前函数的返回用户类型（`kNoSlot` = 不是用户类型返回）。
     std::uint32_t fn_ret_user_{kNoSlot};
+    /// 当前函数的多值返回类型（空 = 单值/void）。
+    std::vector<wasm::ValType> fn_multi_rets_{};
     std::optional<VecInfo> fn_ret_vec_{};
     std::optional<MapInfo> fn_ret_map_{};
     /// 当前函数返回 expected（合成类型下标）：返回路径要构造 ok/v/e。
@@ -905,6 +924,7 @@ private:
         std::vector<std::string> type_params{};  ///< `<T: type>` 的名字
         std::vector<std::string> param_names{};
         std::vector<std::string> param_types{};  ///< 形参类型名（"T"/具体名）；deduced = ""
+        std::vector<std::string> param_constraints{};  ///< 类型参数约束（"Small" 等；与 type_params 对齐）
         std::string ret_type{};                  ///< 返回类型名（"_" = 推导，"" = void）
         std::size_t body_start{0};
         std::size_t body_end{0};
@@ -920,6 +940,21 @@ private:
         std::size_t body_start{0};  ///< 指向 `{`
         SourcePos pos{};
     };
+    /// concept 定义：`Name: concept = (T) -> bool = { return <pred>; };`
+    struct ConceptDef {
+        std::string_view name{};
+        std::string_view param{};
+        std::size_t body_start{0};  ///< 指向 '{'
+    };
+    std::map<std::string, ConceptDef> concepts_{};
+    /// 解析 concept 定义（消费到 `;`）。
+    auto parse_concept_decl() -> bool;
+    /// 编译期求值 concept 约束（`T is integer` 等）；不满足返回 false。
+    auto eval_concept(std::string_view name, wasm::ValType w, std::uint32_t u) -> bool;
+    auto eval_concept_pred(std::string_view param, wasm::ValType w, std::uint32_t u, bool& out)
+        -> bool;
+    auto eval_concept_atom(std::string_view param, wasm::ValType w, std::uint32_t u, bool& out)
+        -> bool;
     std::map<std::string, GenericType> generic_types_{};
     std::map<std::string, std::uint32_t> generic_type_instances_{};
     /// 当前实例化的类型参数映射（本示例集只有一个类型参数 T）。
@@ -1919,6 +1954,60 @@ auto Emitter::emit_file_member_chain(std::uint32_t handle, ValueTy& out) -> bool
         return true;
     }
     return bail(std::format("File 方法 '{}' 不在子集内", name));
+}
+
+auto Emitter::looks_like_multi_bind() const -> bool {
+    if (kind() != Tok::l_paren) return false;
+    int depth = 0;
+    for (std::size_t i = cur_; i < toks().size(); ++i) {
+        const auto k = toks()[i].kind;
+        if (k == Tok::l_paren) {
+            ++depth;
+        } else if (k == Tok::r_paren) {
+            --depth;
+            if (depth == 0) {
+                return i + 1 < toks().size() && toks()[i + 1].kind == Tok::colon_eq;
+            }
+        } else if (k == Tok::eof) {
+            return false;
+        }
+    }
+    return false;
+}
+
+auto Emitter::emit_multi_bind() -> bool {
+    (void)take();  // '('
+    std::vector<std::string> names{};
+    for (;;) {
+        if (kind() != Tok::identifier) return bail("多值绑定名必须是标识符");
+        names.push_back(std::string{text()});
+        (void)take();
+        if (match(Tok::comma)) continue;
+        break;
+    }
+    if (!match(Tok::r_paren)) return bail("多值绑定缺少 ')'");
+    if (!match(Tok::colon_eq)) return bail("多值绑定缺少 ':='");
+    if (kind() != Tok::identifier) return bail("多值绑定右侧必须是函数调用");
+    const Token name_tok = at();
+    const auto fname = std::string{text()};
+    (void)take();
+    ValueTy result{};
+    if (!emit_call(fname, name_tok, result)) return false;
+    if (result.multi.size() != names.size()) {
+        return bail("多值绑定的个数与函数返回类型不符");
+    }
+    // 栈上依次是各返回值（第一个在栈底）：逆序存局部。
+    std::vector<std::uint32_t> locs(names.size(), kNoSlot);
+    for (std::size_t i = names.size(); i-- > 0;) {
+        const auto l = alloc_local(result.multi[i]);
+        cb_.local_set(l);
+        locs[i] = l;
+    }
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        Binding b{locs[i], result.multi[i]};
+        declare_name(names[i], b);
+    }
+    return expect_semicolon();
 }
 
 auto Emitter::emit_str_chain(std::uint32_t str_local, ValueTy& out) -> bool {
@@ -2943,6 +3032,7 @@ auto Emitter::parse_user_type_decl() -> bool {
     (void)take();
     if (!match(Tok::colon)) return bail("类型声明缺少 ':'");
     bool is_value = false;
+    bool is_enum = false;
     while (kind() == Tok::at) {
         (void)take();
         if (kind() != Tok::identifier) return bail("注解名必须是标识符");
@@ -2950,6 +3040,8 @@ auto Emitter::parse_user_type_decl() -> bool {
         const auto ann_text = ts_.text_of(ann);
         if (ann_text == "value") {
             is_value = true;
+        } else if (ann_text == "enum") {
+            is_enum = true;
         } else if (ann_text == "interface") {
             return bail("接口（@interface）不在阶段 B1 子集内");
         } else {
@@ -2961,10 +3053,10 @@ auto Emitter::parse_user_type_decl() -> bool {
     }
     if (!match(Tok::eq)) return bail("类型声明必须是 `Name: type = { ... }`");
     if (!match(Tok::l_brace)) return bail("类型体缺少 '{'");
-    return parse_type_body(name, is_value);
+    return parse_type_body(name, is_value, is_enum);
 }
 
-auto Emitter::parse_type_body(std::string_view name, bool is_value) -> bool {
+auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum) -> bool {
 
     // 先注册占位类型：方法签名里的自引用（`-> Vec2` / `that: Vec2`）必须能解析。
     // 布局与字段在类型体解析完后回填；字段自引用（图类型）会按 size==0 拒绝。
@@ -2975,10 +3067,30 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value) -> bool {
 
     TypeDef td{};
     td.name = name;
-    td.is_value = is_value;
+    td.is_value = true;
+    td.is_enum = is_enum;
     td.defined = true;
     std::uint32_t off = 0;
     std::uint32_t max_align = 1;
+    if (is_enum) {
+        // `@enum`：成员列表 `name; name; ...`，值 0,1,2...
+        std::int64_t next_value = 0;
+        while (!failed() && kind() != Tok::r_brace) {
+            if (at_end()) return bail("枚举体未闭合（缺少 '}'）");
+            if (kind() != Tok::identifier) return bail("枚举成员必须是标识符");
+            td.enum_members.emplace_back(text(), next_value++);
+            (void)take();
+            if (!match(Tok::semicolon)) return bail("枚举成员缺少 ';'");
+        }
+        if (!match(Tok::r_brace)) return bail("枚举体未闭合（缺少 '}'）");
+        td.align = 4;
+        td.size = 4;
+        types_[idx] = std::move(td);
+        types_[idx].name = name;
+        (void)match(Tok::semicolon);
+        types_parsed_ = true;
+        return true;
+    }
 
     while (!failed() && kind() != Tok::r_brace) {
         if (at_end()) return bail("类型体未闭合（缺少 '}'）");
@@ -4455,6 +4567,30 @@ auto Emitter::emit_next_arg() -> bool {
 }
 
 auto Emitter::emit_print_value(const ValueTy& value) -> bool {
+    if (value.is_enum && value.enum_type != kNoSlot) {
+        // 枚举值打印成员名：`if (v == 0) "red" else if (v == 1) "green" ...`
+        const auto& members = types_[value.enum_type].enum_members;
+        if (members.empty()) return bail("枚举类型没有成员");
+        const auto slot = alloc_local(wasm::ValType::i32);
+        cb_.local_set(slot);
+        bool first = true;
+        for (const auto& [nm, ev] : members) {
+            cb_.local_get(slot);
+            cb_.i32_const(static_cast<std::int32_t>(ev));
+            cb_.op(wasm::Op::i32_eq);
+            if (first) {
+                open_if(wasm::ValType::empty);
+                first = false;
+            } else {
+                cb_.else_();
+            }
+            emit_print_str(nm);
+        }
+        cb_.else_();
+        emit_print_str("?");
+        close_block();
+        return true;
+    }
     HostFn fn = HostFn::print_i32;
     if (value.is_str) {
         fn = HostFn::print_str;
@@ -4639,6 +4775,8 @@ auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> b
                 continue;
             }
             if (!coerce(out, to)) return false;
+            out.is_enum = false;
+            out.enum_type = kNoSlot;
             continue;
         }
         const int bp = infix_bp(kind());
@@ -4903,6 +5041,26 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
         }
         case Tok::identifier: {
             const auto name = ts_.text_of(tok);
+            if (kind(1) == Tok::colon_colon && kind(2) == Tok::identifier) {
+                // `Color::blue`：@enum 成员常量。
+                const auto eti = type_index_of_name(name);
+                if (eti != kNoSlot && types_[eti].is_enum) {
+                    const auto member = ts_.text_of(at(2));
+                    for (const auto& [en, ev] : types_[eti].enum_members) {
+                        if (en == member) {
+                            (void)take();
+                            (void)take();
+                            (void)take();
+                            cb_.i32_const(static_cast<std::int32_t>(ev));
+                            out = ValueTy{wasm::ValType::i32};
+                            out.is_enum = true;
+                            out.enum_type = eti;
+                            return true;
+                        }
+                    }
+                    return bail(std::format("枚举 '{}' 没有成员 '{}'", name, member));
+                }
+            }
             if (kind(1) == Tok::colon_colon) {
                 // `std::fs::File.open(path)`：宿主文件句柄。
                 if (kind(2) == Tok::identifier && ts_.text_of(at(2)) == "fs" &&
@@ -5439,6 +5597,7 @@ auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& o
     out = ValueTy{fn_type.results.empty() ? wasm::ValType::empty : fn_type.results[0]};
     out.is_bool = bool_result;
     out.is_str = ret_is_str;
+    if (fn_type.results.size() > 1) out.multi = fn_type.results;
     if (ret_map.has_value()) {
         out.map = ret_map;
         out.fresh = true;
@@ -5513,6 +5672,8 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
     }
     // map 下标赋值：`m[key] = v` / `m[key] += d`。
     if (looks_like_map_assign()) return emit_map_assign();
+    // 多值绑定：`(q, r) := f(...)`。
+    if (looks_like_multi_bind()) return emit_multi_bind();
     if (kind() == Tok::identifier &&
         (kind(1) == Tok::colon_eq || kind(1) == Tok::colon || kind(1) == Tok::eq)) {
         return emit_binding();
@@ -6163,6 +6324,32 @@ auto Emitter::emit_for() -> bool {
 
 auto Emitter::emit_return(bool& terminates) -> bool {
     (void)take();  // return
+    if (!fn_multi_rets_.empty()) {
+        // `return (e1, e2);`：按声明顺序压栈（wasm 多值返回）。
+        if (kind() == Tok::semicolon) return bail("多值返回不能是 `return;`");
+        if (!match(Tok::l_paren)) return bail("多值返回必须是 `return (e1, e2);`");
+        std::size_t idx = 0;
+        for (;;) {
+            if (idx >= fn_multi_rets_.size()) return bail("多值返回的个数多于声明");
+            ValueTy v{};
+            if (!emit_expr(v, fn_multi_rets_[idx])) return false;
+            if (v.user_type != kNoSlot) return bail("多值返回只支持标量");
+            if (!coerce(v, fn_multi_rets_[idx])) return false;
+            if (v.type != fn_multi_rets_[idx]) return bail("多值返回的类型与声明不一致");
+            ++idx;
+            if (match(Tok::comma)) continue;
+            break;
+        }
+        if (idx != fn_multi_rets_.size()) return bail("多值返回的个数少于声明");
+        if (!match(Tok::r_paren)) return bail("多值返回缺少 ')'");
+        if (!match(Tok::semicolon)) return bail("return 语句缺少 ';'");
+        flush_stmt_temps(0);
+        destroy_all_scopes();
+        restore_frame();
+        cb_.return_();
+        terminates = true;
+        return true;
+    }
     // 统一的离开序列：返回表达式求值 → 接管被返回的临时对象 → 逆序析构其余临时对象
     // → 逆序析构全部作用域的局部对象 → 恢复帧指针 → return。
     if (fn_ret_expected_ != kNoSlot) {
@@ -6298,6 +6485,9 @@ auto Emitter::emit_binding() -> bool {
         ValueTy value{};
         if (!emit_expr(value, wasm::ValType::empty)) return false;
         if (value.type == wasm::ValType::empty) return bail("绑定到 void 表达式");
+        if (value.multi.size() > 1) {
+            return bail("多值返回只能用于 `(a, b) := f(...)` 解包（交给 AST 报 E_LOW_0300）");
+        }
         if (value.is_file) {
             const auto h = alloc_local(wasm::ValType::i32);
             cb_.local_set(h);
@@ -6380,6 +6570,8 @@ auto Emitter::emit_binding() -> bool {
         Binding binding{index, value.type};
         binding.is_str = value.is_str;
         binding.is_bool = value.is_bool;
+        binding.is_enum = value.is_enum;
+        binding.enum_type = value.enum_type;
         declare_name(name, binding);
         return expect_semicolon();
     }
@@ -6944,6 +7136,127 @@ auto Emitter::type_key(const ValueTy& v) const -> std::string {
     }
 }
 
+auto Emitter::parse_concept_decl() -> bool {
+    const auto name = text();
+    (void)take();
+    if (!match(Tok::colon)) return bail("concept 声明缺少 ':'");
+    if (kind() != Tok::identifier || text() != "concept") {
+        return bail("concept 声明缺少 `concept`");
+    }
+    (void)take();
+    if (!match(Tok::eq)) return bail("concept 声明缺少 '='");
+    ConceptDef cd{};
+    cd.name = name;
+    if (!match(Tok::l_paren)) return bail("concept 参数表缺少 '('");
+    if (kind() != Tok::identifier) return bail("concept 参数名必须是标识符");
+    cd.param = text();
+    (void)take();
+    if (!match(Tok::r_paren)) return bail("concept 参数表缺少 ')'");
+    if (!match(Tok::arrow)) return bail("concept 缺少 `-> bool`");
+    wasm::ValType bt = wasm::ValType::empty;
+    if (!parse_type(bt)) return false;
+    if (bt != wasm::ValType::i32) return bail("concept 只支持 `-> bool`");
+    if (!match(Tok::eq)) return bail("concept 缺少 '='");
+    if (kind() != Tok::l_brace) return bail("concept 体必须是 `{ ... }`");
+    cd.body_start = cur_;
+    int depth = 0;
+    for (; cur_ < toks().size(); ++cur_) {
+        const auto k = kind();
+        if (k == Tok::l_brace) {
+            ++depth;
+        } else if (k == Tok::r_brace) {
+            if (--depth == 0) {
+                (void)take();
+                break;
+            }
+        }
+    }
+    (void)match(Tok::semicolon);
+    concepts_[std::string{name}] = cd;
+    return true;
+}
+
+auto Emitter::eval_concept_atom(std::string_view param, wasm::ValType w, std::uint32_t u,
+                                bool& out) -> bool {
+    if (kind() == Tok::l_paren) {
+        (void)take();
+        bool inner = false;
+        if (!eval_concept_pred(param, w, u, inner)) return false;
+        if (!match(Tok::r_paren)) return bail("concept 谓词括号未闭合");
+        out = inner;
+        return true;
+    }
+    if (kind() == Tok::bang) {
+        (void)take();
+        bool inner = false;
+        if (!eval_concept_atom(param, w, u, inner)) return false;
+        out = !inner;
+        return true;
+    }
+    if (kind() == Tok::identifier && text() == param) {
+        (void)take();
+        if (!match(Tok::kw_is)) return bail("concept 谓词只支持 `T is X`");
+        if (kind() != Tok::identifier) return bail("concept 谓词类型名必须是标识符");
+        const auto pred = text();
+        (void)take();
+        if (pred == "integer") {
+            out = (u == kNoSlot && (w == wasm::ValType::i32 || w == wasm::ValType::i64));
+        } else if (pred == "i32") {
+            out = (u == kNoSlot && w == wasm::ValType::i32);
+        } else if (pred == "i64") {
+            out = (u == kNoSlot && w == wasm::ValType::i64);
+        } else if (pred == "f64" || pred == "floating" || pred == "float64") {
+            out = (u == kNoSlot && w == wasm::ValType::f64);
+        } else if (pred == "bool") {
+            out = (u == kNoSlot && w == wasm::ValType::i32);
+        } else {
+            const auto ti = type_index_of_name(pred);
+            if (ti == kNoSlot) return bail(std::format("concept 谓词 '{}' 不在子集内", pred));
+            out = (u == ti);
+        }
+        return true;
+    }
+    return bail("concept 原子谓词不在子集内");
+}
+
+auto Emitter::eval_concept_pred(std::string_view param, wasm::ValType w, std::uint32_t u,
+                                bool& out) -> bool {
+    bool lhs = false;
+    if (!eval_concept_atom(param, w, u, lhs)) return false;
+    while (kind() == Tok::amp_amp || kind() == Tok::pipe_pipe) {
+        const auto op = take();
+        bool rhs = false;
+        if (!eval_concept_atom(param, w, u, rhs)) return false;
+        lhs = (op.kind == Tok::amp_amp) ? (lhs && rhs) : (lhs || rhs);
+    }
+    out = lhs;
+    return true;
+}
+
+auto Emitter::eval_concept(std::string_view name, wasm::ValType w, std::uint32_t u) -> bool {
+    const auto it = concepts_.find(std::string{name});
+    if (it == concepts_.end()) return bail(std::format("未定义的 concept '{}'", name));
+    const auto& cd = it->second;
+    const auto saved = cur_;
+    cur_ = cd.body_start + 1;  // '{' 之后
+    if (!match(Tok::kw_return)) {
+        cur_ = saved;
+        return bail("concept 体必须是 `return <谓词>;`");
+    }
+    bool result = false;
+    if (!eval_concept_pred(cd.param, w, u, result)) {
+        cur_ = saved;
+        return false;
+    }
+    if (!match(Tok::semicolon) || !match(Tok::r_brace)) {
+        cur_ = saved;
+        return bail("concept 体形态不在子集内");
+    }
+    cur_ = saved;
+    if (!result) return bail(std::format("concept '{}' 约束不满足（实例类型不匹配）", name));
+    return true;
+}
+
 auto Emitter::emit_generic_function() -> bool {
     const Token name_tok = at();
     const auto name = text();
@@ -6960,9 +7273,10 @@ auto Emitter::emit_generic_function() -> bool {
             if (!match(Tok::colon)) return bail("类型参数缺少约束");
             if (kind() == Tok::kw_type) {
                 (void)take();  // `<T: type>`：无约束
+                gen.param_constraints.push_back(std::string{});
             } else if (kind() == Tok::identifier) {
-                // concept 约束：本子集不做约束求值，交给 AST 路径（避免静默接受非法实例）。
-                return bail("concept 约束（`<T: C>`）待后续阶段（交给 AST 路径）");
+                gen.param_constraints.push_back(std::string{text()});
+                (void)take();  // concept 名（实例化时求值）
             } else {
                 return bail("类型参数约束不在子集内");
             }
@@ -7227,7 +7541,7 @@ auto Emitter::emit_generic_type_construct(std::string_view name, ValueTy& out) -
         type_param_wasm_ = iw;
         type_param_user_ = iu;
         cur_ = gt.body_start + 1;  // `{` 之后
-        if (!parse_type_body(synth_names_.back(), true)) {
+        if (!parse_type_body(synth_names_.back(), true, false)) {
             type_param_name_ = saved_name;
             type_param_wasm_ = saved_wasm;
             type_param_user_ = saved_user;
@@ -7350,6 +7664,21 @@ auto Emitter::emit_generic_call(std::string_view name, const Token& name_tok, Va
         ret_is_str = args[src].is_str;
         ret_is_bool = args[src].is_bool;
     }
+    // concept 约束求值（编译期）：不满足直接回退 AST 报错。
+    for (std::size_t i = 0; i < gen.type_params.size(); ++i) {
+        const std::string cstr = i < gen.param_constraints.size() ? gen.param_constraints[i]
+                                                                  : std::string{};
+        if (cstr.empty()) continue;
+        std::size_t src = kNoSlot;
+        for (std::size_t j = 0; j < gen.param_types.size(); ++j) {
+            if (gen.param_types[j] == gen.type_params[i] || gen.param_types[j].empty()) {
+                src = j;
+                break;
+            }
+        }
+        if (src == kNoSlot) continue;
+        if (!eval_concept(cstr, inst[src], inst_user[src])) return false;
+    }
     std::string key{name};
     for (const auto& a : args) key += "|" + type_key(a);
     std::uint32_t slot = kNoSlot;
@@ -7459,7 +7788,7 @@ auto Emitter::emit_toplevel_function() -> bool {
             } else if (match(Tok::kw_move)) {
                 mode = ThisMode::move_;
             } else if (match(Tok::kw_out)) {
-                return bail("标量/用户类型 `out` 形参不在阶段 B1 子集内（多值返回/去向参数待后续阶段）");
+                return bail("`out` 形参待后续阶段（交给 AST 路径）");
             } else {
                 (void)match(Tok::kw_copy);
                 (void)match(Tok::kw_forward);
@@ -7617,11 +7946,30 @@ auto Emitter::emit_toplevel_function() -> bool {
     std::uint32_t ret_user = kNoSlot;
     std::uint32_t ret_expected = kNoSlot;
     bool has_sret = false;
+    std::vector<wasm::ValType> multi_rets{};
     if (match(Tok::arrow)) {
         if (kind() == Tok::identifier && text() == "_") {
             return bail("返回类型推导 `-> _` 不在本子集内（只有被前向引用时才有 E_SEM_0008）");
         }
-        if (at_std_string_type()) {
+        if (kind() == Tok::l_paren) {
+            // 多值返回：`-> (q: i64, r: i64)`
+            (void)take();
+            while (kind() != Tok::r_paren) {
+                if (kind() != Tok::identifier) return bail("多值返回的字段名必须是标识符");
+                (void)take();
+                if (!match(Tok::colon)) return bail("多值返回缺少 ':'");
+                wasm::ValType rt = wasm::ValType::empty;
+                if (!parse_type(rt)) return false;
+                type.results.push_back(rt);
+                multi_rets.push_back(rt);
+                if (match(Tok::comma)) continue;
+                break;
+            }
+            if (!match(Tok::r_paren)) return bail("多值返回缺少 ')'");
+            if (multi_rets.size() > 16) {
+                return bail("多值返回超过 16 个分量（交给 AST 报 E_LOW_0300）");
+            }
+        } else if (at_std_string_type()) {
             if (!match_std_string_type()) return bail("`std::string` 返回类型解析失败");
             ret_is_str = true;
             result_is_bool = false;
@@ -7735,6 +8083,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     fn_ret_vec_ = ret_vec;
     fn_ret_map_ = ret_map;
     fn_ret_expected_ = ret_expected;
+    fn_multi_rets_ = multi_rets;
     fp_local_ = kNoSlot;
     sret_slot_ = has_sret ? static_cast<std::uint32_t>(type.params.size() - 1) : kNoSlot;
     cur_this_type_ = kNoSlot;
@@ -8005,6 +8354,12 @@ auto Emitter::run() -> Result {
             // 顶层函数定义/原型：`名字 : (`。
             if (kind(1) == Tok::colon && kind(2) == Tok::l_paren) {
                 if (!emit_toplevel_function()) return finish_module();
+                continue;
+            }
+            // concept 定义：`名字 : concept = ...`。
+            if (kind(1) == Tok::colon && kind(2) == Tok::identifier &&
+                ts_.text_of(at(2)) == "concept") {
+                if (!parse_concept_decl()) return finish_module();
                 continue;
             }
             // 泛型函数/类型声明：`名字 : <T: ...> ...`。

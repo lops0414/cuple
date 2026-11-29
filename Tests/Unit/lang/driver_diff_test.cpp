@@ -389,6 +389,12 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          " try { throw(R(i)); }\n catch(e: R) { std::println(\"caught (e.id)$\"); }\n"
          " i += 1;\n }\n return 0;\n}",
          0},
+        {"generic-type",
+         "S: <T: type> type = {\n v: std::vector<T> = ();\n"
+         " push: (inout this, x: T) = { v.push_back(x); }\n"
+         " size: (this) -> int = { return v.size(); }\n}\n"
+         "main: () -> int = {\n s := S<i64>();\n s.push(1);\n s.push(2);\n return s.size();\n}",
+         2},
         {"as-cast",
          "main: () -> int = {\n x: i64 = 7;\n return x as i32;\n}",
          7},

@@ -34,7 +34,6 @@ EXPECTED_FALLBACK: dict[str, str] = {
     "08_threads.cc2": "shared 全局 + atomic + fiber",
     "09_channels.cc2": "chan<T> + in 参数 + fiber + select",
     "10_interop.cc2": "iterator + 格式化说明符 + std::map/set/vector 成员",
-    "12_generics.cc2": "泛型函数/类型（单态化）+ 类型参数表",
     "13_v020_syntax.cc2": "用户类型 + 枚举 + concept + 多值返回 + out 参数",
     "14_concurrency_stress.cc2": "shared 全局 + atomic + 多 fiber 压测",
     "15_interop_advanced.cc2": "宿主导入（cpp.host_demo 注册表）+ 格式化说明符",

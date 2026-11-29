@@ -829,6 +829,8 @@ private:
     auto emit_toplevel_function() -> bool;
     auto finish_module() -> Result;
     [[nodiscard]] auto slot_of(std::string_view name) const -> std::uint32_t;
+    /// 预扫描调用实参个数（`(` 到匹配 `)` 的顶层逗号数）。
+    [[nodiscard]] auto count_call_args() const -> std::size_t;
     auto reserve_slot(std::string_view name, wasm::FuncType type, SourcePos pos, bool deduced)
         -> std::uint32_t;
     auto collect_signatures() -> bool;
@@ -2830,7 +2832,9 @@ auto Emitter::emit_map_member_chain(const MapInfo& info, std::uint32_t handle, V
 }
 
 auto Emitter::emit_str_member_chain(std::uint32_t str_local, ValueTy& out) -> bool {
-    if (kind() != Tok::dot) return bail("字符串成员访问形态不在子集内");
+    if (kind() != Tok::dot && kind() != Tok::dot_dot) {
+        return bail("字符串成员访问形态不在子集内");
+    }
     (void)take();
     if (kind() != Tok::identifier) return bail("字符串成员名必须是标识符");
     const auto name = text();
@@ -4010,7 +4014,7 @@ auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local,
         return bail(std::format("optional 方法 '{}' 不在子集内", member));
     }
     for (;;) {
-        if (kind() == Tok::dot) {
+        if (kind() == Tok::dot || kind() == Tok::dot_dot) {
             (void)take();
             if (kind() != Tok::identifier) return bail("成员名必须是标识符");
             const auto member = text();
@@ -4069,6 +4073,21 @@ auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local,
                 }
             }
             if (field == nullptr) {
+                // UFCS：成员未命中 → 自由函数 `f(receiver)`（单参形态）。
+                const auto fs = slot_of(member);
+                if (fs != kNoSlot && slots_[fs].type.params.size() == 1 &&
+                    !slots_[fs].has_sret) {
+                    if (!match(Tok::l_paren)) return bail("UFCS 调用缺少 '('");
+                    if (!match(Tok::r_paren)) return bail("UFCS 调用只支持无参成员形态");
+                    cb_.local_get(address_local);
+                    cb_.call(slots_[fs].funcidx);
+                    out = ValueTy{slots_[fs].type.results.empty() ? wasm::ValType::empty
+                                                                  : slots_[fs].type.results[0]};
+                    out.is_bool = slots_[fs].bool_result;
+                    out.user_type = slots_[fs].ret_user;
+                    out.is_str = slots_[fs].ret_is_str;
+                    return true;
+                }
                 return bail(std::format("类型 '{}' 没有成员 '{}'", types_[type].name, member));
             }
             if (field->kind == FieldKind::user) {
@@ -6107,7 +6126,7 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         cb_.local_set(h);
                         return emit_file_member_chain(h, out);
                     }
-                    if (binding->is_str && kind() == Tok::dot) {
+                    if (binding->is_str && (kind() == Tok::dot || kind() == Tok::dot_dot)) {
                         const auto h = alloc_local(wasm::ValType::i32);
                         cb_.local_get(binding->index);
                         cb_.local_set(h);
@@ -6250,6 +6269,18 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                 if (const auto* m = find_method(cur_this_type_, name); m != nullptr) {
                     (void)take();
                     return emit_method_invoke(0, *m, false, out);
+                }
+            }
+            // 重载：按实参个数选 `name$<n>`（不存在则回退普通名字）。
+            if (kind(1) == Tok::l_paren) {
+                const auto n_args = count_call_args();
+                if (n_args > 0) {
+                    const std::string ov =
+                        std::string{ts_.text_of(at())} + "$" + std::to_string(n_args);
+                    if (slot_of(ov) != kNoSlot) {
+                        (void)take();
+                        return emit_call(ov, tok, out);
+                    }
                 }
             }
             (void)take();  // 名字
@@ -7972,6 +8003,41 @@ auto Emitter::slot_of(std::string_view name) const -> std::uint32_t {
 
 /// 预留一格函数槽，返回的是 **`slots_` 的下标**；funcidx 记在 `FnSlot::funcidx` 里
 /// （两者只有在"没有任何宿主导入"时才相等，不能混用）。
+auto Emitter::count_call_args() const -> std::size_t {
+    const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
+    std::size_t i = cur_;
+    // cur_ 可能停在名字上（emit_primary 的调用分派）或 `(` 上。
+    if (i <= last && toks()[i].kind != Tok::l_paren) ++i;
+    if (i > last || toks()[i].kind != Tok::l_paren) return 0;
+    int depth = 0;
+    std::size_t commas = 0;
+    bool any = false;
+    while (i <= last) {
+        const auto k = toks()[i].kind;
+        if (k == Tok::l_paren) {
+            ++depth;
+            ++i;
+            continue;
+        }
+        if (k == Tok::r_paren) {
+            --depth;
+            if (depth == 0) break;
+            ++i;
+            continue;
+        }
+        if (k == Tok::eof) break;
+        if (depth == 1) {
+            if (k == Tok::comma) {
+                ++commas;
+            } else {
+                any = true;
+            }
+        }
+        ++i;
+    }
+    return any ? (commas + 1) : 0;
+}
+
 auto Emitter::reserve_slot(std::string_view name, wasm::FuncType type, SourcePos pos, bool deduced)
     -> std::uint32_t {
     FnSlot slot{};
@@ -9133,7 +9199,19 @@ auto Emitter::emit_toplevel_function() -> bool {
     if (index == kNoSlot) {
         index = reserve_slot(name, type, pos_of(name_tok), false);
     } else if (!(slots_[index].type == type)) {
-        return bail("函数签名与前向签名收集不一致");
+        if (slots_[index].type.params.size() == type.params.size()) {
+            // 同参数个数的重载（类型级决议）不在直发子集内 → 交给 AST。
+            return bail("同参数个数的重载不在直发子集内（交给 AST 的 FEAT-OVERLOAD-001）");
+        }
+        // 重载：同名但参数个数不同 → 唯一化 `name$<参数个数>`。
+        synth_names_.push_back(std::string{name} + "$" + std::to_string(type.params.size()));
+        name = synth_names_.back();
+        index = slot_of(name);
+        if (index == kNoSlot) {
+            index = reserve_slot(name, type, pos_of(name_tok), false);
+        } else if (!(slots_[index].type == type)) {
+            return bail("函数签名与前向签名收集不一致");
+        }
     }
     slots_[index].bool_result = result_is_bool;
     slots_[index].ret_user = ret_user;

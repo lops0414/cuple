@@ -135,4 +135,6 @@ ew/delete。 | 下一轮：13 的语句/表达式层（三元/默认参数/重�
 ew/delete。 | 下一轮：@interface vtable 与运行时 inspect |
 | 2026-11-30 | modules/cupel.direct.cppm | §2.1/§2.9/§8（13 进行中） | **@interface 解析 / elif / final this / 后缀糖 / 模块级标量进直发**：@interface type = { m: (this) -> T; } 注册为接口类型（无字段、virtuals 槽）；elif 链（等价 else-if）；inal this 覆盖（静态分派）；形参后缀糖 T'（in）/T&（inout）/T&&（move）；
 ame: i64' = 3; 模块级标量。**回退**：基类子对象 	his: Shape = ();（vtable/运行时多态）→ 交给 AST（iface.missing_override_is_compile_error 等测试保持绿）。 | 下一轮：重载 / .. / UFCS / inspect 字面量；vtable 需要 wasm table/call_indirect 后端扩展 |
+| 2026-11-30 | modules/cupel.direct.cppm | §2.1/FEAT-OVERLOAD-001/FEAT-UFCS（13 进行中） | **重载 / UFCS / .. 进直发**：同名不同**参数个数**的自由函数重载（槽名唯一化 
+ame$<n> + 调用点预扫描实参个数）；同参数个数的类型级重载回退 AST（FEAT-OVERLOAD-001）；UFCS（成员未命中 → 单参自由函数 (receiver)）；x..f() 与 x.f() 同义（含字符串/vector/用户类型成员链）。 | 13 仍回退在基类子对象（vtable）；下一轮：inspect 字面量/静态 + 评估 vtable 后端 |
 

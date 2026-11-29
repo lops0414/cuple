@@ -454,6 +454,8 @@ struct TypeDef {
     /// `@enum`：成员名 → 值（0,1,2...）；布局固定 i32。
     bool is_enum{false};
     std::vector<std::pair<std::string_view, std::int64_t>> enum_members{};
+    /// @interface：纯虚接口（无字段，virtuals 是方法槽）。
+    bool is_interface{false};
     /// 合成 `std::error`：code@0 + category@8 + message@16。
     bool is_error{false};
     /// 合成 `std::optional<T>`：tag@0 + value 内联。
@@ -646,7 +648,8 @@ private:
     /// 顶层 `Name: [@value] type = { ... }`：解析字段布局与方法签名，函数体只记 token 区间。
     auto parse_user_type_decl() -> bool;
     /// 解析类型体（从 `{` 之后开始）：字段/方法/布局/方法槽；`is_enum` 时解析枚举成员。
-    auto parse_type_body(std::string_view name, bool is_value, bool is_enum) -> bool;
+    auto parse_type_body(std::string_view name, bool is_value, bool is_enum,
+                         bool is_interface) -> bool;
     /// 成员类型：内置标量名或已声明的用户类型名。
     auto parse_member_type(FieldDef& field) -> bool;
     /// 只看前方 token 是否是 `std::string`（用于给出"字符串成员待后续阶段"的明确回退）。
@@ -788,6 +791,8 @@ private:
     auto emit_block(bool& terminates) -> bool;
     auto emit_stmt(bool& terminates) -> bool;
     auto emit_if(bool& terminates) -> bool;
+    /// `elif` 链（等价于 `else if`）。
+    auto emit_elif(bool& terminates) -> bool;
     auto emit_while() -> bool;
     auto emit_for() -> bool;
     /// `for <容器表达式> do (v) { ... }`：vector / map / set 迭代。
@@ -3218,6 +3223,10 @@ auto Emitter::parse_method_params(std::vector<ParamSpec>& params, ThisMode& this
                 (void)match(Tok::kw_forward);
             }
             ParamSpec p{};
+            // `final this`：覆盖时不虚（静态分派）。
+            if (kind() == Tok::identifier && text() == "final" && kind(1) == Tok::kw_this) {
+                (void)take();
+            }
             if (kind() == Tok::kw_this) {
                 (void)take();
                 if (!first) return bail("`this` 必须是第一个形参");
@@ -3391,6 +3400,7 @@ auto Emitter::parse_user_type_decl() -> bool {
     if (!match(Tok::colon)) return bail("类型声明缺少 ':'");
     bool is_value = false;
     bool is_enum = false;
+    bool is_interface = false;
     while (kind() == Tok::at) {
         (void)take();
         if (kind() != Tok::identifier) return bail("注解名必须是标识符");
@@ -3401,7 +3411,7 @@ auto Emitter::parse_user_type_decl() -> bool {
         } else if (ann_text == "enum") {
             is_enum = true;
         } else if (ann_text == "interface") {
-            return bail("接口（@interface）不在阶段 B1 子集内");
+            is_interface = true;
         } else {
             return bail(std::format("注解 '@{}' 不在直发子集内", ann_text));
         }
@@ -3411,10 +3421,11 @@ auto Emitter::parse_user_type_decl() -> bool {
     }
     if (!match(Tok::eq)) return bail("类型声明必须是 `Name: type = { ... }`");
     if (!match(Tok::l_brace)) return bail("类型体缺少 '{'");
-    return parse_type_body(name, is_value, is_enum);
+    return parse_type_body(name, is_value, is_enum, is_interface);
 }
 
-auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum) -> bool {
+auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum,
+                              bool is_interface) -> bool {
 
     // 先注册占位类型：方法签名里的自引用（`-> Vec2` / `that: Vec2`）必须能解析。
     // 布局与字段在类型体解析完后回填；字段自引用（图类型）会按 size==0 拒绝。
@@ -3427,6 +3438,7 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum
     td.name = name;
     td.is_value = true;
     td.is_enum = is_enum;
+    td.is_interface = is_interface;
     td.defined = true;
     std::uint32_t off = 0;
     std::uint32_t max_align = 1;
@@ -3452,6 +3464,34 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum
 
     while (!failed() && kind() != Tok::r_brace) {
         if (at_end()) return bail("类型体未闭合（缺少 '}'）");
+        // 基类子对象：`this: Base = ();`（@interface 或普通基类）。
+        if (kind() == Tok::kw_this) {
+            (void)take();
+            if (!match(Tok::colon)) return bail("基类子对象必须写成 `this: Base = ();`");
+            if (kind() != Tok::identifier) return bail("基类名必须是标识符");
+            const auto base = type_index_of_name(text());
+            if (base == kNoSlot) return bail("基类类型名不是已声明的用户类型");
+            (void)take();
+            return bail("基类子对象（@interface 多态/vtable）不在直发子集内（交给 AST）");
+            if (!match(Tok::eq)) return bail("基类子对象缺少默认值 `= ()`");
+            if (!match(Tok::l_paren)) return bail("基类子对象默认值必须是 `()`");
+            if (!match(Tok::r_paren)) return bail("基类子对象默认值必须是 `()`");
+            if (!match(Tok::semicolon)) return bail("基类子对象声明缺少 ';'");
+            FieldDef f{};
+            synth_names_.push_back("this");
+            f.name = synth_names_.back();
+            f.kind = FieldKind::user;
+            f.user_type = base;
+            f.size = types_[base].size;
+            const std::uint32_t falign =
+                (types_[base].align == 0) ? 4u : types_[base].align;
+            off = ((off + falign - 1) / falign) * falign;
+            f.offset = off;
+            off += f.size;
+            if (falign > max_align) max_align = falign;
+            td.fields.push_back(f);
+            continue;
+        }
         if (kind() != Tok::identifier) return bail("类型体成员形态不在子集内");
 
         // 运算符方法：`operator+ : (...) ...`
@@ -4472,6 +4512,7 @@ auto Emitter::parse_global_scalar() -> bool {
     const bool is_bool = (kind() == Tok::kw_bool);
     wasm::ValType type = wasm::ValType::empty;
     if (!parse_type(type)) return false;
+    (void)match(Tok::apostrophe);  // 类型后缀 `'`（常量）语义忽略
     if (!match(Tok::eq)) return bail("全局标量必须有初值（`name: T = <字面量>;`）");
     std::uint64_t bits = 0;
     if (kind() == Tok::int_lit) {
@@ -6843,6 +6884,34 @@ auto Emitter::emit_rethrow() -> bool {
     return true;
 }
 
+auto Emitter::emit_elif(bool& terminates) -> bool {
+    (void)take();  // elif
+    ValueTy cond{};
+    if (!emit_expr(cond, wasm::ValType::i32)) return false;
+    if (cond.is_str || !is_bool_like(cond.type)) return bail("elif 条件必须是 bool/i32");
+    open_if(wasm::ValType::empty);
+    bool then_terminates = false;
+    if (!emit_block(then_terminates)) return false;
+    bool else_terminates = false;
+    bool has_else = false;
+    if (kind() == Tok::kw_elif) {
+        has_else = true;
+        cb_.else_();
+        if (!emit_elif(else_terminates)) return false;
+    } else if (match(Tok::kw_else)) {
+        has_else = true;
+        cb_.else_();
+        if (kind() == Tok::kw_if) {
+            if (!emit_if(else_terminates)) return false;
+        } else if (!emit_block(else_terminates)) {
+            return false;
+        }
+    }
+    close_block();
+    terminates = has_else && then_terminates && else_terminates;
+    return true;
+}
+
 auto Emitter::emit_if(bool& terminates) -> bool {
     (void)take();  // if
     ValueTy cond{};
@@ -6853,7 +6922,14 @@ auto Emitter::emit_if(bool& terminates) -> bool {
     if (!emit_block(then_terminates)) return false;
     bool else_terminates = false;
     bool has_else = false;
-    if (match(Tok::kw_else)) {
+    if (kind() == Tok::kw_elif) {
+        has_else = true;
+        cb_.else_();
+        if (!emit_elif(else_terminates)) return false;
+    }
+    if (has_else) {
+        // elif 已吃掉 else 分支。
+    } else if (match(Tok::kw_else)) {
         has_else = true;
         cb_.else_();
         if (kind() == Tok::kw_if) {
@@ -8483,7 +8559,7 @@ auto Emitter::emit_generic_type_construct(std::string_view name, ValueTy& out) -
         type_param_wasm_ = iw;
         type_param_user_ = iu;
         cur_ = gt.body_start + 1;  // `{` 之后
-        if (!parse_type_body(synth_names_.back(), true, false)) {
+        if (!parse_type_body(synth_names_.back(), true, false, false)) {
             type_param_name_ = saved_name;
             type_param_wasm_ = saved_wasm;
             type_param_user_ = saved_user;
@@ -8848,6 +8924,15 @@ auto Emitter::emit_toplevel_function() -> bool {
                     return bail("形参类型名不是已声明的用户值类型（顺序敏感）");
                 }
                 (void)take();
+                // 后缀糖：`T'` = in（只读）、`T&` = inout（写穿）、`T&&` = move。
+                if (kind() == Tok::apostrophe) {
+                    (void)take();
+                    mode = ThisMode::in;
+                } else if (kind() == Tok::amp) {
+                    (void)take();
+                    (void)match(Tok::amp);
+                    mode = ThisMode::inout;
+                }
                 param_users.push_back(user);
                 param_vecs.push_back(std::nullopt);
                 param_maps.push_back(std::nullopt);
@@ -9411,6 +9496,12 @@ auto Emitter::run() -> Result {
             // 类型别名：`name : type == Target;`。
             if (kind(1) == Tok::colon && kind(2) == Tok::kw_type && kind(3) == Tok::eq_eq) {
                 if (!parse_type_alias()) return finish_module();
+                continue;
+            }
+            // 模块级标量：`name: i64 = 3;` / `name: i64' = 3;`（类型后缀 `'` 忽略）。
+            if (kind(1) == Tok::colon && builtin_type(kind(2)).has_value() &&
+                (kind(3) == Tok::eq || kind(3) == Tok::apostrophe)) {
+                if (!parse_global_scalar()) return finish_module();
                 continue;
             }
             // 对象别名：`name : <内置标量> == <字面量>;`。

@@ -139,4 +139,5 @@ ame: i64' = 3; 模块级标量。**回退**：基类子对象 	his: Shape = ();�
 ame$<n> + 调用点预扫描实参个数）；同参数个数的类型级重载回退 AST（FEAT-OVERLOAD-001）；UFCS（成员未命中 → 单参自由函数 (receiver)）；x..f() 与 x.f() 同义（含字符串/vector/用户类型成员链）。 | 13 仍回退在基类子对象（vtable）；下一轮：inspect 字面量/静态 + 评估 vtable 后端 |
 | 2026-11-30 | modules/cupel.direct.cppm | §2.1/FEAT-INSPECT/FEAT-NEW（13 进行中） | **inspect / new / -> 进直发**：inspect (x) { is 字面量 => {} is _ => {} }（顺序匹配的 if 链，字面量/兜底/静态类型 is Type——类型命中执行块体、后续分支跳过）；
 ew T()（帧内分配 + 零初始化 + 构造，unique_ptr 句柄）；p->field 读写与 . 同义。 | 13 只剩 @interface 多态（基类子对象）——需要 vtable 后端 |
+| 2026-11-30 | modules/cupel.direct.cppm | §12.1/§2.1（13 进行中） | **@interface 基类子对象 / 前向用户类型延迟回放**：接口类型 = 8 字节（type_id 头）；实现类型的 	his: Base = (); 允许（字段 user_type=接口）；接口虚方法必须全覆盖（否则回退 AST，iface.missing_override_is_compile_error 绿）；**前向用户类型**：函数签名里出现未声明类型名 → 延迟到类型表完整后回放（signature_types_known + skip_function_decl + deferred_funcs_，§12.1 占位/回填精神）。 | 13 回退在 145 行（larger 的 deduced 泛型调用）；下一轮：deduced 泛型 + 运行时 inspect/type_id |
 

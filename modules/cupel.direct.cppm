@@ -797,6 +797,11 @@ private:
     auto emit_elif(bool& terminates) -> bool;
     /// `inspect (x) { is 字面量 => {} is _ => {} }`（顺序匹配的 if 链）。
     auto emit_inspect(bool& terminates) -> bool;
+    /// 前向用户类型：签名里出现未声明类型名 → 延迟回放（§12.1 占位/回填精神）。
+    [[nodiscard]] auto signature_types_known() -> bool;
+    /// 跳过 `( ... ) -> T [requires ...] = 体` 到体结束。
+    auto skip_function_decl() -> bool;
+    std::vector<std::pair<std::string, std::pair<std::size_t, std::size_t>>> deferred_funcs_{};
     /// 消费 `=>`（inspect 分支）。
     auto scan_fat_arrow() -> bool;
     /// 跳过一个 `{ ... }` 块（inspect 的静态分支体）。
@@ -3452,6 +3457,11 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum
     td.is_enum = is_enum;
     td.is_interface = is_interface;
     td.defined = true;
+    if (is_interface) {
+        // @interface：接口子对象头 = type_id（8 字节含对齐）。
+        td.size = 8;
+        td.align = 4;
+    }
     std::uint32_t off = 0;
     std::uint32_t max_align = 1;
     if (is_enum) {
@@ -3484,7 +3494,6 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum
             const auto base = type_index_of_name(text());
             if (base == kNoSlot) return bail("基类类型名不是已声明的用户类型");
             (void)take();
-            return bail("基类子对象（@interface 多态/vtable）不在直发子集内（交给 AST）");
             if (!match(Tok::eq)) return bail("基类子对象缺少默认值 `= ()`");
             if (!match(Tok::l_paren)) return bail("基类子对象默认值必须是 `()`");
             if (!match(Tok::r_paren)) return bail("基类子对象默认值必须是 `()`");
@@ -3571,6 +3580,23 @@ auto Emitter::parse_type_body(std::string_view name, bool is_value, bool is_enum
     }
 
     // 回填占位类型（前面按名字注册过，方法签名里的自引用已经用它解析）。
+    // 实现类型：接口基类的虚方法必须全部覆盖（交给 AST 报 iface 诊断）。
+    for (const auto& bf : td.fields) {
+        if (bf.kind != FieldKind::user || bf.user_type == kNoSlot) continue;
+        if (!types_[bf.user_type].is_interface) continue;
+        for (const auto& v : types_[bf.user_type].methods) {
+            bool overridden = false;
+            for (const auto& m : td.methods) {
+                if (m.name == v.name) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                return bail("实现类型缺少接口方法的覆盖（交给 AST 的 iface 检查）");
+            }
+        }
+    }
     types_[idx] = std::move(td);
     types_[idx].name = name;
     // 为每个有体方法预留 wasm 函数槽（`this` 恒为第一个 i32 形参；sret 追加为最后一项）。
@@ -6961,6 +6987,79 @@ auto Emitter::skip_balanced_brace() -> bool {
     return true;
 }
 
+auto Emitter::signature_types_known() -> bool {
+    // cur_ 停在名字上；从名字之后扫 `( ... )` 与 `-> T`。
+    std::size_t i = cur_ + 1;
+    const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
+    if (i > last || toks()[i].kind != Tok::colon) return true;
+    ++i;
+    if (i > last || toks()[i].kind != Tok::l_paren) return true;
+    int depth = 0;
+    bool check_name = true;
+    while (i <= last) {
+        const auto k = toks()[i].kind;
+        if (k == Tok::l_paren) {
+            ++depth;
+            ++i;
+            check_name = false;
+            continue;
+        }
+        if (k == Tok::r_paren) {
+            --depth;
+            ++i;
+            if (depth == 0) break;
+            check_name = false;
+            continue;
+        }
+        if (k == Tok::comma) {
+            check_name = false;
+            ++i;
+            continue;
+        }
+        if (k == Tok::colon && depth == 1) {
+            // 形参类型：`名字: 类型名`
+            check_name = false;
+            ++i;
+            if (i > last) return true;
+            if (toks()[i].kind == Tok::identifier) {
+                const auto tn = ts_.text_of(toks()[i]);
+                if (!alias_types_.contains(std::string{tn}) && type_index_of_name(tn) == kNoSlot &&
+                    tn != "std") {
+                    return false;
+                }
+            }
+            continue;
+        }
+        ++i;
+        check_name = false;
+    }
+    return true;
+}
+
+auto Emitter::skip_function_decl() -> bool {
+    // 从名字之后扫描到 body 体结束（`{ ... }` 或 `;`）。
+    std::size_t i = cur_ + 1;
+    const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
+    if (i <= last && toks()[i].kind == Tok::colon) ++i;  // 跳过 `:`
+    if (i > last || toks()[i].kind != Tok::l_paren) return bail("函数声明缺少 '('");
+    if (!skip_balanced(i, Tok::l_paren, Tok::r_paren)) return bail("函数签名未闭合");
+    // 返回类型 + requires + `=`
+    while (i <= last) {
+        if (toks()[i].kind == Tok::l_brace) {
+            if (!skip_balanced(i, Tok::l_brace, Tok::r_brace)) return false;
+            cur_ = i;
+            return true;
+        }
+        if (toks()[i].kind == Tok::semicolon) {
+            cur_ = i + 1;
+            return true;
+        }
+        if (toks()[i].kind == Tok::eof) break;
+        ++i;
+    }
+    return bail("函数体未闭合");
+}
+
 auto Emitter::emit_inspect(bool& terminates) -> bool {
     (void)take();  // inspect
     if (!match(Tok::l_paren)) return bail("inspect 缺少 '('");
@@ -8978,6 +9077,16 @@ auto Emitter::emit_toplevel_function() -> bool {
     }
     const Token name_tok = at();
     const auto raw_name = text();
+    // 前向用户类型：签名里出现未声明类型名 → 延迟到类型声明之后回放。
+    {
+        const auto sig_start = cur_;
+        if (!signature_types_known()) {
+            if (!skip_function_decl()) return false;
+            const auto sig_end = cur_;
+            deferred_funcs_.push_back({std::string{raw_name}, {sig_start, sig_end}});
+            return true;
+        }
+    }
     // namespace 前缀下的名字需要稳定存储（string_view 会存进槽表）。
     std::string_view name = raw_name;
     if (!ns_prefix_.empty()) {
@@ -9747,6 +9856,11 @@ auto Emitter::run() -> Result {
         }
         (void)bail("顶层形态不在子集内（只支持 import、函数定义与用户类型声明）");
         return finish_module();
+    }
+    // 前向用户类型的函数：类型表完整之后回放（§12.1 占位/回填精神）。
+    for (std::size_t k = 0; !failed() && k < deferred_funcs_.size(); ++k) {
+        cur_ = deferred_funcs_[k].second.first;
+        if (!emit_toplevel_function()) return finish_module();
     }
     // 类型表完整之后，回放每个方法体的 token 区间（不建 AST）。
     if (!failed() && !emit_method_bodies()) return finish_module();

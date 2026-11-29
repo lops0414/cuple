@@ -55,7 +55,7 @@
 - [ ] §2.8 覆盖缺口清单（剩余部分）——**泛型 lambda 已交付**（FEAT-LAMBDA-002，2026-11-28）：形参 `_` / 返回 `-> _` 按调用点单态化（含捕获组合）、泛型函数返回用 T 的闭包（`((T) -> T)` 形态）。`using namespace` 在 cupel 模型下不适用。**仍缺**：其余元函数/编译期反射（归 §2.10，与 F5 同源）
 - [x] concept 定义与 `is` 约束：`C: concept = <条件>;`、`<T: C>` 注册与求值、类型谓词 `T is X`（FEAT-CONCEPT-000/001/002/003）
 - [x] concept 的组合条件（`T is i32 || T is f64`，FEAT-CONCEPT-004）与 `sizeof(T)` 谓词（`sizeof(T)` 取实参类型尺寸、`sizeof(i32)` 取标量宽度，FEAT-CONCEPT-005/006，2026-11-26）
-- [ ] 编译期反射/元函数（`@value`/`@interface` 之外；旧标注 `@managed` 已删除）
+- [ ] 编译期反射/元函数（`@value`/`@interface` 之外；旧引用语义标注已删除）
 
 ## 2. 字节码与执行（§3 / §7）
 
@@ -329,11 +329,11 @@
   **用户 2026-11-28 把验收标准提到"全量"**：17 个 `examples/*.cc2` **全部**走 `pipeline=direct` 且与 AST
   路径 stdout/退出码**逐字节一致**（没有百分比豁免）。已做成机器门禁 `cupel_direct_coverage`
   （`tools/ci/check_direct_coverage.py`）：`EXPECTED_FALLBACK` **只许变小**，清零前该门禁一直红。
-  **当前 1/17**（`01_hello.cc2`）。分阶段计划（每阶段可独立验证）：
+  **当前 2/17**（`01_hello.cc2`、`11_operators.cc2`）。**阶段 B 进行中**：用户值类型的布局/对象帧/构造/方法调用/sret/运算符重载/无体比较/模块级标量已进子集（2026-11-29），差分用例与门禁已更新；02 还缺字符串成员 + 宿主 File/mutex + 异常，04 还缺用户析构 + brace init + 容器。分阶段计划（每阶段可独立验证）：
   | 阶段 | 内容 | 目标示例 |
   |---|---|---|
   | A ✅ | 字符串常量池 / 插值 / `println` | 01 |
-  | B | 用户类型：`type`/成员/构造析构/`this` 修饰符/方法调用/`@value` | 02、04(部分)、11 |
+  | B | 用户类型：`type`/成员/构造析构/`this` 修饰符/方法调用/`@value` | 11 ✅（02 待字符串成员/宿主类型/异常；04 待析构/容器）|
   | C | 容器与字符串成员 + 全局标量 + `shared`（vector/map/set/pair/optional/string 方法）| 06、16、04、07(部分)|
   | D | 异常：`try`/`catch`/`throw`/`rethrow`/`expected`/`std::error` | 03、17(部分)|
   | E | 接口与资源：`@interface`+vtable、`unique_ptr`/`make_unique`、虚析构 | 05 |
@@ -414,7 +414,7 @@
 
 - [x] **图类型自动判定**（§22.2）：按类型引用图做 SCC（含容器元素 / `optional` / `*T` / 基类边），
       自环或 SCC>1 一律判为图类型并走 4 字节句柄布局（FEAT-GC-015）。示例 07、docs 11 §4.4 已转绿。
-- [x] **删除 `@managed`**（§22.2）：写旧标注报 `E_SEMA_0201` 并提示改用自引用字段（FEAT-GC-016）；
+- [x] **删除旧的引用语义标注**（§22.2）：写旧标注报 `E_SEMA_0201` 并提示改用自引用字段（FEAT-GC-016）；
       测试/示例/基准已全部迁移到"自引用字段"的新写法。
 - [x] **doccheck 支持 v0.21 的新写法**：`**预期输出**：` + ```text 围栏块（原先只认 `<!-- output: -->`，
       文档改成新写法后输出比对会静默失效）——已用"故意改错一行"的反例验证会失败。
@@ -429,7 +429,7 @@
 | ID | 初稿约束 | 当前实现 | 证据 | 处理 |
 |---|---|---|---|---|
 | F4 | §6 真 M:N 线程/调度器 | fiber 协作式；`thread::spawn` 跑在 `CUPEL_WORKERS` 个 worker 上（默认 `hardware_concurrency`），每 worker 本地队列 + work stealing；共享全局/chan/cv/futex/join/atomic 与 STW GC 可用；分配堆已分区（每分区 bump arena + 独立锁，分配热路径无全局锁），join 期间由阻塞方 solo 回收，并发 `println` 已逐行原子。**已启用**：阶段 B 并发标记（根分片 + 跨 Vm 偷取 + 按轮次停车握手 + SATB 接线与批量发布，见 scheduler.md §14）；**并发缺陷已修**（2026-11-27）：worker Vm 运行期不再析构，改为退役到墓地、只在"无 worker / 无 STW / 标记 phase==0"时销毁；ASan 连跑 3 次全绿、`gc.parallel_marking` 在 GC stress 下连跑 6 次全绿。**§6.1 投影已改正**（2026-11-27）：`thread::spawn` = 真 `std::thread`（`join` 走 `std::thread::join`），不再投递 worker 池；`Vm::module_` 改共享指针使 fork O(1)；新增 `CUPEL_MAX_THREADS`（默认 256）与超限 trap。A/B：8 线程原子累加 15.0–16.7s → 10.9–11.5s。**复用已落地**（FEAT-F4-THR-002）：退役 Vm 进自由表复用 → spawn+join **580µs → 140µs/次**（本机裸 std::thread 下限 64µs、初稿预算 20–30µs，仍差约 2–5×，记为已知差距）。**仍缺**：② 运行中执行体迁移/抢占式安全点（F4-b2e）；③ TSan 全绿（仅 Linux CI 可验）；④ §6.10 8 核 ≥6.5× 需同构核环境验收 | 2026-11-26 `run_ns` 口径：并发分配 4 worker **3.21×**（阶段 A ≥2.5× 达标）、8 worker **5.66×**；独立计算 8 worker **2.91×**（本机 6P+8E+2LP 异构核，超过 6 worker 回落 E 核；任务数=worker 数才公平，见 performance.md）。CI 已加 `perf-scaling` job 沉淀同构核数据 | 继续实现 ①②；③④ 需用户确认验收环境或书面豁免 |
-| F22 | §22（v0.21 硬约束） | **已清零（2026-11-28）**：图类型自动判定（SCC）、`@managed` 已删、doccheck 新格式、§22.5 图类型含资源字段编译期错误、§22.4 `--dump-object-kinds` 语料、§22.3.1 第 1–6 条全部到位；**本轮补齐最后两项**：①`static` 退出期**逆序**析构（`FEAT-F22-STATIC-DTOR`：非托管用户类型可作 static，只在初始化成功路径登记 `(槽地址, 析构 thunk)`，`_start` 返回后 LIFO 销毁、trap 时只销毁已初始化的，登记表在 `SharedState` 所以 worker Vm 只登记不收尾）；②`make_unique` 用户对象账目单列（`FEAT-F22-ACCOUNT`：新增 `cupel.alloc_graph` 计入 **graph_bytes**，平凡对象仍记 storage）。`--gc-stats` 三本账各自机器可查 | 证据：`container_test` 的 5 条 static 用例（含 worker 归属、trap 后只销毁已初始化）与 `gc_test` 的 `make_unique_object_accounting` 全绿；`cupel --gc-stats` 实测 graph 32 / storage 40 / runtime 429 三账分开，且 `GC 分区累计 = graph + 直调 gc_alloc` 单列（storage/runtime 在别的堆，如实说明不凑数）| **无剩余项**；两项均已实现并登记 deviations |
+| F22 | §22（v0.21 硬约束） | **已清零（2026-11-28）**：图类型自动判定（SCC）、旧引用语义标注已删、doccheck 新格式、§22.5 图类型含资源字段编译期错误、§22.4 `--dump-object-kinds` 语料、§22.3.1 第 1–6 条全部到位；**本轮补齐最后两项**：①`static` 退出期**逆序**析构（`FEAT-F22-STATIC-DTOR`：非托管用户类型可作 static，只在初始化成功路径登记 `(槽地址, 析构 thunk)`，`_start` 返回后 LIFO 销毁、trap 时只销毁已初始化的，登记表在 `SharedState` 所以 worker Vm 只登记不收尾）；②`make_unique` 用户对象账目单列（`FEAT-F22-ACCOUNT`：新增 `cupel.alloc_graph` 计入 **graph_bytes**，平凡对象仍记 storage）。`--gc-stats` 三本账各自机器可查 | 证据：`container_test` 的 5 条 static 用例（含 worker 归属、trap 后只销毁已初始化）与 `gc_test` 的 `make_unique_object_accounting` 全绿；`cupel --gc-stats` 实测 graph 32 / storage 40 / runtime 429 三账分开，且 `GC 分区累计 = graph + 直调 gc_alloc` 单列（storage/runtime 在别的堆，如实说明不凑数）| **无剩余项**；两项均已实现并登记 deviations |
 | F5 | §12.1 默认快速路径（单遍直发，无 AST） | 只有 AST 慢速路径；fast/full 差分门禁已建立（`FEAT-F5-DIFF-001`），`--fast` 已实现第一步（跳过自校验，省 ~12–15%，产物字节不变）；收益上限测算：单遍直发预计 39ms → ~26ms，1MB 可到 100–110ms < 120ms 预算（见 performance.md）| `docs/deviations.md` | **BLOCKED（架构级）**：要把语义检查从「二次遍历 AST」改为「解析时就地检查」，并让 lower 直接消费 token 流；这是 P4 的主体重写，需要独立的一轮完整预算，不适合在零散回合里动 |
 > **2026-11-28 用户裁定：三条都不给豁免，全部必须实现。**
 > **进展**：F22 已于同日晚**清零**（两项遗留补齐，见下表）；F4 与 F5 仍在进行中。

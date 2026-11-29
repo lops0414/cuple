@@ -269,6 +269,41 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          "main: () -> int = {\n v: i64 = 7;\n w := widen(3) + v;\n if w > 9 { return 9; }\n"
          " return 1;\n}",
          9},
+        {"compound",
+         "main: () -> int = {\n s := 1;\n s += 2;\n s *= 3;\n return s;\n}", 9},
+        {"class-decl", "T: type = { x: i32 = 0; }\nmain: () -> int = { return 0; }", 0},
+        {"user-type",
+         "V: type = {\n x: i32 = 7;\n}\nmain: () -> int = {\n a := V();\n return a.x;\n}",
+         7},
+        {"user-ctor",
+         "P: type = {\n x: i64 = 0;\n operator=: (out this, v: i64) = { x = v; }\n}\n"
+         "main: () -> int = {\n p := P(5);\n if p.x > 4 { return 11; }\n return 1;\n}",
+         11},
+        {"user-return",
+         "V: type = {\n x: i32 = 0;\n operator=: (out this, v: i32) = { x = v; }\n}\n"
+         "mk: (v: i32) -> V = { return V(v + 1); }\n"
+         "main: () -> int = {\n a := mk(4);\n return a.x;\n}",
+         5},
+        {"user-method",
+         "P: type = {\n n: i64 = 0;\n"
+         " set: (inout this, v: i64) = { n = v; }\n"
+         " get: (inout this) -> i64 = { return n; }\n}\n"
+         "main: () -> int = {\n p := P();\n p.set(42);\n v: i64 = p.get();\n"
+         " if v > 41 { return 42; }\n return 1;\n}",
+         42},
+        {"user-ops",
+         "Vec2: @value type = {\n x: double = 0.0;\n y: double = 0.0;\n"
+         " operator=: (out this, x_: double, y_: double) = { x = x_; y = y_; }\n"
+         " operator+: (this, that: Vec2) -> Vec2 = { return Vec2(x + that.x, y + that.y); }\n"
+         " operator+=: (inout this, that: Vec2) = { x += that.x; y += that.y; }\n"
+         " operator[]: (this, i: int) -> double = { if i == 0 { return x; } return y; }\n"
+         " operator<=>: (this, that: Vec2) -> std::strong_ordering;\n"
+         " operator==: (this, that: Vec2) -> bool;\n"
+         "}\n"
+         "main: () -> int = {\n a := Vec2(1.0, 2.0);\n b := Vec2(3.0, 4.0);\n c := a + b;\n"
+         " a += c;\n"
+         " if c.x == 4.0 && a[0] == 5.0 && a[1] == 8.0 { if b < c { return 3; } }\n return 1;\n}",
+         3},
     };
     for (const auto& c : cases) {
         const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
@@ -299,9 +334,7 @@ CUPEL_TEST(lang, direct_falls_back_outside_subset) {
     const Case cases[] = {
         {"if-expression",
          "main: () -> int = { x := if 1 < 2 { 10; } else { 20; }; return x; }"},
-        {"compound-assign", "main: () -> int = { s := 0; s += 2; return s; }"},
         {"as-cast", "main: () -> int = { x: i64 = 7; return x as i32; }"},
-        {"class-decl", "T: type = { x: i32 = 0; }\nmain: () -> int = { return 0; }"},
         {"deduced-return-def", "dbl: (x: i32) -> _ = { return x * 2; }\nmain: () -> int = { return dbl(2); }"},
         {"block-value", "main: () -> int = { 3; }"},
     };

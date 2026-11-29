@@ -170,6 +170,12 @@ struct ValueTy {
     bool is_str{false};
     /// bool（wasm 表示同为 i32，但打印走 print_bool，与 AST 路径的 bool_ 一致）。
     bool is_bool{false};
+    /// 用户值类型的对象地址（`type == i32` 时有效；`kNoSlot` = 不是用户类型）。
+    /// 用户类型在线性内存的帧区里有实体，栈上带的是它的 i32 绝对地址。
+    std::uint32_t user_type{kNoSlot};
+    /// 表达式结果是一个**新分配**的对象（构造 / sret 结果 / 运算符结果）：
+    /// 绑定到局部时可以直接接管地址，不需要再拷贝一次。
+    bool fresh{false};
 };
 
 /// 一个名字绑定：局部变量 = (local 索引, 类型)。
@@ -178,6 +184,10 @@ struct Binding {
     wasm::ValType type{wasm::ValType::empty};
     bool is_str{false};
     bool is_bool{false};
+    /// 用户值类型：值为 i32 对象地址（`kNoSlot` = 不是用户类型）。
+    std::uint32_t user_type{kNoSlot};
+    /// 用户类型形参是只读借用（`in`/copy 参数）：方法体内写成字段 → 回退。
+    bool readonly_object{false};
 };
 
 /// 词法作用域：名字 → 绑定。局部槽**不复用**（单遍直发下复用需要活跃性分析）。
@@ -196,7 +206,87 @@ struct FnSlot {
     bool deduced{false};  ///< 签名收集看到 `-> _`（返回类型未知）
     /// 返回类型是 `bool`：wasm 签名里同样是 i32，但打印要走 print_bool。
     bool bool_result{false};
+    /// 返回用户值类型：函数签名末尾多一个隐藏 i32 形参（目的地址），results 为空。
+    std::uint32_t ret_user{kNoSlot};
+    bool has_sret{false};
+    /// 形参的用户类型（`kNoSlot` = 标量）；与 `type.params` 一一对应。
+    std::vector<std::uint32_t> param_users{};
+    std::vector<bool> param_bools{};
     SourcePos pos{};
+};
+
+/// 用户类型字段：标量（含 bool）或内嵌用户类型。字符串/容器成员暂时按"子集外"拒绝。
+enum class FieldKind : std::uint8_t { scalar, user };
+
+struct FieldDef {
+    std::string_view name{};
+    FieldKind kind{FieldKind::scalar};
+    wasm::ValType type{wasm::ValType::i32};  ///< scalar 的 wasm 宽度
+    std::uint32_t user_type{kNoSlot};        ///< kind == user 时的类型下标
+    std::uint32_t offset{0};
+    std::uint32_t size{0};
+    bool is_bool{false};
+    /// 成员默认值的 token 区间（`= <expr>;` 里的表达式）：构造时回放，不建 AST。
+    std::size_t init_start{0};
+    std::size_t init_end{0};
+    bool has_init{false};
+};
+
+/// `this` 修饰符（cpp2：in 默认 / out 构造 / inout 赋值 / move 析构）。
+/// 与 lower 一致：**四种形态在 wasm 里都是第一个 i32 形参（对象地址）**，
+/// 区别只在调用点的语义（构造 = 初始化、move = 所有权转交）。
+enum class ThisMode : std::uint8_t { none, in, out, inout, move_ };
+
+struct ParamSpec {
+    std::string_view name{};
+    wasm::ValType type{wasm::ValType::empty};
+    std::uint32_t user_type{kNoSlot};
+    bool is_bool{false};
+    bool user_param{false};  ///< 用户类型形参：wasm 里是 i32 地址
+    ThisMode this_mode{ThisMode::none};  ///< 仅第 0 个形参有意义（this）
+};
+
+/// 一个成员函数：名字、wasm 函数槽、this 形态、返回类型、函数体的 token 起点。
+struct MethodDef {
+    std::string name{};
+    std::uint32_t slot{kNoSlot};  ///< FnSlot 下标；`no_body` 时为 kNoSlot
+    ThisMode this_mode{ThisMode::none};
+    bool no_body{false};          ///< 原型（`;`）：无体运算符走内联比较
+    std::uint32_t ret_user{kNoSlot};
+    std::size_t body_start{0};    ///< `=` 之后的第一个 token（`{` 或表达式）
+    std::vector<ParamSpec> params{};
+    bool ret_strong_ordering{false};  ///< `-> std::strong_ordering`（只允许无体 `<=>`）
+    wasm::ValType ret_scalar{wasm::ValType::empty};
+    bool ret_is_bool{false};
+};
+
+/// 模块级标量（`ctor_count: i64 = 0;`）：可变 wasm global。每线程一份的语义由
+/// 运行期 `cupel.threads` 节负责；直发器暂不生成该节（单线程示例行为一致，
+/// 多线程的每线程快照/重置不在本阶段子集内——见 docs/deviations.md）。
+struct GlobalVar {
+    std::string_view name{};
+    wasm::ValType type{wasm::ValType::i32};
+    std::uint32_t index{kNoSlot};
+    bool is_bool{false};
+};
+
+/// 用户值类型的布局表（阶段 B1：标量成员 + 内嵌值类型；@value 与普通类型同布局）。
+struct TypeDef {
+    std::string_view name{};
+    std::uint32_t size{0};
+    std::uint32_t align{1};
+    bool is_value{false};
+    bool defined{false};
+    std::vector<FieldDef> fields{};
+    std::vector<MethodDef> methods{};
+    /// 是否含用户类型析构（`operator=: (move this)`）。有析构的类型在作用域出口
+    /// 必须真的调用它，否则 RAII 行为与 AST 路径不一致；本轮先只支持无析构类型。
+    bool has_dtor{false};
+    std::uint32_t dtor_slot{kNoSlot};
+    bool has_ctor2{false};  ///< 有 `(out this, that)` 拷贝构造
+    std::uint32_t copy_ctor_slot{kNoSlot};
+    bool has_assign_op{false};  ///< 有 `(inout this, that)` 赋值运算符
+    std::uint32_t assign_slot{kNoSlot};
 };
 
 /// 直发器自己的递归上限。解析器的预算（默认 65536）靠**协程**分段扛深嵌套；
@@ -362,6 +452,68 @@ private:
     /// `std::println(...)` / `std::print(...)`（`(` 已消费）。
     auto emit_print_call(std::string_view callee, ValueTy& out) -> bool;
 
+    // ———— 用户值类型（阶段 B1：标量成员 + 内嵌值类型）————
+    [[nodiscard]] auto type_index_of_name(std::string_view name) const -> std::uint32_t;
+    /// 顶层 `Name: [@value] type = { ... }`：解析字段布局与方法签名，函数体只记 token 区间。
+    auto parse_user_type_decl() -> bool;
+    /// 成员类型：内置标量名或已声明的用户类型名。
+    auto parse_member_type(FieldDef& field) -> bool;
+    /// 只看前方 token 是否是 `std::string`（用于给出"字符串成员待后续阶段"的明确回退）。
+    [[nodiscard]] auto at_std_string_type() const -> bool;
+    /// 从 `i` 扫到同层的 `;`（括号/花括号/方括号配平），成功时 `i` 指向 `;`。
+    [[nodiscard]] auto scan_to_semicolon(std::size_t& i) const -> bool;
+    /// 方法形参表：`(out this, that: Vec2)`；`that` 也可省略类型（= 所属类型）。
+    auto parse_method_params(std::vector<ParamSpec>& params, ThisMode& this_mode,
+                             std::uint32_t owner_type) -> bool;
+    /// `operator` + 紧邻符号 → `operator@`（含 `operator[]`）。
+    auto parse_operator_name(std::string& out) -> bool;
+    /// 恢复帧指针（每个 return 路径与函数尾部都发）。
+    void restore_frame();
+    /// 方法返回类型：`-> T` / `-> std::strong_ordering`（无体比较）/ 无。
+    auto parse_method_return(MethodDef& method) -> bool;
+    /// 记录方法体的 token 区间（`= { ... }` / `= expr;` / `;`）。
+    auto scan_method_body(MethodDef& method) -> bool;
+    /// 在类型的方法表里按名字找（运算符名形如 `operator+`）。
+    [[nodiscard]] auto find_method(std::uint32_t type, std::string_view name) const
+        -> const MethodDef*;
+    /// 类型解析完后，逐个回放记录下来的函数体 token 区间并发射。
+    auto emit_method_bodies() -> bool;
+    /// 发射一个方法体：调用前 `cur_` 已定位到 `{` 或表达式起点。
+    auto emit_method_body(std::uint32_t slot_index, const std::vector<ParamSpec>& params,
+                          std::uint32_t this_type) -> bool;
+    /// 在当前帧里分配一个用户类型对象，返回它的地址局部（局部变量已 `local.set`）。
+    auto alloc_object_slot(std::uint32_t type) -> std::uint32_t;
+    /// 把 `address_local` 指向的对象清零（按字段宽度逐段 store 0）。
+    void emit_zero_init(std::uint32_t type, std::uint32_t address_local);
+    /// 成员默认值：按字段声明序回放初值 token 并写入 `address_local`。
+    auto emit_member_defaults(std::uint32_t type, std::uint32_t address_local) -> bool;
+    /// 把 `src_local` 指向的对象逐字段复制到 `dst_local`。
+    void emit_copy_object(std::uint32_t type, std::uint32_t dst_local, std::uint32_t src_local);
+    /// `Type(...)`：临时对象 + 零初始化 + 成员默认值 + 匹配的构造函数。
+    auto emit_construct_expr(std::uint32_t type, ValueTy& out) -> bool;
+    /// `receiver.field` / `receiver.method(...)` / `receiver[i]` 的公共入口，
+    /// `address_local` 里是接收者地址（已 `local.set`）。
+    auto emit_member_chain(std::uint32_t type, std::uint32_t address_local, ValueTy& out) -> bool;
+    /// 在已求值的接收者地址上调用方法：`(...)` 形参表或 `[i]` 下标形态。
+    auto emit_method_invoke(std::uint32_t address_local, const MethodDef& method, bool bracket,
+                            ValueTy& out) -> bool;
+    /// 用户类型二元运算（`+ - * / == != < <= > >=`）；右值地址已在栈顶。
+    auto emit_user_binary(Tok op, std::uint32_t type, std::uint32_t lhs_local, ValueTy& out) -> bool;
+    /// 无体 `operator==` / `<=>` 的内联成员比较（结果 bool）。
+    auto emit_member_compare(std::uint32_t type, Tok op, std::uint32_t lhs_local,
+                             std::uint32_t rhs_local, ValueTy& out) -> bool;
+    /// 把一个用户类型值（地址在 `src_local`）复制到 sret 目的地址（`sret_slot_`）。
+    void emit_sret_store(std::uint32_t type, std::uint32_t src_local);
+    /// 本函数返回用户类型时，在 `return expr;` 里把值交给 sret 目的地址。
+    auto emit_user_return(ValueTy& value) -> bool;
+    /// 顶层函数是否返回用户类型（签名收集时决定）。
+    void apply_return_type(std::uint32_t slot_index, const Token& name_tok);
+
+    // ———— 模块级标量 ————
+    /// 顶层 `name: T = <字面量>;` → 可变 wasm global。
+    auto parse_global_scalar() -> bool;
+    [[nodiscard]] auto find_global(std::string_view name) const -> const GlobalVar*;
+
     // ———— 表达式（发射即求值顺序）————
     auto emit_expr(ValueTy& out, wasm::ValType expected) -> bool;
     auto emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> bool;
@@ -380,6 +532,8 @@ private:
     auto emit_for() -> bool;
     auto emit_return(bool& terminates) -> bool;
     auto emit_binding() -> bool;
+    /// `a += b` 等复合赋值：用户类型走 `operator@=` 成员函数，标量走 load/op/store。
+    auto emit_compound_assign() -> bool;
     auto emit_break_continue(bool is_break) -> bool;
     auto expect_semicolon() -> bool;
 
@@ -431,6 +585,34 @@ private:
     /// 是否已经声明过本地函数槽（= funcidx 空间里导入之后的部分已经开张）。
     /// 之后任何新导入都会让已发出的 `call` 立即数错位，必须当场报内部错误。
     bool funcs_declared_{false};
+
+    // ———— 用户值类型（阶段 B1）————
+    std::vector<TypeDef> types_{};
+    std::unordered_map<std::string_view, std::uint32_t> type_by_name_{};
+    /// 帧指针局部（`kNoSlot` = 本函数没有对象槽，不需要恢复 fp）。
+    std::uint32_t fp_local_{kNoSlot};
+    /// 返回用户类型时的隐藏 sret 形参槽（= 最后一个参数）。
+    std::uint32_t sret_slot_{kNoSlot};
+    /// 当前方法的 `this` 类型（裸成员名 `x` 用它换成 `this->x`）。
+    std::uint32_t cur_this_type_{kNoSlot};
+    /// 当前函数的返回用户类型（`kNoSlot` = 不是用户类型返回）。
+    std::uint32_t fn_ret_user_{kNoSlot};
+    /// 本模块是否真的用到过帧区（决定 finish 时是否预留内存/全局 0）。
+    bool frame_used_{false};
+    /// 对象帧指针的 wasm 全局索引（0 号；`kNoSlot` = 没登记）。
+    std::uint32_t fp_global_{kNoSlot};
+    /// 顶层是否已解析过至少一个用户类型（`parse_user_type_decl` 在 run 里调用）。
+    bool types_parsed_{false};
+    /// 待发射的方法体：(类型下标, 方法下标)。
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pending_methods_{};
+    /// 成员默认值回放时的"当前地址局部"（成员默认值里访问其它字段时用）。
+    std::uint32_t default_addr_local_{kNoSlot};
+    /// 正在回放成员默认值（此时裸成员名解析为 `default_addr_local_ + offset`）。
+    bool in_member_default_{false};
+
+    // ———— 模块级标量 ————
+    std::vector<GlobalVar> globals_{};
+    std::unordered_map<std::string_view, std::uint32_t> global_by_name_{};
 };
 
 // ————————————————————————————————————————————————————————————————
@@ -444,7 +626,8 @@ auto Emitter::builtin_type(Tok k) const -> std::optional<wasm::ValType> {
         case Tok::kw_i64:
         case Tok::kw_int64: return wasm::ValType::i64;
         case Tok::kw_f64:
-        case Tok::kw_float64: return wasm::ValType::f64;
+        case Tok::kw_float64:
+        case Tok::kw_double: return wasm::ValType::f64;
         case Tok::kw_bool: return wasm::ValType::i32;  // bool 在 wasm 里就是 i32
         case Tok::kw_int:
             if (opt_.allow_type_alias) return wasm::ValType::i32;
@@ -525,6 +708,1123 @@ auto Emitter::paren_has_top_level_comma() const -> bool {
         if (k == Tok::comma && depth == 1) return true;
     }
     return false;
+}
+
+// ————————————————————————————————————————————————————————————————
+// 用户值类型（阶段 B1）：布局 / 对象帧 / 构造 / 拷贝
+// ————————————————————————————————————————————————————————————————
+
+namespace {
+
+/// 向上取整到 `a` 的倍数（`a` 必须是 1/2/4/8）。
+[[nodiscard]] auto align_up_u32(std::uint32_t v, std::uint32_t a) -> std::uint32_t {
+    return a <= 1 ? v : (v + a - 1) / a * a;
+}
+
+/// 字段的 wasm 宽度（与 sema 的 prim_size 一致：bool=1、i32=4、i64/f64=8）。
+[[nodiscard]] auto field_width(bool is_bool, wasm::ValType t) -> std::uint32_t {
+    if (is_bool) return 1;
+    return (t == wasm::ValType::i64 || t == wasm::ValType::f64) ? 8u : 4u;
+}
+
+[[nodiscard]] auto log2_of_width(std::uint32_t width) -> std::uint32_t {
+    switch (width) {
+        case 1: return 0;
+        case 2: return 1;
+        case 8: return 3;
+        default: return 2;
+    }
+}
+
+[[nodiscard]] auto scalar_load_op(bool is_bool, wasm::ValType t, std::uint32_t width) -> wasm::Op {
+    if (is_bool || width == 1) return wasm::Op::i32_load8_u;
+    if (width == 2) return wasm::Op::i32_load16_u;
+    if (t == wasm::ValType::i64) return wasm::Op::i64_load;
+    if (t == wasm::ValType::f64) return wasm::Op::f64_load;
+    return wasm::Op::i32_load;
+}
+
+[[nodiscard]] auto scalar_store_op(bool is_bool, wasm::ValType t, std::uint32_t width) -> wasm::Op {
+    if (is_bool || width == 1) return wasm::Op::i32_store8;
+    if (width == 2) return wasm::Op::i32_store16;
+    if (t == wasm::ValType::i64) return wasm::Op::i64_store;
+    if (t == wasm::ValType::f64) return wasm::Op::f64_store;
+    return wasm::Op::i32_store;
+}
+
+/// 标量字段的比较指令（用于无体 `operator==` / `<=>` 的内联比较）。
+[[nodiscard]] auto scalar_eq_op(wasm::ValType t) -> wasm::Op {
+    if (t == wasm::ValType::i64) return wasm::Op::i64_eq;
+    if (t == wasm::ValType::f64) return wasm::Op::f64_eq;
+    return wasm::Op::i32_eq;
+}
+
+[[nodiscard]] auto scalar_lt_op(wasm::ValType t) -> wasm::Op {
+    if (t == wasm::ValType::i64) return wasm::Op::i64_lt_s;
+    if (t == wasm::ValType::f64) return wasm::Op::f64_lt;
+    return wasm::Op::i32_lt_s;
+}
+
+[[nodiscard]] auto scalar_gt_op(wasm::ValType t) -> wasm::Op {
+    if (t == wasm::ValType::i64) return wasm::Op::i64_gt_s;
+    if (t == wasm::ValType::f64) return wasm::Op::f64_gt;
+    return wasm::Op::i32_gt_s;
+}
+
+}  // namespace
+
+auto Emitter::type_index_of_name(std::string_view name) const -> std::uint32_t {
+    const auto it = type_by_name_.find(name);
+    return it == type_by_name_.end() ? kNoSlot : it->second;
+}
+
+auto Emitter::find_method(std::uint32_t type, std::string_view name) const -> const MethodDef* {
+    if (type >= types_.size()) return nullptr;
+    for (const auto& m : types_[type].methods) {
+        if (m.name == name) return &m;
+    }
+    return nullptr;
+}
+
+auto Emitter::parse_member_type(FieldDef& field) -> bool {
+    if (const auto bt = builtin_type(kind())) {
+        field.kind = FieldKind::scalar;
+        field.type = *bt;
+        field.is_bool = (kind() == Tok::kw_bool);
+        field.size = field_width(field.is_bool, field.type);
+        (void)take();
+        return true;
+    }
+    if (kind() == Tok::identifier) {
+        const auto name = text();
+        const auto ti = type_index_of_name(name);
+        if (ti == kNoSlot) {
+            return bail(std::format("成员类型 '{}' 不是已声明的用户值类型（顺序敏感：类型必须先定义）",
+                                    name));
+        }
+        (void)take();
+        field.kind = FieldKind::user;
+        field.user_type = ti;
+        field.size = types_[ti].size;
+        return true;
+    }
+    return bail("成员类型不在子集内（只支持标量 / 已声明的用户值类型；字符串与容器成员待后续阶段）");
+}
+
+/// 在当前帧里分配一个对象槽，把地址存进一个新的 i32 局部。
+/// 帧指针（全局 0）就是 bump 指针：`addr = fp; fp += size`。函数返回前由
+/// `emit_return`/函数尾部恢复 `fp`，所以递归与嵌套调用不会互相踩对象。
+auto Emitter::alloc_object_slot(std::uint32_t type) -> std::uint32_t {
+    const auto& td = types_[type];
+    if (fp_local_ == kNoSlot) {
+        fp_local_ = alloc_local(wasm::ValType::i32);
+        cb_.global_get(fp_global_);
+        cb_.local_set(fp_local_);
+    }
+    frame_used_ = true;
+    const auto slot = alloc_local(wasm::ValType::i32);
+    const auto ulp = align_up_u32(td.size, td.align);
+    cb_.global_get(fp_global_);
+    cb_.local_tee(slot);
+    cb_.i32_const(static_cast<std::int32_t>(ulp));
+    cb_.op(wasm::Op::i32_add);
+    cb_.global_set(fp_global_);
+    return slot;
+}
+
+void Emitter::emit_zero_init(std::uint32_t type, std::uint32_t address_local) {
+    const auto& td = types_[type];
+    for (const auto& f : td.fields) {
+        if (f.kind == FieldKind::user) {
+            const auto child = alloc_local(wasm::ValType::i32);
+            cb_.local_get(address_local);
+            cb_.i32_const(static_cast<std::int32_t>(f.offset));
+            cb_.op(wasm::Op::i32_add);
+            cb_.local_set(child);
+            emit_zero_init(f.user_type, child);
+            continue;
+        }
+        cb_.local_get(address_local);
+        if (f.is_bool || f.size == 1) {
+            cb_.i32_const(0);
+        } else if (f.type == wasm::ValType::i64) {
+            cb_.i64_const(0);
+        } else if (f.type == wasm::ValType::f64) {
+            cb_.f64_const(0.0);
+        } else {
+            cb_.i32_const(0);
+        }
+        cb_.load(scalar_store_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+    }
+}
+
+auto Emitter::emit_member_defaults(std::uint32_t type, std::uint32_t address_local) -> bool {
+    const auto& td = types_[type];
+    for (const auto& f : td.fields) {
+        if (!f.has_init) continue;
+        if (f.kind == FieldKind::user) {
+            return bail("用户类型成员的默认值不在子集内（阶段 B2 交付）");
+        }
+        const auto saved_cur = cur_;
+        const auto saved_default = in_member_default_;
+        const auto saved_addr = default_addr_local_;
+        cur_ = f.init_start;
+        in_member_default_ = true;
+        default_addr_local_ = address_local;
+        cb_.local_get(address_local);
+        ValueTy value{};
+        if (!emit_expr(value, f.type)) {
+            cur_ = saved_cur;
+            in_member_default_ = saved_default;
+            default_addr_local_ = saved_addr;
+            return false;
+        }
+        cur_ = saved_cur;
+        in_member_default_ = saved_default;
+        default_addr_local_ = saved_addr;
+        if (value.type == wasm::ValType::empty) return bail("成员默认值是 void 表达式");
+        if (value.user_type != kNoSlot) return bail("用户类型成员默认值不在子集内");
+        if (!coerce(value, f.type)) return false;
+        cb_.load(scalar_store_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+    }
+    return true;
+}
+
+void Emitter::emit_copy_object(std::uint32_t type, std::uint32_t dst_local, std::uint32_t src_local) {
+    const auto& td = types_[type];
+    for (const auto& f : td.fields) {
+        if (f.kind == FieldKind::user) {
+            const auto dst_child = alloc_local(wasm::ValType::i32);
+            const auto src_child = alloc_local(wasm::ValType::i32);
+            cb_.local_get(dst_local);
+            cb_.i32_const(static_cast<std::int32_t>(f.offset));
+            cb_.op(wasm::Op::i32_add);
+            cb_.local_set(dst_child);
+            cb_.local_get(src_local);
+            cb_.i32_const(static_cast<std::int32_t>(f.offset));
+            cb_.op(wasm::Op::i32_add);
+            cb_.local_set(src_child);
+            emit_copy_object(f.user_type, dst_child, src_child);
+            continue;
+        }
+        cb_.local_get(dst_local);
+        cb_.local_get(src_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.load(scalar_store_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+    }
+}
+
+void Emitter::emit_sret_store(std::uint32_t type, std::uint32_t src_local) {
+    if (sret_slot_ == kNoSlot) {
+        (void)bail("内部错误：sret 目的地址缺失");
+        return;
+    }
+    emit_copy_object(type, sret_slot_, src_local);
+}
+
+auto Emitter::emit_user_return(ValueTy& value) -> bool {
+    if (value.user_type != fn_ret_user_) {
+        return bail("return 表达式的用户类型与函数返回类型不一致");
+    }
+    const auto src = alloc_local(wasm::ValType::i32);
+    cb_.local_set(src);
+    emit_sret_store(fn_ret_user_, src);
+    return true;
+}
+
+// ————————————————————————————————————————————————————————————————
+// 用户值类型：声明解析 / 方法体回放
+// ————————————————————————————————————————————————————————————————
+
+auto Emitter::at_std_string_type() const -> bool {
+    if (kind() != Tok::identifier || text() != "std") return false;
+    if (kind(1) != Tok::colon_colon) return false;
+    const auto k2 = kind(2);
+    if (k2 != Tok::identifier && k2 != Tok::kw_string) return false;
+    return text(2) == "string";
+}
+
+auto Emitter::scan_to_semicolon(std::size_t& i) const -> bool {
+    const std::size_t last = toks().empty() ? 0 : toks().size() - 1;
+    int depth = 0;
+    while (i <= last) {
+        const auto k = toks()[i].kind;
+        if (k == Tok::l_brace || k == Tok::l_paren || k == Tok::l_square) {
+            ++depth;
+        } else if (k == Tok::r_brace || k == Tok::r_paren || k == Tok::r_square) {
+            if (depth == 0) return false;
+            --depth;
+        } else if (k == Tok::semicolon && depth == 0) {
+            return true;
+        } else if (k == Tok::eof) {
+            return false;
+        }
+        ++i;
+    }
+    return false;
+}
+
+void Emitter::restore_frame() {
+    if (fp_local_ == kNoSlot) return;
+    cb_.local_get(fp_local_);
+    cb_.global_set(fp_global_);
+}
+
+auto Emitter::parse_method_params(std::vector<ParamSpec>& params, ThisMode& this_mode,
+                                  std::uint32_t owner_type) -> bool {
+    if (!match(Tok::l_paren)) return bail("方法形参表缺少 '('");
+    this_mode = ThisMode::none;
+    bool first = true;
+    if (kind() != Tok::r_paren) {
+        for (;;) {
+            ThisMode mode = ThisMode::none;
+            if (match(Tok::kw_out)) {
+                mode = ThisMode::out;
+            } else if (match(Tok::kw_inout)) {
+                mode = ThisMode::inout;
+            } else if (match(Tok::kw_move)) {
+                mode = ThisMode::move_;
+            } else if (match(Tok::kw_in)) {
+                mode = ThisMode::in;
+            } else {
+                (void)match(Tok::kw_copy);
+                (void)match(Tok::kw_forward);
+            }
+            ParamSpec p{};
+            if (kind() == Tok::kw_this) {
+                (void)take();
+                if (!first) return bail("`this` 必须是第一个形参");
+                this_mode = (mode == ThisMode::none) ? ThisMode::in : mode;
+                p.name = std::string_view{"this"};
+                p.this_mode = this_mode;
+                p.type = wasm::ValType::i32;  // 方法内部 this 是对象地址
+            } else {
+                if (kind() != Tok::identifier) return bail("形参名必须是标识符或 `this`");
+                p.name = text();
+                (void)take();
+                if (!match(Tok::colon)) {
+                    // cpp2 的简写：`that`（无类型）= 所属类型的值参数。
+                    if (owner_type == kNoSlot) {
+                        return bail("形参必须写成 `名字: 类型`（自由函数的简写参数不在子集内）");
+                    }
+                    p.user_type = owner_type;
+                    p.user_param = true;
+                    p.type = wasm::ValType::i32;
+                    params.push_back(p);
+                    first = false;
+                    if (match(Tok::comma)) continue;
+                    break;
+                }
+                if (at_std_string_type()) {
+                    return bail("字符串形参不在直发子集内（阶段 C 交付）");
+                }
+                FieldDef f{};
+                if (!parse_member_type(f)) return false;
+                if (f.kind == FieldKind::user) {
+                    p.user_type = f.user_type;
+                    p.user_param = true;
+                    p.type = wasm::ValType::i32;
+                } else {
+                    if (mode == ThisMode::inout || mode == ThisMode::out) {
+                        return bail("标量 `inout`/`out` 形参不在直发子集内（写回协议待后续阶段）");
+                    }
+                    p.type = f.type;
+                    p.is_bool = f.is_bool;
+                }
+            }
+            params.push_back(p);
+            first = false;
+            if (match(Tok::comma)) continue;
+            break;
+        }
+    }
+    if (!match(Tok::r_paren)) return bail("方法形参表缺少 ')'");
+    return true;
+}
+
+auto Emitter::parse_operator_name(std::string& out) -> bool {
+    const Token op_tok = take();  // `operator`
+    if (ts_.text_of(op_tok) != "operator") return bail("内部错误：运算符名位置不是 operator");
+    if (kind() == Tok::colon) return bail("`operator` 后缺少符号");
+    if (op_tok.off + op_tok.len != at().off) {
+        return bail("`operator` 与符号之间不能有空白（与 cppfront 的词法规则一致）");
+    }
+    if (kind() == Tok::l_square) {
+        (void)take();
+        if (!match(Tok::r_square)) return bail("`operator[]` 必须是紧邻的空方括号");
+        out = "operator[]";
+        return true;
+    }
+    std::string_view sym{};
+    switch (kind()) {
+        case Tok::plus: sym = "+"; break;
+        case Tok::minus: sym = "-"; break;
+        case Tok::star: sym = "*"; break;
+        case Tok::slash: sym = "/"; break;
+        case Tok::percent: sym = "%"; break;
+        case Tok::eq: sym = "="; break;
+        case Tok::eq_eq: sym = "=="; break;
+        case Tok::bang_eq: sym = "!="; break;
+        case Tok::lt: sym = "<"; break;
+        case Tok::lt_eq: sym = "<="; break;
+        case Tok::gt: sym = ">"; break;
+        case Tok::gt_eq: sym = ">="; break;
+        case Tok::spaceship: sym = "<=>"; break;
+        case Tok::plus_eq: sym = "+="; break;
+        case Tok::minus_eq: sym = "-="; break;
+        case Tok::star_eq: sym = "*="; break;
+        case Tok::slash_eq: sym = "/="; break;
+        case Tok::percent_eq: sym = "%="; break;
+        default: return bail("该运算符重载不在直发子集内");
+    }
+    (void)take();
+    out = std::string{"operator"} + std::string{sym};
+    return true;
+}
+
+auto Emitter::parse_method_return(MethodDef& method) -> bool {
+    if (!match(Tok::arrow)) return true;  // void
+    if (kind() == Tok::identifier && text() == "_") {
+        return bail("返回类型推导 `-> _` 不在直发子集内");
+    }
+    if (at_std_string_type()) return bail("字符串返回值不在直发子集内（阶段 C 交付）");
+    if (kind() == Tok::identifier && text() == "std") {
+        if (kind(1) == Tok::colon_colon && kind(2) == Tok::identifier) {
+            const auto name = text(2);
+            if (name == "strong_ordering" || name == "weak_ordering") {
+                (void)take();
+                (void)take();
+                (void)take();
+                method.ret_strong_ordering = true;
+                return true;
+            }
+        }
+        return bail("限定名返回类型不在直发子集内");
+    }
+    if (kind() == Tok::identifier) {
+        const auto ti = type_index_of_name(text());
+        if (ti == kNoSlot) return bail("返回类型名不是已声明的用户值类型（顺序敏感）");
+        (void)take();
+        method.ret_user = ti;
+        return true;
+    }
+    const bool is_bool = (kind() == Tok::kw_bool);
+    wasm::ValType rt = wasm::ValType::empty;
+    if (!parse_type(rt)) return false;
+    method.ret_scalar = rt;
+    method.ret_is_bool = is_bool;
+    return true;
+}
+
+auto Emitter::scan_method_body(MethodDef& method) -> bool {
+    if (match(Tok::semicolon)) {
+        method.no_body = true;
+        return true;
+    }
+    if (!match(Tok::eq)) return bail("类型体成员既不是字段也不是方法（缺少 '=' 或 ';'）");
+    method.body_start = cur_;
+    if (kind() == Tok::l_brace) {
+        std::size_t i = cur_;
+        if (!skip_balanced(i, Tok::l_brace, Tok::r_brace)) return bail("方法体未闭合（缺少 '}'）");
+        cur_ = i;
+        return true;
+    }
+    std::size_t i = cur_;
+    if (!scan_to_semicolon(i)) return bail("方法简写体缺少 ';'");
+    cur_ = i;
+    return true;
+}
+
+auto Emitter::parse_user_type_decl() -> bool {
+    const Token name_tok = at();
+    const auto name = ts_.text_of(name_tok);
+    (void)take();
+    if (!match(Tok::colon)) return bail("类型声明缺少 ':'");
+    bool is_value = false;
+    while (kind() == Tok::at) {
+        (void)take();
+        if (kind() != Tok::identifier) return bail("注解名必须是标识符");
+        const auto ann = take();
+        const auto ann_text = ts_.text_of(ann);
+        if (ann_text == "value") {
+            is_value = true;
+        } else if (ann_text == "interface") {
+            return bail("接口（@interface）不在阶段 B1 子集内");
+        } else {
+            return bail(std::format("注解 '@{}' 不在直发子集内", ann_text));
+        }
+    }
+    if (!match(Tok::kw_type)) {
+        return bail("类型声明缺少 `type`（子集只支持 `Name: [@value] type = { ... }`）");
+    }
+    if (!match(Tok::eq)) return bail("类型声明必须是 `Name: type = { ... }`");
+    if (!match(Tok::l_brace)) return bail("类型体缺少 '{'");
+
+    // 先注册占位类型：方法签名里的自引用（`-> Vec2` / `that: Vec2`）必须能解析。
+    // 布局与字段在类型体解析完后回填；字段自引用（图类型）会按 size==0 拒绝。
+    const auto idx = static_cast<std::uint32_t>(types_.size());
+    type_by_name_.emplace(name, idx);
+    types_.push_back(TypeDef{});
+    types_[idx].name = name;
+
+    TypeDef td{};
+    td.name = name;
+    td.is_value = is_value;
+    td.defined = true;
+    std::uint32_t off = 0;
+    std::uint32_t max_align = 1;
+
+    while (!failed() && kind() != Tok::r_brace) {
+        if (at_end()) return bail("类型体未闭合（缺少 '}'）");
+        if (kind() != Tok::identifier) return bail("类型体成员形态不在子集内");
+
+        // 运算符方法：`operator+ : (...) ...`
+        if (text() == "operator" && kind(1) != Tok::colon) {
+            MethodDef m{};
+            if (!parse_operator_name(m.name)) return false;
+            if (!match(Tok::colon)) return bail("运算符方法缺少 ':'");
+            if (!parse_method_params(m.params, m.this_mode, idx)) return false;
+            if (!parse_method_return(m)) return false;
+            if (!scan_method_body(m)) return false;
+            td.methods.push_back(std::move(m));
+            continue;
+        }
+        // 普通方法：`name : ( ... ) ...`
+        if (kind(1) == Tok::colon && kind(2) == Tok::l_paren) {
+            MethodDef m{};
+            m.name = std::string{text()};
+            (void)take();  // 名字
+            (void)take();  // ':'
+            if (!parse_method_params(m.params, m.this_mode, idx)) return false;
+            if (!parse_method_return(m)) return false;
+            if (!scan_method_body(m)) return false;
+            td.methods.push_back(std::move(m));
+            continue;
+        }
+
+        // 数据成员：`name : type [= init] ;`
+        const Token fname_tok = at();
+        (void)take();
+        if (!match(Tok::colon)) return bail("字段声明缺少 ':'");
+        if (at_std_string_type()) return bail("字符串成员不在直发子集内（阶段 C 交付）");
+        FieldDef f{};
+        f.name = ts_.text_of(fname_tok);
+        if (!parse_member_type(f)) return false;
+        if (f.kind == FieldKind::user && f.size == 0) {
+            return bail("字段类型是正在定义的类型或空类型（自引用/图类型不在阶段 B1 子集内）");
+        }
+        if (match(Tok::eq)) {
+            f.init_start = cur_;
+            f.has_init = true;
+            std::size_t i = cur_;
+            if (!scan_to_semicolon(i)) return bail("字段默认值缺少 ';'");
+            f.init_end = i;
+            cur_ = i;
+        }
+        if (!match(Tok::semicolon)) return bail("字段声明缺少 ';'");
+        const auto a = (f.kind == FieldKind::user) ? types_[f.user_type].align : f.size;
+        if (a > max_align) max_align = a;
+        off = align_up_u32(off, a);
+        f.offset = off;
+        off += f.size;
+        td.fields.push_back(std::move(f));
+    }
+    if (!match(Tok::r_brace)) return bail("类型体未闭合（缺少 '}'）");
+    td.align = max_align;
+    td.size = align_up_u32(off, max_align);
+    if (td.size == 0) td.size = td.align;
+
+    for (const auto& m : td.methods) {
+        if (m.name != "operator=") continue;
+        if (m.this_mode == ThisMode::move_) {
+            td.has_dtor = true;
+        }
+    }
+    if (td.has_dtor) {
+        return bail("含用户析构（`operator=: (move this)`）的类型不在阶段 B1 子集内（阶段 B2 交付）");
+    }
+
+    // 回填占位类型（前面按名字注册过，方法签名里的自引用已经用它解析）。
+    types_[idx] = std::move(td);
+    types_[idx].name = name;
+    // 为每个有体方法预留 wasm 函数槽（`this` 恒为第一个 i32 形参；sret 追加为最后一项）。
+    auto& def = types_[idx];
+    for (std::uint32_t mi = 0; mi < def.methods.size(); ++mi) {
+        auto& m = def.methods[mi];
+        if (m.no_body) continue;
+        wasm::FuncType ft{};
+        ft.params.push_back(wasm::ValType::i32);
+        for (std::size_t pi = 1; pi < m.params.size(); ++pi) {
+            ft.params.push_back(m.params[pi].type);
+        }
+        if (m.ret_user != kNoSlot) {
+            ft.params.push_back(wasm::ValType::i32);  // sret 目的地址
+        } else if (m.ret_scalar != wasm::ValType::empty) {
+            ft.results.push_back(m.ret_scalar);
+        }
+        const auto slot = reserve_slot(std::string_view{}, std::move(ft), pos_of(name_tok), false);
+        slots_[slot].ret_user = m.ret_user;
+        slots_[slot].has_sret = (m.ret_user != kNoSlot);
+        slots_[slot].bool_result = m.ret_is_bool;
+        m.slot = slot;
+        pending_methods_.emplace_back(idx, mi);
+    }
+    // 记下特殊函数的槽（构造 / 赋值 / 析构）。
+    for (const auto& m : def.methods) {
+        if (m.slot == kNoSlot) continue;
+        if (m.name == "operator=" && m.this_mode == ThisMode::out && m.params.size() == 2) {
+            def.has_ctor2 = true;
+            def.copy_ctor_slot = m.slot;
+        } else if (m.name == "operator=" && m.this_mode == ThisMode::inout &&
+                   m.params.size() == 2) {
+            def.has_assign_op = true;
+            def.assign_slot = m.slot;
+        }
+    }
+    (void)match(Tok::semicolon);
+    types_parsed_ = true;
+    return true;
+}
+
+auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<ParamSpec>& params,
+                               std::uint32_t this_type) -> bool {
+    const FnSlot fn = slots_[slot_index];
+
+    // 保存外层函数状态（方法体回放会临时换一套上下文）。
+    auto saved_cb = std::move(cb_);
+    auto saved_locals = std::move(locals_);
+    auto saved_scopes = std::move(scopes_);
+    auto saved_loops = std::move(loops_);
+    const auto saved_open = open_labels_;
+    const auto saved_params = param_count_;
+    const auto saved_depth = expr_depth_;
+    const auto saved_result = fn_result_;
+    const auto saved_fp = fp_local_;
+    const auto saved_sret = sret_slot_;
+    const auto saved_this = cur_this_type_;
+    const auto saved_ret_user = fn_ret_user_;
+    const auto saved_in_default = in_member_default_;
+    const auto saved_default_addr = default_addr_local_;
+
+    cb_ = wasm::CodeBuilder{};
+    locals_.clear();
+    scopes_.clear();
+    scopes_.emplace_back();
+    loops_.clear();
+    open_labels_ = 0;
+    expr_depth_ = 0;
+    // 注意：wasm 局部索引从**全部形参**之后开始，sret 的隐藏 i32 也是形参。
+    param_count_ = static_cast<std::uint32_t>(fn.type.params.size());
+    fn_result_ = fn.type.results.empty() ? wasm::ValType::empty : fn.type.results[0];
+    fp_local_ = kNoSlot;
+    sret_slot_ = fn.has_sret ? static_cast<std::uint32_t>(params.size()) : kNoSlot;
+    cur_this_type_ = this_type;
+    fn_ret_user_ = fn.ret_user;
+    in_member_default_ = false;
+    default_addr_local_ = kNoSlot;
+
+    for (std::size_t p = 0; p < params.size(); ++p) {
+        Binding b{static_cast<std::uint32_t>(p), params[p].type};
+        b.is_bool = params[p].is_bool;
+        b.user_type = params[p].user_type;
+        b.readonly_object = (params[p].user_param && p != 0);
+        declare_name(params[p].name, b);
+    }
+
+    bool terminates = false;
+    if (kind() == Tok::l_brace) {
+        if (!emit_block(terminates)) return false;
+    } else {
+        ValueTy value{};
+        if (!emit_expr(value, fn_ret_user_ != kNoSlot ? wasm::ValType::i32 : fn_result_)) {
+            return false;
+        }
+        if (fn_ret_user_ != kNoSlot) {
+            if (!emit_user_return(value)) return false;
+            restore_frame();
+            cb_.return_();
+        } else if (fn_result_ == wasm::ValType::empty) {
+            if (value.type != wasm::ValType::empty) cb_.drop();
+            restore_frame();
+            cb_.return_();
+        } else {
+            if (!coerce(value, fn_result_)) return false;
+            if (value.type != fn_result_) return bail("方法简写体类型与返回类型不一致");
+            restore_frame();
+            cb_.return_();
+        }
+        (void)match(Tok::semicolon);
+        terminates = true;
+    }
+    if (!terminates) {
+        // 落到函数末尾：sret / 值返回都必须已覆盖全部路径，否则回退。
+        if (fn_ret_user_ != kNoSlot || fn_result_ != wasm::ValType::empty) {
+            return bail("值函数的函数体没有显式 return（子集要求显式 return）");
+        }
+        restore_frame();
+    }
+    if (open_labels_ != 0) return bail("内部错误：方法体控制块未配平");
+    if (terminates) cb_.unreachable();
+    cb_.end();
+    builder_.define_func(fn.funcidx, locals_, std::move(cb_).take());
+    slots_[slot_index].defined = true;
+
+    cb_ = std::move(saved_cb);
+    locals_ = std::move(saved_locals);
+    scopes_ = std::move(saved_scopes);
+    loops_ = std::move(saved_loops);
+    open_labels_ = saved_open;
+    param_count_ = saved_params;
+    expr_depth_ = saved_depth;
+    fn_result_ = saved_result;
+    fp_local_ = saved_fp;
+    sret_slot_ = saved_sret;
+    cur_this_type_ = saved_this;
+    fn_ret_user_ = saved_ret_user;
+    in_member_default_ = saved_in_default;
+    default_addr_local_ = saved_default_addr;
+    return true;
+}
+
+auto Emitter::emit_method_bodies() -> bool {
+    for (const auto [ti, mi] : pending_methods_) {
+        if (failed()) return false;
+        auto& m = types_[ti].methods[mi];
+        const auto saved_cur = cur_;
+        cur_ = m.body_start;
+        if (!emit_method_body(m.slot, m.params, ti)) {
+            cur_ = saved_cur;
+            return false;
+        }
+        cur_ = saved_cur;
+    }
+    return true;
+}
+
+// ————————————————————————————————————————————————————————————————
+// 用户值类型：构造表达式 / 成员访问 / 运算符
+// ————————————————————————————————————————————————————————————————
+
+auto Emitter::emit_construct_expr(std::uint32_t type, ValueTy& out) -> bool {
+    const auto& td = types_[type];
+    // 先数一下实参个数（顶层逗号），再按 arity 选构造函数；多个同 arity → 回退。
+    std::size_t argc = 0;
+    bool has_args = false;
+    {
+        std::size_t i = cur_;
+        int depth = 0;
+        for (; i < toks().size(); ++i) {
+            const auto k = toks()[i].kind;
+            if (k == Tok::l_paren || k == Tok::l_brace || k == Tok::l_square) {
+                ++depth;
+            } else if (k == Tok::r_paren || k == Tok::r_brace || k == Tok::r_square) {
+                --depth;
+                if (depth == 0) break;
+            } else if (k == Tok::comma && depth == 1) {
+                ++argc;
+                has_args = true;
+            } else if (k == Tok::eof) {
+                break;
+            } else if (depth == 1 && !has_args) {
+                has_args = true;
+            }
+        }
+        if (has_args) ++argc;
+    }
+    const MethodDef* ctor = nullptr;
+    std::size_t matches = 0;
+    for (const auto& m : td.methods) {
+        if (m.name != "operator=" || m.this_mode != ThisMode::out) continue;
+        if (m.no_body) continue;
+        if (m.params.size() == argc + 1) {
+            ctor = &m;
+            ++matches;
+        }
+    }
+    if (matches > 1) return bail("同 arity 的构造函数重载不在直发子集内");
+
+    if (!match(Tok::l_paren)) return bail("构造调用缺少 '('");
+    const auto addr = alloc_object_slot(type);
+    emit_zero_init(type, addr);
+    if (!emit_member_defaults(type, addr)) return false;
+    if (ctor == nullptr) {
+        if (argc != 0) {
+            return bail(std::format("类型 '{}' 没有匹配 {}-实参的构造函数", td.name, argc));
+        }
+        if (!match(Tok::r_paren)) return bail("构造调用缺少 ')'");
+    } else {
+        // 先求值实参到局部，再按 [this, args...] 顺序压栈（块内栈高更稳）。
+        std::vector<std::uint32_t> arg_locals{};
+        for (std::size_t pi = 1; pi < ctor->params.size(); ++pi) {
+            if (pi > 1 && !match(Tok::comma)) return bail("构造实参个数与形参不符");
+            ValueTy arg{};
+            if (!emit_expr(arg, ctor->params[pi].type)) return false;
+            if (ctor->params[pi].user_param) {
+                if (arg.user_type != ctor->params[pi].user_type) {
+                    return bail("构造实参的用户类型不匹配");
+                }
+                const auto src = alloc_local(wasm::ValType::i32);
+                cb_.local_set(src);
+                const auto tmp = alloc_object_slot(arg.user_type);
+                emit_copy_object(arg.user_type, tmp, src);
+                arg_locals.push_back(tmp);
+            } else {
+                if (arg.user_type != kNoSlot) return bail("标量形参收到用户类型实参");
+                if (!coerce(arg, ctor->params[pi].type)) return false;
+                const auto slot = alloc_local(ctor->params[pi].type);
+                cb_.local_set(slot);
+                arg_locals.push_back(slot);
+            }
+        }
+        if (match(Tok::comma)) return bail("构造实参多于形参");
+        if (!match(Tok::r_paren)) return bail("构造调用缺少 ')'");
+        cb_.local_get(addr);
+        for (const auto slot : arg_locals) cb_.local_get(slot);
+        cb_.call(slots_[ctor->slot].funcidx);
+    }
+    cb_.local_get(addr);
+    out = ValueTy{wasm::ValType::i32};
+    out.user_type = type;
+    out.fresh = true;
+    return true;
+}
+
+auto Emitter::emit_method_invoke(std::uint32_t address_local, const MethodDef& method,
+                                 bool bracket, ValueTy& out) -> bool {
+    if (method.no_body) return bail("无体运算符不能作为普通方法调用");
+    std::vector<std::uint32_t> arg_locals{};
+    if (bracket) {
+        if (method.params.size() != 2) return bail("`operator[]` 必须恰好一个下标形参");
+        if (method.params[1].user_param) return bail("下标必须是标量");
+        ValueTy arg{};
+        if (!emit_expr(arg, method.params[1].type)) return false;
+        if (arg.user_type != kNoSlot) return bail("下标必须是标量");
+        if (!coerce(arg, method.params[1].type)) return false;
+        const auto slot = alloc_local(method.params[1].type);
+        cb_.local_set(slot);
+        arg_locals.push_back(slot);
+        if (!match(Tok::r_square)) return bail("下标表达式缺少 ']'");
+    } else {
+        if (!match(Tok::l_paren)) return bail("方法调用缺少 '('");
+        for (std::size_t pi = 1; pi < method.params.size(); ++pi) {
+            if (pi > 1 && !match(Tok::comma)) return bail("方法实参个数与形参不符");
+            ValueTy arg{};
+            if (!emit_expr(arg, method.params[pi].type)) return false;
+            if (method.params[pi].user_param) {
+                if (arg.user_type != method.params[pi].user_type) {
+                    return bail("方法实参的用户类型不匹配");
+                }
+                const auto src = alloc_local(wasm::ValType::i32);
+                cb_.local_set(src);
+                const auto tmp = alloc_object_slot(arg.user_type);
+                emit_copy_object(arg.user_type, tmp, src);
+                arg_locals.push_back(tmp);
+            } else {
+                if (arg.user_type != kNoSlot) return bail("标量形参收到用户类型实参");
+                if (!coerce(arg, method.params[pi].type)) return false;
+                const auto slot = alloc_local(method.params[pi].type);
+                cb_.local_set(slot);
+                arg_locals.push_back(slot);
+            }
+        }
+        if (match(Tok::comma)) return bail("方法实参多于形参");
+        if (!match(Tok::r_paren)) return bail("方法调用缺少 ')'");
+    }
+    std::uint32_t dst = kNoSlot;
+    if (method.ret_user != kNoSlot) dst = alloc_object_slot(method.ret_user);
+    cb_.local_get(address_local);
+    for (const auto slot : arg_locals) cb_.local_get(slot);
+    if (dst != kNoSlot) cb_.local_get(dst);
+    cb_.call(slots_[method.slot].funcidx);
+    if (method.ret_user != kNoSlot) {
+        cb_.local_get(dst);
+        out = ValueTy{wasm::ValType::i32};
+        out.user_type = method.ret_user;
+        out.fresh = true;
+    } else if (method.ret_scalar != wasm::ValType::empty) {
+        out = ValueTy{method.ret_scalar};
+        out.is_bool = method.ret_is_bool;
+    } else {
+        out = ValueTy{};
+    }
+    return true;
+}
+
+auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local, ValueTy& out)
+    -> bool {
+    for (;;) {
+        if (kind() == Tok::dot) {
+            (void)take();
+            if (kind() != Tok::identifier) return bail("成员名必须是标识符");
+            const auto member = text();
+            (void)take();
+            const MethodDef* method = find_method(type, member);
+            if (method != nullptr && kind() == Tok::l_paren) {
+                return emit_method_invoke(address_local, *method, false, out);
+            }
+            const FieldDef* field = nullptr;
+            for (const auto& f : types_[type].fields) {
+                if (f.name == member) {
+                    field = &f;
+                    break;
+                }
+            }
+            if (field == nullptr) {
+                return bail(std::format("类型 '{}' 没有成员 '{}'", types_[type].name, member));
+            }
+            if (field->kind == FieldKind::user) {
+                const auto child = alloc_local(wasm::ValType::i32);
+                cb_.local_get(address_local);
+                cb_.i32_const(static_cast<std::int32_t>(field->offset));
+                cb_.op(wasm::Op::i32_add);
+                cb_.local_set(child);
+                if (kind() == Tok::dot || kind() == Tok::l_square) {
+                    type = field->user_type;
+                    address_local = child;
+                    continue;
+                }
+                cb_.local_get(child);
+                out = ValueTy{wasm::ValType::i32};
+                out.user_type = field->user_type;
+                return true;
+            }
+            cb_.local_get(address_local);
+            cb_.load(scalar_load_op(field->is_bool, field->type, field->size),
+                     log2_of_width(field->size), field->offset);
+            out = ValueTy{field->type};
+            out.is_bool = field->is_bool;
+            return true;
+        }
+        if (kind() == Tok::l_square) {
+            (void)take();
+            const MethodDef* method = find_method(type, "operator[]");
+            if (method == nullptr) return bail("下标访问需要 `operator[]` 成员函数");
+            return emit_method_invoke(address_local, *method, true, out);
+        }
+        return bail("成员访问形态不在子集内");
+    }
+}
+
+auto Emitter::emit_user_binary(Tok op, std::uint32_t type, std::uint32_t lhs_local,
+                               ValueTy& out) -> bool {
+    // 右值地址已在栈顶。
+    const auto rhs_local = alloc_local(wasm::ValType::i32);
+    cb_.local_set(rhs_local);
+    std::string_view op_name{};
+    switch (op) {
+        case Tok::plus: op_name = "operator+"; break;
+        case Tok::minus: op_name = "operator-"; break;
+        case Tok::star: op_name = "operator*"; break;
+        case Tok::slash: op_name = "operator/"; break;
+        case Tok::percent: op_name = "operator%"; break;
+        case Tok::eq_eq: op_name = "operator=="; break;
+        case Tok::bang_eq: op_name = "operator!="; break;
+        case Tok::lt: op_name = "operator<"; break;
+        case Tok::lt_eq: op_name = "operator<="; break;
+        case Tok::gt: op_name = "operator>"; break;
+        case Tok::gt_eq: op_name = "operator>="; break;
+        default: return bail("该运算符不在用户类型子集内");
+    }
+    const auto* method = find_method(type, op_name);
+    if (method != nullptr && !method->no_body) {
+        if (method->params.size() != 2) return bail("二元运算符必须恰好一个实参");
+        std::uint32_t arg_local = rhs_local;
+        if (method->params[1].user_param) {
+            if (method->params[1].user_type != type) {
+                return bail("二元运算符的实参类型与接收者不一致");
+            }
+            const auto tmp = alloc_object_slot(type);
+            emit_copy_object(type, tmp, rhs_local);
+            arg_local = tmp;
+        }
+        std::uint32_t dst = kNoSlot;
+        if (method->ret_user != kNoSlot) dst = alloc_object_slot(method->ret_user);
+        cb_.local_get(lhs_local);
+        cb_.local_get(arg_local);
+        if (dst != kNoSlot) cb_.local_get(dst);
+        cb_.call(slots_[method->slot].funcidx);
+        if (dst != kNoSlot) {
+            cb_.local_get(dst);
+            out = ValueTy{wasm::ValType::i32};
+            out.user_type = method->ret_user;
+            out.fresh = true;
+        } else if (method->ret_scalar != wasm::ValType::empty) {
+            out = ValueTy{method->ret_scalar};
+            out.is_bool = method->ret_is_bool;
+        } else {
+            out = ValueTy{};
+        }
+        return true;
+    }
+    // 无体运算符：`==`/`!=` 走成员相等；`<`/`<=`/`>`/`>=` 走 `<=>` 的字典序。
+    if (op == Tok::eq_eq || op == Tok::bang_eq || op == Tok::lt || op == Tok::lt_eq ||
+        op == Tok::gt || op == Tok::gt_eq) {
+        return emit_member_compare(type, op, lhs_local, rhs_local, out);
+    }
+    return bail(std::format("类型 '{}' 没有可用的 {} 成员函数", types_[type].name, op_name));
+}
+
+auto Emitter::emit_member_compare(std::uint32_t type, Tok op, std::uint32_t lhs_local,
+                                  std::uint32_t rhs_local, ValueTy& out) -> bool {
+    const auto& td = types_[type];
+    for (const auto& f : td.fields) {
+        if (f.kind != FieldKind::scalar) {
+            return bail("无体运算符的内联比较只支持标量成员（嵌套用户类型待后续阶段）");
+        }
+    }
+    // 相等：逐字段 `eq` 相与（短路成 if 链，保持栈平衡）。
+    auto push_eq_cond = [&](std::size_t index) -> void {
+        const auto& f = td.fields[index];
+        cb_.local_get(lhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.local_get(rhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.op(scalar_eq_op(f.type));
+    };
+    auto push_lt_cond = [&](std::size_t index) -> void {
+        const auto& f = td.fields[index];
+        cb_.local_get(lhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.local_get(rhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.op(scalar_lt_op(f.type));
+    };
+    auto push_gt_cond = [&](std::size_t index) -> void {
+        const auto& f = td.fields[index];
+        cb_.local_get(lhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.local_get(rhs_local);
+        cb_.load(scalar_load_op(f.is_bool, f.type, f.size), log2_of_width(f.size), f.offset);
+        cb_.op(scalar_gt_op(f.type));
+    };
+    // 字典序 `<`：`f0<g0 || (f0==g0 && rest)`。用 std::function 允许自递归；
+    // 注意 if 的条件必须先压栈，所以 `open_if` 放在条件之后。
+    std::function<void(std::size_t)> emit_lt;
+    emit_lt = [&](std::size_t index) {
+        if (index >= td.fields.size()) {
+            cb_.i32_const(0);
+            return;
+        }
+        push_lt_cond(index);
+        open_if(wasm::ValType::i32);
+        cb_.i32_const(1);
+        cb_.else_();
+        push_eq_cond(index);
+        open_if(wasm::ValType::i32);
+        emit_lt(index + 1);
+        cb_.else_();
+        cb_.i32_const(0);
+        close_block();
+        close_block();
+    };
+    std::function<void(std::size_t)> emit_gt;
+    emit_gt = [&](std::size_t index) {
+        if (index >= td.fields.size()) {
+            cb_.i32_const(0);
+            return;
+        }
+        push_gt_cond(index);
+        open_if(wasm::ValType::i32);
+        cb_.i32_const(1);
+        cb_.else_();
+        push_eq_cond(index);
+        open_if(wasm::ValType::i32);
+        emit_gt(index + 1);
+        cb_.else_();
+        cb_.i32_const(0);
+        close_block();
+        close_block();
+    };
+    std::function<void(std::size_t)> emit_eq_all;
+    emit_eq_all = [&](std::size_t index) {
+        if (index >= td.fields.size()) {
+            cb_.i32_const(1);
+            return;
+        }
+        // `fN==gN && rest`：if 本身带值，条件为假直接 0。
+        push_eq_cond(index);
+        open_if(wasm::ValType::i32);
+        emit_eq_all(index + 1);
+        cb_.else_();
+        cb_.i32_const(0);
+        close_block();
+    };
+
+    switch (op) {
+        case Tok::eq_eq: emit_eq_all(0); break;
+        case Tok::bang_eq:
+            emit_eq_all(0);
+            cb_.op(wasm::Op::i32_eqz);
+            break;
+        case Tok::lt: emit_lt(0); break;
+        case Tok::gt: emit_gt(0); break;
+        case Tok::lt_eq:
+            emit_gt(0);
+            cb_.op(wasm::Op::i32_eqz);
+            break;
+        case Tok::gt_eq:
+            emit_lt(0);
+            cb_.op(wasm::Op::i32_eqz);
+            break;
+        default: return bail("该比较运算符不在子集内");
+    }
+    out = ValueTy{wasm::ValType::i32};
+    out.is_bool = true;
+    return true;
+}
+
+// ————————————————————————————————————————————————————————————————
+// 模块级标量
+// ————————————————————————————————————————————————————————————————
+
+auto Emitter::find_global(std::string_view name) const -> const GlobalVar* {
+    const auto it = global_by_name_.find(name);
+    return it == global_by_name_.end() ? nullptr : &globals_[it->second];
+}
+
+auto Emitter::parse_global_scalar() -> bool {
+    const Token name_tok = at();
+    const auto name = ts_.text_of(name_tok);
+    (void)take();
+    if (!match(Tok::colon)) return bail("全局声明缺少 ':'");
+    const bool is_bool = (kind() == Tok::kw_bool);
+    wasm::ValType type = wasm::ValType::empty;
+    if (!parse_type(type)) return false;
+    if (!match(Tok::eq)) return bail("全局标量必须有初值（`name: T = <字面量>;`）");
+    std::uint64_t bits = 0;
+    if (kind() == Tok::int_lit) {
+        std::int64_t v = 0;
+        if (syntax::parse_int_literal(ts_.text_of(at()), v) != ErrCode::none) {
+            return bail("全局初值无法解析");
+        }
+        (void)take();
+        if (type == wasm::ValType::f64) {
+            bits = std::bit_cast<std::uint64_t>(static_cast<double>(v));
+        } else if (type == wasm::ValType::i32) {
+            bits = static_cast<std::uint64_t>(v) & 0xFFFF'FFFFull;
+        } else {
+            bits = static_cast<std::uint64_t>(v);
+        }
+    } else if (kind() == Tok::float_lit) {
+        double d = 0.0;
+        if (syntax::parse_float_literal(ts_.text_of(at()), d) != ErrCode::none) {
+            return bail("全局初值无法解析");
+        }
+        (void)take();
+        if (type != wasm::ValType::f64) return bail("浮点初值只能给 f64 全局");
+        bits = std::bit_cast<std::uint64_t>(d);
+    } else if (kind() == Tok::kw_true || kind() == Tok::kw_false) {
+        if (type != wasm::ValType::i32) return bail("bool 初值只能给 bool/i32 全局");
+        bits = (kind() == Tok::kw_true) ? 1ull : 0ull;
+        (void)take();
+    } else {
+        return bail("全局标量初值必须是字面量（常量表达式待后续阶段）");
+    }
+    if (!match(Tok::semicolon)) return bail("全局声明缺少 ';'");
+    const auto index = builder_.add_global(wasm::Global{type, true, bits});
+    globals_.push_back(GlobalVar{name, type, index, is_bool});
+    global_by_name_.emplace(name, globals_.size() - 1);
+    return true;
 }
 
 // ————————————————————————————————————————————————————————————————
@@ -968,6 +2268,7 @@ auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> b
         const Token op = take();
         if (op.kind == Tok::amp_amp || op.kind == Tok::pipe_pipe) {
             // 短路求值：`&&` = if(lhs) rhs else 0；`||` = if(lhs) 1 else rhs。
+            if (out.user_type != kNoSlot) return bail("用户类型不支持逻辑运算");
             if (out.is_str || !is_bool_like(out.type)) return bail("逻辑运算只支持 bool/i32 操作数");
             open_if(wasm::ValType::i32);
             ValueTy rhs{};
@@ -985,6 +2286,19 @@ auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> b
             close_block();
             out = ValueTy{wasm::ValType::i32};
             out.is_bool = true;
+            continue;
+        }
+        if (out.user_type != kNoSlot) {
+            // 左值地址已在栈顶：先落到局部，再求右值，最后按 [lhs, rhs] 顺序调用成员运算符。
+            const auto lhs_local = alloc_local(wasm::ValType::i32);
+            cb_.local_set(lhs_local);
+            ValueTy rhs{};
+            if (!emit_binary(bp + 1, rhs, wasm::ValType::i32)) return false;
+            if (rhs.user_type != out.user_type) {
+                return bail("用户类型运算符两侧的类型不一致");
+            }
+            const auto lhs_type = out.user_type;
+            if (!emit_user_binary(op.kind, lhs_type, lhs_local, out)) return false;
             continue;
         }
         ValueTy rhs{};
@@ -1200,17 +2514,108 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                 }
                 return bail("限定名（`a::b`）不在子集内");
             }
+            // 构造表达式：`Type(...)`（类型名注册在类型表里，优先级高于同名顶层函数）。
+            if (kind(1) == Tok::l_paren) {
+                const auto ti = type_index_of_name(name);
+                if (ti != kNoSlot) {
+                    (void)take();
+                    return emit_construct_expr(ti, out);
+                }
+            }
             if (kind(1) != Tok::l_paren) {
                 const Binding* binding = lookup_local(name);
-                if (binding == nullptr) {
-                    return bail("未知名字（子集只支持已声明的局部变量与顶层函数）");
+                if (binding != nullptr) {
+                    (void)take();
+                    if (binding->user_type != kNoSlot &&
+                        (kind() == Tok::dot || kind() == Tok::l_square)) {
+                        const auto addr = alloc_local(wasm::ValType::i32);
+                        cb_.local_get(binding->index);
+                        cb_.local_set(addr);
+                        return emit_member_chain(binding->user_type, addr, out);
+                    }
+                    cb_.local_get(binding->index);
+                    out = ValueTy{binding->type};
+                    out.is_str = binding->is_str;
+                    out.is_bool = binding->is_bool;
+                    out.user_type = binding->user_type;
+                    return true;
                 }
-                (void)take();
-                cb_.local_get(binding->index);
-                out = ValueTy{binding->type};
-                out.is_str = binding->is_str;
-                out.is_bool = binding->is_bool;
-                return true;
+                // 裸成员名：方法体内 `x` → `this->x`；成员默认值里 → 默认地址 + offset。
+                const auto owner = (cur_this_type_ != kNoSlot) ? cur_this_type_ : kNoSlot;
+                if (owner != kNoSlot) {
+                    const FieldDef* field = nullptr;
+                    for (const auto& f : types_[owner].fields) {
+                        if (f.name == name) {
+                            field = &f;
+                            break;
+                        }
+                    }
+                    if (field != nullptr) {
+                        (void)take();
+                        const auto base = alloc_local(wasm::ValType::i32);
+                        // 成员默认值回放时 `this` 还不存在：读默认地址而不是 local 0。
+                        if (in_member_default_ && default_addr_local_ != kNoSlot) {
+                            cb_.local_get(default_addr_local_);
+                        } else {
+                            cb_.local_get(0);  // this
+                        }
+                        cb_.local_set(base);
+                        if (field->kind == FieldKind::user) {
+                            const auto addr = alloc_local(wasm::ValType::i32);
+                            cb_.local_get(base);
+                            cb_.i32_const(static_cast<std::int32_t>(field->offset));
+                            cb_.op(wasm::Op::i32_add);
+                            cb_.local_set(addr);
+                            if (kind() == Tok::dot || kind() == Tok::l_square) {
+                                return emit_member_chain(field->user_type, addr, out);
+                            }
+                            cb_.local_get(addr);
+                            out = ValueTy{wasm::ValType::i32};
+                            out.user_type = field->user_type;
+                            return true;
+                        }
+                        cb_.local_get(base);
+                        cb_.load(scalar_load_op(field->is_bool, field->type, field->size),
+                                 log2_of_width(field->size), field->offset);
+                        out = ValueTy{field->type};
+                        out.is_bool = field->is_bool;
+                        return true;
+                    }
+                }
+                if (in_member_default_ && default_addr_local_ != kNoSlot &&
+                    cur_this_type_ != kNoSlot) {                    const FieldDef* field = nullptr;
+                    for (const auto& f : types_[cur_this_type_].fields) {
+                        if (f.name == name) {
+                            field = &f;
+                            break;
+                        }
+                    }
+                    if (field != nullptr && field->kind == FieldKind::scalar) {
+                        (void)take();
+                        cb_.local_get(default_addr_local_);
+                        cb_.load(scalar_load_op(field->is_bool, field->type, field->size),
+                                 log2_of_width(field->size), field->offset);
+                        out = ValueTy{field->type};
+                        out.is_bool = field->is_bool;
+                        return true;
+                    }
+                }
+                // 模块级标量：`global.get`。
+                if (const auto* g = find_global(name); g != nullptr) {
+                    (void)take();
+                    cb_.global_get(g->index);
+                    out = ValueTy{g->type};
+                    out.is_bool = g->is_bool;
+                    return true;
+                }
+                return bail("未知名字（子集只支持已声明的局部变量、模块级标量与顶层函数）");
+            }
+            // 方法体内的隐式 this 方法调用：`write(s)` → `this.write(s)`。
+            if (cur_this_type_ != kNoSlot) {
+                if (const auto* m = find_method(cur_this_type_, name); m != nullptr) {
+                    (void)take();
+                    return emit_method_invoke(0, *m, false, out);
+                }
             }
             (void)take();  // 名字
             return emit_call(name, tok, out);
@@ -1258,18 +2663,52 @@ auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& o
     const bool bool_result = slot.bool_result;
     // `call` 的立即数是 funcidx（导入在前，与槽下标不同）。
     const auto funcidx = slot.funcidx;
-    // 实参：按形参类型逐个发射（字面量据此适配）。
-    for (std::size_t i = 0; i < fn_type.params.size(); ++i) {
+    const auto ret_user = slot.ret_user;
+    const bool has_sret = slot.has_sret;
+    const auto param_users = slot.param_users;
+    const auto param_bools = slot.param_bools;
+    // 返回用户类型：调用点提供目的地址（隐藏尾参）。
+    std::uint32_t dst = kNoSlot;
+    if (has_sret) dst = alloc_object_slot(ret_user);
+    // 实参：先求值到局部，再按 [sret?, args...] 顺序压栈（块内栈高更稳）。
+    std::vector<std::uint32_t> arg_locals{};
+    const std::size_t real_params = has_sret ? (fn_type.params.size() - 1) : fn_type.params.size();
+    for (std::size_t i = 0; i < real_params; ++i) {
         if (i > 0 && !match(Tok::comma)) {
             return bail(std::format("调用 '{}' 的实参个数与形参不符", name));
         }
+        const auto want = fn_type.params[i];
         ValueTy arg{};
-        if (!emit_expr(arg, fn_type.params[i])) return false;
-        if (!coerce(arg, fn_type.params[i])) return false;
+        if (!emit_expr(arg, want)) return false;
+        const auto user = i < param_users.size() ? param_users[i] : kNoSlot;
+        if (user != kNoSlot) {
+            if (arg.user_type != user) return bail("实参的用户类型与形参不匹配");
+            const auto src = alloc_local(wasm::ValType::i32);
+            cb_.local_set(src);
+            const auto tmp = alloc_object_slot(user);
+            emit_copy_object(user, tmp, src);
+            arg_locals.push_back(tmp);
+        } else {
+            if (arg.user_type != kNoSlot) return bail("标量形参收到用户类型实参");
+            if (!coerce(arg, want)) return false;
+            const auto slot_local = alloc_local(want);
+            cb_.local_set(slot_local);
+            arg_locals.push_back(slot_local);
+        }
     }
     if (match(Tok::comma)) return bail(std::format("调用 '{}' 的实参多于形参", name));
     if (!match(Tok::r_paren)) return bail("调用缺少 ')'");
+    // wasm 实参压栈顺序 = 形参顺序：普通实参在前，sret 目的地址是最后一个隐藏形参。
+    for (const auto arg : arg_locals) cb_.local_get(arg);
+    if (dst != kNoSlot) cb_.local_get(dst);
     cb_.call(funcidx);
+    if (dst != kNoSlot) {
+        cb_.local_get(dst);
+        out = ValueTy{wasm::ValType::i32};
+        out.user_type = ret_user;
+        out.fresh = true;
+        return true;
+    }
     out = ValueTy{fn_type.results.empty() ? wasm::ValType::empty : fn_type.results[0]};
     out.is_bool = bool_result;
     return true;
@@ -1312,6 +2751,18 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
     if (kind() == Tok::identifier &&
         (kind(1) == Tok::colon_eq || kind(1) == Tok::colon || kind(1) == Tok::eq)) {
         return emit_binding();
+    }
+    // 复合赋值（`a += b` 等）：用户类型走 `operator@=` 成员函数。
+    if (kind() == Tok::identifier) {
+        switch (kind(1)) {
+            case Tok::plus_eq:
+            case Tok::minus_eq:
+            case Tok::star_eq:
+            case Tok::slash_eq:
+            case Tok::percent_eq:
+                return emit_compound_assign();
+            default: break;
+        }
     }
     // 表达式语句：值一律丢弃（AST 路径在语句位置也是丢弃）。
     ValueTy value{};
@@ -1473,8 +2924,25 @@ auto Emitter::emit_for() -> bool {
 
 auto Emitter::emit_return(bool& terminates) -> bool {
     (void)take();  // return
+    if (fn_ret_user_ != kNoSlot) {
+        if (kind() == Tok::semicolon) return bail("用户类型返回值不能是 `return;`");
+        ValueTy value{};
+        if (!emit_expr(value, wasm::ValType::i32)) return false;
+        if (value.user_type != fn_ret_user_) {
+            return bail("return 表达式的用户类型与函数返回类型不一致");
+        }
+        const auto src = alloc_local(wasm::ValType::i32);
+        cb_.local_set(src);
+        emit_sret_store(fn_ret_user_, src);
+        if (!match(Tok::semicolon)) return bail("return 语句缺少 ';'");
+        restore_frame();
+        cb_.return_();
+        terminates = true;
+        return true;
+    }
     if (match(Tok::semicolon)) {
         if (fn_result_ != wasm::ValType::empty) return bail("值函数里的 `return;` 不在子集内");
+        restore_frame();
         cb_.return_();
         terminates = true;
         return true;
@@ -1485,9 +2953,11 @@ auto Emitter::emit_return(bool& terminates) -> bool {
     if (fn_result_ == wasm::ValType::empty) {
         return bail("void 函数里 `return expr;` 不在子集内");
     }
+    if (value.user_type != kNoSlot) return bail("用户类型值不能作为标量返回值");
     if (!coerce(value, fn_result_)) return false;
     if (value.type != fn_result_) return bail("返回表达式类型与声明不一致");
     if (!match(Tok::semicolon)) return bail("return 语句缺少 ';'");
+    restore_frame();
     cb_.return_();
     terminates = true;
     return true;
@@ -1500,6 +2970,19 @@ auto Emitter::emit_binding() -> bool {
         ValueTy value{};
         if (!emit_expr(value, wasm::ValType::empty)) return false;
         if (value.type == wasm::ValType::empty) return bail("绑定到 void 表达式");
+        if (value.user_type != kNoSlot) {
+            const auto src = alloc_local(wasm::ValType::i32);
+            cb_.local_set(src);
+            std::uint32_t obj = src;
+            if (!value.fresh) {
+                obj = alloc_object_slot(value.user_type);
+                emit_copy_object(value.user_type, obj, src);
+            }
+            Binding binding{obj, wasm::ValType::i32};
+            binding.user_type = value.user_type;
+            declare_name(name, binding);
+            return expect_semicolon();
+        }
         const auto index = alloc_local(value.type);
         cb_.local_set(index);
         Binding binding{index, value.type};
@@ -1523,6 +3006,28 @@ auto Emitter::emit_binding() -> bool {
             declare_name(name, binding);
             return expect_semicolon();
         }
+        // `x: T = expr`，T 也可以是用户值类型名。
+        if (kind() == Tok::identifier) {
+            const auto user = type_index_of_name(text());
+            if (user != kNoSlot) {
+                (void)take();
+                if (!match(Tok::eq)) return bail("局部声明必须是 `x: T = expr;`");
+                ValueTy value{};
+                if (!emit_expr(value, wasm::ValType::i32)) return false;
+                if (value.user_type != user) return bail("初始值的用户类型与声明不一致");
+                const auto src = alloc_local(wasm::ValType::i32);
+                cb_.local_set(src);
+                std::uint32_t obj = src;
+                if (!value.fresh) {
+                    obj = alloc_object_slot(user);
+                    emit_copy_object(user, obj, src);
+                }
+                Binding binding{obj, wasm::ValType::i32};
+                binding.user_type = user;
+                declare_name(name, binding);
+                return expect_semicolon();
+            }
+        }
         const bool is_bool = (kind() == Tok::kw_bool);
         wasm::ValType type = wasm::ValType::empty;
         if (!parse_type(type)) return false;
@@ -1542,15 +3047,271 @@ auto Emitter::emit_binding() -> bool {
     }
     if (!match(Tok::eq)) return bail("该声明/赋值形态不在子集内");
     const Binding* found = lookup_local(name);
-    if (found == nullptr) return bail("赋值目标不是本函数已声明的局部（全局/字段赋值不在子集内）");
-    const Binding target = *found;
-    ValueTy value{};
-    if (!emit_expr(value, target.type)) return false;
-    if (value.type == wasm::ValType::empty) return bail("赋值右侧是 void 表达式");
-    if (value.is_str != target.is_str) return bail("字符串与非字符串之间的赋值不在子集内");
-    if (!coerce(value, target.type)) return false;
-    if (value.type != target.type) return bail("赋值右侧类型与局部变量不一致");
-    cb_.local_set(target.index);
+    if (found != nullptr) {
+        const Binding target = *found;
+        ValueTy value{};
+        if (!emit_expr(value, target.user_type != kNoSlot ? wasm::ValType::i32 : target.type)) {
+            return false;
+        }
+        if (value.type == wasm::ValType::empty) return bail("赋值右侧是 void 表达式");
+        if (target.user_type != kNoSlot) {
+            if (target.readonly_object) return bail("不能给只读（in/copy）用户类型形参赋值");
+            if (value.user_type != target.user_type) return bail("赋值右侧的用户类型不一致");
+            const auto src = alloc_local(wasm::ValType::i32);
+            cb_.local_set(src);
+            const auto& td = types_[target.user_type];
+            if (td.has_assign_op) {
+                cb_.local_get(target.index);
+                cb_.local_get(src);
+                cb_.call(slots_[td.assign_slot].funcidx);
+            } else {
+                emit_copy_object(target.user_type, target.index, src);
+            }
+            return expect_semicolon();
+        }
+        if (value.is_str != target.is_str) return bail("字符串与非字符串之间的赋值不在子集内");
+        if (value.user_type != kNoSlot) return bail("用户类型值不能赋给标量局部");
+        if (!coerce(value, target.type)) return false;
+        if (value.type != target.type) return bail("赋值右侧类型与局部变量不一致");
+        cb_.local_set(target.index);
+        return expect_semicolon();
+    }
+    // 方法体内的裸成员赋值：`x = ...` → `this->x = ...`（含成员默认值回放）。
+    if (cur_this_type_ != kNoSlot) {
+        const FieldDef* field = nullptr;
+        for (const auto& f : types_[cur_this_type_].fields) {
+            if (f.name == name) {
+                field = &f;
+                break;
+            }
+        }
+        if (field != nullptr) {
+            const auto base = alloc_local(wasm::ValType::i32);
+            if (in_member_default_ && default_addr_local_ != kNoSlot) {
+                cb_.local_get(default_addr_local_);
+            } else {
+                cb_.local_get(0);  // this
+            }
+            cb_.local_set(base);
+            if (field->kind == FieldKind::user) {
+                ValueTy value{};
+                if (!emit_expr(value, wasm::ValType::i32)) return false;
+                if (value.user_type != field->user_type) {
+                    return bail("成员赋值的用户类型不一致");
+                }
+                const auto src = alloc_local(wasm::ValType::i32);
+                cb_.local_set(src);
+                const auto dst = alloc_local(wasm::ValType::i32);
+                cb_.local_get(base);
+                cb_.i32_const(static_cast<std::int32_t>(field->offset));
+                cb_.op(wasm::Op::i32_add);
+                cb_.local_set(dst);
+                const auto& ft = types_[field->user_type];
+                if (ft.has_assign_op) {
+                    cb_.local_get(dst);
+                    cb_.local_get(src);
+                    cb_.call(slots_[ft.assign_slot].funcidx);
+                } else {
+                    emit_copy_object(field->user_type, dst, src);
+                }
+                return expect_semicolon();
+            }
+            ValueTy value{};
+            if (!emit_expr(value, field->type)) return false;
+            if (value.user_type != kNoSlot) return bail("用户类型值不能赋给标量成员");
+            if (!coerce(value, field->type)) return false;
+            const auto slot = alloc_local(field->type);
+            cb_.local_set(slot);
+            cb_.local_get(base);
+            cb_.local_get(slot);
+            cb_.load(scalar_store_op(field->is_bool, field->type, field->size),
+                     log2_of_width(field->size), field->offset);
+            return expect_semicolon();
+        }
+    }
+    // 模块级标量赋值：`ctor_count = 3;` / `ctor_count += 1;` 的 `=` 形态。
+    if (const auto* g = find_global(name); g != nullptr) {
+        ValueTy value{};
+        if (!emit_expr(value, g->type)) return false;
+        if (value.user_type != kNoSlot) return bail("用户类型值不能赋给模块级标量");
+        if (value.is_str) return bail("字符串不能赋给模块级标量");
+        if (!coerce(value, g->type)) return false;
+        cb_.global_set(g->index);
+        return expect_semicolon();
+    }
+    return bail("赋值目标不是本函数已声明的局部或当前类型的成员（全局赋值待后续阶段）");
+}
+
+auto Emitter::emit_compound_assign() -> bool {
+    const Token name_tok = at();
+    const auto name = ts_.text_of(name_tok);
+    const Binding* binding = lookup_local(name);
+    const FieldDef* member = nullptr;
+    const GlobalVar* global = nullptr;
+    if (binding == nullptr && cur_this_type_ != kNoSlot) {
+        for (const auto& f : types_[cur_this_type_].fields) {
+            if (f.name == name) {
+                member = &f;
+                break;
+            }
+        }
+    }
+    if (binding == nullptr && member == nullptr) {
+        global = find_global(name);
+        if (global == nullptr) {
+            return bail("复合赋值目标不是本函数已声明的局部、当前类型的成员或模块级标量");
+        }
+    }
+    (void)take();  // 名字
+    const Token op_tok = take();
+    const wasm::ValType target_type = (binding != nullptr) ? binding->type
+                                        : (member != nullptr) ? member->type
+                                                             : global->type;
+    std::string_view op_name{};
+    wasm::Op scalar_op = wasm::Op::i32_add;
+    switch (op_tok.kind) {
+        case Tok::plus_eq:
+            op_name = "operator+=";
+            scalar_op = (target_type == wasm::ValType::f64) ? wasm::Op::f64_add
+                        : (target_type == wasm::ValType::i64) ? wasm::Op::i64_add
+                                                              : wasm::Op::i32_add;
+            break;
+        case Tok::minus_eq:
+            op_name = "operator-=";
+            scalar_op = (target_type == wasm::ValType::f64) ? wasm::Op::f64_sub
+                        : (target_type == wasm::ValType::i64) ? wasm::Op::i64_sub
+                                                              : wasm::Op::i32_sub;
+            break;
+        case Tok::star_eq:
+            op_name = "operator*=";
+            scalar_op = (target_type == wasm::ValType::f64) ? wasm::Op::f64_mul
+                        : (target_type == wasm::ValType::i64) ? wasm::Op::i64_mul
+                                                              : wasm::Op::i32_mul;
+            break;
+        case Tok::slash_eq:
+            op_name = "operator/=";
+            scalar_op = (target_type == wasm::ValType::f64) ? wasm::Op::f64_div
+                        : (target_type == wasm::ValType::i64) ? wasm::Op::i64_div_s
+                                                              : wasm::Op::i32_div_s;
+            break;
+        case Tok::percent_eq:
+            op_name = "operator%=";
+            scalar_op = (target_type == wasm::ValType::i64) ? wasm::Op::i64_rem_s
+                                                            : wasm::Op::i32_rem_s;
+            break;
+        default: return bail("该复合赋值运算符不在子集内");
+    }
+    if (binding != nullptr && binding->user_type != kNoSlot) {
+        if (binding->readonly_object) return bail("不能给只读（in/copy）用户类型形参做复合赋值");
+        const auto* m = find_method(binding->user_type, op_name);
+        if (m == nullptr || m->no_body) {
+            return bail(std::format("类型 '{}' 没有可用的 {} 成员函数",
+                                    types_[binding->user_type].name, op_name));
+        }
+        if (m->params.size() != 2) return bail("复合赋值运算符必须恰好一个实参");
+        ValueTy arg{};
+        if (!emit_expr(arg, m->params[1].type)) return false;
+        if (m->params[1].user_param) {
+            if (arg.user_type != m->params[1].user_type) {
+                return bail("复合赋值右侧的用户类型不匹配");
+            }
+            const auto src = alloc_local(wasm::ValType::i32);
+            cb_.local_set(src);
+            const auto tmp = alloc_object_slot(arg.user_type);
+            emit_copy_object(arg.user_type, tmp, src);
+            cb_.local_get(binding->index);
+            cb_.local_get(tmp);
+        } else {
+            if (arg.user_type != kNoSlot) return bail("复合赋值右侧不能是用户类型");
+            if (!coerce(arg, m->params[1].type)) return false;
+            const auto slot = alloc_local(m->params[1].type);
+            cb_.local_set(slot);
+            cb_.local_get(binding->index);
+            cb_.local_get(slot);
+        }
+        cb_.call(slots_[m->slot].funcidx);
+        return expect_semicolon();
+    }
+    // 成员字段的复合赋值：`x += v`（方法体内裸名）。
+    if (member != nullptr) {
+        if (member->kind == FieldKind::user) {
+            const auto& td = types_[member->user_type];
+            const auto* m = find_method(member->user_type, op_name);
+            if (m == nullptr || m->no_body) {
+                return bail(std::format("类型 '{}' 没有可用的 {} 成员函数", td.name, op_name));
+            }
+            const auto dst = alloc_local(wasm::ValType::i32);
+            cb_.local_get(0);  // this
+            cb_.i32_const(static_cast<std::int32_t>(member->offset));
+            cb_.op(wasm::Op::i32_add);
+            cb_.local_set(dst);
+            ValueTy arg{};
+            if (!emit_expr(arg, m->params[1].type)) return false;
+            if (m->params[1].user_param) {
+                if (arg.user_type != m->params[1].user_type) {
+                    return bail("复合赋值右侧的用户类型不匹配");
+                }
+                const auto src = alloc_local(wasm::ValType::i32);
+                cb_.local_set(src);
+                const auto tmp = alloc_object_slot(arg.user_type);
+                emit_copy_object(arg.user_type, tmp, src);
+                cb_.local_get(dst);
+                cb_.local_get(tmp);
+            } else {
+                if (!coerce(arg, m->params[1].type)) return false;
+                const auto slot = alloc_local(m->params[1].type);
+                cb_.local_set(slot);
+                cb_.local_get(dst);
+                cb_.local_get(slot);
+            }
+            cb_.call(slots_[m->slot].funcidx);
+            return expect_semicolon();
+        }
+        if (member->is_bool) return bail("bool 字段的复合赋值不在子集内");
+        ValueTy rhs{};
+        if (!emit_expr(rhs, member->type)) return false;
+        if (rhs.user_type != kNoSlot) return bail("用户类型值不能参与标量复合赋值");
+        if (!coerce(rhs, member->type)) return false;
+        const auto slot = alloc_local(member->type);
+        cb_.local_set(slot);
+        const auto base = alloc_local(wasm::ValType::i32);
+        cb_.local_get(0);  // this（offset 走 memarg，不先加）
+        cb_.local_set(base);
+        cb_.local_get(base);
+        cb_.local_get(base);
+        cb_.load(scalar_load_op(member->is_bool, member->type, member->size),
+                 log2_of_width(member->size), member->offset);
+        cb_.local_get(slot);
+        cb_.op(scalar_op);
+        cb_.load(scalar_store_op(member->is_bool, member->type, member->size),
+                 log2_of_width(member->size), member->offset);
+        return expect_semicolon();
+    }
+    if (global != nullptr) {
+        if (global->is_bool) return bail("bool 全局的复合赋值不在子集内");
+        ValueTy rhs{};
+        if (!emit_expr(rhs, target_type)) return false;
+        if (rhs.user_type != kNoSlot) return bail("用户类型值不能参与标量复合赋值");
+        if (!coerce(rhs, target_type)) return false;
+        const auto slot = alloc_local(target_type);
+        cb_.local_set(slot);
+        cb_.global_get(global->index);
+        cb_.local_get(slot);
+        cb_.op(scalar_op);
+        cb_.global_set(global->index);
+        return expect_semicolon();
+    }
+    if (binding->is_str) return bail("字符串复合赋值不在子集内");
+    ValueTy rhs{};
+    if (!emit_expr(rhs, target_type)) return false;
+    if (rhs.user_type != kNoSlot) return bail("用户类型值不能参与标量复合赋值");
+    if (!coerce(rhs, target_type)) return false;
+    const auto slot = alloc_local(target_type);
+    cb_.local_set(slot);
+    cb_.local_get(binding->index);
+    cb_.local_get(slot);
+    cb_.op(scalar_op);
+    cb_.local_set(binding->index);
     return expect_semicolon();
 }
 
@@ -1749,24 +3510,61 @@ auto Emitter::emit_toplevel_function() -> bool {
     if (!match(Tok::colon)) return bail("顶层声明形态不在子集内（只支持函数定义）");
     if (kind() != Tok::l_paren) return bail("顶层声明不是函数（子集只支持函数定义）");
 
-    // 形参表：`(a: i32, b: i32)`
+    // 形参表：`(a: i32, b: i32)`；用户类型形参在线性内存里按地址传递。
     wasm::FuncType type{};
     std::vector<std::string_view> param_names{};
     std::vector<bool> param_is_bool{};
+    std::vector<std::uint32_t> param_users{};
+    std::vector<ThisMode> param_modes{};
     (void)take();  // '('
     if (kind() != Tok::r_paren) {
         for (;;) {
+            ThisMode mode = ThisMode::none;
+            if (match(Tok::kw_in)) {
+                mode = ThisMode::in;
+            } else if (match(Tok::kw_inout)) {
+                mode = ThisMode::inout;
+            } else if (match(Tok::kw_move)) {
+                mode = ThisMode::move_;
+            } else if (match(Tok::kw_out)) {
+                return bail("标量/用户类型 `out` 形参不在阶段 B1 子集内（多值返回/去向参数待后续阶段）");
+            } else {
+                (void)match(Tok::kw_copy);
+                (void)match(Tok::kw_forward);
+            }
             if (kind() != Tok::identifier) return bail("形参名必须是标识符");
             const auto param_name = text();
             (void)take();
             if (!match(Tok::colon)) {
-                return bail("形参必须写成 `名字: 类型`（修饰符 in/out/inout 不在子集内）");
+                return bail("形参必须写成 `名字: 类型`（修饰符 in/out/inout/move 只在用户类型上支持）");
+            }
+            if (at_std_string_type()) return bail("字符串形参不在直发子集内（阶段 C 交付）");
+            if (kind() == Tok::identifier) {
+                const auto user = type_index_of_name(text());
+                if (user == kNoSlot) {
+                    return bail("形参类型名不是已声明的用户值类型（顺序敏感）");
+                }
+                (void)take();
+                param_users.push_back(user);
+                param_is_bool.push_back(false);
+                param_names.push_back(param_name);
+                param_modes.push_back(mode);
+                type.params.push_back(wasm::ValType::i32);
+                if (match(Tok::comma)) continue;
+                break;
             }
             const bool param_bool = (kind() == Tok::kw_bool);
+            if (mode == ThisMode::inout) {
+                // 标量 inout 的写回走"额外 result + 调用点写回"，直发器尚未实现；
+                // 绝不能按普通值参数编译（那会静默丢掉写回）。
+                return bail("标量 `inout` 形参不在直发子集内（写回协议待后续阶段）");
+            }
             wasm::ValType param_type = wasm::ValType::empty;
             if (!parse_type(param_type)) return false;
-            param_names.push_back(param_name);
+            param_users.push_back(kNoSlot);
             param_is_bool.push_back(param_bool);
+            param_names.push_back(param_name);
+            param_modes.push_back(mode);
             type.params.push_back(param_type);
             if (match(Tok::comma)) continue;
             break;
@@ -1775,15 +3573,27 @@ auto Emitter::emit_toplevel_function() -> bool {
     if (!match(Tok::r_paren)) return bail("形参表缺少 ')'");
 
     bool result_is_bool = false;
+    std::uint32_t ret_user = kNoSlot;
+    bool has_sret = false;
     if (match(Tok::arrow)) {
         if (kind() == Tok::identifier && text() == "_") {
             return bail("返回类型推导 `-> _` 不在本子集内（只有被前向引用时才有 E_SEM_0008）");
         }
-        result_is_bool = (kind() == Tok::kw_bool);
-        wasm::ValType result = wasm::ValType::empty;
-        if (!parse_type(result)) return false;
-        type.results.push_back(result);
+        if (at_std_string_type()) return bail("字符串返回值不在直发子集内（阶段 C 交付）");
+        if (kind() == Tok::identifier) {
+            const auto user = type_index_of_name(text());
+            if (user == kNoSlot) return bail("返回类型名不是已声明的用户值类型（顺序敏感）");
+            (void)take();
+            ret_user = user;
+            has_sret = true;
+        } else {
+            result_is_bool = (kind() == Tok::kw_bool);
+            wasm::ValType result = wasm::ValType::empty;
+            if (!parse_type(result)) return false;
+            type.results.push_back(result);
+        }
     }
+    if (has_sret) type.params.push_back(wasm::ValType::i32);  // 隐藏的返回地址（最后一个形参）
 
     // 函数槽：已被签名收集预留过就复用（索引不变），否则现在占一格。
     const bool was_reserved = slot_of(name) != kNoSlot;
@@ -1794,6 +3604,10 @@ auto Emitter::emit_toplevel_function() -> bool {
         return bail("函数签名与前向签名收集不一致");
     }
     slots_[index].bool_result = result_is_bool;
+    slots_[index].ret_user = ret_user;
+    slots_[index].has_sret = has_sret;
+    slots_[index].param_users = param_users;
+    slots_[index].param_bools = param_is_bool;
     FnSlot& slot = slots_[index];
 
     // 重复定义：同一个名字的第二个函数体。wasm 的导出按名字去重，静默覆盖会让"导出表"
@@ -1824,15 +3638,37 @@ auto Emitter::emit_toplevel_function() -> bool {
     param_count_ = static_cast<std::uint32_t>(type.params.size());
     expr_depth_ = 0;
     fn_result_ = type.results.empty() ? wasm::ValType::empty : type.results[0];
+    fn_ret_user_ = ret_user;
+    fp_local_ = kNoSlot;
+    sret_slot_ = has_sret ? static_cast<std::uint32_t>(type.params.size() - 1) : kNoSlot;
+    cur_this_type_ = kNoSlot;
+    in_member_default_ = false;
+    default_addr_local_ = kNoSlot;
     for (std::size_t p = 0; p < param_names.size(); ++p) {
         Binding param_binding{static_cast<std::uint32_t>(p), type.params[p]};
         param_binding.is_bool = param_is_bool[p];
+        param_binding.user_type = param_users[p];
+        // `in`/copy 的用户类型形参只读借用；`inout`/`move` 直接指向调用者对象。
+        param_binding.readonly_object =
+            (param_users[p] != kNoSlot) &&
+            (param_modes[p] == ThisMode::in || param_modes[p] == ThisMode::none);
         declare_name(param_names[p], param_binding);
     }
 
     bool terminates = false;
     if (kind() == Tok::l_brace) {
         if (!emit_block(terminates)) return false;
+    } else if (has_sret) {
+        ValueTy value{};
+        if (!emit_expr(value, wasm::ValType::i32)) return false;
+        if (value.user_type != ret_user) return bail("函数体表达式类型与用户类型返回不一致");
+        const auto src = alloc_local(wasm::ValType::i32);
+        cb_.local_set(src);
+        emit_sret_store(ret_user, src);
+        restore_frame();
+        cb_.return_();
+        terminates = true;
+        (void)match(Tok::semicolon);
     } else {
         // 简写体 `= expr;`：值函数的尾值即返回值；void 函数丢弃值。
         ValueTy value{};
@@ -1842,12 +3678,14 @@ auto Emitter::emit_toplevel_function() -> bool {
         } else {
             if (!coerce(value, fn_result_)) return false;
             if (value.type != fn_result_) return bail("函数体表达式类型与返回类型不一致");
+            restore_frame();
             cb_.return_();
         }
         terminates = true;
+        (void)match(Tok::semicolon);
     }
     (void)match(Tok::semicolon);  // `};` 允许
-    if (fn_result_ != wasm::ValType::empty && !terminates) {
+    if ((fn_result_ != wasm::ValType::empty || has_sret) && !terminates) {
         return bail("值函数的函数体没有显式 return（子集要求显式 return）");
     }
     if (open_labels_ != 0) return bail("内部错误：控制块未配平");
@@ -1855,7 +3693,11 @@ auto Emitter::emit_toplevel_function() -> bool {
     // （最后一条语句是 if 的 `end`，块类型为空）。发一条 `unreachable` 把校验器的
     // 栈状态切到多态：合法、且代价 1 字节；一旦真有条路径漏了 return，它会立刻 trap，
     // 而不是把栈上的垃圾当返回值。
-    if (fn_result_ != wasm::ValType::empty && terminates) cb_.unreachable();
+    if (terminates) {
+        cb_.unreachable();
+    } else {
+        restore_frame();
+    }
     cb_.end();  // 函数体结束
     // 填函数体要用 **funcidx**（导入排在本地函数之前，与槽下标不同）。
     builder_.define_func(slots_[index].funcidx, locals_, std::move(cb_).take());
@@ -1902,8 +3744,15 @@ auto Emitter::finish_module() -> Result {
         (void)builder_.add_data(kDataBase, std::move(bytes));
     }
     // 页数按"数据段装得下"向上取整（AST 路径同一条算式），至少 1 页。
+    // 用到对象帧区时，帧起点紧跟字符串池（16 对齐），并预留 64 KiB 帧空间；
+    // 帧指针全局的初值就是帧起点。
     {
-        const std::uint64_t need = static_cast<std::uint64_t>(kDataBase) + string_blob_.size();
+        std::uint64_t need = static_cast<std::uint64_t>(kDataBase) + string_blob_.size();
+        if (frame_used_) {
+            const auto frame_base = static_cast<std::uint32_t>((need + 15ull) & ~15ull);
+            if (fp_global_ != kNoSlot) builder_.set_global_init(fp_global_, frame_base);
+            need = static_cast<std::uint64_t>(frame_base) + 64ull * 1024ull;
+        }
         auto pages = static_cast<std::uint32_t>((need + 0xFFFFull) / 0x10000ull);
         if (pages == 0) pages = 1;
         builder_.set_memory(pages, 65536);
@@ -1921,6 +3770,7 @@ auto Emitter::finish_module() -> Result {
     if (opt_.export_all) {
         for (const auto& slot : slots_) {
             if (!slot.defined) continue;  // 只有原型的槽没有函数体
+            if (slot.name.empty()) continue;  // 方法槽没有源码可见名字，不导出
             if (slot.name == "main") continue;
             if (slot.name.starts_with("_lambda_")) continue;  // 提升出来的 lambda 不是导出符号
             builder_.add_export(std::string{slot.name}, wasm::ExternKind::func, slot.funcidx);
@@ -1928,6 +3778,14 @@ auto Emitter::finish_module() -> Result {
     }
     result.outcome = Outcome::compiled;
     result.wasm = builder_.finish();
+    // 临时调试：`CUPEL_DIRECT_DUMP=<path>` 把直发产物落盘（验证 E_WASM_0304 时用）。
+    if (const char* dump = std::getenv("CUPEL_DIRECT_DUMP"); dump != nullptr && *dump != '\0') {
+        std::ofstream out{dump, std::ios::binary | std::ios::trunc};
+        if (out) {
+            out.write(reinterpret_cast<const char*>(result.wasm.data()),
+                      static_cast<std::streamsize>(result.wasm.size()));
+        }
+    }
     result.functions = static_cast<std::uint32_t>(slots_.size());
     result.local_slots = local_slots_total_;
     return result;
@@ -1948,6 +3806,9 @@ auto Emitter::run() -> Result {
     }
     // 本模块的线性内存：与 AST 路径一致给 1 页起（宿主 set_argv 会写 argv 头）。
     builder_.set_memory(1, 65536);
+    // 全局 0 号 = 对象帧指针（i32，可变）。只在真的用到用户类型对象时才会被写入；
+    // 初值在 `finish_module` 里按数据段末尾算（这里先占位）。
+    fp_global_ = builder_.add_global(wasm::Global{wasm::ValType::i32, true, 0});
     // 宿主导入必须在任何本地函数声明之前登记（funcidx 空间：导入在前）。
     if (!prescan_host()) return finish_module();
     // 脚本模块导入同理：也要在任何 declare_func 之前一次登记齐（顺序：宿主 → 脚本模块）。
@@ -1972,17 +3833,30 @@ auto Emitter::run() -> Result {
             continue;
         }
         if (kind() == Tok::identifier) {
-            // 只接受 `名字 : (` 的函数定义/原型；其余顶层声明整体回退。
+            // 顶层函数定义/原型：`名字 : (`。
             if (kind(1) == Tok::colon && kind(2) == Tok::l_paren) {
                 if (!emit_toplevel_function()) return finish_module();
                 continue;
             }
-            (void)bail("顶层声明不在子集内（只支持 `名字: (参数) -> 类型 = { ... }`）");
+            // 用户类型声明：`名字 : [@value] type = { ... }`。
+            if (kind(1) == Tok::colon && (kind(2) == Tok::kw_type || kind(2) == Tok::at)) {
+                if (!parse_user_type_decl()) return finish_module();
+                continue;
+            }
+            // 模块级标量：`名字 : <内置标量> = <字面量>;`
+            if (kind(1) == Tok::colon && builtin_type(kind(2)).has_value() &&
+                kind(3) == Tok::eq) {
+                if (!parse_global_scalar()) return finish_module();
+                continue;
+            }
+            (void)bail("顶层声明不在子集内（只支持函数定义与用户类型声明）");
             return finish_module();
         }
-        (void)bail("顶层形态不在子集内（只支持 import 与函数定义）");
+        (void)bail("顶层形态不在子集内（只支持 import、函数定义与用户类型声明）");
         return finish_module();
     }
+    // 类型表完整之后，回放每个方法体的 token 区间（不建 AST）。
+    if (!failed() && !emit_method_bodies()) return finish_module();
     return finish_module();
 }
 

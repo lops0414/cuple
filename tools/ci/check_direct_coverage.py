@@ -22,7 +22,8 @@ import sys
 EXPECTED_FALLBACK: set[str] = {
     "02_raii.cc2", "03_exceptions.cc2", "04_value_types.cc2",
     "05_interfaces.cc2", "06_containers.cc2", "07_managed_graph.cc2", "08_threads.cc2",
-    "09_channels.cc2", "10_interop.cc2", "11_operators.cc2", "12_generics.cc2",
+    "09_channels.cc2", "10_interop.cc2",
+    "12_generics.cc2",
     "13_v020_syntax.cc2", "14_concurrency_stress.cc2", "15_interop_advanced.cc2",
     "16_stdlib_extras.cc2", "17_v021_features.cc2",
 }
@@ -41,6 +42,10 @@ def run(cmd: list[str]) -> tuple[int, str, str]:
 
 
 def main() -> int:
+    # Windows 控制台默认 GBK：本脚本输出含中文与 emoji，直接 print 会抛
+    # UnicodeEncodeError（曾把"进度报告"变成 Traceback）。显式切到 UTF-8。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--cupel", required=True)
     ap.add_argument("--examples", default="examples")

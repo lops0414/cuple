@@ -95,6 +95,7 @@ enum class HostFn : std::uint8_t {
     str_find,
     str_split_ws,
     str_cmp,
+    str_to_i64,
     str_from_f64,
     str_from_i64_hex,
     str_from_f64_prec,
@@ -251,6 +252,8 @@ struct ValueTy {
     std::optional<MapInfo> map{};
     /// `std::fs::File`：宿主句柄（i32）。
     bool is_file{false};
+    /// `std::unexpected(...)`：错误通道值（字符串句柄）。
+    bool is_unexpected{false};
 };
 
 /// 一个名字绑定：局部变量 = (local 索引, 类型)。
@@ -271,6 +274,8 @@ struct Binding {
     std::optional<MapInfo> map{};
     /// `std::fs::File` 局部：宿主句柄。
     bool is_file{false};
+    /// `std::unexpected(...)`：错误通道值（字符串句柄）。
+    bool is_unexpected{false};
 };
 
 /// 一个需要析构的对象（局部变量或语句级临时对象）。
@@ -325,6 +330,7 @@ struct FnSlot {
     bool bool_result{false};
     /// 返回用户值类型：函数签名末尾多一个隐藏 i32 形参（目的地址），results 为空。
     std::uint32_t ret_user{kNoSlot};
+    std::uint32_t ret_expected{kNoSlot};
     bool ret_is_str{false};
     bool has_sret{false};
     /// 形参的用户类型（`kNoSlot` = 标量）；与 `type.params` 一一对应。
@@ -376,6 +382,7 @@ struct MethodDef {
     ThisMode this_mode{ThisMode::none};
     bool no_body{false};          ///< 原型（`;`）：无体运算符走内联比较
     std::uint32_t ret_user{kNoSlot};
+    std::uint32_t ret_expected{kNoSlot};
     std::size_t body_start{0};    ///< `=` 之后的第一个 token（`{` 或表达式）
     std::vector<ParamSpec> params{};
     bool ret_strong_ordering{false};  ///< `-> std::strong_ordering`（只允许无体 `<=>`）
@@ -634,6 +641,11 @@ private:
     auto match_std_pair_prefix() -> bool;
     /// `std::pair<std::string, i64>`（06 用到的唯一形态）。
     auto parse_pair_type(std::uint32_t& out) -> bool;
+    /// `std::expected<i64, std::string>`：合成为用户值类型（ok/v/e 三字段）。
+    auto parse_expected_type(std::uint32_t& out) -> bool;
+    auto ensure_expected_type() -> std::uint32_t;
+    /// 把 `return 值;` / `return std::unexpected(s);` 构造成 expected 对象（ok/v/e）。
+    auto emit_expected_return(ValueTy& value, std::uint32_t& obj_out) -> bool;
     /// 合成 pair 类型（复用用户类型的布局/字段访问/拷贝机制）。
     auto ensure_pair_type() -> std::uint32_t;
     /// 构造一个 pair 值（first=字符串句柄，second=i64），返回对象地址局部。
@@ -714,8 +726,18 @@ private:
     auto emit_for() -> bool;
     /// `for <容器表达式> do (v) { ... }`：vector / map / set 迭代。
     auto emit_range_for() -> bool;
+    /// `throw(expr);`：写 payload/type/flag，再走离开序列（析构 + 返回）。
+    auto emit_throw() -> bool;
+    /// `try { ... } catch(e: T) { ... }`（异常表 + 类型匹配 + 兜底）。
+    auto emit_try() -> bool;
+    /// `rethrow();`：保留 payload，重新置 flag 并离开当前函数。
+    auto emit_rethrow() -> bool;
     /// 契约失败消息（`contract pre/post violated: <函数名>`）+ 换行，与 AST 路径同文。
     void emit_contract_message(std::string_view prefix);
+    /// 语句后的异常传播检查：try 内 → br 到 try 退出块；否则 → 恢复帧 + return。
+    auto emit_exn_check() -> bool;
+    /// 展开到指定对象作用域深度（throw 在 try 内只展开 try 块的局部）。
+    void destroy_scopes_to(std::size_t depth);
     /// 入口契约检查：条件为假 → trap（unreachable）。
     auto emit_pre_checks() -> bool;
     /// 返回契约检查：把返回值绑定为 `post(r: ...)` 的 r，条件为假 → trap。
@@ -794,6 +816,8 @@ private:
     std::uint32_t fn_ret_user_{kNoSlot};
     std::optional<VecInfo> fn_ret_vec_{};
     std::optional<MapInfo> fn_ret_map_{};
+    /// 当前函数返回 expected（合成类型下标）：返回路径要构造 ok/v/e。
+    std::uint32_t fn_ret_expected_{kNoSlot};
     /// 本模块是否真的用到过帧区（决定 finish 时是否预留内存/全局 0）。
     bool frame_used_{false};
     /// 对象帧指针的 wasm 全局索引（0 号；`kNoSlot` = 没登记）。
@@ -842,6 +866,17 @@ private:
     bool type_gt_split_{false};
     /// 当前顶层函数名（契约失败消息用）。
     std::string_view cur_fn_name_{};
+    /// 异常（§23.1）：flag/payload/type 三个模块全局（只有出现 throw/try 时才分配）。
+    std::uint32_t exn_flag_{kNoSlot};
+    std::uint32_t exn_payload_{kNoSlot};
+    std::uint32_t exn_type_{kNoSlot};
+    bool saw_exceptions_{false};
+    /// 当前 try 块的退出标签（absolute open_labels_ 下标）。
+    std::vector<std::size_t> try_exit_stack_{};
+    /// 进入 try 时的对象作用域深度：throw 只展开到这一层（外层对象不动）。
+    std::vector<std::size_t> try_obj_depth_{};
+    /// 合成 expected 类型（`std::expected<i64, std::string>`）。
+    std::uint32_t expected_type_{kNoSlot};
     std::uint32_t pair_type_{kNoSlot};
     /// 合成类型的名字（TypeDef::name 是 string_view，必须指向稳定存储）。
     std::deque<std::string> synth_names_{};
@@ -2021,6 +2056,86 @@ auto Emitter::parse_pair_type(std::uint32_t& out) -> bool {
     return true;
 }
 
+auto Emitter::ensure_expected_type() -> std::uint32_t {
+    if (expected_type_ != kNoSlot) return expected_type_;
+    TypeDef td{};
+    synth_names_.push_back("__expected_i64_string");
+    td.name = synth_names_.back();
+    td.is_value = true;
+    td.defined = true;
+    FieldDef ok{};
+    ok.name = std::string_view{"ok"};
+    ok.kind = FieldKind::scalar;
+    ok.type = wasm::ValType::i32;
+    ok.size = 4;
+    ok.offset = 0;
+    FieldDef v{};
+    v.name = std::string_view{"v"};
+    v.kind = FieldKind::scalar;
+    v.type = wasm::ValType::i64;
+    v.size = 8;
+    v.offset = 8;
+    FieldDef e{};
+    e.name = std::string_view{"e"};
+    e.kind = FieldKind::str;
+    e.type = wasm::ValType::i32;
+    e.size = 4;
+    e.offset = 16;
+    td.fields.push_back(ok);
+    td.fields.push_back(v);
+    td.fields.push_back(e);
+    td.align = 8;
+    td.size = 24;
+    const auto idx = static_cast<std::uint32_t>(types_.size());
+    type_by_name_.emplace(td.name, idx);
+    types_.push_back(std::move(td));
+    expected_type_ = idx;
+    return idx;
+}
+
+auto Emitter::parse_expected_type(std::uint32_t& out) -> bool {
+    if (!match(Tok::lt)) return bail("`std::expected` 缺少 `<`");
+    if (!match(Tok::kw_i64)) return bail("expected 成功类型只支持 i64");
+    if (!match(Tok::comma)) return bail("`std::expected<K,V>` 缺少 ','");
+    if (!at_std_string_type()) return bail("expected 错误类型只支持 std::string");
+    if (!match_std_string_type()) return bail("expected 错误类型解析失败");
+    if (!consume_type_gt()) return bail("`std::expected<K,V>` 缺少 `>`");
+    out = ensure_expected_type();
+    return true;
+}
+
+auto Emitter::emit_expected_return(ValueTy& value, std::uint32_t& obj_out) -> bool {
+    const auto type = ensure_expected_type();
+    const auto obj = alloc_raw_slot(24, 8);
+    emit_zero_init(type, obj);
+    if (value.is_unexpected) {
+        const auto h = alloc_local(wasm::ValType::i32);
+        cb_.local_set(h);
+        cb_.local_get(obj);
+        cb_.local_get(h);
+        cb_.load(wasm::Op::i32_store, 2, 16);
+    } else {
+        if (value.user_type != kNoSlot || value.is_str || value.type == wasm::ValType::empty) {
+            return bail("expected 成功值只支持整数");
+        }
+        if (value.type == wasm::ValType::i32) {
+            cb_.op(wasm::Op::i64_extend_i32_s);
+        } else if (value.type != wasm::ValType::i64) {
+            return bail("expected 成功值只支持整数");
+        }
+        const auto slot = alloc_local(wasm::ValType::i64);
+        cb_.local_set(slot);
+        cb_.local_get(obj);
+        cb_.i32_const(1);
+        cb_.load(wasm::Op::i32_store, 2, 0);
+        cb_.local_get(obj);
+        cb_.local_get(slot);
+        cb_.load(wasm::Op::i64_store, 3, 8);
+    }
+    obj_out = obj;
+    return true;
+}
+
 auto Emitter::emit_pair_new(std::uint32_t& addr_out) -> bool {
     const auto type = ensure_pair_type();
     const auto addr = alloc_raw_slot(16, 8);
@@ -3133,6 +3248,35 @@ auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local,
             if (kind() != Tok::identifier) return bail("成员名必须是标识符");
             const auto member = text();
             (void)take();
+            if (type == expected_type_) {
+                if (!match(Tok::l_paren)) return bail(std::format("expected 方法 '{}' 缺少 '('", member));
+                if (member == "has_value") {
+                    if (!match(Tok::r_paren)) return bail("has_value 不接受实参");
+                    cb_.local_get(address_local);
+                    cb_.load(wasm::Op::i32_load, 2, 0);
+                    cb_.i32_const(0);
+                    cb_.op(wasm::Op::i32_ne);
+                    out = ValueTy{wasm::ValType::i32};
+                    out.is_bool = true;
+                    return true;
+                }
+                if (member == "value") {
+                    if (!match(Tok::r_paren)) return bail("value 不接受实参");
+                    cb_.local_get(address_local);
+                    cb_.load(wasm::Op::i64_load, 3, 8);
+                    out = ValueTy{wasm::ValType::i64};
+                    return true;
+                }
+                if (member == "error") {
+                    if (!match(Tok::r_paren)) return bail("error 不接受实参");
+                    cb_.local_get(address_local);
+                    cb_.load(wasm::Op::i32_load, 2, 16);
+                    out = ValueTy{wasm::ValType::i32};
+                    out.is_str = true;
+                    return true;
+                }
+                return bail(std::format("expected 方法 '{}' 不在子集内", member));
+            }
             const MethodDef* method = find_method(type, member);
             if (method != nullptr && kind() == Tok::l_paren) {
                 return emit_method_invoke(address_local, *method, false, out);
@@ -3684,6 +3828,18 @@ auto Emitter::host_index(HostFn fn) const noexcept -> std::uint32_t {
 }
 
 auto Emitter::prescan_host() -> bool {
+    // 异常（§23.1）：出现 `throw(` / `rethrow(` / `try {` / `catch(` 才分配异常全局。
+    for (std::size_t i = 0; i + 1 < toks().size(); ++i) {
+        if (toks()[i].kind != Tok::identifier) continue;
+        const auto text = ts_.text_of(toks()[i]);
+        const auto next = toks()[i + 1].kind;
+        if (((text == "throw" || text == "rethrow" || text == "catch") &&
+             next == Tok::l_paren) ||
+            (text == "try" && next == Tok::l_brace)) {
+            saw_exceptions_ = true;
+            break;
+        }
+    }
     // 宿主通道：打印 + 线性内存堆 + 字符串基础操作。收集阶段无法可靠判断"后面会不会
     // 用到容器"，而 wasm 导入必须排在本地函数之前（晚登记会让 funcidx 整体错位），
     // 所以这里**一次登记全部**；代价是每个直发模块多几个未使用的导入。
@@ -4178,6 +4334,29 @@ auto Emitter::coerce(ValueTy& value, wasm::ValType want) -> bool {
 auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> bool {
     if (!emit_unary(out, expected)) return false;
     for (;;) {
+        // `x as T`：显式转换（数值加宽/收窄 + 字符串→整数）。
+        if (kind() == Tok::kw_as) {
+            (void)take();
+            wasm::ValType to = wasm::ValType::empty;
+            if (!parse_type(to)) return false;
+            if (out.is_str || out.user_type != kNoSlot) {
+                if (out.user_type != kNoSlot) return bail("用户类型 `as` 不在子集内");
+                const auto fn = host_index(HostFn::str_to_i64);
+                if (fn == kNoSlot) return bail("宿主导入 str_to_i64 未登记");
+                cb_.call(fn);
+                out = ValueTy{wasm::ValType::i64};
+                if (to == wasm::ValType::i32) {
+                    cb_.op(wasm::Op::i32_wrap_i64);
+                    out = ValueTy{wasm::ValType::i32};
+                } else if (to != wasm::ValType::i64) {
+                    return bail("字符串只支持 `as` 整数");
+                }
+                out.is_bool = (to == wasm::ValType::i32 && false);
+                continue;
+            }
+            if (!coerce(out, to)) return false;
+            continue;
+        }
         const int bp = infix_bp(kind());
         if (bp == 0 || bp < min_bp) break;
         const Token op = take();
@@ -4478,6 +4657,20 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                                         ts_.text_of(at(2)) == "map" ||
                                         ts_.text_of(at(2)) == "set")))) {
                     const auto callee = ts_.text_of(at(2));
+                    if (name == "std" && callee == "unexpected") {
+                        (void)take();
+                        (void)take();
+                        (void)take();
+                        if (!match(Tok::l_paren)) return bail("std::unexpected 缺少 '('");
+                        ValueTy v{};
+                        if (!emit_expr(v, wasm::ValType::i32)) return false;
+                        if (!v.is_str) return bail("std::unexpected 只支持字符串");
+                        if (!match(Tok::r_paren)) return bail("std::unexpected 缺少 ')'");
+                        out = ValueTy{wasm::ValType::i32};
+                        out.is_str = true;
+                        out.is_unexpected = true;
+                        return true;
+                    }
                     if (name == "std" && callee == "to_string") {
                         (void)take();
                         (void)take();
@@ -4917,6 +5110,7 @@ auto Emitter::emit_block(bool& terminates) -> bool {
         if (at_end()) return bail("块未闭合（缺少 '}'）");
         bool stmt_terminates = false;
         if (!emit_stmt(stmt_terminates)) return false;
+        if (!emit_exn_check()) return false;
         terminates = terminates || stmt_terminates;
     }
     if (!match(Tok::r_brace)) return bail("块未闭合（缺少 '}'）");
@@ -4947,6 +5141,14 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
     if (kind() == Tok::kw_return) return emit_return(terminates);
     if (kind() == Tok::kw_break) return emit_break_continue(true);
     if (kind() == Tok::kw_continue) return emit_break_continue(false);
+    // 异常语句：发射器已具备 throw/try/catch 的骨架，但展开路径尚未与 AST 逐字节对齐
+    // （见 docs/deviations.md），暂时整体回退到 AST 路径。
+    if (kind() == Tok::identifier &&
+        ((text() == "throw" && kind(1) == Tok::l_paren) ||
+         (text() == "try" && kind(1) == Tok::l_brace) ||
+         (text() == "rethrow" && kind(1) == Tok::l_paren))) {
+        return bail("异常语句待后续阶段（交给 AST 路径）");
+    }
     // map 下标赋值：`m[key] = v` / `m[key] += d`。
     if (looks_like_map_assign()) return emit_map_assign();
     if (kind() == Tok::identifier &&
@@ -4987,6 +5189,243 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
         return bail("语句缺少 ';'（或该语法不在子集内）");
     }
     if (value.type != wasm::ValType::empty) cb_.drop();
+    return true;
+}
+
+auto Emitter::emit_exn_check() -> bool {
+    if (!saw_exceptions_) return true;
+    if (!try_exit_stack_.empty()) {
+        cb_.global_get(exn_flag_);
+        open_if(wasm::ValType::empty);
+        br_to(try_exit_stack_.back());
+        close_block();
+    } else {
+        // 无 try 保护：未处理异常沿调用链返回；main 里未捕获 = 运行时错误（trap）。
+        cb_.global_get(exn_flag_);
+        open_if(wasm::ValType::empty);
+        if (cur_fn_name_ == "main") {
+            cb_.op(wasm::Op::unreachable);
+        } else {
+            if (fn_result_ == wasm::ValType::i64) {
+                cb_.i64_const(0);
+            } else if (fn_result_ == wasm::ValType::f64) {
+                cb_.f64_const(0.0);
+            } else if (fn_result_ == wasm::ValType::i32) {
+                cb_.i32_const(0);
+            }
+            restore_frame();
+            cb_.return_();
+        }
+        close_block();
+    }
+    return true;
+}
+
+auto Emitter::emit_throw() -> bool {
+    (void)take();  // throw
+    if (!match(Tok::l_paren)) return bail("throw 必须写成 `throw(...)`");
+    ValueTy v{};
+    if (!emit_expr(v, wasm::ValType::empty)) return false;
+    if (!match(Tok::r_paren)) return bail("throw 缺少 ')'");
+    if (v.user_type != kNoSlot) {
+        // 用户类型载荷：对象地址 + 类型下标。
+        const auto addr = alloc_local(wasm::ValType::i32);
+        cb_.local_set(addr);
+        cb_.local_get(addr);
+        cb_.global_set(exn_payload_);
+        cb_.i32_const(static_cast<std::int32_t>(v.user_type));
+        cb_.global_set(exn_type_);
+        // 临时对象交给异常载荷，不再析构。
+        take_stmt_temp(addr);
+    } else if (v.is_str) {
+        const auto h = alloc_local(wasm::ValType::i32);
+        cb_.local_set(h);
+        cb_.local_get(h);
+        cb_.global_set(exn_payload_);
+        cb_.i32_const(-2);
+        cb_.global_set(exn_type_);
+    } else if (v.type == wasm::ValType::i32 || v.type == wasm::ValType::i64) {
+        if (v.type == wasm::ValType::i64) cb_.op(wasm::Op::i32_wrap_i64);
+        const auto slot = alloc_local(wasm::ValType::i32);
+        cb_.local_set(slot);
+        cb_.local_get(slot);
+        cb_.global_set(exn_payload_);
+        cb_.i32_const(-1);
+        cb_.global_set(exn_type_);
+    } else {
+        return bail("throw 载荷类型不在子集内（用户类型 / 字符串 / 整数）");
+    }
+    cb_.i32_const(1);
+    cb_.global_set(exn_flag_);
+    if (!match(Tok::semicolon)) return bail("throw 缺少 ';'");
+    if (!try_obj_depth_.empty()) {
+        // try 内：展开 try 块内的局部，然后跳到 catch 链（不离开函数）。
+        flush_stmt_temps(0);
+        destroy_scopes_to(try_obj_depth_.back());
+        if (try_exit_stack_.empty()) return bail("内部错误：try 退出标签缺失");
+        br_to(try_exit_stack_.back());
+        return true;
+    }
+    // 无 try 保护：展开当前全部作用域；main 里未捕获 = 运行时错误（trap）。
+    flush_stmt_temps(0);
+    destroy_all_scopes();
+    if (cur_fn_name_ == "main") {
+        cb_.op(wasm::Op::unreachable);
+        return true;
+    }
+    restore_frame();
+    if (fn_result_ == wasm::ValType::i64) {
+        cb_.i64_const(0);
+    } else if (fn_result_ == wasm::ValType::f64) {
+        cb_.f64_const(0.0);
+    } else if (fn_result_ == wasm::ValType::i32) {
+        cb_.i32_const(0);
+    }
+    cb_.return_();
+    return true;
+}
+
+void Emitter::destroy_scopes_to(std::size_t depth) {
+    // 只发析构指令并清空条目，保留作用域结构（catch 块/后续语句仍按原深度发射）。
+    for (std::size_t i = obj_scopes_.size(); i > depth; --i) {
+        auto& entries = obj_scopes_[i - 1];
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) emit_destroy_object(*it);
+        entries.clear();
+    }
+}
+
+auto Emitter::emit_try() -> bool {
+    (void)take();  // try
+    // 过渡回退：try 块内声明用户类型对象（`x := T(...)`）需要正确的异常展开，
+    // 该路径尚未与 AST 逐字节对齐，交给 AST 路径（见 docs/deviations.md）。
+    {
+        std::size_t depth = 0;
+        for (std::size_t i = cur_; i < toks().size(); ++i) {
+            const auto k = toks()[i].kind;
+            if (k == Tok::l_brace) {
+                ++depth;
+            } else if (k == Tok::r_brace) {
+                if (depth == 0) break;
+                --depth;
+            } else if (k == Tok::identifier && i + 3 < toks().size() &&
+                       toks()[i + 1].kind == Tok::colon_eq &&
+                       toks()[i + 2].kind == Tok::identifier &&
+                       toks()[i + 3].kind == Tok::l_paren &&
+                       type_index_of_name(ts_.text_of(toks()[i + 2])) != kNoSlot) {
+                return bail("try 块内的用户类型对象展开待后续阶段（交给 AST 路径）");
+            }
+        }
+    }
+    if (kind() != Tok::l_brace) return bail("try 后面必须是 `{`");
+    const auto phase = alloc_local(wasm::ValType::i32);
+    open_block(wasm::ValType::empty);  // $after
+    const auto after_label = open_labels_ - 1;
+    open_block(wasm::ValType::empty);  // $try_end
+    const auto try_end_label = open_labels_ - 1;
+    try_exit_stack_.push_back(try_end_label);
+    try_obj_depth_.push_back(obj_scopes_.size());
+    cb_.i32_const(0);
+    cb_.global_set(exn_flag_);
+    cb_.i32_const(0);
+    cb_.local_set(phase);
+    bool tterm = false;
+    if (!emit_block(tterm)) return false;
+    cb_.i32_const(1);
+    cb_.local_set(phase);
+    try_exit_stack_.pop_back();
+    try_obj_depth_.pop_back();
+    close_block();  // $try_end
+    cb_.local_get(phase);
+    open_if(wasm::ValType::empty);
+    br_to(after_label);
+    close_block();
+    // catch 链：按书写顺序匹配异常类型；`catch(_)` 兜底。
+    while (kind() == Tok::identifier && text() == "catch" && kind(1) == Tok::l_paren) {
+        (void)take();  // catch
+        (void)take();  // '('
+        bool has_var = false;
+        std::string var_name{};
+        std::uint32_t catch_user = kNoSlot;
+        bool catch_i64 = false;
+        bool catch_str = false;
+        if (kind() == Tok::identifier && text() == "_") {
+            (void)take();  // catch(_)：兜底，不绑定变量
+        } else if (kind() == Tok::identifier) {
+            has_var = true;
+            var_name = std::string{text()};
+            (void)take();
+            if (!match(Tok::colon)) return bail("catch 缺少 ':'");
+            if (at_std_string_type()) {
+                if (!match_std_string_type()) return bail("catch 的字符串类型解析失败");
+                catch_str = true;
+            } else if (kind() == Tok::identifier) {
+                catch_user = type_index_of_name(text());
+                if (catch_user == kNoSlot) {
+                    return bail("catch 类型名不是已声明的用户值类型（顺序敏感）");
+                }
+                (void)take();
+            } else if (kind() == Tok::kw_i64) {
+                catch_i64 = true;
+                (void)take();
+            } else {
+                return bail("catch 类型不在子集内");
+            }
+        } else {
+            return bail("catch 形态必须是 `catch(e: T)` 或 `catch(_)`");
+        }
+        if (!match(Tok::r_paren)) return bail("catch 缺少 ')'");
+        if (kind() != Tok::l_brace) return bail("catch 后面必须是 `{`");
+        if (has_var) {
+            cb_.global_get(exn_type_);
+            if (catch_user != kNoSlot) {
+                cb_.i32_const(static_cast<std::int32_t>(catch_user));
+            } else if (catch_i64) {
+                cb_.i32_const(-1);
+            } else {
+                cb_.i32_const(-2);  // 字符串载荷
+            }
+            cb_.op(wasm::Op::i32_eq);
+            open_if(wasm::ValType::empty);
+        }
+        cb_.i32_const(0);
+        cb_.global_set(exn_flag_);
+        if (has_var) {
+            const auto payload = alloc_local(wasm::ValType::i32);
+            cb_.global_get(exn_payload_);
+            cb_.local_set(payload);
+            Binding b{payload, wasm::ValType::i32};
+            b.user_type = catch_user;
+            b.is_str = (catch_user == kNoSlot && !catch_i64);
+            b.readonly_object = (catch_user != kNoSlot);
+            declare_name(var_name, b);
+        }
+        bool cterm = false;
+        if (!emit_block(cterm)) return false;
+        br_to(after_label);
+        if (has_var) close_block();  // 类型匹配的 if
+    }
+    close_block();  // $after
+    return true;
+}
+
+auto Emitter::emit_rethrow() -> bool {
+    (void)take();  // rethrow
+    if (!match(Tok::l_paren)) return bail("rethrow 必须写成 `rethrow()`");
+    if (!match(Tok::r_paren)) return bail("rethrow() 不接受实参");
+    if (!match(Tok::semicolon)) return bail("rethrow 缺少 ';'");
+    cb_.i32_const(1);
+    cb_.global_set(exn_flag_);
+    flush_stmt_temps(0);
+    destroy_all_scopes();
+    restore_frame();
+    if (fn_result_ == wasm::ValType::i64) {
+        cb_.i64_const(0);
+    } else if (fn_result_ == wasm::ValType::f64) {
+        cb_.f64_const(0.0);
+    } else if (fn_result_ == wasm::ValType::i32) {
+        cb_.i32_const(0);
+    }
+    cb_.return_();
     return true;
 }
 
@@ -5346,6 +5785,22 @@ auto Emitter::emit_return(bool& terminates) -> bool {
     (void)take();  // return
     // 统一的离开序列：返回表达式求值 → 接管被返回的临时对象 → 逆序析构其余临时对象
     // → 逆序析构全部作用域的局部对象 → 恢复帧指针 → return。
+    if (fn_ret_expected_ != kNoSlot) {
+        if (kind() == Tok::semicolon) return bail("expected 返回值不能是 `return;`");
+        ValueTy value{};
+        if (!emit_expr(value, wasm::ValType::empty)) return false;
+        std::uint32_t obj = kNoSlot;
+        if (!emit_expected_return(value, obj)) return false;
+        emit_sret_store(fn_ret_expected_, obj);
+        take_stmt_temp(obj);
+        if (!match(Tok::semicolon)) return bail("return 语句缺少 ';'");
+        flush_stmt_temps(0);
+        destroy_all_scopes();
+        restore_frame();
+        cb_.return_();
+        terminates = true;
+        return true;
+    }
     if (fn_ret_user_ != kNoSlot) {
         if (kind() == Tok::semicolon) return bail("用户类型返回值不能是 `return;`");
         ValueTy value{};
@@ -6270,6 +6725,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     bool result_is_bool = false;
     bool ret_is_str = false;
     std::uint32_t ret_user = kNoSlot;
+    std::uint32_t ret_expected = kNoSlot;
     bool has_sret = false;
     if (match(Tok::arrow)) {
         if (kind() == Tok::identifier && text() == "_") {
@@ -6305,6 +6761,15 @@ auto Emitter::emit_toplevel_function() -> bool {
                 if (!parse_pair_type(pt)) return false;
                 ret_user = pt;
                 has_sret = true;
+            } else if (ct == "expected") {
+                (void)take();
+                (void)take();
+                (void)take();
+                std::uint32_t et = kNoSlot;
+                if (!parse_expected_type(et)) return false;
+                ret_user = et;
+                ret_expected = et;
+                has_sret = true;
             } else {
                 return bail(std::format("返回类型 `std::{}` 不在直发子集内", ct));
             }
@@ -6334,6 +6799,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     slots_[index].bool_result = result_is_bool;
     slots_[index].ret_user = ret_user;
     slots_[index].ret_is_str = ret_is_str;
+    slots_[index].ret_expected = ret_expected;
     slots_[index].has_sret = has_sret;
     slots_[index].param_users = param_users;
     slots_[index].param_bools = param_is_bool;
@@ -6378,6 +6844,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     fn_ret_user_ = ret_user;
     fn_ret_vec_ = ret_vec;
     fn_ret_map_ = ret_map;
+    fn_ret_expected_ = ret_expected;
     fp_local_ = kNoSlot;
     sret_slot_ = has_sret ? static_cast<std::uint32_t>(type.params.size() - 1) : kNoSlot;
     cur_this_type_ = kNoSlot;
@@ -6618,6 +7085,11 @@ auto Emitter::run() -> Result {
     fp_global_ = builder_.add_global(wasm::Global{wasm::ValType::i32, true, 0});
     // 宿主导入必须在任何本地函数声明之前登记（funcidx 空间：导入在前）。
     if (!prescan_host()) return finish_module();
+    if (saw_exceptions_) {
+        exn_flag_ = builder_.add_global(wasm::Global{wasm::ValType::i32, true, 0});
+        exn_payload_ = builder_.add_global(wasm::Global{wasm::ValType::i32, true, 0});
+        exn_type_ = builder_.add_global(wasm::Global{wasm::ValType::i32, true, 0});
+    }
     // 脚本模块导入同理：也要在任何 declare_func 之前一次登记齐（顺序：宿主 → 脚本模块）。
     if (!prescan_modules()) return finish_module();
     while (!failed() && !at_end()) {

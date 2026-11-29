@@ -1161,7 +1161,7 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
         abi::Rt::str_lower,      abi::Rt::str_trim,       abi::Rt::str_contains,
         abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_replace,
         abi::Rt::str_repeat,     abi::Rt::str_substr,     abi::Rt::str_find,
-        abi::Rt::str_split_ws,   abi::Rt::str_cmp,        abi::Rt::str_from_f64,
+        abi::Rt::str_split_ws,   abi::Rt::str_cmp, abi::Rt::str_to_i64,        abi::Rt::str_from_f64,
         abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_pad,
         abi::Rt::str_pad_fill,   abi::Rt::map_new,        abi::Rt::map_size,
         abi::Rt::map_contains,   abi::Rt::map_get,        abi::Rt::map_set,

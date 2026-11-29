@@ -359,6 +359,9 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          "f: (m: std::map<std::string, i64>) -> i64 = { return m.size(); }\n"
          "main: () -> int = {\n m := std::map<std::string, i64>();\n m[\"a\"] = 1;\n return f(m);\n}",
          1},
+        {"as-cast",
+         "main: () -> int = {\n x: i64 = 7;\n return x as i32;\n}",
+         7},
         {"contract-pre-post",
          "f: (n: i64)\n pre(n > 0)\n post(r: r >= n)\n -> i64 = { return n; }\n"
          "main: () -> int = {\n if f(3) == 3 { return 5; }\n return 0;\n}",
@@ -410,7 +413,7 @@ CUPEL_TEST(lang, direct_falls_back_outside_subset) {
     const Case cases[] = {
         {"if-expression",
          "main: () -> int = { x := if 1 < 2 { 10; } else { 20; }; return x; }"},
-        {"as-cast", "main: () -> int = { x: i64 = 7; return x as i32; }"},
+        {"map-key-i64", "main: () -> int = { m := std::map<i64, i64>(); return 0; }"},
         {"deduced-return-def", "dbl: (x: i32) -> _ = { return x * 2; }\nmain: () -> int = { return dbl(2); }"},
         {"block-value", "main: () -> int = { 3; }"},
     };

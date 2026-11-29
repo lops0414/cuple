@@ -258,6 +258,8 @@ struct ValueTy {
     bool is_file{false};
     /// `new` 的结果（unique_ptr 句柄：对象地址）。
     bool is_ptr{false};
+    /// 插值格式说明符已经把值打印掉了（emit_interp_segments 不再重复打印）。
+    bool printed{false};
     /// 宿主对象标记（File / mutex / unique_lock）。
     bool is_mutex{false};
     bool is_lock{false};
@@ -278,6 +280,8 @@ struct Binding {
     bool is_bool{false};
     /// 用户值类型：值为 i32 对象地址（`kNoSlot` = 不是用户类型）。
     std::uint32_t user_type{kNoSlot};
+    /// unique_ptr 句柄（`new` / `make_unique`）。
+    bool is_ptr{false};
     /// 用户类型形参是只读借用（`in`/copy 参数）：方法体内写成字段 → 回退。
     bool readonly_object{false};
     /// 需要析构的局部对象：生命周期标志局部（1 = 仍需析构，0 = 已销毁/已移走）。
@@ -802,6 +806,9 @@ private:
     /// 跳过 `( ... ) -> T [requires ...] = 体` 到体结束。
     auto skip_function_decl() -> bool;
     std::vector<std::pair<std::string, std::pair<std::size_t, std::size_t>>> deferred_funcs_{};
+    /// 插值片段解析期间暂存的主流（泛型实例化回放 body 要用主流 token 空间）。
+    syntax::TokenStream* main_ts_{nullptr};
+    std::size_t main_cur_{0};
     /// 消费 `=>`（inspect 分支）。
     auto scan_fat_arrow() -> bool;
     /// 跳过一个 `{ ... }` 块（inspect 的静态分支体）。
@@ -2019,7 +2026,9 @@ auto Emitter::emit_std_algo(std::string_view callee, ValueTy& out) -> bool {
     const auto ne_op = (et == wasm::ValType::f64)   ? wasm::Op::f64_ne
                        : (et == wasm::ValType::i64) ? wasm::Op::i64_ne
                                                     : wasm::Op::i32_ne;
-    const auto add_op = (et == wasm::ValType::i64) ? wasm::Op::i64_add : wasm::Op::i32_add;
+    const auto add_op = (et == wasm::ValType::f64)   ? wasm::Op::f64_add
+                         : (et == wasm::ValType::i64) ? wasm::Op::i64_add
+                                                     : wasm::Op::i32_add;
     if (callee == "sort") {
         if (!match(Tok::r_paren)) return bail("std::sort 只接受一个实参");
         const auto n = alloc_local(wasm::ValType::i32);
@@ -4095,7 +4104,23 @@ auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local,
                 }
                 return bail(std::format("expected 方法 '{}' 不在子集内", member));
             }
-            const MethodDef* method = find_method(type, member);
+            // 成员方法重载：按实参个数（不含 this）选第一个匹配的重载。
+            const MethodDef* method = nullptr;
+            if (kind() == Tok::l_paren) {
+                const auto non_this_args = count_call_args();
+                for (const auto& m : types_[type].methods) {
+                    if (m.name != member) continue;
+                    const auto non_this =
+                        (m.this_mode != ThisMode::none && !m.params.empty())
+                            ? m.params.size() - 1
+                            : m.params.size();
+                    if (non_this == non_this_args) {
+                        method = &m;
+                        break;
+                    }
+                }
+            }
+            if (method == nullptr) method = find_method(type, member);
             if (method != nullptr && kind() == Tok::l_paren) {
                 return emit_method_invoke(address_local, *method, false, out);
             }
@@ -5159,10 +5184,56 @@ auto Emitter::top_level_format_spec(std::string_view text) -> std::string_view {
 
 auto Emitter::emit_interp_expr(std::string_view text, const Token& at_tok, ValueTy& out) -> bool {
     if (const auto spec = top_level_format_spec(text); !spec.empty()) {
-        return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
-                       std::format("插值格式说明符 '{}' 不在子集内（要 str_from_*_prec/str_pad "
-                                   "序列，交给 AST 路径）",
-                                   spec));
+        // 插值格式说明符：`(x:.1f)$` / `(n:5d)$` 等（与 println 的 `{:.1f}` 同构）。
+        const auto colon = text.find(':');
+        if (colon == std::string_view::npos) return bail("插值格式说明符缺少 ':'");
+        const auto expr_text = text.substr(0, colon);
+        std::string_view s = spec;
+        if (!s.empty() && s[0] == ':') s.remove_prefix(1);
+        std::size_t k = 0;
+        int align = 1;
+        if (k < s.size() && (s[k] == '<' || s[k] == '>' || s[k] == '^')) {
+            align = (s[k] == '<') ? 0 : (s[k] == '^') ? 2 : 1;
+            ++k;
+        }
+        std::uint32_t width = 0;
+        while (k < s.size() && s[k] >= '0' && s[k] <= '9') {
+            width = width * 10 + static_cast<std::uint32_t>(s[k] - '0');
+            ++k;
+        }
+        std::uint32_t prec = 0;
+        if (k < s.size() && s[k] == '.') {
+            ++k;
+            while (k < s.size() && s[k] >= '0' && s[k] <= '9') {
+                prec = prec * 10 + static_cast<std::uint32_t>(s[k] - '0');
+                ++k;
+            }
+        }
+        char kind_ch = 0;
+        if (k < s.size()) {
+            kind_ch = s[k];
+            ++k;
+        }
+        if (k != s.size()) {
+            return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
+                           std::format("插值格式说明符 '{}' 不在子集内（交给 AST 路径）", spec));
+        }
+        ValueTy value{};
+        if (!emit_interp_expr(expr_text, at_tok, value)) return false;
+        if (value.type == wasm::ValType::empty) return bail("插值表达式没有值（void 不能插值）");
+        // 说明符与值类型必须匹配（否则交给 AST 报 low_unsupported）。
+        if (value.type == wasm::ValType::f64 && kind_ch != 0 && kind_ch != 'f') {
+            return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
+                           std::format("插值格式说明符 '{}' 与 f64 不匹配（交给 AST）", spec));
+        }
+        if (value.type != wasm::ValType::f64 && kind_ch == 'f') {
+            return bail_at(pos_of(at_tok), ts_.text_of(at_tok),
+                           std::format("插值格式说明符 '{}' 与整数不匹配（交给 AST）", spec));
+        }
+        if (!emit_print_spec(value, kind_ch, width, align, prec)) return false;
+        out = value;
+        out.printed = true;  // 已按格式说明符打印，外层不再重复
+        return true;
     }
     // 片段在**独立子 token 流**上解析：这就是"单遍"的边界——不建 AST，只换游标。
     auto sub_src = std::make_shared<SourceFile>(std::string{text}, "<interp>");
@@ -5176,11 +5247,15 @@ auto Emitter::emit_interp_expr(std::string_view text, const Token& at_tok, Value
     const auto saved_cur = cur_;
     ts_ = std::move(sub);
     cur_ = 0;
+    // 主流暂存：片段里的泛型实例化需要回到主流的 token 空间回放 body。
+    main_ts_ = &saved_stream;
+    main_cur_ = saved_cur;
     ValueTy value{};
     bool ok = emit_expr(value, wasm::ValType::empty);
     if (ok && !at_end()) {
         ok = bail("插值片段必须是单个表达式（还有多余记号）");
     }
+    main_ts_ = nullptr;
     ts_ = std::move(saved_stream);
     cur_ = saved_cur;
     if (!ok) {
@@ -5225,7 +5300,7 @@ auto Emitter::emit_interp_segments(std::string_view text, const Token& tok) -> b
         if (value.type == wasm::ValType::empty) {
             return bail("插值表达式没有值（void 不能插值）");
         }
-        if (!emit_print_value(value)) return false;
+        if (!value.printed && !emit_print_value(value)) return false;
         i = j + 2;
         chunk_start = i;
     }
@@ -5920,7 +5995,9 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                                         ts_.text_of(at(2)) == "map" ||
                                         ts_.text_of(at(2)) == "set")) ||
                      (name == "std" && ts_.text_of(at(2)) == "error" &&
-                      kind(3) == Tok::l_brace))) {
+                      kind(3) == Tok::l_brace) ||
+                     (name == "std" && ts_.text_of(at(2)) == "make_unique" &&
+                      kind(3) == Tok::lt))) {
                     const auto callee = ts_.text_of(at(2));
                     if (name == "std" && callee == "mutex") {
                         (void)take();
@@ -5954,6 +6031,33 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         cb_.local_get(mh);
                         out = ValueTy{wasm::ValType::i32};
                         out.is_lock = true;
+                        return true;
+                    }
+                    if (name == "std" && callee == "make_unique") {
+                        return bail("std::make_unique 的 GC 记账交给 AST（direct 只支持 new）");
+                    }
+                    if (name == "std" && callee == "make_unique") {
+                        (void)take();
+                        (void)take();
+                        (void)take();
+                        if (!match(Tok::lt)) return bail("make_unique 缺少 '<'");
+                        if (kind() != Tok::identifier) return bail("make_unique 的元素类型必须是用户类型");
+                        const auto ut = type_index_of_name(text());
+                        if (ut == kNoSlot) return bail("make_unique 的元素类型未声明");
+                        (void)take();
+                        if (!consume_type_gt()) return bail("make_unique 缺少 '>'");
+                        if (!match(Tok::l_paren)) return bail("make_unique 缺少 '('");
+                        if (!match(Tok::r_paren)) return bail("make_unique 只支持无参构造");
+                        const auto addr = alloc_object_slot(ut);
+                        emit_zero_init(ut, addr);
+                        // 接口子对象头：type_id = 实现类型下标（offset 0）。
+                        cb_.local_get(addr);
+                        cb_.i32_const(static_cast<std::int32_t>(ut));
+                        cb_.load(wasm::Op::i32_store, 2, 0);
+                        cb_.local_get(addr);
+                        out = ValueTy{wasm::ValType::i32};
+                        out.user_type = ut;
+                        out.is_ptr = true;
                         return true;
                     }
                     if (name == "std" && callee == "error") {
@@ -7079,8 +7183,8 @@ auto Emitter::emit_inspect(bool& terminates) -> bool {
         if (kind() == Tok::identifier && text() == "_") {
             (void)take();
             if (!scan_fat_arrow()) return false;
-            cb_.else_();
             has_wild = true;
+            if (opened) cb_.else_();
             if (!emit_block(terminated)) return false;
             continue;
         }
@@ -7090,6 +7194,11 @@ auto Emitter::emit_inspect(bool& terminates) -> bool {
             (void)take();
             const auto ti = type_index_of_name(tname);
             if (!scan_fat_arrow()) return false;
+            if (subject.is_ptr ||
+                (subject.user_type != kNoSlot && types_[subject.user_type].is_interface)) {
+                // 运行时类型判定（vtable/type_id）不在直发子集内 → 交给 AST。
+                return bail("接口/指针的运行时 inspect 不在直发子集内（交给 AST）");
+            }
             if (ti != kNoSlot && subject.user_type == ti) {
                 if (!emit_block(terminated)) return false;
                 // 静态命中：后续分支不可达，逐个跳过 `is 模式 => { ... }`。
@@ -7136,7 +7245,7 @@ auto Emitter::emit_inspect(bool& terminates) -> bool {
         if (!emit_block(terminated)) return false;
     }
     if (has_wild) {
-        close_block();  // 兜底 else
+        if (opened) close_block();  // 兜底 else（有 if 链时）
     } else if (opened) {
         cb_.else_();
         close_block();
@@ -7787,6 +7896,30 @@ auto Emitter::emit_binding() -> bool {
         return expect_semicolon();
     }
     if (match(Tok::colon)) {
+        // `sh: std::unique_ptr<Shape> = std::make_unique<Circle>();`
+        if (kind() == Tok::identifier && text() == "std" && kind(1) == Tok::colon_colon &&
+            kind(2) == Tok::identifier && text(2) == "unique_ptr") {
+            (void)take();
+            (void)take();
+            (void)take();
+            if (!match(Tok::lt)) return bail("unique_ptr 缺少 '<'");
+            if (kind() != Tok::identifier) return bail("unique_ptr 的元素类型必须是用户类型");
+            const auto ut = type_index_of_name(text());
+            if (ut == kNoSlot) return bail("unique_ptr 的元素类型未声明（顺序敏感）");
+            (void)take();
+            if (!consume_type_gt()) return bail("unique_ptr 缺少 '>'");
+            if (!match(Tok::eq)) return bail("unique_ptr 声明缺少 '='");
+            ValueTy v{};
+            if (!emit_expr(v, wasm::ValType::i32)) return false;
+            if (v.user_type == kNoSlot) return bail("unique_ptr 的初值必须是 make_unique/new");
+            const auto l = alloc_local(wasm::ValType::i32);
+            cb_.local_set(l);
+            Binding b{l, wasm::ValType::i32};
+            b.user_type = ut;  // 声明类型（接口）
+            b.is_ptr = true;
+            declare_name(name, b);
+            return expect_semicolon();
+        }
         // `o: std::optional<i32> = 42;`：合成类型 + 装箱（`= ()` 为空箱）。
         // 注：实现已就绪，但 17 全链路（optional→算法→error）尚差最后一段校验问题，
         // 暂按"子集外"回退，避免直发产物在校验阶段失败。
@@ -8767,6 +8900,13 @@ auto Emitter::emit_generic_body(std::uint32_t slot, const GenericFn& gen,
         b.readonly_object = (b.user_type != kNoSlot);
         declare_name(gen.param_names[i], b);
     }
+    // 片段内调用：换回主流 token 空间（body_start 是主流下标）。
+    const auto frag_cur = cur_;
+    syntax::TokenStream* frag_stream = nullptr;
+    if (main_ts_ != nullptr) {
+        std::swap(ts_, *main_ts_);
+        frag_stream = main_ts_;
+    }
     cur_ = gen.body_start;
     bool terminates = false;
     if (!emit_block(terminates)) return false;
@@ -8781,7 +8921,12 @@ auto Emitter::emit_generic_body(std::uint32_t slot, const GenericFn& gen,
         slots_[slot].defined = true;
     }
 
-    cur_ = saved_cur;
+    if (frag_stream != nullptr) {
+        std::swap(ts_, *frag_stream);
+        cur_ = frag_cur;
+    } else {
+        cur_ = saved_cur;
+    }
     cb_ = std::move(saved_cb);
     locals_ = std::move(saved_locals);
     scopes_ = std::move(saved_scopes);
@@ -9843,6 +9988,18 @@ auto Emitter::run() -> Result {
             // 用户类型声明：`名字 : [@value] type = { ... }`。
             if (kind(1) == Tok::colon && (kind(2) == Tok::kw_type || kind(2) == Tok::at)) {
                 if (!parse_user_type_decl()) return finish_module();
+                // 类型表刚变完整：立刻回放等待该类型的延迟函数（否则后续用例解析不到槽）。
+                const auto resume_at = cur_;
+                bool replayed = false;
+                for (std::size_t k = 0; !failed() && k < deferred_funcs_.size(); ++k) {
+                    cur_ = deferred_funcs_[k].second.first;
+                    if (!emit_toplevel_function()) return finish_module();
+                    replayed = true;
+                }
+                if (replayed) {
+                    deferred_funcs_.clear();
+                    cur_ = resume_at;
+                }
                 continue;
             }
             // 模块级标量：`名字 : <内置标量> = <字面量>;`

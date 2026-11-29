@@ -1250,6 +1250,31 @@ auto compile_text(std::string text, std::string name, CompileOptions opt) -> Com
             dopt.max_depth = opt.max_depth;
             // 打印通道的导入表：direct 不能 import abi，这里按枚举顺序搬运。
             dopt.host = direct_host_table();
+            // 宿主模块符号（§9）：从 schema 搬到 direct（不 import abi 的结构）。
+            if (opt.host != nullptr) {
+                const auto to_val = [](abi::Scalar sc) {
+                    switch (sc) {
+                        case abi::Scalar::i64: return wasm::ValType::i64;
+                        case abi::Scalar::f64: return wasm::ValType::f64;
+                        default: return wasm::ValType::i32;
+                    }
+                };
+                for (const auto& hm : opt.host->modules) {
+                    for (const auto& s : hm.symbols) {
+                        direct::Options::HostSym hs{};
+                        hs.module = hm.name;
+                        hs.name = s.name;
+                        hs.link_name = s.link_name;
+                        hs.is_constant = s.is_constant;
+                        hs.is_constructor = s.is_constructor;
+                        for (const auto p2 : s.params) hs.params.push_back(to_val(p2));
+                        for (const auto r2 : s.results) hs.results.push_back(to_val(r2));
+                        hs.const_bits = s.const_bits;
+                        hs.const_type = s.results.empty() ? wasm::ValType::i32 : to_val(s.results[0]);
+                        dopt.host_syms.push_back(std::move(hs));
+                    }
+                }
+            }
             // 多模块（§8）：脚本模块导入表 + 依赖模块身份由 driver 决定。
             dopt.modules = opt.modules;
             dopt.export_all = opt.export_all;

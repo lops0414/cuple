@@ -161,6 +161,21 @@ struct Options {
     std::uint32_t max_depth{4096};
     /// 是否把 `int` 当作 `i32` 的别名（语言本体如此，默认开）。
     bool allow_type_alias{true};
+    /// 宿主模块符号的导入下标（"mod::link_name" → funcidx）。
+    std::map<std::string, std::uint32_t> host_sym_funcidx_{};
+    /// 宿主模块符号（§9）：`import cpp.<mod>;` 之后 `<mod>::name` 的调用/常量。
+    struct HostSym {
+        std::string module;      ///< "host_demo"（导入模块名是 "cpp." + module）
+        std::string name;        ///< 脚本侧名字（重载时可能重复）
+        std::string link_name;   ///< wasm import 的 field
+        bool is_constant{false};
+        bool is_constructor{false};
+        std::vector<wasm::ValType> params{};
+        std::vector<wasm::ValType> results{};
+        std::uint64_t const_bits{0};
+        wasm::ValType const_type{wasm::ValType::empty};
+    };
+    std::vector<HostSym> host_syms{};
     /// 宿主打印通道（`std::println`/`std::print` 的导入）。下标 = `HostFn` 的枚举值。
     /// 空表 ⇒ `std::print*` 不在子集内（整文件回退到 AST 路径，而不是发一个坏模块）。
     std::array<HostImport, static_cast<std::size_t>(HostFn::count)> host{};
@@ -903,6 +918,9 @@ private:
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};
     /// 宿主导入的 funcidx（`kNoSlot` = 未登记）。只在顶层预扫描里一次填满。
     std::array<std::uint32_t, static_cast<std::size_t>(HostFn::count)> host_idx_{};
+    std::vector<std::string> host_modules_used_{};
+    /// 宿主模块符号的导入下标（"mod::name" → funcidx）。
+    std::map<std::string, std::uint32_t> host_sym_funcidx_{};
     /// 脚本模块导入的 funcidx：`module_funcidx_[模块下标][导出下标]`。
     /// 与宿主导入同一次预扫描里填满；`kNoSlot` = 未登记（不会发生，防御内部错序）。
     std::vector<std::vector<std::uint32_t>> module_funcidx_{};
@@ -4980,6 +4998,12 @@ auto Emitter::prescan_host() -> bool {
             (text == "try" && next == Tok::l_brace)) {
             saw_exceptions_ = true;
         }
+        // 宿主模块导入：`import cpp.<mod>;`（§9.2 Facade）。
+        if (tok.kind == Tok::kw_import && i + 3 < toks().size() &&
+            ts_.text_of(toks()[i + 1]) == "cpp" && toks()[i + 2].kind == Tok::dot &&
+            toks()[i + 3].kind == Tok::identifier) {
+            host_modules_used_.push_back(std::string{ts_.text_of(toks()[i + 3])});
+        }
         if (text == "std" && next == Tok::colon_colon && i + 2 < toks().size() &&
             toks()[i + 2].kind == Tok::identifier) {
             const auto name = ts_.text_of(toks()[i + 2]);
@@ -5064,6 +5088,17 @@ auto Emitter::prescan_host() -> bool {
         set(HostFn::mutex_unlock);
     }
     if (saw_exceptions_ || has_make_unique) set(HostFn::alloc_runtime);
+    // 宿主模块符号：按 schema 一次性登记导入（wasm 导入排在本地函数之前）。
+    for (const auto& mod : host_modules_used_) {
+        for (const auto& hs : opt_.host_syms) {
+            if (hs.module != mod) continue;
+            wasm::FuncType ft{};
+            for (const auto v : hs.params) ft.params.push_back(v);
+            for (const auto v : hs.results) ft.results.push_back(v);
+            const auto idx = builder_.import_func("cpp." + mod, hs.link_name, ft);
+            host_sym_funcidx_[mod + "::" + hs.name] = idx;
+        }
+    }
     // 表必须由 driver 填满（名字/签名只有 abi 一份来源）。
     for (std::size_t k = 0; k < host_idx_.size(); ++k) {
         if (need[k] && opt_.host[k].name.empty()) {
@@ -5968,6 +6003,55 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
         }
         case Tok::identifier: {
             const auto name = ts_.text_of(tok);
+            // 宿主模块符号（§9）：`host_demo::sqrt(2.0)` / `host_demo::MAX_BUFFER`。
+            if (kind(1) == Tok::colon_colon && kind(2) == Tok::identifier) {
+                const std::string q = std::string{ts_.text_of(at())} + "::" +
+                                      std::string{ts_.text_of(at(2))};
+                const Options::HostSym* hs = nullptr;
+                for (const auto& s2 : opt_.host_syms) {
+                    if (s2.module + "::" + s2.name == q) {
+                        hs = &s2;
+                        break;
+                    }
+                }
+                if (hs != nullptr && hs->is_constant) {
+                    (void)take();
+                    (void)take();
+                    (void)take();
+                    if (hs->const_type == wasm::ValType::i64) {
+                        cb_.i64_const(static_cast<std::int64_t>(hs->const_bits));
+                    } else if (hs->const_type == wasm::ValType::f64) {
+                        cb_.f64_const(std::bit_cast<double>(hs->const_bits));
+                    } else {
+                        cb_.i32_const(static_cast<std::int32_t>(hs->const_bits));
+                    }
+                    out = ValueTy{hs->const_type};
+                    return true;
+                }
+                if (hs != nullptr && host_sym_funcidx_.contains(q) && kind(3) == Tok::l_paren) {
+                    (void)take();
+                    (void)take();
+                    (void)take();
+                    if (!match(Tok::l_paren)) return bail("宿主调用缺少 '('");
+                    std::vector<std::uint32_t> als{};
+                    for (std::size_t k = 0; k < hs->params.size(); ++k) {
+                        if (k > 0 && !match(Tok::comma)) {
+                            return bail("宿主调用的实参个数与签名不符");
+                        }
+                        ValueTy a{};
+                        if (!emit_expr(a, hs->params[k])) return false;
+                        if (!coerce(a, hs->params[k])) return false;
+                        const auto l = alloc_local(hs->params[k]);
+                        cb_.local_set(l);
+                        als.push_back(l);
+                    }
+                    if (!match(Tok::r_paren)) return bail("宿主调用缺少 ')'");
+                    for (const auto l : als) cb_.local_get(l);
+                    cb_.call(host_sym_funcidx_.at(q));
+                    out = ValueTy{hs->results.empty() ? wasm::ValType::empty : hs->results[0]};
+                    return true;
+                }
+            }
             if (kind(1) == Tok::colon_colon && kind(2) == Tok::identifier &&
                 kind(3) == Tok::l_paren) {
                 // 命名空间函数调用：`util::f(...)`

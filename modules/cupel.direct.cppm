@@ -871,6 +871,8 @@ private:
                         std::uint32_t cmp_funcidx) -> bool;
     /// 发射被提升的 lambda 函数体（模块收尾）。
     auto emit_lambda_bodies() -> bool;
+    /// 通用 lambda（回调）：`:(params) [-> R] = { body }` → 内部函数 + funcref 槽号。
+    auto parse_callback_lambda(ValueTy& out) -> bool;
     auto emit_return(bool& terminates) -> bool;
     auto emit_binding() -> bool;
     /// `a += b` 等复合赋值：用户类型走 `operator@=` 成员函数，标量走 load/op/store。
@@ -920,6 +922,8 @@ private:
     /// vtable：类型下标 → 数据段偏移（虚方法表：方法 funcidx + 虚析构）。
     std::map<std::uint32_t, std::uint32_t> vtable_addr_{};
     std::vector<PendingVptr> pending_vptr_{};
+    /// funcref 表（槽 → funcidx；槽 0 留空，回调槽号从 1 开始）。
+    std::vector<std::uint32_t> funcref_funcidxs_{};
     /// 字符串常量池（数据段）：与 AST 路径同布局，去重同 AST 的 `intern_string`。
     std::string string_blob_{};
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};

@@ -187,7 +187,7 @@ FEAT-GC-003	§22.6	托管对象的析构降级为 finalizer：时机在回收时
 FEAT-GC-004	§5	GC 统计经 C++ Vm::gc_stats() 只读访问器（脚本侧无 GC API）；分配压力自动触发	done	Tests/Unit/lang/gc_test.cpp	2
 FEAT-GC-005	§8	`std::optional<T>`（T 为图类型时是 4 字节句柄、0=空）与托管元素容器：vector<Node> 存句柄、`this` 表达式、容器不持元素析构	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-015	§22.2	图类型由类型引用图自动判定（自环/SCC>1）：无引用边的类型零 GC 分配，自引用类型走 GC 堆并按句柄访问	done	Tests/Unit/lang/gc_test.cpp	1
-FEAT-GC-016	§22.2	`@managed` 已在 v0.21 删除：写旧标注报 E_SEMA_0201 并提示改用自引用字段	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-016	§22.2	旧的引用语义标注已在 v0.21 删除：写旧标注报 E_SEMA_0201 并提示改用自引用字段	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-017	§22.5	图类型不得持有资源字段（fd/锁/不可拷贝句柄）：编译期 E_SEMA_0201（不变式 I3）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-018	§22.4	`--dump-object-kinds` 的判定语料：Vec2=value / Node·Tree=graph / FileHolder=resource	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-019	§22.3.1	销毁时机 1/4：局部作用域出口、break/continue、提前 return、move 参数在被调用方作用域结束	done	Tests/Unit/lang/gc_test.cpp	1
@@ -205,10 +205,10 @@ FEAT-GC-009	§19.2	GC 高压吞吐冒烟：1 万节点链 + 2 万垃圾在 30s �
 FEAT-GC-010	§5.2	GOGC 触发公式：goal = max(64 KiB, 上轮存活 × 2)，每轮结束后重算	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-011	§5.2	GC assist：标记期分配者/安全点分摊标记工作（assist_marks/assist_calls 可观测）	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-STRESS-001	§5.2	`CUPEL_GC_STRESS`：每 64 次分配启动一轮异步回收	done	Tests/Unit/lang/gc_test.cpp	1
-FEAT-GC-STRESS-003	§5.2	函数返回的 @managed 对象逃逸后 stress 下仍存活	done	Tests/Unit/lang/gc_test.cpp	1
+FEAT-GC-STRESS-003	§5.2	函数返回的 图类型对象逃逸后 stress 下仍存活	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-SUSPEND-001	§5.3	挂起 fiber 的 locals/stack/exns 是 GC 根	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-GC-STRESS-002	§9.6	宿主 root 固定对象在 GC stress 下保活，释放后死亡	done	Tests/Unit/lang/interop_test.cpp	1
-FEAT-GC-012	§5.4	cupel.gcmap 自定义节：@managed 对象字段位图 + vector<managed> 递归 trace；vector 里的子对象在 GC 后仍存活	done	Tests/Unit/lang/gc_test.cpp	4
+FEAT-GC-012	§5.4	cupel.gcmap 自定义节：图类型对象字段位图 + vector<managed> 递归 trace；vector 里的子对象在 GC 后仍存活	done	Tests/Unit/lang/gc_test.cpp	4
 FEAT-GC-013	§5.3	操作数栈根：动态句柄标记（alloc/local/global/call/句柄 load/分支）+ 载入值不保守扫描；栈上句柄在 GC 后存活	done	Tests/Unit/lang/gc_test.cpp	1
 FEAT-SCHED-001	§6.5	worker 池：atomic 自旋队列 + counting_semaphore 唤醒 + binary_semaphore 完成；4 worker 并行/单 worker 串行	done	Tests/Unit/lang/worker_pool_test.cpp	2
 FEAT-SCHED-002	§6.5	fork_for_thread：私有 Vm 共享 SharedState，shared 全局跨 fork 可见	done	Tests/Unit/lang/worker_pool_test.cpp	1
@@ -287,7 +287,7 @@ FEAT-STD-012	§8	std::map contains(key) / erase(key)（缺键 no-op）	done	Test
 FEAT-STD-013	§8	std::map 下标直接赋值 `m[k] = v`（与 `+=` 并存）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-014	§8	vector.clear / vector.empty（直接读写 12 字节头的 len）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-015	§8	std::set erase(v) / clear()	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-STD-016	§8	optional<@managed>.has_value / value_or（空取默认值）	done	Tests/Unit/lang/container_test.cpp	1
+FEAT-STD-016	§8	optional<图类型>.has_value / value_or（空取默认值）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-017	§8	string.to_upper / to_lower（ASCII 大小写）	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-018	§8	string.insert(pos,text) / erase(pos,len)	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-STD-019	§8	string.split(sep) -> vector<string>（保留空段）	done	Tests/Unit/lang/container_test.cpp	1
@@ -536,8 +536,8 @@ FEAT-FNVAL-001	§2.8	函数名作为值传给函数类型形参（lower 生成 `
 FEAT-FNVAL-002	§2.8	通过函数值间接调用：`f(x)` → call_indirect(sig, 表 1)，两个不同函数各走一次	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-003	§2.8	函数值存变量（`f := dbl`）后间接调用	done	Tests/Unit/lang/container_test.cpp	1
 FEAT-FNVAL-004	§2.8	嵌套函数类型返回值 `() -> ((i64) -> i64)`：返回函数值并间接调用（分组函数类型解析）	done	Tests/Unit/lang/container_test.cpp	1
-FEAT-F4-GC-001	§6.7	GC 数据面互斥量收拢到 SharedState：4 worker 并发分配 @managed（4×400）不再堆损坏	done	Tests/Unit/lang/scheduler_test.cpp	1
-FEAT-F4-GC-002	§6.7	线程体及其调用链里分配 @managed 合法（原编译期 E_SEMA_0201 解除），join 正常返回	done	Tests/Unit/lang/scheduler_test.cpp	1
+FEAT-F4-GC-001	§6.7	GC 数据面互斥量收拢到 SharedState：4 worker 并发分配图类型（4×400）不再堆损坏	done	Tests/Unit/lang/scheduler_test.cpp	1
+FEAT-F4-GC-002	§6.7	线程体及其调用链里分配图类型 合法（原编译期 E_SEMA_0201 解除），join 正常返回	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-GC-004	§6.7	主执行体 join 等待期间服务延迟回收：worker 活跃期的垃圾不再无限堆积（300k 次分配 22 轮回收）	done	Tests/Unit/lang/scheduler_test.cpp	1
 FEAT-F4-YIELD-001	§6.4	fiber 里的 `atomic.wait` 让出执行体（参数压回栈 + call 回退重放），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1
 FEAT-F4-LOCK-001	§6.2	`cv.wait` 等待时释放 unique_lock、唤醒后重取；有其它可运行执行体时优先让出（同一套重放机制），blocked_host_waits 为 0	done	Tests/Unit/lang/driver_diff_test.cpp	1

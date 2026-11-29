@@ -53,7 +53,7 @@ struct Ran {
 
 }  // namespace
 
-// FEAT-F4-GC-001：多个 worker（各自私有 `Vm`、共享 `SharedState`）并发分配 `@managed`。
+// FEAT-F4-GC-001：多个 worker（各自私有 `Vm`、共享 `SharedState`）并发分配图类型。
 //
 // 修复前：GC 数据面（`gc_objects` / `gc_free` / `gc_index`）的互斥量是**每个 Vm 一份**
 // （`gc_thread_->mu`），而这些容器放在共享的 `SharedState` 里——两把不同的锁保护同一个
@@ -94,7 +94,7 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.rc, std::int64_t{0});
 }
 
-// FEAT-F4-GC-002：线程体**及其调用链**里分配 `@managed` 合法（v0.3 曾是编译期错误
+// FEAT-F4-GC-002：线程体**及其调用链**里分配图类型合法（v0.3 曾是编译期错误
 // `E_SEMA_0201`，因为 GC 数据面不是线程安全的）。分配结果要能正常返回值。
 CUPEL_TEST(scheduler, thread_body_managed_alloc_and_call_chain) {
     auto r = run_source(R"(

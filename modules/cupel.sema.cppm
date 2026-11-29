@@ -350,7 +350,7 @@ struct TypeInfo {
     bool is_interface{false};  // @interface：动态派发（v0.4 交付，v0.1 只登记）
     /// §22：含虚函数的类型（不只是 @interface）——对象首位是 vptr，调用走 call_indirect。
     bool is_polymorphic{false};
-    /// @managed（§5/§22.5）：引用语义 + 由 GC 回收。变量与成员里存的是 4 字节句柄，
+    /// 图类型（§5/§22.5）：引用语义 + 由 GC 回收。变量与成员里存的是 4 字节句柄，
     /// `size/align` 仍然是**对象载荷**尺寸（分配器要用），但 `size_align_of` 对
     /// 托管类型的引用返回 {4,4}——两者必须分开看，否则帧会为句柄留出整个对象。
     bool is_managed{false};
@@ -935,7 +935,7 @@ private:
             for (std::size_t i = 0; i < argc && ok; ++i) {
                 const auto kind = hs->params[i + drop_head];
                 if (kind == abi::Scalar::handle) {
-                    ++score;  // 具体是否 @managed 由 check_host_args 判定
+                    ++score;  // 具体是否图类型 由 check_host_args 判定
                     continue;
                 }
                 if (kind == abi::Scalar::callback) {
@@ -1000,7 +1000,7 @@ private:
             const auto arg = (i + 1 < cs.size()) ? cs[i + 1] : kNoNode;
             const auto got = ats[i];
             if (kind == abi::Scalar::handle) {
-                // 宿主持有的脚本对象句柄：实参必须是 @managed / optional<@managed>。
+                // 宿主持有的脚本对象句柄：实参必须是 图类型 / optional<图类型>。
                 const auto gt = ast_.type(got);
                 bool ok = false;
                 if (gt.prim == Prim::user) {
@@ -1011,7 +1011,7 @@ private:
                 }
                 if (got != kInvalidTypeId && !ok) {
                     error_at(ErrCode::sema_type_mismatch, arg,
-                             "宿主 handle 形参需要 @managed 对象实参");
+                             "宿主 handle 形参需要图类型对象实参");
                 }
                 continue;
             }
@@ -1207,7 +1207,7 @@ private:
         // 枚举类型规范化必须在 layout_type 之前：布局按 prim 判定标量/聚合，
         // 池里还是 `user` 的枚举会被当成用户对象（要对象槽、要析构）。
         canonicalize_enums();
-        classify_graph_types();  // §22.2：图类型由类型引用图自动判定（v0.21 起没有 @managed）
+        classify_graph_types();  // §22.2：图类型由类型引用图自动判定（v0.21 起没有旧标注）
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) layout_type(i);
         for (std::uint32_t i = 0; i < result_.types.size(); ++i) build_vtable(i);
     }
@@ -1486,14 +1486,8 @@ private:
                 ti.name = n.a;
                 ti.is_value = (n.flags & kFlagValueType) != 0;
                 ti.is_interface = (n.flags & kFlagInterface) != 0;
-                // §22.2（v0.21）：`@managed` 已删除——图类型由类型引用图自动判定
-                // （自环 / SCC > 1），用户不标注。保留报错而不是静默忽略：旧写法看起来
-                // "还在生效"会让人误判语义（真判定已改为形状驱动）。
-                if ((n.flags & kFlagManaged) != 0) {
-                    error_at(ErrCode::sema_type_mismatch, c,
-                             "@managed 已在 v0.21 删除：图类型由类型引用图自动判定（§22.2），"
-                             "写成自引用字段即可（例如 next: std::optional<T>）");
-                }
+                // §22.2（v0.21）：旧的引用语义标注已删除，图类型由类型引用图自动判定
+                // （自环 / SCC > 1），用户不标注。旧写法的拒绝诊断在解析层给出。
                 const auto idx = static_cast<std::uint32_t>(result_.types.size());
                 types_by_name_.emplace(n.a, idx);
                 type_by_decl_.emplace(c, idx);
@@ -1610,7 +1604,7 @@ private:
         return kNoType;
     }
 
-    /// `@managed` 类型的引用（变量/成员/形参/返回值）：语义上是一个 GC 句柄。
+    /// `图类型` 的引用（变量/成员/形参/返回值）：语义上是一个 GC 句柄。
     [[nodiscard]] auto is_managed_type(TypeId t) const -> bool {
         const auto idx = type_index_of(t);
         return idx != kNoType && result_.types[idx].is_managed;
@@ -1639,7 +1633,7 @@ private:
         if (r.prim == Prim::user) {
             auto it = types_by_name_.find(r.pointee);
             if (it == types_by_name_.end()) return {4, 4};
-            // @managed 的引用只有 4 字节句柄：成员/局部/形参都按这个宽度排布。
+            // 图类型的引用只有 4 字节句柄：成员/局部/形参都按这个宽度排布。
             // 对象载荷尺寸由 layout_type 单独给出（分配器读 ti.size）。
             layout_type(it->second);
             if (result_.types[it->second].is_managed) return {4, 4};
@@ -1685,7 +1679,7 @@ private:
         for (const auto a : ast_.type_args_at(r.args)) collect_ref_users(a, out);
     }
 
-    /// §22.2：按**类型引用图**自动判定图类型（v0.21 删除了 `@managed`）。
+    /// §22.2：按**类型引用图**自动判定图类型（v0.21 删除了旧标注）。
     ///
     /// 规则：内联字段（值类型成员、容器元素、optional 元素）与 `*T` 字段都算边；
     /// 若类型 `T` 在图中可达自身（自环或所在 SCC > 1），则整条 SCC 都是**图类型**：
@@ -2711,7 +2705,7 @@ private:
                 if (!param_nodes(fn).empty() && param_nodes(fn)[0] != c) {
                     error_at(ErrCode::sema_type_mismatch, c, "this 必须是第一个参数");
                 }
-                // @managed 的 `this` 就是 4 字节句柄（值语义），不是指向对象的指针；
+                // 图类型的 `this` 就是 4 字节句柄（值语义），不是指向对象的指针；
                 // 其它类型的 this 仍按地址（指针）处理。
                 const auto pt = is_managed_type(t_user(current_type_))
                                     ? t_user(current_type_)
@@ -2930,7 +2924,7 @@ private:
             }
         }
 
-        // 按值返回用户类型 → sret。托管类型（@managed）返回的是 4 字节句柄，
+        // 按值返回用户类型 → sret。托管类型（图类型）返回的是 4 字节句柄，
         // 不是对象副本，因此**不走** sret：句柄天然就是一个标量返回值。
         // std::vector<T> 也是聚合（12 字节头），按值返回同样走 sret。
         // std::span<T> 同样是 12 字节头（ptr,len,cap=0），但视图不拥有缓冲：
@@ -3314,7 +3308,7 @@ private:
         }
         const auto t = ast_.type(to);
         const auto f = ast_.type(from);
-        // `std::optional<T>`（v0.3：T 限 @managed）：可以吸收一个 T 的句柄，
+        // `std::optional<T>`（v0.3：T 限图类型）：可以吸收一个 T 的句柄，
         // 也可以与同型 optional 互赋（同型已在上面处理）；0 = 空。
         if (t.prim == Prim::optional_) {
             const auto args = ast_.type_args_at(t.args);
@@ -6961,7 +6955,7 @@ private:
                 }
                 // optional 元素的载荷边界与 `optional<T>` 的装箱通道同源：
                 // 只有能装进 16 字节箱的标量 / string / 指针（is_optional_payload），
-                // 或 @managed（句柄本身即值、不装箱）可以当元素。用户值类型 / 容器的
+                // 或图类型（句柄本身即值、不装箱）可以当元素。用户值类型 / 容器的
                 // optional 还没有"箱里怎么放"的约定，明确拒绝而不是写出半套表示。
                 if (ast_.type(vargs[0]).prim == Prim::optional_) {
                     const auto oa = ast_.type_args_at(ast_.type(vargs[0]).args);
@@ -6972,7 +6966,7 @@ private:
                     if (!payload_ok) {
                         error_at(ErrCode::low_unsupported, call,
                                  std::format("std::vector<{}> 暂不支持：optional 的载荷目前"
-                                             "只能是标量 / std::string / 指针 / @managed",
+                                             "只能是标量 / std::string / 指针 / 图类型",
                                              tname(vargs[0])));
                         return kInvalidTypeId;
                     }
@@ -7038,7 +7032,7 @@ private:
                     if (!boxable) {
                         error_at(ErrCode::low_unsupported, call,
                                  std::format("'{}.{}' 不支持 {}：optional 的载荷目前"
-                                             "只能是标量 / std::string / 指针 / @managed"
+                                             "只能是标量 / std::string / 指针 / 图类型"
                                              "（没有 16 字节箱表示）",
                                              tname(lt), ast_.name_text(mname), tname(lt)));
                         return kInvalidTypeId;
@@ -8053,7 +8047,7 @@ private:
                         if (!boxable) {
                             error_at(ErrCode::low_unsupported, call,
                                      std::format("std::fill 不支持 {}：optional 的载荷目前"
-                                                 "只能是标量 / std::string / 指针 / @managed"
+                                                 "只能是标量 / std::string / 指针 / 图类型"
                                                  "（没有 16 字节箱表示）",
                                                  tname(elem)));
                         }

@@ -27,7 +27,11 @@ import sys
 
 
 def run(cmd: list[str]) -> str:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
+    # Windows 默认按 ANSI 代码页（中文机器是 GBK）解码子进程输出，而 cupel-bench 的
+    # 输出全是 UTF-8 中文：解码失败会让读取线程抛异常、stdout 变成 None，
+    # 随后 `out.splitlines()` 直接 AttributeError（曾表现为"门禁莫名其妙红了"）。
+    return subprocess.run(cmd, capture_output=True, text=True, check=False,
+                          encoding="utf-8", errors="replace").stdout
 
 
 def clusters(bench: str) -> list[dict]:

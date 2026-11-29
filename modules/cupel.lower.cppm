@@ -1114,8 +1114,8 @@ private:
     }
 
     /// `cupel.gcmap` 载荷：每个 sema 类型一条字段位图（layout id = 下标 + 1）。
-    /// 只登记"会被 GC 扫描的字段"：@managed 句柄、optional<@managed>、
-    /// vector<…@managed>（嵌套层数），其余字段留空。
+    /// 只登记"会被 GC 扫描的字段"：图类型句柄、optional<图类型>、
+    /// vector<…图类型>（嵌套层数），其余字段留空。
     [[nodiscard]] auto build_gc_layout_payload() const -> std::vector<std::uint8_t> {
         std::vector<std::uint8_t> out{};
         const auto put32 = [&out](std::uint32_t v) {
@@ -1284,7 +1284,7 @@ private:
         bool need_optional = false;
         // 程序里只要出现 optional<T>，成员槽/元素槽的覆盖写就可能发 gc_barrier
         // （`lower_member_assign` 与下标赋值对 prim == optional_ 的槽一律先屏障，
-        // 箱子句柄按保守根处理）。旧实现只在"定义了 @managed 类型"时才登记这个
+        // 箱子句柄按保守根处理）。旧实现只在"定义了图类型"时才登记这个
         // 导入，于是纯值类型里的 `h.o = 5` 会在 rt_index 处炸成
         // "导入 'gc_barrier' 在函数声明之后才登记"。必须在声明内部函数之前
         // 静态判定完（funcidx 空间不可变），不能等降级到赋值点才发现。
@@ -2141,7 +2141,7 @@ private:
         bool is_host{false};
         bool is_vector{false};              // std::vector<T>：帧内 {ptr,len,cap} 三格
         bool is_ptr_object{false};          // std::unique_ptr<T>：帧内一格 i32（指针，0 = 空）
-        /// @managed 的引用：帧内一格 i32（GC 句柄）。出口**不清零就会变成 GC 的假根**：
+        /// 图类型的引用：帧内一格 i32（GC 句柄）。出口**不清零就会变成 GC 的假根**：
         /// 保守扫描看到槽里残留的旧句柄，会把已经不可达的对象当成活的（§5.3）。
         bool is_managed{false};
         bool from_param{false};             // 地址由实参传入（move 参数），不由序言计算
@@ -2296,7 +2296,7 @@ private:
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::method) {
                     out.push_back(ValType::i32);
                 }
-                // @managed 构造：句柄先落一个 i32 暂存槽，再在 GC 堆上构造
+                // 图类型构造：句柄先落一个 i32 暂存槽，再在 GC 堆上构造
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor &&
                     is_managed(ast_.node(c).type)) {
                     out.push_back(ValType::i32);
@@ -2920,7 +2920,7 @@ private:
 
     /// optional<T> 的载荷集合：能按「元素真实宽度 + 位型」放进 8 字节载荷格的标量/句柄。
     /// 整数 i8..u64、bool、char8/16、f32/f64、std::string 句柄、指针（4 字节承载）。
-    /// @managed 的 T 不在集合里——它不装箱（句柄本身即值，0 = 空）。
+    /// 图类型的 T 不在集合里——它不装箱（句柄本身即值，0 = 空）。
     [[nodiscard]] static auto is_optional_payload(Prim p) noexcept -> bool {
         switch (p) {
             case Prim::int8:
@@ -3155,7 +3155,7 @@ private:
     /// 自对齐，与成员布局的 1 字节 bool 互不相干）。
     [[nodiscard]] auto vector_elem_size(TypeId elem) const -> std::uint32_t {
         if (const auto* eti = type_info(elem); eti != nullptr) {
-            // @managed 元素存的是 4 字节句柄，不是对象本体（与字段/局部同宽）。
+            // 图类型元素存的是 4 字节句柄，不是对象本体（与字段/局部同宽）。
             return eti->is_managed ? 4u : eti->size;
         }
         if (ast_.type(elem).prim == Prim::pair_) return type_size(elem);
@@ -3315,7 +3315,7 @@ private:
 
     /// 深拷贝一个值（§2.1 copy 参数 / §22.11 值语义）：
     /// - 容器成员递归克隆（vector 新缓冲、map/set 新表）；
-    /// - @managed / 字符串 / 宿主句柄按引用语义浅拷贝（只拷句柄）；
+    /// - 图类型 / 字符串 / 宿主句柄按引用语义浅拷贝（只拷句柄）；
     /// - 含 unique_ptr / 锁守卫的值类型不可拷贝（move-only，§22.2）。
     /// dst/src 用回调压地址，递归时由调用方在回调里加成员偏移。
     using PushAddr = std::function<void()>;
@@ -3409,7 +3409,7 @@ private:
         if (p == Prim::vector_) return true;
         if (p == Prim::pair_) return true;
         if (p != Prim::user) return false;
-        // @managed 元素是 4 字节句柄（值语义），不是对象地址。
+        // 图类型元素是 4 字节句柄（值语义），不是对象地址。
         const auto* ti = type_info(elem);
         return ti == nullptr || !ti->is_managed;
     }
@@ -3555,7 +3555,7 @@ private:
 
     /// `std::vector<T>{ e1, e2, … }`：一次 alloc 定容（不扩容），元素按序写入。
     /// addr_slot 是"存放 12 字节头地址"的局部——声明初始化时是对象槽，表达式位置是
-    /// 一个 scratch 地址槽。元素可以是标量、string 句柄、@managed 句柄或
+    /// 一个 scratch 地址槽。元素可以是标量、string 句柄、图类型句柄或
     /// optional<T> 的 4 字节箱句柄（裸 T 会在这里装箱；见 lower_value_as）。
     /// 聚合元素（用户类型 / 嵌套容器）需要逐个处置所有权（拷贝构造 / 头移交），
     /// 那套逻辑还没做，宁可报错也不写出一半。
@@ -3609,7 +3609,7 @@ private:
         // 也不是"有拷贝构造的用户类型"——按整块搬 + 源置空（move）来处理。
         const bool elem_is_vector = (elem_prim == Prim::vector_);
         const bool elem_is_pair = (elem_prim == Prim::pair_);
-        // @managed 元素是 4 字节句柄：与标量同样"就地求值 + 直接用 store"，
+        // 图类型元素是 4 字节句柄：与标量同样"就地求值 + 直接用 store"，
         // 不走用户类型的拷贝构造/析构路径。
         const bool elem_is_managed = (eti != nullptr && eti->is_managed);
         const bool elem_is_scalar = !elem_is_vector && !elem_is_pair &&
@@ -4146,12 +4146,12 @@ private:
         return sema_gi < static_guard_of_.size() ? static_guard_of_[sema_gi] : kNoSlot;
     }
 
-    /// `@managed` 类型的引用：4 字节 GC 句柄，分配走 gc_alloc（§5）。
+    /// `图类型` 的引用：4 字节 GC 句柄，分配走 gc_alloc（§5）。
     [[nodiscard]] auto is_managed(TypeId t) const -> bool {
         const auto* ti = type_info(t);
         return ti != nullptr && ti->is_managed;
     }
-    /// 4 字节槽是否是 GC 句柄：@managed 或 optional<@managed>。
+    /// 4 字节槽是否是 GC 句柄：图类型或 optional<图类型>。
     [[nodiscard]] auto is_gc_handle_type(TypeId t) const -> bool {
         if (is_managed(t)) return true;
         if (ast_.type(t).prim != Prim::optional_) return false;
@@ -4168,7 +4168,7 @@ private:
     [[nodiscard]] auto needs_object_slot(TypeId t) const -> bool {
         const auto p = ast_.type(t).prim;
         if (p == Prim::user) {
-            // @managed 的引用是 4 字节句柄（在 GC 堆上），不进帧、不析构（§22.5/§22.6）。
+            // 图类型的引用是 4 字节句柄（在 GC 堆上），不进帧、不析构（§22.5/§22.6）。
             const auto* ti = type_info(t);
             return ti == nullptr || !ti->is_managed;
         }
@@ -4226,7 +4226,7 @@ private:
                 note_default_type(n.type);
             } else if (n.kind == NodeKind::call) {
                 // `f(Tracked())`：实参位置的构造需要一个帧内临时对象。
-                // `@managed` 例外：它分配在 GC 堆上，句柄本来就是一个值（§5）。
+                // `图类型` 例外：它分配在 GC 堆上，句柄本来就是一个值（§5）。
                 auto ccs = ast_.children(c);
                 if (!ccs.empty()) {
                     const auto sym = sema_.symbols[ccs[0]];
@@ -4271,7 +4271,7 @@ private:
                         add_temp_slot(c, n.type);
                     }
                 }
-                // 构造调用（含 @managed）：lower_call 会把该类型的成员默认值内联进本帧。
+                // 构造调用（含图类型）：lower_call 会把该类型的成员默认值内联进本帧。
                 if (!ccs.empty() && sema_.symbols[ccs[0]].kind == sema::SymKind::ctor) {
                     note_default_type(n.type);
                 }
@@ -4581,7 +4581,7 @@ private:
             is_managed(info.owner_type)) {
             note_handle_local(cur_this_slot_);
         }
-        // 角色型参数：@managed / optional<@managed> 的实参槽里是 GC 句柄。
+        // 角色型参数：图类型 / optional<图类型> 的实参槽里是 GC 句柄。
         for (auto c : ast_.children(info.decl)) {
             if (ast_.node(c).kind != NodeKind::param) continue;
             const auto pt = ast_.node(c).b;
@@ -5325,7 +5325,7 @@ private:
         NodeId init = n.first_child;
 
         if (o.is_managed) {
-            // `@managed` 声明：初始化器求值出句柄（构造已经在 lower_call 里完成分配），
+            // `图类型` 声明：初始化器求值出句柄（构造已经在 lower_call 里完成分配），
             // 槽里存句柄。出口只清零，不析构——对象交给 GC（§22.5）。
             const auto want = ValType::i32;
             if (init != kNoNode) {
@@ -6101,7 +6101,7 @@ private:
                     const auto oa = ast_.type_args_at(dty.args);
                     const auto sp = ast_.type(ast_.node(init).type).prim;
                     // 载荷按元素真实宽度/位型装箱（不只是 i64/f64/string）。
-                    // 同型 optional / 默认初始化 `()`/`{}` / optional<@managed> 不装箱：
+                    // 同型 optional / 默认初始化 `()`/`{}` / optional<图类型> 不装箱：
                     // 前两者走下面的通用标量初值（0 或现成句柄），后者句柄本身即值。
                     if (oa.size() == 1 && is_optional_payload(ast_.type(oa[0]).prim) &&
                         is_optional_payload(sp)) {
@@ -6206,7 +6206,7 @@ private:
                         }
                     } else if (rt.prim == Prim::optional_) {
                         // optional<T> 的返回值与声明/赋值走同一条装箱通路（按元素真实
-                        // 宽度/位型）；同型 optional 句柄与 optional<@managed> 直接转发。
+                        // 宽度/位型）；同型 optional 句柄与 optional<图类型> 直接转发。
                         const auto oa = ast_.type_args_at(rt.args);
                         const auto et = ast_.type(ast_.node(e).type);
                         if (oa.size() == 1 && is_optional_payload(ast_.type(oa[0]).prim) &&
@@ -8763,7 +8763,7 @@ private:
             return lower_method_call(e, callee, cs, sym.index);
         }
         if (sym.kind == sema::SymKind::ctor) {
-            // `@managed`：对象分配在 GC 堆上，表达式的结果是 4 字节句柄（§5）。
+            // `图类型`：对象分配在 GC 堆上，表达式的结果是 4 字节句柄（§5）。
             // 与 unique_ptr 的差别只有两点：分配走 gc_alloc、没有 delete；
             // 析构函数不在这里调用，它被登记成 finalizer（§22.6）。
             const auto ctor_type = ast_.node(e).type;
@@ -8773,7 +8773,7 @@ private:
                 const auto slot = scratch_local(ValType::i32);
                 if (slot == kNoSlot) {
                     error(ErrCode::low_unsupported, e,
-                          "内部错误：@managed 构造需要 1 个临时局部，预扫描没算够");
+                          "内部错误：图类型构造需要 1 个临时局部，预扫描没算够");
                     emit_default(want);
                     return want;
                 }
@@ -10819,7 +10819,7 @@ private:
             }
             case sema::Builtin::optional_has_value: {
                 // 所有 optional 的值表示都是句柄：装箱标量/string 的**箱句柄**、
-                // 或 optional<@managed> 的 GC 句柄；0 = 空。接收者只求值一次
+                // 或 optional<图类型> 的 GC 句柄；0 = 空。接收者只求值一次
                 //（旧实现按 i64/string/其余分两套，且 scalar 分支会把接收者求值两次）。
                 const auto& cal = ast_.node(cs[0]);
                 const auto recv = cal.kind == NodeKind::member ? cal.first_child : kNoNode;
@@ -10872,7 +10872,7 @@ private:
                 }
                 const auto elem = oa[0];
                 if (is_managed(elem)) {
-                    // optional<@managed>：不装箱，句柄本身就是值（0 = 空，上面已 trap）。
+                    // optional<图类型>：不装箱，句柄本身就是值（0 = 空，上面已 trap）。
                     cb_->local_get(h);
                     return ValType::i32;
                 }
@@ -10932,7 +10932,7 @@ private:
                     pop_ctrl();
                     return vt;
                 }
-                // 未装箱的 optional<@managed>（句柄本身即值）与防御性回退：
+                // 未装箱的 optional<图类型>（句柄本身即值）与防御性回退：
                 // handle != 0 ? handle : 默认。
                 cb_->local_get(h);
                 cb_->i32_const(0);
@@ -10970,7 +10970,7 @@ private:
                     if (oa.size() == 1) elem = oa[0];  // 以 optional 的元素类型为准
                 }
                 if (cs.size() > 1 && elem != kInvalidType && is_managed(elem)) {
-                    // optional<@managed>：不装箱，句柄直接存（与赋值同语义）。
+                    // optional<图类型>：不装箱，句柄直接存（与赋值同语义）。
                     const auto got = lower_expr(cs[1], ValType::i32);
                     coerce(*cb_, got, ValType::i32);
                     cb_->local_set(sym.index);

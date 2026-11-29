@@ -41,8 +41,8 @@ enum class Rt : std::uint8_t {
     mem_copy = 19,     // (i32 dst, i32 src, i32 bytes) -> ()
     /// 定点浮点打印（§2.1 插值里的 `(x:.2f)$`）：位数由脚本侧给。
     print_f64_fixed = 20,  // (f64 v, i32 decimals) -> ()
-    // —— 托管堆（§5 GC：@managed 的唯一分配来源）——
-    /// `@managed` 对象分配：返回载荷地址（4 字节句柄），16 字节对齐。
+    // —— 托管堆（§5 GC：图类型的唯一分配来源）——
+    /// 图类型对象分配：返回载荷地址（4 字节句柄），16 字节对齐。
     /// 第二个实参是 finalizer 的 wasm 函数索引（0 = 没有 finalizer）。
     gc_alloc = 21,        // (i32 size, i32 fin_func, i32 layout) -> i32 handle
     gc_collect = 22,      // () -> ()            显式触发一次标记-清除
@@ -347,7 +347,7 @@ enum class Rt : std::uint8_t {
     /// 语义边界（§22.1 I1：同一个对象只能有一种清理机制）：
     ///   - `std::make_unique<T>` **自己**是对象的静态终点（作用域出口调用 T 的析构），
     ///     因此这里 `fin` 传 0——GC 回收点不再调用第二次析构；
-    ///   - lower 的 `@managed` 构造点（T 是图类型、变量里存 4 字节句柄）传真实的
+    ///   - lower 的 图类型构造点（T 是图类型、变量里存 4 字节句柄）传真实的
     ///     析构索引 `fin`，销毁终点是 GC（§22.6），与 `gc_alloc` 完全一致。
     /// `layout` 是 `cupel.gcmap` 的 layout id（0 = 保守扫描整块载荷）。
     alloc_graph = 220,

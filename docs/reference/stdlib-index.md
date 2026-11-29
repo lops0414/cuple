@@ -34,7 +34,7 @@
 | `FEAT-STD-013` | std::map 下标直接赋值 `m[k] = v`（与 `+=` 并存） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-014` | vector.clear / vector.empty（直接读写 12 字节头的 len） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-015` | std::set erase(v) / clear() | done | `Tests/Unit/lang/container_test.cpp` |
-| `FEAT-STD-016` | optional<@managed>.has_value / value_or（空取默认值） | done | `Tests/Unit/lang/container_test.cpp` |
+| `FEAT-STD-016` | optional<图类型>.has_value / value_or（空取默认值） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-017` | string.to_upper / to_lower（ASCII 大小写） | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-018` | string.insert(pos,text) / erase(pos,len) | done | `Tests/Unit/lang/container_test.cpp` |
 | `FEAT-STD-019` | string.split(sep) -> vector<string>（保留空段） | done | `Tests/Unit/lang/container_test.cpp` |

@@ -291,7 +291,7 @@ public:
     ///   - `graph_bytes`：**用户图类型对象**的载荷（走 `cupel.alloc_graph`，带对象头、
     ///     被 GC 扫描）——这是"用户选择了 GC 语义"的唯一来源。**累计分配（只增）**，
     ///     在分配点独立累加，不再是从 GC 分区总量派生的别名。lower 产物里的
-    ///     `@managed` 构造点与 `make_unique` 的"用户对象"都走这个入口；手工模块
+    ///     图类型构造点与 `make_unique` 的"用户对象"都走这个入口；手工模块
     ///     直调 `gc_alloc` 的字节不计入这里（因此 `graph_bytes <= total_bytes`）。
     ///   - `storage_bytes`：容器/字符串的原始存储（`cupel.alloc` 与解释器内部
     ///     `str_*`/`vector_*` 的缓冲分配，无对象头）——有容器就有它，与"用户选了 GC"正交。
@@ -1012,7 +1012,7 @@ struct SharedState {
         std::vector<std::uint64_t> shared_values{};
         /// GC 数据面的**唯一**锁：数据面下面这些容器是所有 worker 共享的，
         /// 锁必须跟着数据走。曾经锁在 `Vm::gc_thread_->mu`（每 Vm 一把），
-        /// 两个 worker 并发分配 `@managed` 时用两把不同的锁保护同一个 vector ——
+        /// 两个 worker 并发分配图类型 时用两把不同的锁保护同一个 vector ——
         /// 实测直接堆损坏（0xC0000374，FEAT-F4-GC-001 的最小复现 4×400）。
         /// AGENTS 0.1 例外：对象表/free 表/内存增长必须在同一临界区里保持一致，
         /// 且临界区内会调用 host_alloc（递归）；已登记 docs/deviations.md。
@@ -8359,7 +8359,7 @@ auto Vm::exec(std::uint32_t entry, std::span<const std::uint64_t> args, RunOptio
         // GC 事件纪元快路径：常态只读一个 relaxed 原子（只读缓存行，各核各持副本），
         // stop 请求 / deferred / finalizer 入队都会推进纪元，届时才进完整安全点。
         // **必须每指令检查**：批量化会让 finalizer 在程序退出前得不到执行
-        // （2026-11-27 实测：docs 的 @managed 环示例因此丢掉两行 finalize 输出）。
+        // （2026-11-27 实测：docs 的 图类型环示例因此丢掉两行 finalize 输出）。
         const auto gc_epoch_now = shared_->gc_epoch.load(std::memory_order_relaxed);
         if (gc_epoch_now != gc_seen_epoch_ || ctx_.finalizer_active) {
             gc_seen_epoch_ = gc_epoch_now;

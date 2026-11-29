@@ -98,7 +98,7 @@ struct RanWithImports {
 
 }  // namespace
 
-// FEAT-GC-001：@managed 是引用语义。两个变量拿同一个句柄，通过一个写、另一个看得见——
+// FEAT-GC-001：图类型是引用语义。两个变量拿同一个句柄，通过一个写、另一个看得见——
 // 这正是"值语义的 RAII 做不到、而图结构需要"的那一半。
 CUPEL_TEST(gc, managed_is_reference_semantics) {
     auto r = run_source(R"(
@@ -241,7 +241,7 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"a=111 b=12\n"});
 }
 
-// v0.21 §22.2：`@managed` 已删除——图类型由类型引用图自动判定，用户不再标注。
+// v0.21 §22.2：旧的引用语义标注已删除——图类型由类型引用图自动判定，用户不再标注。
 // 写了旧标注必须报错（否则用户会以为标注还有作用，而实际判定已改为形状驱动）。
 CUPEL_TEST(gc, managed_annotation_is_gone) {
     auto r = run_source(R"(
@@ -295,7 +295,7 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.stats.live_bytes, 0u);
 }
 
-// @managed 元素进 vector / optional：容器里存的是 4 字节句柄（值语义），
+// 图类型元素进 vector / optional：容器里存的是 4 字节句柄（值语义），
 // 取出后按句柄做成员访问；容器析构不持有这些元素的析构责任（GC 管）。
 CUPEL_TEST(gc, managed_elements_in_vector_and_optional) {
     auto r = run_source(R"(
@@ -540,7 +540,7 @@ main: () -> int = {
     CUPEL_CHECK_EQ(r.output, std::string{"kids=2 first=2 last=3\n"});
 }
 
-// gcmap 的元数据必须真的进了自定义节：@managed 类型带 vector<@managed> 字段时，
+// gcmap 的元数据必须真的进了自定义节：图类型带 vector<图类型> 字段时，
 // 解码后应看到 kind=1（vector<handle>）的字段。
 CUPEL_TEST(gc, gcmap_layout_metadata_is_emitted) {
     auto c = driver::compile_text(R"(
@@ -587,7 +587,7 @@ main: () -> int = {
     if (!m) return;
     CUPEL_CHECK(m->gc_global_map);
 }
-// gcmap 函数局部位图：@managed 局部槽必须登记为句柄根。
+// gcmap 函数局部位图：图类型局部槽必须登记为句柄根。
 CUPEL_TEST(gc, gcmap_function_local_roots_are_emitted) {
     auto c = driver::compile_text(R"(
 Node: type = {
@@ -691,7 +691,7 @@ main: () -> int = {
     CUPEL_CHECK(r.stats.runs > 0u);
     CUPEL_CHECK_EQ(r.output, std::string{"chain ok\n"});
 }
-// FEAT-GC-STRESS-003：函数返回的 @managed 对象逃逸到调用者，stress 下仍存活。
+// FEAT-GC-STRESS-003：函数返回的 图类型对象逃逸到调用者，stress 下仍存活。
 CUPEL_TEST(gc, escaped_return_survives_stress) {
 #ifdef _WIN32
 #pragma warning(push)

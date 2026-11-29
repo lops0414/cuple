@@ -937,7 +937,7 @@ main: () -> int = {
     CUPEL_CHECK(r.ran);
     CUPEL_CHECK_EQ(r.output, std::string{"a=1 b=false c=0\n"});
 }
-// FEAT-STD-016：optional<@managed>.has_value / value_or。
+// FEAT-STD-016：optional<图类型>.has_value / value_or。
 CUPEL_TEST(container, optional_has_value_and_value_or) {
     auto r = run_source(R"(
 import std;
@@ -6104,7 +6104,7 @@ main: () -> int = {
 
 // 缺口二（2026-11-27）：`optional<T>` 作为**结构体成员**赋值。旧实现在
 // `lower_member_assign` 里对 optional 槽发 gc_barrier，但导入预扫描只在
-// "定义了 @managed 类型"时登记 gc_barrier，于是纯值类型里的 `b.o = 5`
+// "定义了图类型"时登记 gc_barrier，于是纯值类型里的 `b.o = 5`
 // 报"导入 'gc_barrier' 在函数声明之后才登记"。修好后值还必须真的装箱
 // （成员槽写与实参走同一个 `lower_value_as`），否则读回仍是空的。
 // 覆盖 i64 / f64 / string 三种载荷与重置成空箱。

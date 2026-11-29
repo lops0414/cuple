@@ -1460,19 +1460,24 @@ auto Parser::parse_type_decl(std::uint32_t name, const Token& name_tok) -> coro:
         const auto text = ts_.text_of(ann);
         if (text == "value") ast_->node(node).flags |= kFlagValueType;
         else if (text == "interface") ast_->node(node).flags |= kFlagInterface;
-        else if (text == "managed") ast_->node(node).flags |= kFlagManaged;
+        // v0.21 §22.2：旧的引用语义标注已经删除（图类型由类型引用图自动判定）。
+        // 这里只保留"拒绝旧写法"的诊断：不置任何 flag、不把它当可用注解。
+        else if (text == "managed") {
+            report(ErrCode::sema_type_mismatch, ann,
+                   "`@managed` 已在 v0.21 删除：图类型由类型引用图自动判定（§22.2），"
+                   "请删除该标注");
+        }
         // §2.2 枚举：`Color: @enum type = { red; green; blue; }`（cppfront 形态）。
         else if (text == "enum") ast_->node(node).flags |= kFlagEnum;
         else {
             report(ErrCode::low_unsupported, ann,
-                   std::format("未知注解 '@{}'（支持 @value / @interface / @managed / @enum）",
-                               text));
+                   std::format("未知注解 '@{}'（支持 @value / @interface / @enum）", text));
         }
     }
     if ((ast_->node(node).flags & kFlagEnum) != 0 &&
-        (ast_->node(node).flags & (kFlagValueType | kFlagInterface | kFlagManaged)) != 0) {
+        (ast_->node(node).flags & (kFlagValueType | kFlagInterface)) != 0) {
         report(ErrCode::syn_invalid_decl, name_tok,
-               "@enum 不能与 @value / @interface / @managed 组合：枚举是独立的标量类型");
+               "@enum 不能与 @value / @interface 组合：枚举是独立的标量类型");
         co_return kNoNode;
     }
     if (!expect(Tok::kw_type)) co_return kNoNode;

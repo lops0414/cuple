@@ -144,7 +144,7 @@ enum class Prim : std::uint8_t {
     /// `{ptr, len, cap}` 头（cap 恒为 0，保留宽度以便复用容器通路），
     /// 底层元素仍属于 `std::vector<T>`；销毁视图**不**释放缓冲、不析构元素。
     span_,
-    /// `std::optional<T>`（§8）：可空值。v0.3 只支持 `T` 为 `@managed` 类型——
+    /// `std::optional<T>`（§8）：可空值。v0.3 只支持 `T` 为图类型（引用语义）——
 /// 此时它就是一个 4 字节句柄，0 = 空（与托管引用同一宽度，成员/容器里直接扫描）。
 optional_,
     /// `std::pair<A, B>`（§8）：两字段聚合，按 A/B 的真实布局排布（first 在 0）。
@@ -221,9 +221,6 @@ inline constexpr std::uint16_t kFlagNoBody = 1u << 7;
 inline constexpr std::uint16_t kFlagOverride = 1u << 8;   // `catch(_)`：捕获一切、不绑定名字（§23.2）
 /// 成员访问用的是 `->`（`p->f`）：先取出指针里的地址，再在其上做成员查找。
 inline constexpr std::uint16_t kFlagArrowAccess = 1u << 9;
-/// 类型声明带 `@managed`（§5/§22.5：引用语义 + 由 GC 回收）。
-/// 变量/成员里存的是 4 字节句柄，析构不调用、由 finalizer 取代（§22.6）。
-inline constexpr std::uint16_t kFlagManaged = 1u << 10;
 /// 模块级变量带 `shared`（§6.3）：跨线程共享；不写则每线程一份（thread-local）。
 inline constexpr std::uint16_t kFlagShared = 1u << 11;
 /// `for ch do (v)`（§6.3）：范围表达式是 `chan<T>`，收口条件是"已关闭且缓冲已空"。
@@ -608,7 +605,6 @@ private:
                 out += ' ';
                 out += name_text(n.a);
                 if ((n.flags & kFlagValueType) != 0) out += " @value";
-                if ((n.flags & kFlagManaged) != 0) out += " @managed";
                 if ((n.flags & kFlagEnum) != 0) out += " @enum";
                 break;
             default:

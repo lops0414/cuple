@@ -749,6 +749,9 @@ private:
     auto ensure_optional_type(wasm::ValType elem) -> std::uint32_t;
     /// 对堆上对象按 4 字节写零（make_unique 的零初始化）。
     auto emit_zero_at(std::uint32_t type, std::uint32_t addr_local) -> bool;
+    /// 宿主类成员（§9.3）：方法 `cls.member`、字段 `cls.member.get/.set`。
+    auto emit_host_member(const std::string& cls, std::uint32_t handle_local,
+                          std::string_view member, ValueTy& out) -> bool;
     /// 合成 `std::error` 类型（code@0 + category@8 + message@16）。
     auto ensure_error_type() -> std::uint32_t;
     /// `std::sort/unique/sum/find`（对 `std::vector<i64>` 的自由函数）。
@@ -4040,6 +4043,51 @@ auto Emitter::emit_method_invoke(std::uint32_t address_local, const MethodDef& m
     return true;
 }
 
+auto Emitter::emit_host_member(const std::string& cls, std::uint32_t handle_local,
+                               std::string_view member, ValueTy& out) -> bool {
+    const std::string base = cls + "." + std::string{member};
+    const auto lookup_sym = [&](const std::string& q) -> const Options::HostSym* {
+        for (const auto& s2 : opt_.host_syms) {
+            if (s2.module + "::" + s2.name == q) return &s2;
+        }
+        return nullptr;
+    };
+    // 方法：`p.norm(...)` → `cls.member`（第 0 个形参是 handle）
+    const auto m_it = host_sym_funcidx_.find(base);
+    if (m_it != host_sym_funcidx_.end() && kind() == Tok::l_paren) {
+        const auto* hs = lookup_sym(base);
+        if (hs == nullptr) return bail("宿主方法的签名缺失");
+        (void)take();  // '('
+        std::vector<std::uint32_t> als{};
+        for (std::size_t k = 1; k < hs->params.size(); ++k) {
+            if (!match(Tok::comma)) return bail("宿主方法的实参不足");
+            ValueTy a{};
+            if (!emit_expr(a, hs->params[k])) return false;
+            if (!coerce(a, hs->params[k])) return false;
+            const auto l = alloc_local(hs->params[k]);
+            cb_.local_set(l);
+            als.push_back(l);
+        }
+        if (!match(Tok::r_paren)) return bail("宿主方法缺少 ')'");
+        cb_.local_get(handle_local);
+        for (const auto l : als) cb_.local_get(l);
+        cb_.call(m_it->second);
+        out = ValueTy{hs->results.empty() ? wasm::ValType::empty : hs->results[0]};
+        return true;
+    }
+    // 字段：`p.x` → `cls.member.get`
+    const auto g_it = host_sym_funcidx_.find(base + ".get");
+    if (g_it != host_sym_funcidx_.end() && kind() != Tok::l_paren) {
+        const auto* hs = lookup_sym(base + ".get");
+        cb_.local_get(handle_local);
+        cb_.call(g_it->second);
+        out = ValueTy{(hs != nullptr && !hs->results.empty()) ? hs->results[0]
+                                                              : wasm::ValType::i32};
+        return true;
+    }
+    return bail("宿主成员形态不在子集内（只支持方法调用与字段 get）");
+}
+
 auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local, ValueTy& out)
     -> bool {
     if (type < types_.size() && types_[type].is_error) {
@@ -4851,6 +4899,36 @@ auto Emitter::emit_member_assign() -> bool {
     const Token name_tok = at();
     const auto name = ts_.text_of(name_tok);
     const Binding* binding = lookup_local(name);
+    if (binding != nullptr && !binding->host_class.empty()) {
+        // 宿主字段赋值：`p.x = v` → `cls.x.set`。
+        const auto target = *binding;
+        (void)take();  // 名字
+        if (!match(Tok::dot) && !match(Tok::arrow)) {
+            return bail("宿主字段赋值缺少 '.'");
+        }
+        if (kind() != Tok::identifier) return bail("宿主字段名必须是标识符");
+        const std::string base = target.host_class + "." + std::string{text()};
+        (void)take();
+        if (!match(Tok::eq)) return bail("宿主字段赋值缺少 '='");
+        const auto it = host_sym_funcidx_.find(base + ".set");
+        if (it == host_sym_funcidx_.end()) return bail("宿主字段没有 setter（交给 AST）");
+        const auto* hs = [&]() -> const Options::HostSym* {
+            for (const auto& s2 : opt_.host_syms) {
+                if (s2.module + "::" + s2.name == base + ".set") return &s2;
+            }
+            return nullptr;
+        }();
+        if (hs == nullptr || hs->params.size() < 2) return bail("宿主字段 setter 签名缺失");
+        ValueTy v{};
+        if (!emit_expr(v, hs->params[1])) return false;
+        if (!coerce(v, hs->params[1])) return false;
+        const auto vl = alloc_local(hs->params[1]);
+        cb_.local_set(vl);
+        cb_.local_get(target.index);
+        cb_.local_get(vl);
+        cb_.call(it->second);
+        return expect_semicolon();
+    }
     if (binding == nullptr || binding->user_type == kNoSlot) {
         return bail("成员赋值的接收者必须是已声明的用户类型局部");
     }
@@ -6053,7 +6131,7 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                     for (const auto l : als) cb_.local_get(l);
                     cb_.call(host_sym_funcidx_.at(q));
                     out = ValueTy{hs->results.empty() ? wasm::ValType::empty : hs->results[0]};
-                    if (hs->is_constructor) out.host_class = hs->name;
+                    if (hs->is_constructor) out.host_class = hs->module + "::" + hs->name;
                     return true;
                 }
             }
@@ -6416,6 +6494,20 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         cb_.local_get(binding->index);
                         cb_.local_set(h);
                         return emit_map_member_chain(*binding->map, h, out);
+                    }
+                    if (!binding->host_class.empty() &&
+                        (kind() == Tok::dot || kind() == Tok::dot_dot ||
+                         kind() == Tok::arrow)) {
+                        const auto handle = alloc_local(wasm::ValType::i32);
+                        cb_.local_get(binding->index);
+                        cb_.local_set(handle);
+                        (void)take();
+                        if (kind() != Tok::identifier) {
+                            return bail("宿主成员名必须是标识符");
+                        }
+                        const auto member = text();
+                        (void)take();
+                        return emit_host_member(binding->host_class, handle, member, out);
                     }
                     if (binding->is_file && kind() == Tok::dot) {
                         const auto h = alloc_local(wasm::ValType::i32);

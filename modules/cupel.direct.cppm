@@ -275,6 +275,8 @@ struct ValueTy {
     bool is_file{false};
     /// `new` 的结果（unique_ptr 句柄：对象地址）。
     bool is_ptr{false};
+    /// 宿主类 handle（§9.3）：类名（"Point"）；空 = 不是宿主对象。
+    std::string host_class{};
     /// 插值格式说明符已经把值打印掉了（emit_interp_segments 不再重复打印）。
     bool printed{false};
     /// 宿主对象标记（File / mutex / unique_lock）。
@@ -299,6 +301,8 @@ struct Binding {
     std::uint32_t user_type{kNoSlot};
     /// unique_ptr 句柄（`new` / `make_unique`）。
     bool is_ptr{false};
+    /// 宿主类 handle（§9.3）。
+    std::string host_class{};
     /// 用户类型形参是只读借用（`in`/copy 参数）：方法体内写成字段 → 回退。
     bool readonly_object{false};
     /// 需要析构的局部对象：生命周期标志局部（1 = 仍需析构，0 = 已销毁/已移走）。

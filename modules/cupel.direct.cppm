@@ -1468,6 +1468,9 @@ auto Emitter::emit_lambda_bodies() -> bool {
         const auto saved_in_default = in_member_default_;
         const auto saved_default_addr = default_addr_local_;
         const auto saved_cur = cur_;
+        const auto saved_fn_name = cur_fn_name_;
+        auto saved_try_exit = std::move(try_exit_stack_);
+        auto saved_try_depth = std::move(try_obj_depth_);
 
         cb_ = wasm::CodeBuilder{};
         locals_.clear();
@@ -1490,6 +1493,9 @@ auto Emitter::emit_lambda_bodies() -> bool {
         post_clauses_.clear();
         in_member_default_ = false;
         default_addr_local_ = kNoSlot;
+        cur_fn_name_ = {};
+        try_exit_stack_.clear();
+        try_obj_depth_.clear();
 
         Binding a{0, wasm::ValType::i32};
         a.user_type = pl.user_type;
@@ -2937,6 +2943,9 @@ auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<Param
     const auto saved_ret_user = fn_ret_user_;
     const auto saved_in_default = in_member_default_;
     const auto saved_default_addr = default_addr_local_;
+    const auto saved_fn_name = cur_fn_name_;
+    auto saved_try_exit = std::move(try_exit_stack_);
+    auto saved_try_depth = std::move(try_obj_depth_);
 
     cb_ = wasm::CodeBuilder{};
     locals_.clear();
@@ -2958,6 +2967,9 @@ auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<Param
     post_clauses_.clear();
     in_member_default_ = false;
     default_addr_local_ = kNoSlot;
+    cur_fn_name_ = {};
+    try_exit_stack_.clear();
+    try_obj_depth_.clear();
 
     // 参数层：move 形参的对象在这里析构；方法体 emit_block 会再压一层。
     obj_scopes_.emplace_back();
@@ -5147,7 +5159,15 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
         ((text() == "throw" && kind(1) == Tok::l_paren) ||
          (text() == "try" && kind(1) == Tok::l_brace) ||
          (text() == "rethrow" && kind(1) == Tok::l_paren))) {
-        return bail("异常语句待后续阶段（交给 AST 路径）");
+        // 异常语句默认走直发（展开路径已与 AST 对拍）；`CUPEL_DIRECT_EXC=0` 可强制回退。
+        static const bool exc_enabled = [] {
+            const char* v = std::getenv("CUPEL_DIRECT_EXC");
+            return v == nullptr || std::string_view{v} != "0";
+        }();
+        if (!exc_enabled) return bail("异常语句待后续阶段（交给 AST 路径）");
+        if (text() == "throw") return emit_throw();
+        if (text() == "try") return emit_try();
+        return emit_rethrow();
     }
     // map 下标赋值：`m[key] = v` / `m[key] += d`。
     if (looks_like_map_assign()) return emit_map_assign();
@@ -5228,9 +5248,17 @@ auto Emitter::emit_throw() -> bool {
     if (!emit_expr(v, wasm::ValType::empty)) return false;
     if (!match(Tok::r_paren)) return bail("throw 缺少 ')'");
     if (v.user_type != kNoSlot) {
-        // 用户类型载荷：对象地址 + 类型下标。
-        const auto addr = alloc_local(wasm::ValType::i32);
-        cb_.local_set(addr);
+        // 过渡回退：用户类型载荷在 AST 路径会计入 GC 账本（throw 载荷箱），
+        // 直发器的帧对象不参与该记账，交给 AST 保持第三本账一致（见 docs/deviations.md）。
+        return bail("用户类型异常载荷的 GC 记账待后续阶段（交给 AST 路径）");
+        // 用户类型载荷：对象地址 + 类型下标。临时对象交给异常载荷，不再按语句临时析构。
+        std::uint32_t addr = v.temp_addr;
+        if (addr == kNoSlot) {
+            addr = alloc_local(wasm::ValType::i32);
+            cb_.local_set(addr);
+        } else {
+            cb_.drop();  // 栈上的地址值不再需要（地址局部已知）
+        }
         cb_.local_get(addr);
         cb_.global_set(exn_payload_);
         cb_.i32_const(static_cast<std::int32_t>(v.user_type));
@@ -5389,6 +5417,10 @@ auto Emitter::emit_try() -> bool {
         }
         cb_.i32_const(0);
         cb_.global_set(exn_flag_);
+        if (kind() != Tok::l_brace) return bail("catch 后面必须是 `{`");
+        (void)take();
+        scopes_.emplace_back();
+        obj_scopes_.emplace_back();
         if (has_var) {
             const auto payload = alloc_local(wasm::ValType::i32);
             cb_.global_get(exn_payload_);
@@ -5397,10 +5429,31 @@ auto Emitter::emit_try() -> bool {
             b.user_type = catch_user;
             b.is_str = (catch_user == kNoSlot && !catch_i64);
             b.readonly_object = (catch_user != kNoSlot);
+            if (catch_user != kNoSlot) {
+                // catch 变量自己也有清理责任：handler 结束析构（§23.4）。
+                const auto live = alloc_local(wasm::ValType::i32);
+                cb_.i32_const(1);
+                cb_.local_set(live);
+                b.live_local = live;
+                obj_scopes_.back().push_back(ObjEntry{payload, live, catch_user});
+            }
             declare_name(var_name, b);
         }
         bool cterm = false;
-        if (!emit_block(cterm)) return false;
+        while (!failed() && kind() != Tok::r_brace) {
+            if (at_end()) return bail("catch 块未闭合（缺少 '}'）");
+            bool st = false;
+            if (!emit_stmt(st)) return false;
+            if (!emit_exn_check()) return false;
+            cterm = cterm || st;
+        }
+        if (!match(Tok::r_brace)) return bail("catch 块未闭合（缺少 '}'）");
+        {
+            auto& entries = obj_scopes_.back();
+            for (auto it = entries.rbegin(); it != entries.rend(); ++it) emit_destroy_object(*it);
+            obj_scopes_.pop_back();
+        }
+        scopes_.pop_back();
         br_to(after_label);
         if (has_var) close_block();  // 类型匹配的 if
     }

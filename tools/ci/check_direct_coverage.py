@@ -23,7 +23,6 @@ EXPECTED_FALLBACK: set[str] = {
     "05_interfaces.cc2", "07_managed_graph.cc2", "08_threads.cc2",
     "09_channels.cc2", "10_interop.cc2",
     "13_v020_syntax.cc2", "14_concurrency_stress.cc2", "15_interop_advanced.cc2",
-    "17_v021_features.cc2",
 }
 
 

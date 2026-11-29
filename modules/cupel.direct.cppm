@@ -2059,8 +2059,10 @@ auto Emitter::emit_std_algo(std::string_view callee, ValueTy& out) -> bool {
         cb_.i32_const(1);
         cb_.op(wasm::Op::i32_add);
         cb_.local_set(i);
+        // 先压目的地址，再压值（wasm store 吃 [addr, value]）。
+        elem_at(i);
         elem_load(j);
-        elem_store(i);
+        cb_.load(scalar_store_op(false, et, vi.elem_size), log2, 0);
         close_block();
         cb_.local_get(j);
         cb_.i32_const(1);
@@ -5062,22 +5064,20 @@ auto Emitter::emit_print_value(const ValueTy& value) -> bool {
         if (members.empty()) return bail("枚举类型没有成员");
         const auto slot = alloc_local(wasm::ValType::i32);
         cb_.local_set(slot);
-        bool first = true;
+        // 嵌套 else-if 链：if (v==0) "red" else if (v==1) "green" ... else "?"
+        std::size_t depth = 0;
         for (const auto& [nm, ev] : members) {
+            if (depth > 0) cb_.else_();
             cb_.local_get(slot);
             cb_.i32_const(static_cast<std::int32_t>(ev));
             cb_.op(wasm::Op::i32_eq);
-            if (first) {
-                open_if(wasm::ValType::empty);
-                first = false;
-            } else {
-                cb_.else_();
-            }
+            open_if(wasm::ValType::empty);
+            ++depth;
             emit_print_str(nm);
         }
         cb_.else_();
         emit_print_str("?");
-        close_block();
+        for (; depth > 0; --depth) close_block();
         return true;
     }
     HostFn fn = HostFn::print_i32;
@@ -7189,7 +7189,6 @@ auto Emitter::emit_binding() -> bool {
         // 暂按"子集外"回退，避免直发产物在校验阶段失败。
         if (kind() == Tok::identifier && text() == "std" && kind(1) == Tok::colon_colon &&
             kind(2) == Tok::identifier && text(2) == "optional") {
-            return bail("`std::optional` 待 17 全链路通过后启用（当前回退 AST）");
             (void)take();
             (void)take();
             (void)take();

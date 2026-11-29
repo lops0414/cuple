@@ -37,7 +37,6 @@ EXPECTED_FALLBACK: dict[str, str] = {
     "13_v020_syntax.cc2": "用户类型 + 枚举 + concept + 多值返回 + out 参数",
     "14_concurrency_stress.cc2": "shared 全局 + atomic + 多 fiber 压测",
     "15_interop_advanced.cc2": "宿主导入（cpp.host_demo 注册表）+ 格式化说明符",
-    "17_v021_features.cc2": "@enum + concept + 多值返回 + out 参数 + static 局部 + try/catch",
 }
 
 

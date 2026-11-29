@@ -395,6 +395,24 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          " size: (this) -> int = { return v.size(); }\n}\n"
          "main: () -> int = {\n s := S<i64>();\n s.push(1);\n s.push(2);\n return s.size();\n}",
          2},
+        {"v021-features",
+         "Color: @enum type = { red; green; blue; };\n"
+         "Small: concept = (T) -> bool = { return T is integer; };\n"
+         "divmod: (a: i64, b: i64) -> (q: i64, r: i64) = { return (a / b, a % b); }\n"
+         "split: (x: i64, out half: i64, out rem: i64) = { half = x / 2; rem = x % 2; }\n"
+         "main: () -> int = {\n c: Color = Color::blue;\n"
+         " std::println(\"(c)$ (c as int)$\");\n"
+         " (q, r) := divmod(9, 4);\n std::println(\"(q)$ (r)$\");\n"
+         " a: i64 = 0;\n b: i64 = 0;\n split(9, a, b);\n std::println(\"(a)$ (b)$\");\n"
+         " o: std::optional<i32> = 42;\n e: std::optional<i32> = ();\n"
+         " std::println(\"(o.value())$ (e.value_or(-1))$\");\n"
+         " v := std::vector<i64>();\n v.push_back(3); v.push_back(1); v.push_back(3);"
+         " v.push_back(7);\n std::sort(v);\n"
+         " std::println(\"(std::unique(v))$ (std::sum(v))$ (std::find(v, 7).value_or(-1))$\");\n"
+         " try { throw(std::error{ .code = 42, .category = \"parse\", .message = \"bad\" }); }\n"
+         " catch(err: std::error) { std::println(\"(err.code())$ (err.category())$\"); }\n"
+         " return 0;\n}",
+         0},
         {"as-cast",
          "main: () -> int = {\n x: i64 = 7;\n return x as i32;\n}",
          7},

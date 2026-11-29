@@ -31,7 +31,6 @@ from pathlib import Path
 EXPECTED_FALLBACK: dict[str, str] = {
     "02_raii.cc2": "用户类型（@value/成员/构造析构/this 修饰符）",
     "03_exceptions.cc2": "用户类型 + throw/try/catch + expected",
-    "04_value_types.cc2": "全局标量 + 用户类型 + @value 比较 + vector",
     "05_interfaces.cc2": "@interface 动态派发 + unique_ptr + vector",
     "06_containers.cc2": "map/vector/string 成员 + 契约 pre/post + lambda",
     "07_managed_graph.cc2": "图类型 + optional + fs.File + runtime.debug_gc",
@@ -42,7 +41,6 @@ EXPECTED_FALLBACK: dict[str, str] = {
     "13_v020_syntax.cc2": "用户类型 + 枚举 + concept + 多值返回 + out 参数",
     "14_concurrency_stress.cc2": "shared 全局 + atomic + 多 fiber 压测",
     "15_interop_advanced.cc2": "宿主导入（cpp.host_demo 注册表）+ 格式化说明符",
-    "16_stdlib_extras.cc2": "std::to_string/min/max/abs + string 成员 + map/set",
     "17_v021_features.cc2": "@enum + concept + 多值返回 + out 参数 + static 局部 + try/catch",
 }
 

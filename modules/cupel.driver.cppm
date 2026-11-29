@@ -1153,8 +1153,20 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
 [[nodiscard]] auto direct_host_table()
     -> std::array<direct::HostImport, static_cast<std::size_t>(direct::HostFn::count)> {
     constexpr std::array<abi::Rt, static_cast<std::size_t>(direct::HostFn::count)> kRt{
-        abi::Rt::print_str, abi::Rt::print_i32, abi::Rt::print_i64, abi::Rt::print_f64,
-        abi::Rt::print_bool, abi::Rt::print_nl,  abi::Rt::out_begin, abi::Rt::out_end,
+        abi::Rt::print_str,      abi::Rt::print_i32,      abi::Rt::print_i64,
+        abi::Rt::print_f64,      abi::Rt::print_bool,     abi::Rt::print_nl,
+        abi::Rt::out_begin,      abi::Rt::out_end,        abi::Rt::alloc,
+        abi::Rt::mem_copy,       abi::Rt::str_size,       abi::Rt::str_concat,
+        abi::Rt::str_eq,         abi::Rt::str_from_i64,   abi::Rt::str_upper,
+        abi::Rt::str_lower,      abi::Rt::str_trim,       abi::Rt::str_contains,
+        abi::Rt::str_starts_with, abi::Rt::str_ends_with, abi::Rt::str_replace,
+        abi::Rt::str_repeat,     abi::Rt::str_substr,     abi::Rt::str_find,
+        abi::Rt::str_split_ws,   abi::Rt::str_cmp,        abi::Rt::str_from_f64,
+        abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_pad,
+        abi::Rt::str_pad_fill,   abi::Rt::map_new,        abi::Rt::map_size,
+        abi::Rt::map_contains,   abi::Rt::map_get,        abi::Rt::map_set,
+        abi::Rt::map_add,        abi::Rt::set_new,        abi::Rt::set_insert,
+        abi::Rt::set_contains,   abi::Rt::set_size,       abi::Rt::set_value_at,
     };
     std::array<direct::HostImport, kRt.size()> table{};
     for (std::size_t i = 0; i < kRt.size(); ++i) {

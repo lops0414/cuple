@@ -310,6 +310,44 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          " if n == 5 && m == 6 { return 0; }\n return 1;\n}\n"
          "g: i64 = 5;\n",
          0},
+        {"string-methods",
+         "main: () -> int = {\n s := \"Hello\";\n up := s.to_upper();\n"
+         " rep := s.replace(\"H\", \"J\");\n if up == \"HELLO\" && rep == \"Jello\" { return 4; }\n"
+         " return 1;\n}",
+         4},
+        {"to-string", "main: () -> int = {\n s := std::to_string(42);\n if s == \"42\" { return 7; }\n return 1;\n}",
+         7},
+        {"min-max-abs",
+         "main: () -> int = {\n if std::min(3, 5) == 3 && std::max(3, 5) == 5 && std::abs(-7) == 7 {"
+         " return 8; }\n return 1;\n}",
+         8},
+        {"map-set",
+         "main: () -> int = {\n m := std::map<std::string, i64>();\n m[\"a\"] = 1;\n"
+         " s := std::set<i64>();\n s.insert(3);\n"
+         " if m.size() == 1 && m.contains(\"a\") && m[\"a\"] == 1 && s.contains(3) { return 6; }\n"
+         " return 1;\n}",
+         6},
+        {"vector-dtor",
+         "T: type = {\n n: i64 = 0;\n"
+         " operator=: (out this, v: i64) = { n = v; }\n"
+         " operator=: (move this) = { total += 1; }\n}\n"
+         "total: i64 = 0;\n"
+         "main: () -> int = {\n {\n xs := std::vector<T>();\n xs.push_back(T(1));\n"
+         " xs.push_back(T(2));\n }\n if total == 4 { return 9; }\n return 1;\n}",
+         9},
+        {"string-param",
+         "greet: (s: std::string) -> i32 = { return 0; }\n"
+         "main: () -> int = { return greet(\"hi\"); }",
+         0},
+        {"string-compare",
+         "main: () -> int = {\n s := \"a\";\n if s == \"a\" { return 1; }\n return 0;\n}",
+         1},
+        {"format-spec",
+         "main: () -> int = {\n std::println(\"n={:x}\", 255);\n return 0;\n}",
+         0},
+        {"interp-host-call",
+         "main: () -> int = {\n std::println(\"(std::min(1, 2))$\");\n return 0;\n}",
+         0},
     };
     for (const auto& c : cases) {
         const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
@@ -488,21 +526,14 @@ CUPEL_TEST(lang, direct_string_subset_boundary_falls_back) {
         // 插值当**值**用：要 str_from_* + str_concat 序列。
         {"interp-as-value",
          "import std;\nmain: () -> int = { x := 1; s := \"v=(x)$\"; std::println(\"(s)$\"); return 0; }"},
-        // 打印格式说明符：要 str_from_i64_hex / str_pad 等。
-        {"format-spec", "import std;\nmain: () -> int = { std::println(\"n={:x}\", 255); return 0; }"},
-        // 字符串参数/返回值：wasm 签名里 i32 与 string 无法区分，子集不猜。
-        {"string-param",
-         "import std;\ngreet: (s: std::string) -> i32 = { return 0; }\n"
-         "main: () -> int = { return greet(\"hi\"); }"},
-        // 字符串比较：要 str_eq。
-        {"string-compare",
-         "import std;\nmain: () -> int = { s := \"a\"; if s == \"a\" { return 1; } return 0; }"},
         // 格式串不是字面量：AST 路径会给 E_SEMA_*，直发不抢答。
         {"non-literal-format",
          "import std;\nmain: () -> int = { s := \"hi\"; std::println(s); return 0; }"},
-        // 插值片段里调用宿主（限定名）不在子集内。
-        {"interp-host-call",
-         "import std;\nmain: () -> int = { std::println(\"(std::min(1, 2))$\"); return 0; }"},
+        // 字符串元素容器：元素是 4 字节句柄 + 深拷贝语义，尚未进子集。
+        {"vector-of-string",
+         "import std;\nmain: () -> int = { xs := std::vector<std::string>(); return 0; }"},
+        // 非字符串键的 map：键编码（i64 / bool）尚未进子集。
+        {"map-i64-key", "import std;\nmain: () -> int = { m := std::map<i64, i64>(); return 0; }"},
     };
     for (const auto& c : cases) {
         const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);

@@ -329,7 +329,7 @@
   **用户 2026-11-28 把验收标准提到"全量"**：17 个 `examples/*.cc2` **全部**走 `pipeline=direct` 且与 AST
   路径 stdout/退出码**逐字节一致**（没有百分比豁免）。已做成机器门禁 `cupel_direct_coverage`
   （`tools/ci/check_direct_coverage.py`）：`EXPECTED_FALLBACK` **只许变小**，清零前该门禁一直红。
-  **当前 2/17**（`01_hello.cc2`、`11_operators.cc2`）。**阶段 B 进行中**：用户值类型的布局/对象帧/构造/方法调用/sret/运算符重载/无体比较/模块级标量已进子集（2026-11-29）；**B2 已落地**：用户析构（作用域逆序、break/continue/return 离开时析构、临时对象语句末析构、live 标志防重入）、`move` 形参所有权转交、copy 参数调用用户拷贝构造、brace init、成员链复合赋值；**占位符 + 回填**（§12.1：后定义模块级标量先发 5 字节 LEB 占位 `global.get/set`，收尾回填并校验类型；未定义符号由直发路径直接报 E_SEM_0002）。02 还缺字符串成员 + 宿主 File/mutex + 异常，04 还缺容器。分阶段计划（每阶段可独立验证）：
+  **当前 4/17**（`01_hello.cc2`、`04_value_types.cc2`、`11_operators.cc2`、`16_stdlib_extras.cc2`）。**阶段 B 已落地**：用户值类型（布局/对象帧/构造/方法调用/sret/运算符/无体比较/析构/move/copy/brace init/成员链赋值）、模块级标量、占位符 + 回填（后定义全局先发 5 字节 LEB 占位，收尾回填并校验类型）。**阶段 C 进行中**：`std::string` 成员/形参/返回值/方法（size/to_upper/to_lower/trim/contains/starts_with/ends_with/replace/repeat/substr/find）、字符串比较/拼接、`std::vector<T>`（元素构造/拷贝/析构、push_back/size/empty/clear/下标）、`std::map<std::string,i64>` 与 `std::set<i64>`（下标读写/contains/size/insert）、`std::to_string`、`std::min/max/abs`、println 格式说明符（`x`/`d`/`.Nf`/宽度/对齐）。02 还缺宿主 File/mutex + 异常，03 还缺异常/expected，06 还缺 pair/lambda 排序/契约。分阶段计划（每阶段可独立验证）：
   | 阶段 | 内容 | 目标示例 |
   |---|---|---|
   | A ✅ | 字符串常量池 / 插值 / `println` | 01 |

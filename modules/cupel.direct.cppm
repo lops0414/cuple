@@ -256,6 +256,8 @@ struct ValueTy {
     std::optional<MapInfo> map{};
     /// `std::fs::File`：宿主句柄（i32）。
     bool is_file{false};
+    /// `new` 的结果（unique_ptr 句柄：对象地址）。
+    bool is_ptr{false};
     /// 宿主对象标记（File / mutex / unique_lock）。
     bool is_mutex{false};
     bool is_lock{false};
@@ -793,6 +795,12 @@ private:
     auto emit_if(bool& terminates) -> bool;
     /// `elif` 链（等价于 `else if`）。
     auto emit_elif(bool& terminates) -> bool;
+    /// `inspect (x) { is 字面量 => {} is _ => {} }`（顺序匹配的 if 链）。
+    auto emit_inspect(bool& terminates) -> bool;
+    /// 消费 `=>`（inspect 分支）。
+    auto scan_fat_arrow() -> bool;
+    /// 跳过一个 `{ ... }` 块（inspect 的静态分支体）。
+    auto skip_balanced_brace() -> bool;
     auto emit_while() -> bool;
     auto emit_for() -> bool;
     /// `for <容器表达式> do (v) { ... }`：vector / map / set 迭代。
@@ -4014,7 +4022,7 @@ auto Emitter::emit_member_chain(std::uint32_t type, std::uint32_t address_local,
         return bail(std::format("optional 方法 '{}' 不在子集内", member));
     }
     for (;;) {
-        if (kind() == Tok::dot || kind() == Tok::dot_dot) {
+        if (kind() == Tok::dot || kind() == Tok::dot_dot || kind() == Tok::arrow) {
             (void)take();
             if (kind() != Tok::identifier) return bail("成员名必须是标识符");
             const auto member = text();
@@ -4734,7 +4742,9 @@ auto Emitter::emit_member_assign() -> bool {
     if (binding->readonly_object) return bail("不能给只读（in/copy）用户类型形参的成员赋值");
     const Binding target = *binding;
     (void)take();  // 名字
-    (void)take();  // '.'
+    if (!match(Tok::dot) && !match(Tok::arrow)) {
+        return bail("成员赋值缺少 '.' 或 '->'");
+    }
     if (kind() != Tok::identifier) return bail("成员名必须是标识符");
     const auto member = text();
     (void)take();
@@ -6140,7 +6150,8 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         return emit_vec_member_chain(*binding->vec, addr, out);
                     }
                     if (binding->user_type != kNoSlot &&
-                        (kind() == Tok::dot || kind() == Tok::l_square)) {
+                        (kind() == Tok::dot || kind() == Tok::dot_dot ||
+                         kind() == Tok::arrow || kind() == Tok::l_square)) {
                         const auto addr = alloc_local(wasm::ValType::i32);
                         cb_.local_get(binding->index);
                         cb_.local_set(addr);
@@ -6285,6 +6296,23 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
             }
             (void)take();  // 名字
             return emit_call(name, tok, out);
+        }
+        case Tok::kw_new: {
+            // `new T()`：帧内分配 + 构造（unique_ptr 句柄）。
+            (void)take();
+            if (kind() != Tok::identifier) return bail("new 后必须是类型名");
+            const auto ti = type_index_of_name(text());
+            if (ti == kNoSlot) return bail("new 的类型名未声明");
+            (void)take();
+            if (!match(Tok::l_paren)) return bail("new 需要 `()`");
+            if (!match(Tok::r_paren)) return bail("new 只支持无参构造");
+            const auto addr = alloc_object_slot(ti);
+            emit_zero_init(ti, addr);
+            cb_.local_get(addr);
+            out = ValueTy{wasm::ValType::i32};
+            out.user_type = ti;
+            out.is_ptr = true;
+            return true;
         }
         case Tok::l_paren: {
             (void)take();
@@ -6580,6 +6608,7 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
     if (kind() == Tok::kw_while) return emit_while();
     if (kind() == Tok::kw_for) return emit_for();
     if (kind() == Tok::kw_if) return emit_if(terminates);
+    if (kind() == Tok::kw_inspect) return emit_inspect(terminates);
     if (kind() == Tok::kw_return) return emit_return(terminates);
     if (kind() == Tok::kw_break) return emit_break_continue(true);
     if (kind() == Tok::kw_continue) return emit_break_continue(false);
@@ -6613,7 +6642,9 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
         return emit_binding();
     }
     // 成员链赋值：`a.x = v` / `a.x += v`（接收者必须是用户类型局部）。
-    if (kind() == Tok::identifier && kind(1) == Tok::dot && kind(2) == Tok::identifier) {
+    if (kind() == Tok::identifier &&
+        (kind(1) == Tok::dot || kind(1) == Tok::dot_dot || kind(1) == Tok::arrow) &&
+        kind(2) == Tok::identifier) {
         switch (kind(3)) {
             case Tok::eq:
             case Tok::plus_eq:
@@ -6912,6 +6943,107 @@ auto Emitter::emit_rethrow() -> bool {
         cb_.i32_const(0);
     }
     cb_.return_();
+    return true;
+}
+
+auto Emitter::scan_fat_arrow() -> bool {
+    if (!match(Tok::fat_arrow)) return bail("inspect 分支缺少 `=>`");
+    return true;
+}
+
+auto Emitter::skip_balanced_brace() -> bool {
+    if (kind() != Tok::l_brace) return bail("inspect 分支体缺少 '{'");
+    std::size_t i = cur_;
+    if (!skip_balanced(i, Tok::l_brace, Tok::r_brace)) {
+        return bail("inspect 分支体未闭合（缺少 '}'）");
+    }
+    cur_ = i;
+    return true;
+}
+
+auto Emitter::emit_inspect(bool& terminates) -> bool {
+    (void)take();  // inspect
+    if (!match(Tok::l_paren)) return bail("inspect 缺少 '('");
+    ValueTy subject{};
+    if (!emit_expr(subject, wasm::ValType::empty)) return false;
+    if (!match(Tok::r_paren)) return bail("inspect 缺少 ')'");
+    const auto subj = alloc_local(subject.type == wasm::ValType::empty ? wasm::ValType::i32
+                                                                       : subject.type);
+    cb_.local_set(subj);
+    if (!match(Tok::l_brace)) return bail("inspect 缺少 '{'");
+    bool opened = false;
+    bool has_wild = false;
+    bool terminated = false;
+    while (!failed() && kind() != Tok::r_brace) {
+        if (!match(Tok::kw_is)) return bail("inspect 分支必须以 `is` 开头");
+        // 模式 1：`is _`（兜底）。
+        if (kind() == Tok::identifier && text() == "_") {
+            (void)take();
+            if (!scan_fat_arrow()) return false;
+            cb_.else_();
+            has_wild = true;
+            if (!emit_block(terminated)) return false;
+            continue;
+        }
+        // 模式 2：类型名（静态判定）。
+        if (kind() == Tok::identifier) {
+            const auto tname = text();
+            (void)take();
+            const auto ti = type_index_of_name(tname);
+            if (!scan_fat_arrow()) return false;
+            if (ti != kNoSlot && subject.user_type == ti) {
+                if (!emit_block(terminated)) return false;
+                // 静态命中：后续分支不可达，逐个跳过 `is 模式 => { ... }`。
+                while (kind() != Tok::r_brace) {
+                    if (!match(Tok::kw_is)) return bail("inspect 分支必须以 `is` 开头");
+                    if (kind() == Tok::identifier || kind() == Tok::int_lit ||
+                        kind() == Tok::float_lit || kind() == Tok::string_lit) {
+                        (void)take();
+                    } else {
+                        return bail("inspect 模式形态不在子集内");
+                    }
+                    if (!scan_fat_arrow()) return false;
+                    if (!skip_balanced_brace()) return false;
+                }
+                break;
+            }
+            // 静态不匹配：跳过块体。
+            if (!skip_balanced_brace()) return false;
+            continue;
+        }
+        // 模式 3：字面量。
+        ValueTy pat{};
+        if (!emit_expr(pat, subject.type)) return false;
+        if (!coerce(pat, subject.type)) return false;
+        const auto pl = alloc_local(pat.type);
+        cb_.local_set(pl);
+        const auto eq = (subject.type == wasm::ValType::i64)   ? wasm::Op::i64_eq
+                        : (subject.type == wasm::ValType::f64) ? wasm::Op::f64_eq
+                                                               : wasm::Op::i32_eq;
+        if (!opened) {
+            cb_.local_get(subj);
+            cb_.local_get(pl);
+            cb_.op(eq);
+            open_if(wasm::ValType::empty);
+            opened = true;
+        } else {
+            cb_.else_();
+            cb_.local_get(subj);
+            cb_.local_get(pl);
+            cb_.op(eq);
+            open_if(wasm::ValType::empty);
+        }
+        if (!scan_fat_arrow()) return false;
+        if (!emit_block(terminated)) return false;
+    }
+    if (has_wild) {
+        close_block();  // 兜底 else
+    } else if (opened) {
+        cb_.else_();
+        close_block();
+    }
+    if (!match(Tok::r_brace)) return bail("inspect 体未闭合（缺少 '}'）");
+    terminates = false;
     return true;
 }
 

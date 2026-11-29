@@ -221,6 +221,8 @@ struct VecInfo {
     std::uint32_t elem_size{0};
     bool elem_is_bool{false};
     bool elem_is_str{false};
+    /// 元素是 `std::unique_ptr<T>`：句柄 i32。
+    bool elem_is_ptr{false};
 };
 
 /// `std::map<K,V>` / `std::set<T>`：宿主侧有序表/集合的不透明 4 字节句柄。
@@ -1395,6 +1397,21 @@ auto Emitter::parse_vec_type(VecInfo& info) -> bool {
         if (!parse_pair_type(pt)) return false;
         info.elem_user = pt;
         info.elem_size = types_[pt].size;
+        if (!consume_type_gt()) return bail("`std::vector<T>` 缺少 `>`");
+        return true;
+    }
+    if (kind() == Tok::identifier && text() == "std" && kind(1) == Tok::colon_colon &&
+        kind(2) == Tok::identifier && text(2) == "unique_ptr") {
+        (void)take();
+        (void)take();
+        (void)take();
+        if (!match(Tok::lt)) return bail("unique_ptr 缺少 '<'");
+        if (kind() != Tok::identifier) return bail("unique_ptr 的元素类型必须是用户类型");
+        (void)take();
+        if (!consume_type_gt()) return bail("unique_ptr 缺少 '>'");
+        info.elem_is_ptr = true;
+        info.elem_type = wasm::ValType::i32;
+        info.elem_size = 4;
         if (!consume_type_gt()) return bail("`std::vector<T>` 缺少 `>`");
         return true;
     }
@@ -3251,8 +3268,10 @@ auto Emitter::parse_method_params(std::vector<ParamSpec>& params, ThisMode& this
                 (void)match(Tok::kw_forward);
             }
             ParamSpec p{};
-            // `final this`：覆盖时不虚（静态分派）。
-            if (kind() == Tok::identifier && text() == "final" && kind(1) == Tok::kw_this) {
+            // `final this` / `override this`：覆盖（final = 不虚，override = 虚覆盖）。
+            if ((kind() == Tok::kw_override ||
+                 (kind() == Tok::identifier && text() == "final")) &&
+                kind(1) == Tok::kw_this) {
                 (void)take();
             }
             if (kind() == Tok::kw_this) {

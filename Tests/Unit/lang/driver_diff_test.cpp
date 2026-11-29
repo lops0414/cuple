@@ -348,6 +348,21 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
         {"interp-host-call",
          "main: () -> int = {\n std::println(\"(std::min(1, 2))$\");\n return 0;\n}",
          0},
+        {"vector-of-string",
+         "main: () -> int = {\n xs := std::vector<std::string>();\n if xs.size() == 0 { return 2; }\n return 0;\n}",
+         2},
+        {"range-for-sum",
+         "main: () -> int = {\n nums := std::vector<i64>{ 1, 2, 3 };\n sum := 0;\n"
+         " for nums do (v) { sum += v; }\n return sum;\n}",
+         6},
+        {"map-param",
+         "f: (m: std::map<std::string, i64>) -> i64 = { return m.size(); }\n"
+         "main: () -> int = {\n m := std::map<std::string, i64>();\n m[\"a\"] = 1;\n return f(m);\n}",
+         1},
+        {"contract-pre-post",
+         "f: (n: i64)\n pre(n > 0)\n post(r: r >= n)\n -> i64 = { return n; }\n"
+         "main: () -> int = {\n if f(3) == 3 { return 5; }\n return 0;\n}",
+         5},
     };
     for (const auto& c : cases) {
         const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
@@ -529,9 +544,9 @@ CUPEL_TEST(lang, direct_string_subset_boundary_falls_back) {
         // 格式串不是字面量：AST 路径会给 E_SEMA_*，直发不抢答。
         {"non-literal-format",
          "import std;\nmain: () -> int = { s := \"hi\"; std::println(s); return 0; }"},
-        // 字符串元素容器：元素是 4 字节句柄 + 深拷贝语义，尚未进子集。
-        {"vector-of-string",
-         "import std;\nmain: () -> int = { xs := std::vector<std::string>(); return 0; }"},
+        // 字符串元素初始化列表：只支持标量元素（字符串元素仍需深拷贝语义）。
+        {"vector-of-string-init",
+         "import std;\nmain: () -> int = { xs := std::vector<std::string>{ \"a\" }; return 0; }"},
         // 非字符串键的 map：键编码（i64 / bool）尚未进子集。
         {"map-i64-key", "import std;\nmain: () -> int = { m := std::map<i64, i64>(); return 0; }"},
     };

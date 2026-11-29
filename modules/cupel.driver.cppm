@@ -1165,8 +1165,12 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
         abi::Rt::str_from_i64_hex, abi::Rt::str_from_f64_prec, abi::Rt::str_pad,
         abi::Rt::str_pad_fill,   abi::Rt::map_new,        abi::Rt::map_size,
         abi::Rt::map_contains,   abi::Rt::map_get,        abi::Rt::map_set,
-        abi::Rt::map_add,        abi::Rt::set_new,        abi::Rt::set_insert,
+        abi::Rt::map_add,        abi::Rt::map_key_at,     abi::Rt::map_val_at,
+        abi::Rt::set_new,        abi::Rt::set_insert,
         abi::Rt::set_contains,   abi::Rt::set_size,       abi::Rt::set_value_at,
+        abi::Rt::file_open,      abi::Rt::file_write,     abi::Rt::file_close,
+        abi::Rt::file_is_open,   abi::Rt::file_read_all,  abi::Rt::map_clone,
+        abi::Rt::set_clone, abi::Rt::vector_clone, abi::Rt::vector_grow,
     };
     std::array<direct::HostImport, kRt.size()> table{};
     for (std::size_t i = 0; i < kRt.size(); ++i) {

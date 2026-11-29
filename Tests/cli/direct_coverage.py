@@ -32,7 +32,6 @@ EXPECTED_FALLBACK: dict[str, str] = {
     "02_raii.cc2": "用户类型（@value/成员/构造析构/this 修饰符）",
     "03_exceptions.cc2": "用户类型 + throw/try/catch + expected",
     "05_interfaces.cc2": "@interface 动态派发 + unique_ptr + vector",
-    "06_containers.cc2": "map/vector/string 成员 + 契约 pre/post + lambda",
     "07_managed_graph.cc2": "图类型 + optional + fs.File + runtime.debug_gc",
     "08_threads.cc2": "shared 全局 + atomic + fiber",
     "09_channels.cc2": "chan<T> + in 参数 + fiber + select",

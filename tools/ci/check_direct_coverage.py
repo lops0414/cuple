@@ -21,7 +21,7 @@ import sys
 # 每清掉一个就从这里删一行；删空的当天，§12.1 才算真正达标。
 EXPECTED_FALLBACK: set[str] = {
     "02_raii.cc2", "03_exceptions.cc2",
-    "05_interfaces.cc2", "06_containers.cc2", "07_managed_graph.cc2", "08_threads.cc2",
+    "05_interfaces.cc2", "07_managed_graph.cc2", "08_threads.cc2",
     "09_channels.cc2", "10_interop.cc2",
     "12_generics.cc2",
     "13_v020_syntax.cc2", "14_concurrency_stress.cc2", "15_interop_advanced.cc2",

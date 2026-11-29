@@ -286,6 +286,8 @@ struct Binding {
     std::optional<MapInfo> map{};
     /// `std::fs::File` 局部：宿主句柄。
     bool is_file{false};
+    /// 绑定到模块级全局（`static` 局部）：index 是全局下标。
+    bool is_global{false};
     /// 宿主对象标记。
     bool is_mutex{false};
     bool is_lock{false};
@@ -365,6 +367,8 @@ struct FnSlot {
     std::optional<MapInfo> ret_map{};
     /// 多值返回（`-> (q: i64, r: i64)`）：results 顺序与类型。
     std::vector<wasm::ValType> multi_rets{};
+    /// `out` 形参类型（结果顺序 = 声明顺序）。
+    std::vector<wasm::ValType> out_types{};
     SourcePos pos{};
 };
 
@@ -398,6 +402,7 @@ struct ParamSpec {
     bool is_bool{false};
     bool user_param{false};  ///< 用户类型形参：wasm 里是 i32 地址
     bool is_str{false};      ///< std::string 形参：wasm 里是 i32 句柄
+    bool is_out{false};      ///< out 形参：不占形参，额外 result + 调用点写回
     ThisMode this_mode{ThisMode::none};  ///< this 的修饰符 / 普通形参的 pass 模式
     std::optional<VecInfo> vec{};    ///< `std::vector<T>` 形参：i32 头地址
     std::optional<MapInfo> map{};    ///< `std::map/set` 形参：i32 句柄
@@ -711,6 +716,8 @@ private:
     [[nodiscard]] auto looks_like_multi_bind() const -> bool;
     /// 多值绑定：`(q, r) := f(...)`。
     auto emit_multi_bind() -> bool;
+    /// `static n: i64 = 0;`：模块级全局（一次初始化，跨调用持久）。
+    auto emit_static_decl() -> bool;
     /// 把 `address_local` 指向的对象清零（按字段宽度逐段 store 0）。
     void emit_zero_init(std::uint32_t type, std::uint32_t address_local);
     /// 成员默认值：按字段声明序回放初值 token 并写入 `address_local`。
@@ -2008,6 +2015,54 @@ auto Emitter::emit_multi_bind() -> bool {
         declare_name(names[i], b);
     }
     return expect_semicolon();
+}
+
+auto Emitter::emit_static_decl() -> bool {
+    (void)take();  // static
+    if (kind() != Tok::identifier) return bail("static 变量名必须是标识符");
+    const auto name = ts_.text_of(at());  // 指向 token 文本（稳定存储）
+    (void)take();
+    if (!match(Tok::colon)) return bail("static 声明缺少 ':'");
+    const bool is_bool = (kind() == Tok::kw_bool);
+    wasm::ValType type = wasm::ValType::empty;
+    if (!parse_type(type)) return false;
+    if (!match(Tok::eq)) return bail("static 声明缺少 '='");
+    std::uint64_t bits = 0;
+    if (kind() == Tok::int_lit) {
+        std::int64_t v = 0;
+        if (syntax::parse_int_literal(ts_.text_of(at()), v) != ErrCode::none) {
+            return bail("static 初值无法解析");
+        }
+        (void)take();
+        if (type == wasm::ValType::f64) {
+            bits = std::bit_cast<std::uint64_t>(static_cast<double>(v));
+        } else if (type == wasm::ValType::i32) {
+            bits = static_cast<std::uint64_t>(v) & 0xFFFF'FFFFull;
+        } else {
+            bits = static_cast<std::uint64_t>(v);
+        }
+    } else if (kind() == Tok::float_lit) {
+        double d = 0.0;
+        if (syntax::parse_float_literal(ts_.text_of(at()), d) != ErrCode::none) {
+            return bail("static 初值无法解析");
+        }
+        (void)take();
+        if (type != wasm::ValType::f64) return bail("浮点初值只能给 f64 static");
+        bits = std::bit_cast<std::uint64_t>(d);
+    } else if (kind() == Tok::kw_true || kind() == Tok::kw_false) {
+        if (type != wasm::ValType::i32) return bail("bool 初值只能给 bool/i32 static");
+        bits = (kind() == Tok::kw_true) ? 1ull : 0ull;
+        (void)take();
+    } else {
+        return bail("static 初值必须是字面量（常量表达式待后续阶段）");
+    }
+    if (!match(Tok::semicolon)) return bail("static 声明缺少 ';'");
+    const auto gi = builder_.add_global(wasm::Global{type, true, bits});
+    Binding b{gi, type};
+    b.is_global = true;
+    b.is_bool = is_bool;
+    declare_name(name, b);
+    return true;
 }
 
 auto Emitter::emit_str_chain(std::uint32_t str_local, ValueTy& out) -> bool {
@@ -5301,7 +5356,11 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         cb_.local_set(addr);
                         return emit_member_chain(binding->user_type, addr, out);
                     }
-                    cb_.local_get(binding->index);
+                    if (binding->is_global) {
+                        cb_.global_get(binding->index);
+                    } else {
+                        cb_.local_get(binding->index);
+                    }
                     out = ValueTy{binding->type};
                     out.is_str = binding->is_str;
                     out.is_bool = binding->is_bool;
@@ -5674,6 +5733,11 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
     if (looks_like_map_assign()) return emit_map_assign();
     // 多值绑定：`(q, r) := f(...)`。
     if (looks_like_multi_bind()) return emit_multi_bind();
+    // `static n: i64 = 0;`：模块级全局。
+    if (kind() == Tok::identifier && text() == "static" && kind(1) == Tok::identifier &&
+        kind(2) == Tok::colon) {
+        return emit_static_decl();
+    }
     if (kind() == Tok::identifier &&
         (kind(1) == Tok::colon_eq || kind(1) == Tok::colon || kind(1) == Tok::eq)) {
         return emit_binding();
@@ -6761,6 +6825,15 @@ auto Emitter::emit_compound_assign() -> bool {
     const Binding* binding = lookup_local(name);
     const FieldDef* member = nullptr;
     const GlobalVar* global = nullptr;
+    GlobalVar static_global{};
+    if (binding != nullptr && binding->is_global) {
+        // `static` 绑定：走模块级全局通道（与模块级标量同一实现）。
+        static_global.index = binding->index;
+        static_global.type = binding->type;
+        static_global.is_bool = binding->is_bool;
+        global = &static_global;
+        binding = nullptr;
+    }
     if (binding == nullptr && cur_this_type_ != kNoSlot) {
         for (const auto& f : types_[cur_this_type_].fields) {
             if (f.name == name) {
@@ -6769,7 +6842,7 @@ auto Emitter::emit_compound_assign() -> bool {
             }
         }
     }
-    if (binding == nullptr && member == nullptr) {
+    if (binding == nullptr && member == nullptr && global == nullptr) {
         global = find_global(name);
         if (global == nullptr) {
             return bail("复合赋值目标不是本函数已声明的局部、当前类型的成员或模块级标量");
@@ -7775,6 +7848,8 @@ auto Emitter::emit_toplevel_function() -> bool {
     std::vector<bool> param_is_str{};
     std::vector<std::optional<VecInfo>> param_vecs{};
     std::vector<std::optional<MapInfo>> param_maps{};
+    std::vector<wasm::ValType> param_out{};
+    bool param_out_seen = false;
     std::optional<VecInfo> ret_vec{};
     std::optional<MapInfo> ret_map{};
     (void)take();  // '('
@@ -7788,12 +7863,16 @@ auto Emitter::emit_toplevel_function() -> bool {
             } else if (match(Tok::kw_move)) {
                 mode = ThisMode::move_;
             } else if (match(Tok::kw_out)) {
-                return bail("`out` 形参待后续阶段（交给 AST 路径）");
+                mode = ThisMode::out;
             } else {
                 (void)match(Tok::kw_copy);
                 (void)match(Tok::kw_forward);
             }
             if (kind() != Tok::identifier) return bail("形参名必须是标识符");
+            if (param_out_seen && mode != ThisMode::out) {
+                return bail("`out` 形参必须全部在形参表末尾（交错形态交给 AST 路径）");
+            }
+            if (mode == ThisMode::out) param_out_seen = true;
             const auto param_name = text();
             (void)take();
             if (!match(Tok::colon)) {
@@ -7891,7 +7970,12 @@ auto Emitter::emit_toplevel_function() -> bool {
             param_is_str.push_back(false);
             param_names.push_back(param_name);
             param_modes.push_back(mode);
-            type.params.push_back(param_type);
+            if (mode == ThisMode::out) {
+                // `out` 形参：不占 wasm 形参，作为额外 result（调用点写回）。
+                param_out.push_back(param_type);
+            } else {
+                type.params.push_back(param_type);
+            }
             if (match(Tok::comma)) continue;
             break;
         }
@@ -8024,6 +8108,10 @@ auto Emitter::emit_toplevel_function() -> bool {
             type.results.push_back(result);
         }
     }
+    if (!param_out.empty() && !multi_rets.empty()) {
+        return bail("`out` 形参与多值返回组合不在子集内（交给 AST 报 E_LOW_0300）");
+    }
+    for (const auto ot : param_out) type.results.push_back(ot);  // out 形参的写回结果
     if (has_sret) type.params.push_back(wasm::ValType::i32);  // 隐藏的返回地址（最后一个形参）
 
     // 函数槽：已被签名收集预留过就复用（索引不变），否则现在占一格。
@@ -8043,6 +8131,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     slots_[index].param_bools = param_is_bool;
     slots_[index].param_modes = param_modes;
     slots_[index].param_is_str = param_is_str;
+    slots_[index].out_types = param_out;
     slots_[index].param_vecs = param_vecs;
     slots_[index].param_maps = param_maps;
     slots_[index].ret_vec = ret_vec;
@@ -8078,7 +8167,10 @@ auto Emitter::emit_toplevel_function() -> bool {
     open_labels_ = 0;
     param_count_ = static_cast<std::uint32_t>(type.params.size());
     expr_depth_ = 0;
-    fn_result_ = type.results.empty() ? wasm::ValType::empty : type.results[0];
+    fn_result_ = (!multi_rets.empty() || !param_out.empty() || ret_vec.has_value() ||
+                  ret_map.has_value())
+                     ? wasm::ValType::empty
+                     : (type.results.empty() ? wasm::ValType::empty : type.results[0]);
     fn_ret_user_ = ret_user;
     fn_ret_vec_ = ret_vec;
     fn_ret_map_ = ret_map;
@@ -8091,7 +8183,17 @@ auto Emitter::emit_toplevel_function() -> bool {
     default_addr_local_ = kNoSlot;
     // 参数层：move 形参的对象在这里析构；函数体 emit_block 会再压一层。
     obj_scopes_.emplace_back();
+    std::vector<std::uint32_t> out_locs{};
+    std::size_t out_index = 0;
     for (std::size_t p = 0; p < param_names.size(); ++p) {
+        if (param_modes[p] == ThisMode::out) {
+            if (out_index >= param_out.size()) return bail("内部错误：out 形参类型表不匹配");
+            const auto l = alloc_local(param_out[out_index++]);
+            Binding b{l, param_out[out_index - 1]};
+            declare_name(param_names[p], b);
+            out_locs.push_back(l);
+            continue;
+        }
         Binding param_binding{static_cast<std::uint32_t>(p), type.params[p]};
         param_binding.is_bool = param_is_bool[p];
         param_binding.is_str = param_is_str[p];
@@ -8145,6 +8247,12 @@ auto Emitter::emit_toplevel_function() -> bool {
         (void)match(Tok::semicolon);
     }
     (void)match(Tok::semicolon);  // `};` 允许
+    if (!param_out.empty()) {
+        // 块体结束：按声明顺序压 out 值并返回（额外的 result 段）。
+        for (const auto l : out_locs) cb_.local_get(l);
+        cb_.return_();
+        terminates = true;
+    }
     if ((fn_result_ != wasm::ValType::empty || has_sret) && !terminates) {
         return bail("值函数的函数体没有显式 return（子集要求显式 return）");
     }

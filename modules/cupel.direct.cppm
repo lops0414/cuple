@@ -6459,6 +6459,7 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                     out.is_lock = binding->is_lock;
                     out.is_enum = binding->is_enum;
                     out.enum_type = binding->enum_type;
+                    out.host_class = binding->host_class;
                     out.src_live = binding->live_local;
                     return true;
                 }

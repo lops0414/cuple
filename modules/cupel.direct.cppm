@@ -895,6 +895,32 @@ private:
     std::vector<std::size_t> try_obj_depth_{};
     /// 合成 expected 类型（`std::expected<i64, std::string>`）。
     std::uint32_t expected_type_{kNoSlot};
+    /// 泛型函数定义（单态化：每个实参类型组合一份独立代码）。
+    struct GenericFn {
+        std::string_view name{};
+        std::vector<std::string> type_params{};  ///< `<T: type>` 的名字
+        std::vector<std::string> param_names{};
+        std::vector<std::string> param_types{};  ///< 形参类型名（"T"/具体名）；deduced = ""
+        std::string ret_type{};                  ///< 返回类型名（"_" = 推导，"" = void）
+        std::size_t body_start{0};
+        std::size_t body_end{0};
+        SourcePos pos{};
+    };
+    std::map<std::string, GenericFn> generic_fns_{};
+    /// 实例缓存：键 = 函数名 + 类型键列表；值 = 槽下标。
+    std::map<std::string, std::uint32_t> generic_instances_{};
+    /// 实参值的类型键（实例化去重用）。
+    auto type_key(const ValueTy& v) const -> std::string;
+
+    /// 发射一个泛型函数的实例体（独立 CodeBuilder + 形参绑定 + 回放）。
+    auto emit_generic_body(std::uint32_t slot, const GenericFn& gen,
+                           const std::vector<wasm::ValType>& inst,
+                           const std::vector<std::uint32_t>& inst_user, wasm::ValType ret,
+                           std::uint32_t ret_user) -> bool;
+    /// 泛型调用：实参求值 → 类型键 → 实例化 → 调用。
+    auto emit_generic_call(std::string_view name, const Token& name_tok, ValueTy& out) -> bool;
+    /// 泛型声明：记录类型参数表、形参名/类型名与函数体 token 区间（不发射）。
+    auto emit_generic_function() -> bool;
     std::uint32_t pair_type_{kNoSlot};
     /// 合成类型的名字（TypeDef::name 是 string_view，必须指向稳定存储）。
     std::deque<std::string> synth_names_{};
@@ -5126,6 +5152,9 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
 
 auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& out) -> bool {
     if (lookup_local(name) != nullptr) return bail("局部变量调用不在子集内");
+    if (generic_fns_.contains(std::string{name})) {
+        return emit_generic_call(name, name_tok, out);
+    }
     if (!match(Tok::l_paren)) return bail("调用缺少 '('");
     std::uint32_t index = slot_of(name);
     if (index == kNoSlot) {
@@ -6774,7 +6803,407 @@ auto Emitter::collect_signatures() -> bool {
     return true;
 }
 
+auto Emitter::type_key(const ValueTy& v) const -> std::string {
+    if (v.user_type != kNoSlot) return "u" + std::to_string(v.user_type);
+    if (v.is_str) return "s";
+    switch (v.type) {
+        case wasm::ValType::i32: return "i32";
+        case wasm::ValType::i64: return "i64";
+        case wasm::ValType::f64: return "f64";
+        default: return "void";
+    }
+}
+
+auto Emitter::emit_generic_function() -> bool {
+    const Token name_tok = at();
+    const auto name = text();
+    (void)take();
+    if (!match(Tok::colon)) return bail("泛型声明缺少 ':'");
+    GenericFn gen{};
+    gen.name = name;
+    gen.pos = pos_of(name_tok);
+    if (match(Tok::lt)) {
+        for (;;) {
+            if (kind() != Tok::identifier) return bail("类型参数必须是标识符");
+            gen.type_params.push_back(std::string{text()});
+            (void)take();
+            if (!match(Tok::colon)) return bail("类型参数缺少约束");
+            if (kind() == Tok::kw_type) {
+                (void)take();  // `<T: type>`：无约束
+            } else if (kind() == Tok::identifier) {
+                // concept 约束：本子集不做约束求值，交给 AST 路径（避免静默接受非法实例）。
+                return bail("concept 约束（`<T: C>`）待后续阶段（交给 AST 路径）");
+            } else {
+                return bail("类型参数约束不在子集内");
+            }
+            if (match(Tok::comma)) continue;
+            break;
+        }
+        if (!match(Tok::gt)) return bail("类型参数表缺少 '>'");
+    }
+    if (!match(Tok::l_paren)) return bail("泛型声明缺少形参表");
+    if (kind() != Tok::r_paren) {
+        for (;;) {
+            (void)match(Tok::kw_in);
+            (void)match(Tok::kw_inout);
+            (void)match(Tok::kw_move);
+            if (match(Tok::kw_out)) {
+                return bail("泛型 out 参数待后续阶段（交给 AST 路径）");
+            }
+            (void)match(Tok::kw_copy);
+            (void)match(Tok::kw_forward);
+            if (kind() != Tok::identifier) return bail("形参名必须是标识符");
+            gen.param_names.push_back(std::string{text()});
+            (void)take();
+            if (match(Tok::colon)) {
+                if (kind() == Tok::identifier) {
+                    gen.param_types.push_back(std::string{text()});
+                    (void)take();
+                } else if (kind() == Tok::kw_i32 || kind() == Tok::kw_i64 ||
+                           kind() == Tok::kw_f64 || kind() == Tok::kw_bool) {
+                    gen.param_types.push_back(std::string{text()});
+                    (void)take();
+                } else {
+                    return bail("泛型形参类型不在子集内");
+                }
+            } else {
+                gen.param_types.push_back(std::string{});
+            }
+            if (match(Tok::comma)) continue;
+            break;
+        }
+    }
+    if (!match(Tok::r_paren)) return bail("泛型形参表缺少 ')'");
+    if (match(Tok::arrow)) {
+        if (kind() == Tok::identifier) {
+            gen.ret_type = std::string{text()};
+            (void)take();
+        } else if (kind() == Tok::kw_i32 || kind() == Tok::kw_i64 || kind() == Tok::kw_f64 ||
+                   kind() == Tok::kw_bool) {
+            gen.ret_type = std::string{text()};
+            (void)take();
+        } else {
+            return bail("泛型返回类型不在子集内");
+        }
+    }
+    if (!match(Tok::eq)) return bail("泛型声明缺少 '='");
+    if (kind() != Tok::l_brace) return bail("泛型函数体必须是 `{ ... }`");
+    gen.body_start = cur_;
+    {
+        int depth = 0;
+        for (std::size_t i = cur_; i < toks().size(); ++i) {
+            const auto k = toks()[i].kind;
+            if (k == Tok::l_brace) {
+                ++depth;
+            } else if (k == Tok::r_brace) {
+                if (--depth == 0) {
+                    gen.body_end = i;
+                    break;
+                }
+            }
+        }
+    }
+    {
+        int depth = 0;
+        for (; cur_ < toks().size(); ++cur_) {
+            const auto k = kind();
+            if (k == Tok::l_brace) {
+                ++depth;
+            } else if (k == Tok::r_brace) {
+                if (--depth == 0) {
+                    (void)take();
+                    break;
+                }
+            }
+        }
+    }
+    (void)match(Tok::semicolon);
+    generic_fns_[std::string{name}] = std::move(gen);
+    return true;
+}
+
+auto Emitter::emit_generic_body(std::uint32_t slot, const GenericFn& gen,
+                                const std::vector<wasm::ValType>& inst,
+                                const std::vector<std::uint32_t>& inst_user, wasm::ValType ret,
+                                std::uint32_t ret_user) -> bool {
+    auto saved_cb = std::move(cb_);
+    auto saved_locals = std::move(locals_);
+    auto saved_scopes = std::move(scopes_);
+    auto saved_obj_scopes = std::move(obj_scopes_);
+    auto saved_temps = std::move(stmt_temps_);
+    auto saved_loops = std::move(loops_);
+    const auto saved_open = open_labels_;
+    const auto saved_params = param_count_;
+    const auto saved_depth = expr_depth_;
+    const auto saved_result = fn_result_;
+    const auto saved_fp = fp_local_;
+    const auto saved_sret = sret_slot_;
+    const auto saved_this = cur_this_type_;
+    const auto saved_ret_user = fn_ret_user_;
+    const auto saved_ret_vec = fn_ret_vec_;
+    const auto saved_ret_map = fn_ret_map_;
+    const auto saved_ret_expected = fn_ret_expected_;
+    const auto saved_in_default = in_member_default_;
+    const auto saved_default_addr = default_addr_local_;
+    const auto saved_cur = cur_;
+    const auto saved_fn_name = cur_fn_name_;
+    const auto saved_in_dtor = in_dtor_;
+    auto saved_try_exit = std::move(try_exit_stack_);
+    auto saved_try_depth = std::move(try_obj_depth_);
+
+    cb_ = wasm::CodeBuilder{};
+    locals_.clear();
+    scopes_.clear();
+    scopes_.emplace_back();
+    obj_scopes_.clear();
+    obj_scopes_.emplace_back();
+    stmt_temps_.clear();
+    loops_.clear();
+    open_labels_ = 0;
+    param_count_ = static_cast<std::uint32_t>(inst.size());
+    expr_depth_ = 0;
+    fn_result_ = ret;
+    fp_local_ = kNoSlot;
+    sret_slot_ = kNoSlot;
+    cur_this_type_ = kNoSlot;
+    fn_ret_user_ = ret_user;
+    fn_ret_vec_.reset();
+    fn_ret_map_.reset();
+    fn_ret_expected_ = kNoSlot;
+    in_member_default_ = false;
+    default_addr_local_ = kNoSlot;
+    cur_fn_name_ = gen.name;
+    in_dtor_ = false;
+    pre_clauses_.clear();
+    post_clauses_.clear();
+    try_exit_stack_.clear();
+    try_obj_depth_.clear();
+    for (std::size_t i = 0; i < inst.size(); ++i) {
+        Binding b{static_cast<std::uint32_t>(i), inst[i]};
+        b.user_type = i < inst_user.size() ? inst_user[i] : kNoSlot;
+        b.readonly_object = (b.user_type != kNoSlot);
+        declare_name(gen.param_names[i], b);
+    }
+    cur_ = gen.body_start;
+    bool terminates = false;
+    if (!emit_block(terminates)) return false;
+    if (!terminates && ret != wasm::ValType::empty) cb_.op(wasm::Op::unreachable);
+    cb_.end();
+    {
+        DeferredBody body{};
+        body.funcidx = slots_[slot].funcidx;
+        body.locals = locals_;
+        body.code = std::move(cb_).take();
+        deferred_bodies_.push_back(std::move(body));
+        slots_[slot].defined = true;
+    }
+
+    cur_ = saved_cur;
+    cb_ = std::move(saved_cb);
+    locals_ = std::move(saved_locals);
+    scopes_ = std::move(saved_scopes);
+    obj_scopes_ = std::move(saved_obj_scopes);
+    stmt_temps_ = std::move(saved_temps);
+    loops_ = std::move(saved_loops);
+    open_labels_ = saved_open;
+    param_count_ = saved_params;
+    expr_depth_ = saved_depth;
+    fn_result_ = saved_result;
+    fp_local_ = saved_fp;
+    sret_slot_ = saved_sret;
+    cur_this_type_ = saved_this;
+    fn_ret_user_ = saved_ret_user;
+    fn_ret_vec_ = saved_ret_vec;
+    fn_ret_map_ = saved_ret_map;
+    fn_ret_expected_ = saved_ret_expected;
+    in_member_default_ = saved_in_default;
+    default_addr_local_ = saved_default_addr;
+    cur_fn_name_ = saved_fn_name;
+    in_dtor_ = saved_in_dtor;
+    try_exit_stack_ = std::move(saved_try_exit);
+    try_obj_depth_ = std::move(saved_try_depth);
+    return true;
+}
+
+auto Emitter::emit_generic_call(std::string_view name, const Token& name_tok, ValueTy& out)
+    -> bool {
+    auto git = generic_fns_.find(std::string{name});
+    if (git == generic_fns_.end()) return bail(std::format("'{}' 不是泛型函数", name));
+    const auto gen = git->second;
+    if (!match(Tok::l_paren)) return bail("调用缺少 '('");
+    std::vector<ValueTy> args{};
+    if (kind() != Tok::r_paren) {
+        for (;;) {
+            ValueTy a{};
+            if (!emit_expr(a, wasm::ValType::empty)) return false;
+            args.push_back(a);
+            if (match(Tok::comma)) continue;
+            break;
+        }
+    }
+    if (!match(Tok::r_paren)) return bail("调用缺少 ')'");
+    if (args.size() != gen.param_types.size()) {
+        return bail(std::format("泛型 '{}' 的实参个数与形参不符", name));
+    }
+    // 实参值先落局部（栈顶先存：逆序，避免类型错位）。
+    std::vector<std::uint32_t> arg_locs(args.size(), kNoSlot);
+    for (std::size_t i = args.size(); i-- > 0;) {
+        if (args[i].type == wasm::ValType::empty) return bail("泛型实参是 void 表达式");
+        const auto l = alloc_local(args[i].type);
+        cb_.local_set(l);
+        arg_locs[i] = l;
+    }
+    std::vector<wasm::ValType> inst(args.size());
+    std::vector<std::uint32_t> inst_user(args.size(), kNoSlot);
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        inst[i] = args[i].type;
+        inst_user[i] = args[i].user_type;
+    }
+    // 数值统一：deduced / 同一类型参数的多份实参按 AST 语义隐式加宽到最宽。
+    {
+        const auto rank = [](wasm::ValType v) {
+            if (v == wasm::ValType::f64) return 3;
+            if (v == wasm::ValType::i64) return 2;
+            if (v == wasm::ValType::i32) return 1;
+            return 0;
+        };
+        wasm::ValType unify = inst[0];
+        for (const auto v : inst) {
+            if (rank(v) > rank(unify)) unify = v;
+        }
+        if (rank(unify) > 0) {
+            for (std::size_t i = 0; i < inst.size(); ++i) {
+                const bool widenable = gen.param_types[i].empty() ||
+                    (std::find(gen.type_params.begin(), gen.type_params.end(),
+                               gen.param_types[i]) != gen.type_params.end());
+                if (widenable && rank(inst[i]) > 0 && inst[i] != unify) {
+                    inst[i] = unify;
+                }
+            }
+        }
+    }
+    // 类型参数一致性：同名 `T` 的实参类型必须一致（否则交给 AST 报错）。
+    {
+        std::map<std::string, std::string> tp_types{};
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const auto& pt = gen.param_types[i];
+            if (pt.empty()) continue;
+            if (std::find(gen.type_params.begin(), gen.type_params.end(), pt) ==
+                gen.type_params.end()) {
+                continue;
+            }
+            const auto k = type_key(args[i]);
+            const auto found2 = tp_types.find(pt);
+            if (found2 != tp_types.end() && found2->second != k) {
+                return bail(std::format("泛型 '{}' 的类型参数 '{}' 实参类型不一致", name, pt));
+            }
+            tp_types[pt] = k;
+        }
+    }
+    // 返回类型
+    wasm::ValType ret = wasm::ValType::empty;
+    std::uint32_t ret_user = kNoSlot;
+    bool ret_is_str = false;
+    bool ret_is_bool = false;
+    if (!gen.ret_type.empty()) {
+        std::size_t src = 0;  // 返回类型来源的实参下标
+        bool from_param = (gen.ret_type == "_");
+        if (!from_param &&
+            std::find(gen.type_params.begin(), gen.type_params.end(), gen.ret_type) !=
+                gen.type_params.end()) {
+            for (std::size_t i = 0; i < gen.param_types.size(); ++i) {
+                if (gen.param_types[i] == gen.ret_type) {
+                    src = i;
+                    from_param = true;
+                    break;
+                }
+            }
+        }
+        ret = inst[src];
+        ret_user = inst_user[src];
+        ret_is_str = args[src].is_str;
+        ret_is_bool = args[src].is_bool;
+    }
+    std::string key{name};
+    for (const auto& a : args) key += "|" + type_key(a);
+    std::uint32_t slot = kNoSlot;
+    const auto found = generic_instances_.find(key);
+    if (found != generic_instances_.end()) {
+        slot = found->second;
+    } else {
+        wasm::FuncType ft{};
+        for (const auto v : inst) ft.params.push_back(v);
+        if (ret != wasm::ValType::empty) ft.results.push_back(ret);
+        synth_names_.push_back(std::format("{}${}", name, generic_instances_.size()));
+        slot = reserve_slot(synth_names_.back(), std::move(ft), pos_of(name_tok), false);
+        slots_[slot].ret_user = ret_user;
+        generic_instances_[key] = slot;
+        if (!emit_generic_body(slot, gen, inst, inst_user, ret, ret_user)) return false;
+    }
+    const auto& s = slots_[slot];
+    for (std::size_t i = 0; i < arg_locs.size(); ++i) {
+        cb_.local_get(arg_locs[i]);
+        if (args[i].type != inst[i]) {
+            ValueTy widened = args[i];
+            if (!coerce(widened, inst[i])) return false;
+        }
+    }
+    cb_.call(s.funcidx);
+    out = ValueTy{ret};
+    out.user_type = ret_user;
+    out.is_str = ret_is_str;
+    out.is_bool = ret_is_bool;
+    return true;
+}
+
 auto Emitter::emit_toplevel_function() -> bool {
+    // 泛型声明预扫描：`<T: type>` 或形参列表里出现无 `:` 的形参 → 交给单态化路径。
+    {
+        std::size_t i = cur_ + 1;
+        if (i < toks().size() && toks()[i].kind == Tok::colon) {
+            ++i;
+            if (i < toks().size() && toks()[i].kind == Tok::lt) {
+                return emit_generic_function();
+            }
+            if (i < toks().size() && toks()[i].kind == Tok::l_paren) {
+                // 形参状态机：每个形参 = [modifier] 名字 [':' 类型]。
+                int depth = 0;
+                bool expect_name = true;
+                for (; i < toks().size(); ++i) {
+                    const auto k = toks()[i].kind;
+                    if (k == Tok::l_paren) {
+                        ++depth;
+                        continue;
+                    }
+                    if (k == Tok::r_paren) {
+                        if (--depth == 0) break;
+                        continue;
+                    }
+                    if (depth != 1) continue;
+                    if (k == Tok::comma) {
+                        expect_name = true;
+                        continue;
+                    }
+                    if (!expect_name) continue;  // 类型 token（跳过）
+                    if (k == Tok::kw_in || k == Tok::kw_inout || k == Tok::kw_move ||
+                        k == Tok::kw_out || k == Tok::kw_copy || k == Tok::kw_forward) {
+                        continue;  // 修饰符
+                    }
+                    if (k == Tok::kw_this) {
+                        expect_name = false;  // `this` 之后是逗号或 `)`（无显式类型）
+                        continue;
+                    }
+                    if (k == Tok::identifier) {
+                        if (i + 1 < toks().size() && toks()[i + 1].kind == Tok::colon) {
+                            expect_name = false;  // 名字有类型：跳过类型 token
+                        } else {
+                            return emit_generic_function();  // 无类型形参 → 泛型
+                        }
+                    }
+                }
+            }
+        }
+    }
     const Token name_tok = at();
     const auto name = text();
     cur_fn_name_ = name;
@@ -7350,6 +7779,11 @@ auto Emitter::run() -> Result {
             // 顶层函数定义/原型：`名字 : (`。
             if (kind(1) == Tok::colon && kind(2) == Tok::l_paren) {
                 if (!emit_toplevel_function()) return finish_module();
+                continue;
+            }
+            // 泛型函数/类型声明：`名字 : <T: ...> ...`。
+            if (kind(1) == Tok::colon && kind(2) == Tok::lt) {
+                if (!emit_generic_function()) return finish_module();
                 continue;
             }
             // 用户类型声明：`名字 : [@value] type = { ... }`。

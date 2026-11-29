@@ -330,11 +330,18 @@ struct PendingGlobalPatch {
 /// 一个延迟定稿的函数体：局部声明 + 指令字节 + 待回填的全局引用。
 /// 延迟的理由：wasm 函数体一旦 `define_func` 就交出去了，之后无法再回填；
 /// 而全局/类型可能在函数之后才定义（§12.1 占位符 + 回填，不回退 AST）。
+/// vptr 的占位（`i32.const` 立即数 5 字节）→ 模块收尾按 vtable_addr_ 回填。
+struct PendingVptr {
+    std::size_t pos;      ///< i32.const 立即数在 code 里的偏移
+    std::uint32_t type;   ///< 实现类型下标
+};
+
 struct DeferredBody {
     std::uint32_t funcidx{};
     std::vector<wasm::ValType> locals{};
     std::vector<std::byte> code{};
     std::vector<PendingGlobalPatch> globals{};
+    std::vector<PendingVptr> vptrs{};
 };
 
 /// 词法作用域：名字 → 绑定。局部槽**不复用**（单遍直发下复用需要活跃性分析）。
@@ -890,6 +897,7 @@ private:
 
     /// vtable：类型下标 → 数据段偏移（虚方法表：方法 funcidx + 虚析构）。
     std::map<std::uint32_t, std::uint32_t> vtable_addr_{};
+    std::vector<PendingVptr> pending_vptr_{};
     /// 字符串常量池（数据段）：与 AST 路径同布局，去重同 AST 的 `intern_string`。
     std::string string_blob_{};
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};
@@ -1075,6 +1083,7 @@ private:
     // ———— 占位符 + 回填（§12.1）————
     /// 当前函数里待回填的全局引用。
     std::vector<PendingGlobalPatch> cur_pending_globals_{};
+    std::vector<PendingVptr> cur_pending_vptr_{};
     /// 已发射完、等模块收尾统一回填并 define 的函数体。
     std::vector<DeferredBody> deferred_bodies_{};
     /// 发一个 `global.get/set` 占位并登记回填项。
@@ -6084,8 +6093,8 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                             return bail("make_unique 的元素类型带用户析构（GC 对象头交给 AST）");
                         }
                         // 只有"接口实现类型"走 direct（vptr 虚表）；普通对象走 GC 堆 → 交给 AST。
-                        // 13/05 的接口实现对象需要 vtable 地址在发射期已知（回填未做），暂回退。
-                        return bail("std::make_unique 暂回退 AST（vtable 地址回填未做）");
+                        // 13/05 的 vptr 占位回填尚未打通（校验失败），暂回退。
+                        return bail("std::make_unique 暂回退 AST（vptr 回填未打通）");
                         bool iface_impl = false;
                         for (const auto& f : types_[ut].fields) {
                             if (f.kind == FieldKind::user && f.user_type != kNoSlot &&
@@ -6105,12 +6114,12 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         const auto addr = alloc_local(wasm::ValType::i32);
                         cb_.local_set(addr);
                         emit_zero_at(ut, addr);
-                        // 接口子对象头：vptr = 实现的 vtable 偏移（offset 0）。
+                        // 接口子对象头：vptr = 实现的 vtable 偏移（offset 0）——占位 + 收尾回填。
                         cb_.local_get(addr);
+                        cb_.op(wasm::Op::i32_const);
                         {
-                            const auto vt = vtable_addr_.find(ut);
-                            cb_.i32_const(static_cast<std::int32_t>(
-                                vt != vtable_addr_.end() ? vt->second : 0));
+                            const auto pos = cb_.placeholder_u32();
+                            cur_pending_vptr_.push_back(PendingVptr{pos, ut});
                         }
                         cb_.load(wasm::Op::i32_store, 2, 0);
                         cb_.local_get(addr);
@@ -9878,45 +9887,6 @@ auto Emitter::finish_module() -> Result {
         return result;
     }
     // 回填延迟函数体里的全局引用，然后交给模块（§12.1 占位符 + 回填）。
-    for (auto& body : deferred_bodies_) {
-        for (const auto& patch : body.globals) {
-            const auto* gv = find_global(patch.name);
-            if (gv == nullptr) {
-                Diagnostic diag{};
-                diag.code = ErrCode::sema_unknown_identifier;
-                diag.pos = patch.at;
-                diag.span = Span{patch.at.offset, patch.at.offset};
-                diag.message = std::format(
-                    "E_SEM_0002: 未定义符号 '{}'（直发器按模块级标量占位，但模块收尾仍未定义）",
-                    patch.name);
-                result.outcome = Outcome::error;
-                result.diagnostics.push_back(std::move(diag));
-                return result;
-            }
-            if (gv->type != patch.value_type) {
-                Diagnostic diag{};
-                diag.code = ErrCode::sema_type_mismatch;
-                diag.pos = patch.at;
-                diag.span = Span{patch.at.offset, patch.at.offset};
-                diag.message = std::format(
-                    "E_SEMA_0201: 模块级标量 '{}' 的类型是 {}，使用处按 {} 占位（占位回填时类型不符）",
-                    patch.name, wasm::valtype_name(gv->type),
-                    wasm::valtype_name(patch.value_type));
-                result.outcome = Outcome::error;
-                result.diagnostics.push_back(std::move(diag));
-                return result;
-            }
-            auto v = gv->index;
-            for (std::size_t i = 0; i < 5; ++i) {
-                auto b = static_cast<std::uint8_t>(v & 0x7Fu);
-                v >>= 7;
-                if (i < 4) b |= 0x80u;
-                body.code[patch.pos + i] = static_cast<std::byte>(b);
-            }
-        }
-        builder_.define_func(body.funcidx, std::move(body.locals), std::move(body.code));
-    }
-    deferred_bodies_.clear();
     // vtable：实现类型的方法表（数据段；4 字节对齐；每槽 = 方法 funcidx，末尾虚析构）。
     {
         for (std::uint32_t ti = 0; ti < types_.size(); ++ti) {
@@ -9955,6 +9925,56 @@ auto Emitter::finish_module() -> Result {
             put_slot(dslot);
         }
     }
+    for (auto& body : deferred_bodies_) {
+        for (const auto& patch : body.globals) {
+            const auto* gv = find_global(patch.name);
+            if (gv == nullptr) {
+                Diagnostic diag{};
+                diag.code = ErrCode::sema_unknown_identifier;
+                diag.pos = patch.at;
+                diag.span = Span{patch.at.offset, patch.at.offset};
+                diag.message = std::format(
+                    "E_SEM_0002: 未定义符号 '{}'（直发器按模块级标量占位，但模块收尾仍未定义）",
+                    patch.name);
+                result.outcome = Outcome::error;
+                result.diagnostics.push_back(std::move(diag));
+                return result;
+            }
+            if (gv->type != patch.value_type) {
+                Diagnostic diag{};
+                diag.code = ErrCode::sema_type_mismatch;
+                diag.pos = patch.at;
+                diag.span = Span{patch.at.offset, patch.at.offset};
+                diag.message = std::format(
+                    "E_SEMA_0201: 模块级标量 '{}' 的类型是 {}，使用处按 {} 占位（占位回填时类型不符）",
+                    patch.name, wasm::valtype_name(gv->type),
+                    wasm::valtype_name(patch.value_type));
+                result.outcome = Outcome::error;
+                result.diagnostics.push_back(std::move(diag));
+                return result;
+            }
+            auto v = gv->index;
+            for (std::size_t i = 0; i < 5; ++i) {
+                auto b = static_cast<std::uint8_t>(v & 0x7Fu);
+                v >>= 7;
+                if (i < 4) b |= 0x80u;
+                body.code[patch.pos + i] = static_cast<std::byte>(b);
+            }
+        }
+        // vptr 占位回填（i32.const 立即数 5 字节）→ vtable_addr_。
+        for (const auto& vp : body.vptrs) {
+            const auto it = vtable_addr_.find(vp.type);
+            std::uint32_t v = (it != vtable_addr_.end()) ? it->second : 0;
+            for (std::size_t k = 0; k < 5; ++k) {
+                auto b = static_cast<std::uint8_t>(v & 0x7Fu);
+                v >>= 7;
+                if (k < 4) b |= 0x80u;
+                body.code[vp.pos + k] = static_cast<std::byte>(b);
+            }
+        }
+        builder_.define_func(body.funcidx, std::move(body.locals), std::move(body.code));
+    }
+    deferred_bodies_.clear();
     // 字符串常量池 → 主动数据段（与 AST 路径同一个起始地址与同一种条目布局）。
     if (!string_blob_.empty()) {
         std::vector<std::uint8_t> bytes{};

@@ -6053,6 +6053,7 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                     for (const auto l : als) cb_.local_get(l);
                     cb_.call(host_sym_funcidx_.at(q));
                     out = ValueTy{hs->results.empty() ? wasm::ValType::empty : hs->results[0]};
+                    if (hs->is_constructor) out.host_class = hs->name;
                     return true;
                 }
             }
@@ -8063,6 +8064,7 @@ auto Emitter::emit_binding() -> bool {
         binding.is_bool = value.is_bool;
         binding.is_enum = value.is_enum;
         binding.enum_type = value.enum_type;
+        binding.host_class = value.host_class;
         declare_name(name, binding);
         return expect_semicolon();
     }

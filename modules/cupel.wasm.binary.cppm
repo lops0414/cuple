@@ -448,6 +448,31 @@ public:
     [[nodiscard]] auto take() && -> std::vector<std::byte> { return std::move(raw_); }
     [[nodiscard]] auto size() const noexcept -> std::size_t { return raw_.size(); }
 
+    // ———— 占位符 + 回填（§12.1 直发：需要更多 token 才能确定的立即数）————
+    /// 发一个**固定 5 字节**的 u32 LEB 占位，返回它在本函数体里的偏移。
+    /// 为什么固定 5 字节：u32 LEB 最长 5 字节；用最长编码占位后，回填值一定放得下，
+    /// 不需要在字节流里插入/删除指令（插入会让后续所有回填偏移失效）。
+    [[nodiscard]] auto placeholder_u32() -> std::size_t {
+        const auto pos = raw_.size();
+        raw_.push_back(std::byte{0x80});
+        raw_.push_back(std::byte{0x80});
+        raw_.push_back(std::byte{0x80});
+        raw_.push_back(std::byte{0x80});
+        raw_.push_back(std::byte{0x00});
+        return pos;
+    }
+    /// 回填一个占位：`patch_pos` 来自 `placeholder_u32()`。
+    void patch_u32(std::size_t patch_pos, std::uint32_t value) {
+        if (patch_pos + 5 > raw_.size()) return;
+        auto v = value;
+        for (std::size_t i = 0; i < 5; ++i) {
+            auto b = static_cast<std::uint8_t>(v & 0x7Fu);
+            v >>= 7;
+            if (i < 4) b |= 0x80u;
+            raw_[patch_pos + i] = static_cast<std::byte>(b);
+        }
+    }
+
 private:
     std::vector<std::byte> raw_{};
 };

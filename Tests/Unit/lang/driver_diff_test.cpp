@@ -304,6 +304,12 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          " a += c;\n"
          " if c.x == 4.0 && a[0] == 5.0 && a[1] == 8.0 { if b < c { return 3; } }\n return 1;\n}",
          3},
+        {"global-late",
+         "add1: (v: i64) -> i64 = { return v + 1; }\n"
+         "main: () -> int = {\n n: i64 = g;\n m: i64 = add1(g);\n g = m;\n"
+         " if n == 5 && m == 6 { return 0; }\n return 1;\n}\n"
+         "g: i64 = 5;\n",
+         0},
     };
     for (const auto& c : cases) {
         const auto via_direct = run_via(driver::Pipeline::auto_fast, c.source);
@@ -320,6 +326,23 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
         CUPEL_CHECK_EQ(via_ast.rc, c.expect);
         check_same_behavior(c.name, c.source);
     }
+}
+
+// ③ 占位符 + 回填（§12.1）：后定义的模块级标量不必回退，直发器先发 `global.get`
+// 占位、模块收尾按名字回填；未定义符号**由直发路径直接报 E_SEM_0002**，不回退。
+CUPEL_TEST(lang, direct_global_placeholder_is_backpatched) {
+    const auto late = run_via(driver::Pipeline::auto_fast,
+                              "main: () -> int = { n: i64 = g; return 0; }\ng: i64 = 7;");
+    CUPEL_CHECK(late.used_direct);
+    CUPEL_CHECK(!late.has_ast);
+    CUPEL_CHECK(late.ok());
+
+    const auto missing = run_via(driver::Pipeline::auto_fast,
+                                 "main: () -> int = { n: i64 = nope; return 0; }");
+    CUPEL_CHECK(missing.used_direct);  // 诊断是直发路径给的，不是"回退后由 AST 报"
+    CUPEL_CHECK(missing.fallback.empty());
+    CUPEL_CHECK(!missing.ok());
+    CUPEL_CHECK(has_diagnostic(missing, "E_SEM_0002"));
 }
 
 // ② 子集外语法必须**整体回退**（不是半截产物），且回退后的行为与强制 AST 一致。

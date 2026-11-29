@@ -126,6 +126,21 @@
   STW 停车协议、跨 worker join——先用单线程/单用例把范围切小。
 - 结论不变：挂起不是"再跑一次就好"，而是缺陷；未定位前不得宣称该项完成。
 
+## 0.5 Windows 调试器（cdb）使用规则（用户明确要求，避免踩坑）
+
+- **`cdb -g -G` 会同时跳过 `-c` 里的命令**（`.reload`/`x`/`bm`/`bp` 等都不执行），
+  表现是"符号加载失败 / 断点没设上 / 命令没反应"。**用 `-c` 时一律不加 `-g -G`**：
+  `-c` 里的命令会在初始断点后自动执行，随后 `g` 继续、`q` 退出。
+  正例：`cdb -c "bm cupel!*emit_vec_new*; g; k; q" cupel.exe`
+  反例：`cdb -g -G -c "..." cupel.exe`（`-c` 被跳过）。
+- **符号**：Debug 构建（`/Zi`）的 PDB 与 exe 同目录（如 `build\tools\cupel.pdb`）时
+  cdb 能自动加载，**不需要** `-y`；ASan 构建实测也可加载。若 `x cupel!*name*` 无输出，
+  先怀疑 `-g -G`（见上），再查 PDB 是否与 exe 匹配（`dumpbin /HEADERS` 的 RSDS GUID/age）。
+- **断点语法**：`bp` **不支持通配符**（`bp cupel!*foo*` 会报 Syntax error）；
+  用 `bm cupel!*foo*`（符号模式断点），或先 `x cupel!*foo*` 拿到完整符号/地址，
+  再 `bp <完整符号>` / `bp 0x<地址>`（地址不带反引号）。
+- 模块名可省略（只调试一个 exe 时 `bm *foo*` 也可）；符号含匿名命名空间时，用 `bm` 模式最稳。
+
 ## 1. 初稿只由用户修订（硬规则）
 
 - `draft/Cupel设计初稿.md` **只能由用户本人修订**。任何 agent **不得**编辑、格式化、

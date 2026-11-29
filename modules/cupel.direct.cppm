@@ -888,6 +888,8 @@ private:
     bool scan_done_{false};
     wasm::ValType fn_result_{wasm::ValType::empty};
 
+    /// vtable：类型下标 → 数据段偏移（虚方法表：方法 funcidx + 虚析构）。
+    std::map<std::uint32_t, std::uint32_t> vtable_addr_{};
     /// 字符串常量池（数据段）：与 AST 路径同布局，去重同 AST 的 `intern_string`。
     std::string string_blob_{};
     std::unordered_map<std::string, std::uint32_t> string_offsets_{};
@@ -6067,9 +6069,6 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         return true;
                     }
                     if (name == "std" && callee == "make_unique") {
-                        return bail("std::make_unique 暂回退 AST（GC 对象头/析构索引未集成）");
-                    }
-                    if (name == "std" && callee == "make_unique") {
                         (void)take();
                         (void)take();
                         (void)take();
@@ -6084,6 +6083,20 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         if (type_needs_dtor(ut)) {
                             return bail("make_unique 的元素类型带用户析构（GC 对象头交给 AST）");
                         }
+                        // 只有"接口实现类型"走 direct（vptr 虚表）；普通对象走 GC 堆 → 交给 AST。
+                        // 13/05 的接口实现对象需要 vtable 地址在发射期已知（回填未做），暂回退。
+                        return bail("std::make_unique 暂回退 AST（vtable 地址回填未做）");
+                        bool iface_impl = false;
+                        for (const auto& f : types_[ut].fields) {
+                            if (f.kind == FieldKind::user && f.user_type != kNoSlot &&
+                                types_[f.user_type].is_interface) {
+                                iface_impl = true;
+                                break;
+                            }
+                        }
+                        if (!iface_impl) {
+                            return bail("std::make_unique 的普通对象（GC 记账）交给 AST");
+                        }
                         // 普通类型：宿主 alloc_runtime（第三本账 runtime_bytes）+ 零初始化。
                         const auto ar = host_index(HostFn::alloc_runtime);
                         if (ar == kNoSlot) return bail("宿主导入 alloc_runtime 未登记");
@@ -6092,9 +6105,13 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                         const auto addr = alloc_local(wasm::ValType::i32);
                         cb_.local_set(addr);
                         emit_zero_at(ut, addr);
-                        // 接口子对象头：type_id = 实现类型下标（offset 0）。
+                        // 接口子对象头：vptr = 实现的 vtable 偏移（offset 0）。
                         cb_.local_get(addr);
-                        cb_.i32_const(static_cast<std::int32_t>(ut));
+                        {
+                            const auto vt = vtable_addr_.find(ut);
+                            cb_.i32_const(static_cast<std::int32_t>(
+                                vt != vtable_addr_.end() ? vt->second : 0));
+                        }
                         cb_.load(wasm::Op::i32_store, 2, 0);
                         cb_.local_get(addr);
                         out = ValueTy{wasm::ValType::i32};
@@ -7244,7 +7261,11 @@ auto Emitter::emit_inspect(bool& terminates) -> bool {
                 }
                 cb_.local_get(subj);
                 cb_.load(wasm::Op::i32_load, 2, 0);
-                cb_.i32_const(static_cast<std::int32_t>(ti));
+                {
+                    const auto vt = vtable_addr_.find(ti);
+                    cb_.i32_const(static_cast<std::int32_t>(
+                        vt != vtable_addr_.end() ? vt->second : 0));
+                }
                 cb_.op(wasm::Op::i32_eq);
                 open_if(wasm::ValType::empty);
                 opened = true;
@@ -9896,6 +9917,44 @@ auto Emitter::finish_module() -> Result {
         builder_.define_func(body.funcidx, std::move(body.locals), std::move(body.code));
     }
     deferred_bodies_.clear();
+    // vtable：实现类型的方法表（数据段；4 字节对齐；每槽 = 方法 funcidx，末尾虚析构）。
+    {
+        for (std::uint32_t ti = 0; ti < types_.size(); ++ti) {
+            const auto& td = types_[ti];
+            if (!td.defined || td.is_interface) continue;
+            std::uint32_t iface = kNoSlot;
+            for (const auto& f : td.fields) {
+                if (f.kind == FieldKind::user && f.user_type != kNoSlot &&
+                    types_[f.user_type].is_interface) {
+                    iface = f.user_type;
+                    break;
+                }
+            }
+            if (iface == kNoSlot) continue;
+            while (string_blob_.size() % 4 != 0) string_blob_.push_back(0);
+            vtable_addr_[ti] = static_cast<std::uint32_t>(kDataBase + string_blob_.size());
+            const auto put_slot = [&](std::int32_t v) {
+                for (int k = 0; k < 4; ++k) {
+                    string_blob_.push_back(static_cast<char>((v >> (k * 8)) & 0xFF));
+                }
+            };
+            for (const auto& vm : types_[iface].methods) {
+                std::int32_t slot = 0;
+                for (const auto& m : td.methods) {
+                    if (m.name == vm.name && m.slot != kNoSlot) {
+                        slot = static_cast<std::int32_t>(slots_[m.slot].funcidx);
+                        break;
+                    }
+                }
+                put_slot(slot);
+            }
+            std::int32_t dslot = 0;
+            if (td.has_dtor && td.dtor_slot != kNoSlot) {
+                dslot = static_cast<std::int32_t>(slots_[td.dtor_slot].funcidx);
+            }
+            put_slot(dslot);
+        }
+    }
     // 字符串常量池 → 主动数据段（与 AST 路径同一个起始地址与同一种条目布局）。
     if (!string_blob_.empty()) {
         std::vector<std::uint8_t> bytes{};

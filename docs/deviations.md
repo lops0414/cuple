@@ -131,4 +131,6 @@ ame: namespace = {...}（成员名带
 s:: 前缀，调用 
 s::f(...)）。**13 仍回退**：@interface（vtable/对象头）、inspect、重载/默认参数/三元/后缀糖/UFCS/
 ew/delete。 | 下一轮：13 的语句/表达式层（三元/默认参数/重载/后缀糖/UFCS）与 vtable |
+| 2026-11-30 | modules/cupel.direct.cppm | §2.1（13 进行中） | **三元 ?: 与形参默认值进直发**：cond ? a : b（cond 落局部→then 立即落局部→else→if (T) 选值；只在 min_bp == 0 最外层触发，嵌套由括号/分支递归处理）；形参默认值 lo: i64 = 0（字面量，调用点实参不足时补齐常量）。**13 仍回退**：@interface（vtable/对象头）、inspect、重载、后缀糖、UFCS、
+ew/delete。 | 下一轮：@interface vtable 与运行时 inspect |
 

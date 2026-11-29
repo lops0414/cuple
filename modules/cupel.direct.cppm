@@ -372,6 +372,8 @@ struct FnSlot {
     /// 变长参数：元素信息（空 = 无变长参数）。
     bool has_vararg{false};
     VecInfo vararg_vec{};
+    /// 形参默认值（字面量）：每个非 out 形参一个 optional。
+    std::vector<std::optional<std::pair<wasm::ValType, std::uint64_t>>> param_defaults{};
     SourcePos pos{};
 };
 
@@ -407,6 +409,10 @@ struct ParamSpec {
     bool is_str{false};      ///< std::string 形参：wasm 里是 i32 句柄
     bool is_out{false};      ///< out 形参：不占形参，额外 result + 调用点写回
     bool is_vararg{false};   ///< 变长参数：函数内是 std::vector<T>
+    /// 形参默认值（字面量）：`lo: i64 = 0`。
+    bool has_default{false};
+    wasm::ValType default_type{wasm::ValType::empty};
+    std::uint64_t default_bits{0};
     ThisMode this_mode{ThisMode::none};  ///< this 的修饰符 / 普通形参的 pass 模式
     std::optional<VecInfo> vec{};    ///< `std::vector<T>` 形参：i32 头地址
     std::optional<MapInfo> map{};    ///< `std::map/set` 形参：i32 句柄
@@ -5485,6 +5491,31 @@ auto Emitter::emit_binary(int min_bp, ValueTy& out, wasm::ValType expected) -> b
         if (!emit_binary(bp + 1, rhs, out.type)) return false;
         if (!emit_binop(op.kind, out, rhs)) return false;
     }
+    if (min_bp == 0 && kind() == Tok::question) {
+        // `cond ? a : b`：cond 已压栈。
+        const auto cond = alloc_local(out.type == wasm::ValType::i32 ? wasm::ValType::i32
+                                                                     : out.type);
+        cb_.local_set(cond);
+        (void)take();
+        ValueTy then_v{};
+        if (!emit_expr(then_v, wasm::ValType::empty)) return false;
+        // then 的值立即落局部（后面 else 求值会覆盖栈顶）。
+        const auto tl = alloc_local(then_v.type);
+        cb_.local_set(tl);
+        if (!match(Tok::colon)) return bail("三元缺少 ':'");
+        ValueTy else_v{};
+        if (!emit_expr(else_v, then_v.type)) return false;
+        if (then_v.type != else_v.type) return bail("三元两个分支类型不一致（子集外）");
+        const auto el = alloc_local(then_v.type);
+        cb_.local_set(el);
+        cb_.local_get(cond);
+        open_if(then_v.type);
+        cb_.local_get(tl);
+        cb_.else_();
+        cb_.local_get(el);
+        close_block();
+        out = then_v;
+    }
     return true;
 }
 
@@ -6249,7 +6280,31 @@ auto Emitter::emit_call(std::string_view name, const Token& name_tok, ValueTy& o
     const std::size_t real_params = has_sret ? (fn_type.params.size() - 1) : fn_type.params.size();
     for (std::size_t i = 0; i < real_params; ++i) {
         if (i > 0 && !match(Tok::comma)) {
-            return bail(std::format("调用 '{}' 的实参个数与形参不符", name));
+            // 实参不足：用形参默认值补齐（字面量）。
+            bool can_fill = true;
+            for (std::size_t k = i; k < real_params && can_fill; ++k) {
+                can_fill = k < slot.param_defaults.size() &&
+                           slot.param_defaults[k].has_value();
+            }
+            if (!can_fill) {
+                return bail(std::format("调用 '{}' 的实参个数与形参不符", name));
+            }
+            for (std::size_t k = i; k < real_params; ++k) {
+                const auto& d = *slot.param_defaults[k];
+                const auto dt = d.first;
+                const auto bits = d.second;
+                const auto l = alloc_local(dt);
+                if (dt == wasm::ValType::i32) {
+                    cb_.i32_const(static_cast<std::int32_t>(bits));
+                } else if (dt == wasm::ValType::i64) {
+                    cb_.i64_const(static_cast<std::int64_t>(bits));
+                } else {
+                    cb_.f64_const(std::bit_cast<double>(bits));
+                }
+                cb_.local_set(l);
+                arg_locals.push_back(l);
+            }
+            break;
         }
         if (slot.has_vararg && i + 1 == real_params) {
             // 变长参数：剩余实参打包为 std::vector<T>（12 字节头 + push_back）。
@@ -8670,6 +8725,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     std::vector<std::optional<VecInfo>> param_vecs{};
     std::vector<std::optional<MapInfo>> param_maps{};
     std::vector<wasm::ValType> param_out{};
+    std::vector<std::optional<std::pair<wasm::ValType, std::uint64_t>>> param_defaults{};
     bool param_out_seen = false;
     VecInfo vararg_vec{};
     bool has_vararg = false;
@@ -8691,6 +8747,7 @@ auto Emitter::emit_toplevel_function() -> bool {
                 (void)match(Tok::kw_copy);
                 (void)match(Tok::kw_forward);
             }
+            param_defaults.push_back(std::nullopt);
             if (kind() == Tok::identifier && kind(1) == Tok::ellipsis) {
                 // 变长参数：`xs...: T` → 函数内是 std::vector<T>。
                 const auto vname = text();
@@ -8810,6 +8867,30 @@ auto Emitter::emit_toplevel_function() -> bool {
             }
             wasm::ValType param_type = wasm::ValType::empty;
             if (!parse_type(param_type)) return false;
+            // 形参默认值：`lo: i64 = 0`（只支持字面量）。
+            if (match(Tok::eq)) {
+                if (kind() == Tok::int_lit) {
+                    std::int64_t v = 0;
+                    if (syntax::parse_int_literal(ts_.text_of(at()), v) != ErrCode::none) {
+                        return bail("形参默认值无法解析");
+                    }
+                    (void)take();
+                    param_defaults.back() = std::make_pair(param_type, static_cast<std::uint64_t>(v));
+                } else if (kind() == Tok::float_lit) {
+                    double d = 0.0;
+                    if (syntax::parse_float_literal(ts_.text_of(at()), d) != ErrCode::none) {
+                        return bail("形参默认值无法解析");
+                    }
+                    (void)take();
+                    param_defaults.back() = std::make_pair(param_type, std::bit_cast<std::uint64_t>(d));
+                } else if (kind() == Tok::kw_true || kind() == Tok::kw_false) {
+                    param_defaults.back() =
+                        std::make_pair(param_type, (kind() == Tok::kw_true) ? 1ull : 0ull);
+                    (void)take();
+                } else {
+                    return bail("形参默认值只支持字面量");
+                }
+            }
             param_users.push_back(kNoSlot);
             param_is_bool.push_back(param_bool);
             param_vecs.push_back(std::nullopt);
@@ -8979,6 +9060,7 @@ auto Emitter::emit_toplevel_function() -> bool {
     slots_[index].param_modes = param_modes;
     slots_[index].param_is_str = param_is_str;
     slots_[index].out_types = param_out;
+    slots_[index].param_defaults = param_defaults;
     slots_[index].has_vararg = has_vararg;
     slots_[index].vararg_vec = vararg_vec;
     slots_[index].param_vecs = param_vecs;

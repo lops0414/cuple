@@ -20,7 +20,7 @@ import sys
 # 已知尚未覆盖、当前会回退的示例。**这个集合只许变小，不许变大。**
 # 每清掉一个就从这里删一行；删空的当天，§12.1 才算真正达标。
 EXPECTED_FALLBACK: set[str] = {
-    "02_raii.cc2", "03_exceptions.cc2",
+    "02_raii.cc2",
     "05_interfaces.cc2", "07_managed_graph.cc2", "08_threads.cc2",
     "09_channels.cc2", "10_interop.cc2",
     "12_generics.cc2",

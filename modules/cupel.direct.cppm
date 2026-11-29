@@ -123,6 +123,7 @@ enum class HostFn : std::uint8_t {
     set_clone,
     vector_clone,
     vector_grow,
+    alloc_runtime,
     count,
 };
 
@@ -3840,32 +3841,112 @@ auto Emitter::host_index(HostFn fn) const noexcept -> std::uint32_t {
 }
 
 auto Emitter::prescan_host() -> bool {
-    // 异常（§23.1）：出现 `throw(` / `rethrow(` / `try {` / `catch(` 才分配异常全局。
-    for (std::size_t i = 0; i + 1 < toks().size(); ++i) {
-        if (toks()[i].kind != Tok::identifier) continue;
-        const auto text = ts_.text_of(toks()[i]);
-        const auto next = toks()[i + 1].kind;
-        if (((text == "throw" || text == "rethrow" || text == "catch") &&
-             next == Tok::l_paren) ||
+    // 特征扫描：决定哪些宿主函数需要导入。导入必须一次登记齐（wasm 导入排在本地函数
+    // 之前，晚登记会让 funcidx 整体错位），所以先扫全 token，再按需登记。
+    std::array<bool, static_cast<std::size_t>(HostFn::count)> need{};
+    bool has_print = false;
+    bool has_string = false;
+    bool has_container = false;
+    bool has_file = false;
+    for (std::size_t i = 0; i < toks().size(); ++i) {
+        const auto& tok = toks()[i];
+        if (tok.kind == Tok::string_lit) has_string = true;
+        if (tok.kind != Tok::identifier) continue;
+        const auto text = ts_.text_of(tok);
+        const auto next = (i + 1 < toks().size()) ? toks()[i + 1].kind : Tok::eof;
+        if (((text == "throw" || text == "rethrow" || text == "catch") && next == Tok::l_paren) ||
             (text == "try" && next == Tok::l_brace)) {
             saw_exceptions_ = true;
-            break;
+        }
+        if (text == "std" && next == Tok::colon_colon && i + 2 < toks().size() &&
+            toks()[i + 2].kind == Tok::identifier) {
+            const auto name = ts_.text_of(toks()[i + 2]);
+            if (name == "println" || name == "print") has_print = true;
+            if (name == "vector" || name == "map" || name == "set" || name == "pair" ||
+                name == "expected" || name == "unexpected") {
+                has_container = true;
+            }
+            if (name == "fs") has_file = true;
         }
     }
-    // 宿主通道：打印 + 线性内存堆 + 字符串基础操作。收集阶段无法可靠判断"后面会不会
-    // 用到容器"，而 wasm 导入必须排在本地函数之前（晚登记会让 funcidx 整体错位），
-    // 所以这里**一次登记全部**；代价是每个直发模块多几个未使用的导入。
-    // 表必须由 driver 填满：直发器不 import abi（依赖白名单），名字/签名只有一份来源。
+    const auto set = [&](HostFn fn) { need[static_cast<std::size_t>(fn)] = true; };
+    if (has_print || has_string) {
+        set(HostFn::print_str);
+        set(HostFn::print_i32);
+        set(HostFn::print_i64);
+        set(HostFn::print_f64);
+        set(HostFn::print_bool);
+        set(HostFn::print_nl);
+        set(HostFn::out_begin);
+        set(HostFn::out_end);
+    }
+    if (has_string) {
+        set(HostFn::str_size);
+        set(HostFn::str_concat);
+        set(HostFn::str_eq);
+        set(HostFn::str_from_i64);
+        set(HostFn::str_to_i64);
+        set(HostFn::str_from_f64);
+        set(HostFn::str_upper);
+        set(HostFn::str_lower);
+        set(HostFn::str_trim);
+        set(HostFn::str_contains);
+        set(HostFn::str_starts_with);
+        set(HostFn::str_ends_with);
+        set(HostFn::str_replace);
+        set(HostFn::str_repeat);
+        set(HostFn::str_substr);
+        set(HostFn::str_find);
+        set(HostFn::str_split_ws);
+        set(HostFn::str_cmp);
+        set(HostFn::str_from_i64_hex);
+        set(HostFn::str_from_f64_prec);
+        set(HostFn::str_pad);
+        set(HostFn::str_pad_fill);
+    }
+    if (has_container) {
+        set(HostFn::alloc);
+        set(HostFn::mem_copy);
+        set(HostFn::vector_clone);
+        set(HostFn::vector_grow);
+        set(HostFn::map_new);
+        set(HostFn::map_size);
+        set(HostFn::map_contains);
+        set(HostFn::map_get);
+        set(HostFn::map_set);
+        set(HostFn::map_add);
+        set(HostFn::map_key_at);
+        set(HostFn::map_val_at);
+        set(HostFn::map_clone);
+        set(HostFn::set_clone);
+        set(HostFn::set_new);
+        set(HostFn::set_insert);
+        set(HostFn::set_contains);
+        set(HostFn::set_size);
+        set(HostFn::set_value_at);
+    }
+    if (has_file) {
+        set(HostFn::file_open);
+        set(HostFn::file_write);
+        set(HostFn::file_close);
+        set(HostFn::file_is_open);
+        set(HostFn::file_read_all);
+        set(HostFn::alloc);
+        set(HostFn::mem_copy);
+    }
+    if (saw_exceptions_) set(HostFn::alloc_runtime);
+    // 表必须由 driver 填满（名字/签名只有 abi 一份来源）。
     for (std::size_t k = 0; k < host_idx_.size(); ++k) {
-        if (opt_.host[k].name.empty()) {
-            return bail("宿主导入表缺项（driver 未传 abi 表，std::println/print 无法发射）");
+        if (need[k] && opt_.host[k].name.empty()) {
+            return bail("宿主导入表缺项（driver 未传 abi 表）");
         }
     }
     if (funcs_declared_) {
-        // 预扫描在函数声明之前跑；走到这里说明内部顺序错了——宁可回退也不能发出错位的 funcidx。
         return bail("内部错误：宿主导入在本地函数声明之后才登记（funcidx 会错位）");
     }
+    host_idx_.fill(kNoSlot);
     for (std::size_t k = 0; k < host_idx_.size(); ++k) {
+        if (!need[k]) continue;
         host_idx_[k] = builder_.import_func(opt_.host[k].module, opt_.host[k].name,
                                             opt_.host[k].type);
     }
@@ -5248,23 +5329,27 @@ auto Emitter::emit_throw() -> bool {
     if (!emit_expr(v, wasm::ValType::empty)) return false;
     if (!match(Tok::r_paren)) return bail("throw 缺少 ')'");
     if (v.user_type != kNoSlot) {
-        // 过渡回退：用户类型载荷在 AST 路径会计入 GC 账本（throw 载荷箱），
-        // 直发器的帧对象不参与该记账，交给 AST 保持第三本账一致（见 docs/deviations.md）。
-        return bail("用户类型异常载荷的 GC 记账待后续阶段（交给 AST 路径）");
-        // 用户类型载荷：对象地址 + 类型下标。临时对象交给异常载荷，不再按语句临时析构。
-        std::uint32_t addr = v.temp_addr;
-        if (addr == kNoSlot) {
-            addr = alloc_local(wasm::ValType::i32);
-            cb_.local_set(addr);
+        // 用户类型载荷：装箱到第三本账（`alloc_runtime`，§22.1）再拷贝对象，
+        // 这样 throw 载荷箱与 AST 路径一样计入 `runtime_bytes`。
+        const auto fn = host_index(HostFn::alloc_runtime);
+        if (fn == kNoSlot) return bail("宿主导入 alloc_runtime 未登记");
+        std::uint32_t src = v.temp_addr;
+        if (src == kNoSlot) {
+            src = alloc_local(wasm::ValType::i32);
+            cb_.local_set(src);
         } else {
-            cb_.drop();  // 栈上的地址值不再需要（地址局部已知）
+            cb_.drop();
         }
-        cb_.local_get(addr);
+        cb_.i32_const(static_cast<std::int32_t>(types_[v.user_type].size));
+        cb_.call(fn);
+        const auto box = alloc_local(wasm::ValType::i32);
+        cb_.local_set(box);
+        emit_copy_object(v.user_type, box, src);
+        cb_.local_get(box);
         cb_.global_set(exn_payload_);
         cb_.i32_const(static_cast<std::int32_t>(v.user_type));
         cb_.global_set(exn_type_);
-        // 临时对象交给异常载荷，不再析构。
-        take_stmt_temp(addr);
+        take_stmt_temp(src);  // 原临时对象的内容已进箱，不再按语句临时析构
     } else if (v.is_str) {
         const auto h = alloc_local(wasm::ValType::i32);
         cb_.local_set(h);

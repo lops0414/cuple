@@ -359,6 +359,25 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          "f: (m: std::map<std::string, i64>) -> i64 = { return m.size(); }\n"
          "main: () -> int = {\n m := std::map<std::string, i64>();\n m[\"a\"] = 1;\n return f(m);\n}",
          1},
+        {"exc-string",
+         "main: () -> int = {\n try { throw(\"boom\"); }\n"
+         " catch(e: std::string) { std::println(\"caught (e)$\"); }\n"
+         " std::println(\"after\");\n return 0;\n}",
+         0},
+        {"exc-user-type",
+         "E: @value type = {\n code: i64 = 0;\n"
+         " operator=: (out this, c: i64) = { code = c; }\n}\n"
+         "main: () -> int = {\n try { throw(E(7)); }\n"
+         " catch(e: E) { std::println(\"(e.code)$\"); }\n return 0;\n}",
+         0},
+        {"exc-catch-var-dtor",
+         "R: @value type = {\n id: i64 = 0;\n"
+         " operator=: (out this, i: i64) = { id = i; }\n"
+         " operator=: (move this) = { std::println(\"dtor (id)$\"); }\n}\n"
+         "main: () -> int = {\n i: i64 = 0;\n while i < 2 {\n"
+         " try { throw(R(i)); }\n catch(e: R) { std::println(\"caught (e.id)$\"); }\n"
+         " i += 1;\n }\n return 0;\n}",
+         0},
         {"as-cast",
          "main: () -> int = {\n x: i64 = 7;\n return x as i32;\n}",
          7},

@@ -124,6 +124,9 @@ enum class HostFn : std::uint8_t {
     vector_clone,
     vector_grow,
     alloc_runtime,
+    mutex_new,
+    mutex_lock,
+    mutex_unlock,
     count,
 };
 
@@ -253,6 +256,9 @@ struct ValueTy {
     std::optional<MapInfo> map{};
     /// `std::fs::File`：宿主句柄（i32）。
     bool is_file{false};
+    /// 宿主对象标记（File / mutex / unique_lock）。
+    bool is_mutex{false};
+    bool is_lock{false};
     /// `std::unexpected(...)`：错误通道值（字符串句柄）。
     bool is_unexpected{false};
 };
@@ -275,6 +281,9 @@ struct Binding {
     std::optional<MapInfo> map{};
     /// `std::fs::File` 局部：宿主句柄。
     bool is_file{false};
+    /// 宿主对象标记。
+    bool is_mutex{false};
+    bool is_lock{false};
     /// `std::unexpected(...)`：错误通道值（字符串句柄）。
     bool is_unexpected{false};
 };
@@ -286,6 +295,8 @@ struct ObjEntry {
     std::uint32_t type{kNoSlot};
     /// 非空的 `type`：容器对象（按元素类型逐个析构）。
     std::optional<VecInfo> vec{};
+    /// `std::unique_lock`：析构时解锁（地址局部里存 mutex 句柄）。
+    bool is_lock{false};
 };
 
 /// 待回填的全局引用：函数体先发 `global.get/set` + 5 字节占位立即数，
@@ -348,11 +359,15 @@ struct FnSlot {
 };
 
 /// 用户类型字段：标量（含 bool）、字符串句柄、或内嵌用户类型。
-enum class FieldKind : std::uint8_t { scalar, str, user };
+enum class FieldKind : std::uint8_t { scalar, str, user, host };
+
+/// 宿主对象种类（字段里只支持 File；局部支持 mutex/unique_lock）。
+enum class HostKind : std::uint8_t { none, file, mutex, lock };
 
 struct FieldDef {
     std::string_view name{};
     FieldKind kind{FieldKind::scalar};
+    HostKind host{HostKind::none};           ///< kind == host 时的宿主对象种类
     wasm::ValType type{wasm::ValType::i32};  ///< scalar 的 wasm 宽度
     std::uint32_t user_type{kNoSlot};        ///< kind == user 时的类型下标
     std::uint32_t offset{0};
@@ -618,7 +633,7 @@ private:
     auto emit_method_bodies() -> bool;
     /// 发射一个方法体：调用前 `cur_` 已定位到 `{` 或表达式起点。
     auto emit_method_body(std::uint32_t slot_index, const std::vector<ParamSpec>& params,
-                          std::uint32_t this_type) -> bool;
+                          std::uint32_t this_type, bool is_dtor) -> bool;
     /// 在当前帧里分配一个用户类型对象，返回它的地址局部（局部变量已 `local.set`）。
     auto alloc_object_slot(std::uint32_t type) -> std::uint32_t;
     /// 在当前帧里分配 `size` 字节（按 `align` 对齐），返回地址局部（已 `local.set`）。
@@ -874,6 +889,8 @@ private:
     bool saw_exceptions_{false};
     /// 当前 try 块的退出标签（absolute open_labels_ 下标）。
     std::vector<std::size_t> try_exit_stack_{};
+    /// 正在发射析构方法：析构是 noexcept（§23.3），不做异常传播检查。
+    bool in_dtor_{false};
     /// 进入 try 时的对象作用域深度：throw 只展开到这一层（外层对象不动）。
     std::vector<std::size_t> try_obj_depth_{};
     /// 合成 expected 类型（`std::expected<i64, std::string>`）。
@@ -1081,6 +1098,20 @@ auto Emitter::parse_member_type(FieldDef& field) -> bool {
         field.is_bool = (kind() == Tok::kw_bool);
         field.size = field_width(field.is_bool, field.type);
         (void)take();
+        return true;
+    }
+    if (kind() == Tok::identifier && text() == "std" && kind(1) == Tok::colon_colon &&
+        kind(2) == Tok::identifier && text(2) == "fs" && kind(3) == Tok::colon_colon &&
+        kind(4) == Tok::identifier && text(4) == "File") {
+        (void)take();
+        (void)take();
+        (void)take();
+        (void)take();
+        (void)take();
+        field.kind = FieldKind::host;
+        field.host = HostKind::file;
+        field.type = wasm::ValType::i32;
+        field.size = 4;
         return true;
     }
     if (at_std_string_type()) {
@@ -2471,6 +2502,10 @@ auto Emitter::emit_member_defaults(std::uint32_t type, std::uint32_t address_loc
     const auto& td = types_[type];
     for (const auto& f : td.fields) {
         if (!f.has_init) continue;
+        if (f.kind == FieldKind::host) {
+            // 宿主对象成员：默认值只支持 `()`（零初始化已把句柄置 0），不回放。
+            continue;
+        }
         if (f.kind == FieldKind::user) {
             return bail("用户类型成员的默认值不在子集内（阶段 B2 交付）");
         }
@@ -2924,7 +2959,7 @@ auto Emitter::parse_user_type_decl() -> bool {
 }
 
 auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<ParamSpec>& params,
-                               std::uint32_t this_type) -> bool {
+                               std::uint32_t this_type, bool is_dtor) -> bool {
     const FnSlot fn = slots_[slot_index];
 
     // 保存外层函数状态（方法体回放会临时换一套上下文）。
@@ -2945,6 +2980,7 @@ auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<Param
     const auto saved_in_default = in_member_default_;
     const auto saved_default_addr = default_addr_local_;
     const auto saved_fn_name = cur_fn_name_;
+    const auto saved_in_dtor = in_dtor_;
     auto saved_try_exit = std::move(try_exit_stack_);
     auto saved_try_depth = std::move(try_obj_depth_);
 
@@ -2969,6 +3005,7 @@ auto Emitter::emit_method_body(std::uint32_t slot_index, const std::vector<Param
     in_member_default_ = false;
     default_addr_local_ = kNoSlot;
     cur_fn_name_ = {};
+    in_dtor_ = is_dtor;
     try_exit_stack_.clear();
     try_obj_depth_.clear();
 
@@ -3070,7 +3107,7 @@ auto Emitter::emit_method_bodies() -> bool {
         auto& m = types_[ti].methods[mi];
         const auto saved_cur = cur_;
         cur_ = m.body_start;
-        if (!emit_method_body(m.slot, m.params, ti)) {
+        if (!emit_method_body(m.slot, m.params, ti, types_[ti].dtor_slot == m.slot)) {
             cur_ = saved_cur;
             return false;
         }
@@ -3574,6 +3611,14 @@ auto Emitter::type_needs_dtor(std::uint32_t type) const -> bool {
 }
 
 void Emitter::emit_destroy_object(const ObjEntry& entry) {
+    if (entry.is_lock) {
+        // unique_lock 析构：解锁（§2.2 块结束时时刻确定）。
+        const auto fn = host_index(HostFn::mutex_unlock);
+        if (fn == kNoSlot) return;
+        cb_.local_get(entry.addr_local);
+        cb_.call(fn);
+        return;
+    }
     if (entry.vec.has_value()) {
         // 容器：按元素类型逐个析构（元素是用户类型且带 dtor 时）；live 守卫防重入。
         if (entry.live_local != kNoSlot) {
@@ -3848,6 +3893,7 @@ auto Emitter::prescan_host() -> bool {
     bool has_string = false;
     bool has_container = false;
     bool has_file = false;
+    bool has_mutex = false;
     for (std::size_t i = 0; i < toks().size(); ++i) {
         const auto& tok = toks()[i];
         if (tok.kind == Tok::string_lit) has_string = true;
@@ -3867,6 +3913,7 @@ auto Emitter::prescan_host() -> bool {
                 has_container = true;
             }
             if (name == "fs") has_file = true;
+            if (name == "mutex" || name == "unique_lock") has_mutex = true;
         }
     }
     const auto set = [&](HostFn fn) { need[static_cast<std::size_t>(fn)] = true; };
@@ -3933,6 +3980,11 @@ auto Emitter::prescan_host() -> bool {
         set(HostFn::file_read_all);
         set(HostFn::alloc);
         set(HostFn::mem_copy);
+    }
+    if (has_mutex) {
+        set(HostFn::mutex_new);
+        set(HostFn::mutex_lock);
+        set(HostFn::mutex_unlock);
     }
     if (saw_exceptions_) set(HostFn::alloc_runtime);
     // 表必须由 driver 填满（名字/签名只有 abi 一份来源）。
@@ -4750,6 +4802,40 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                                         ts_.text_of(at(2)) == "map" ||
                                         ts_.text_of(at(2)) == "set")))) {
                     const auto callee = ts_.text_of(at(2));
+                    if (name == "std" && callee == "mutex") {
+                        (void)take();
+                        (void)take();
+                        (void)take();
+                        if (!match(Tok::l_paren)) return bail("std::mutex 构造缺少 '('");
+                        if (!match(Tok::r_paren)) return bail("std::mutex 只支持无参构造");
+                        const auto fn = host_index(HostFn::mutex_new);
+                        if (fn == kNoSlot) return bail("宿主导入 mutex_new 未登记");
+                        cb_.call(fn);
+                        out = ValueTy{wasm::ValType::i32};
+                        out.is_mutex = true;
+                        return true;
+                    }
+                    if (name == "std" && callee == "unique_lock") {
+                        (void)take();
+                        (void)take();
+                        (void)take();
+                        if (!match(Tok::l_paren)) return bail("std::unique_lock 缺少 '('");
+                        ValueTy m{};
+                        if (!emit_expr(m, wasm::ValType::i32)) return false;
+                        if (!m.is_mutex) return bail("unique_lock 需要 mutex 实参");
+                        const auto mh = alloc_local(wasm::ValType::i32);
+                        cb_.local_set(mh);
+                        if (!match(Tok::r_paren)) return bail("std::unique_lock 缺少 ')'");
+                        const auto fn = host_index(HostFn::mutex_lock);
+                        if (fn == kNoSlot) return bail("宿主导入 mutex_lock 未登记");
+                        cb_.local_get(mh);
+                        cb_.call(fn);
+                        // lock 的值 = mutex 句柄（析构时用它解锁）。
+                        cb_.local_get(mh);
+                        out = ValueTy{wasm::ValType::i32};
+                        out.is_lock = true;
+                        return true;
+                    }
                     if (name == "std" && callee == "unexpected") {
                         (void)take();
                         (void)take();
@@ -4926,6 +5012,8 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                     out.vec = binding->vec;
                     out.map = binding->map;
                     out.is_file = binding->is_file;
+                    out.is_mutex = binding->is_mutex;
+                    out.is_lock = binding->is_lock;
                     out.src_live = binding->live_local;
                     return true;
                 }
@@ -4962,12 +5050,26 @@ auto Emitter::emit_primary(ValueTy& out, wasm::ValType expected) -> bool {
                             out.user_type = field->user_type;
                             return true;
                         }
+                        if (field->kind == FieldKind::host && field->host == HostKind::file &&
+                            kind() == Tok::dot) {
+                            // 宿主字段的方法调用：取句柄再分派（字段值不再压栈）。
+                            const auto h = alloc_local(wasm::ValType::i32);
+                            cb_.local_get(base);
+                            cb_.load(wasm::Op::i32_load, 2, field->offset);
+                            cb_.local_set(h);
+                            return emit_file_member_chain(h, out);
+                        }
                         cb_.local_get(base);
                         cb_.load(scalar_load_op(field->is_bool, field->type, field->size),
                                  log2_of_width(field->size), field->offset);
                         out = ValueTy{field->type};
                         out.is_bool = field->is_bool;
                         out.is_str = (field->kind == FieldKind::str);
+                        if (field->kind == FieldKind::host) {
+                            out.is_file = (field->host == HostKind::file);
+                            out.is_mutex = (field->host == HostKind::mutex);
+                            out.is_lock = (field->host == HostKind::lock);
+                        }
                         return true;
                     }
                 }
@@ -5295,6 +5397,7 @@ auto Emitter::emit_stmt(bool& terminates) -> bool {
 
 auto Emitter::emit_exn_check() -> bool {
     if (!saw_exceptions_) return true;
+    if (in_dtor_) return true;  // 析构是 noexcept：不传播、不提前 return
     if (!try_exit_stack_.empty()) {
         cb_.global_get(exn_flag_);
         open_if(wasm::ValType::empty);
@@ -5409,26 +5512,6 @@ void Emitter::destroy_scopes_to(std::size_t depth) {
 
 auto Emitter::emit_try() -> bool {
     (void)take();  // try
-    // 过渡回退：try 块内声明用户类型对象（`x := T(...)`）需要正确的异常展开，
-    // 该路径尚未与 AST 逐字节对齐，交给 AST 路径（见 docs/deviations.md）。
-    {
-        std::size_t depth = 0;
-        for (std::size_t i = cur_; i < toks().size(); ++i) {
-            const auto k = toks()[i].kind;
-            if (k == Tok::l_brace) {
-                ++depth;
-            } else if (k == Tok::r_brace) {
-                if (depth == 0) break;
-                --depth;
-            } else if (k == Tok::identifier && i + 3 < toks().size() &&
-                       toks()[i + 1].kind == Tok::colon_eq &&
-                       toks()[i + 2].kind == Tok::identifier &&
-                       toks()[i + 3].kind == Tok::l_paren &&
-                       type_index_of_name(ts_.text_of(toks()[i + 2])) != kNoSlot) {
-                return bail("try 块内的用户类型对象展开待后续阶段（交给 AST 路径）");
-            }
-        }
-    }
     if (kind() != Tok::l_brace) return bail("try 后面必须是 `{`");
     const auto phase = alloc_local(wasm::ValType::i32);
     open_block(wasm::ValType::empty);  // $after
@@ -6061,6 +6144,20 @@ auto Emitter::emit_binding() -> bool {
             cb_.local_set(h);
             Binding binding{h, wasm::ValType::i32};
             binding.is_file = true;
+            declare_name(name, binding);
+            return expect_semicolon();
+        }
+        if (value.is_mutex || value.is_lock) {
+            const auto h = alloc_local(wasm::ValType::i32);
+            cb_.local_set(h);
+            Binding binding{h, wasm::ValType::i32};
+            binding.is_mutex = value.is_mutex;
+            binding.is_lock = value.is_lock;
+            if (value.is_lock && !obj_scopes_.empty()) {
+                ObjEntry entry{h, kNoSlot, kNoSlot, std::nullopt};
+                entry.is_lock = true;
+                obj_scopes_.back().push_back(entry);
+            }
             declare_name(name, binding);
             return expect_semicolon();
         }

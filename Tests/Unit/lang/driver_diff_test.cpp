@@ -359,6 +359,17 @@ CUPEL_TEST(lang, direct_subset_matches_ast) {
          "f: (m: std::map<std::string, i64>) -> i64 = { return m.size(); }\n"
          "main: () -> int = {\n m := std::map<std::string, i64>();\n m[\"a\"] = 1;\n return f(m);\n}",
          1},
+        {"host-file-field",
+         "LF: @value type = {\n file: std::fs::File = ();\n lines: i64 = 0;\n"
+         " operator=: (out this, p: std::string) = { file = std::fs::File.open(p); lines = 0; }\n"
+         " operator=: (move this) = {\n if file.is_open() { file.write(\"-- x\\n\"); file.close(); }\n"
+         " std::println(\"closed (lines)$\");\n }\n}\n"
+         "main: () -> int = {\n f := LF(\"/tmp/cupel-f5.log\");\n f.lines = 3;\n return 0;\n}",
+         0},
+        {"mutex-lock",
+         "main: () -> int = {\n m := std::mutex();\n {\n g := std::unique_lock(m);\n"
+         " std::println(\"locked\");\n }\n return 0;\n}",
+         0},
         {"exc-string",
          "main: () -> int = {\n try { throw(\"boom\"); }\n"
          " catch(e: std::string) { std::println(\"caught (e)$\"); }\n"

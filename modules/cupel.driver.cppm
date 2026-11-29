@@ -1170,7 +1170,8 @@ auto repl_format_candidates(std::span<const std::string> candidates, std::size_t
         abi::Rt::set_contains,   abi::Rt::set_size,       abi::Rt::set_value_at,
         abi::Rt::file_open,      abi::Rt::file_write,     abi::Rt::file_close,
         abi::Rt::file_is_open,   abi::Rt::file_read_all,  abi::Rt::map_clone,
-        abi::Rt::set_clone, abi::Rt::vector_clone, abi::Rt::vector_grow, abi::Rt::alloc_runtime,
+        abi::Rt::set_clone, abi::Rt::vector_clone, abi::Rt::vector_grow, abi::Rt::alloc_runtime, abi::Rt::mutex_new,
+        abi::Rt::mutex_lock, abi::Rt::mutex_unlock,
     };
     std::array<direct::HostImport, kRt.size()> table{};
     for (std::size_t i = 0; i < kRt.size(); ++i) {

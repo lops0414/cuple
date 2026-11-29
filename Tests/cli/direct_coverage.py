@@ -29,7 +29,6 @@ from pathlib import Path
 
 # 还没进直发子集的示例 → 缺的语法族（这张表只许变小；每清掉一个就删一行）。
 EXPECTED_FALLBACK: dict[str, str] = {
-    "02_raii.cc2": "用户类型（@value/成员/构造析构/this 修饰符）",
     "05_interfaces.cc2": "@interface 动态派发 + unique_ptr + vector",
     "07_managed_graph.cc2": "图类型 + optional + fs.File + runtime.debug_gc",
     "08_threads.cc2": "shared 全局 + atomic + fiber",
